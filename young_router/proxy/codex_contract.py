@@ -158,25 +158,53 @@ _CODEX_PROGRESS_LOOP_MESSAGES = 2
 
 # Descendant lifecycle calls are allowed to repeat while a child is genuinely
 # running, but unchanged snapshots cannot drive an unbounded Codex replay. Five
-# identical serial results earn one recovery checkpoint; ten are terminal.
+# identical serial results steer the barrier from a generic required choice to
+# wait_agent, whose timed-out result discharges the wait obligation; ten are
+# terminal for a replay that still repeats after that steering.
 _CODEX_DESCENDANT_TOOL_LOOP_THRESHOLD = 5
 _CODEX_DESCENDANT_TOOL_LOOP_EXHAUSTED_THRESHOLD = 10
 
 
-def descendant_tool_loop_exhausted(request_kwargs: Optional[dict]) -> bool:
+def _descendant_snapshot_loop_count(request_kwargs: Optional[dict]) -> int:
+    """Unchanged lifecycle results trailing this replay's active segment."""
+
     if not isinstance(request_kwargs, dict) or not _is_codex_responses_request(request_kwargs):
-        return False
+        return 0
+    items = request_kwargs.get("input")
+    if isinstance(items, list):
+        # The deployment wrapper may already have appended this request's
+        # recovery checkpoint before the barrier runs. That note is the
+        # router's own steering, not new evidence: counting the segment it
+        # resets would always read zero here and keep the generic demand.
+        end = len(items)
+        while (
+            end
+            and isinstance(items[end - 1], dict)
+            and str(items[end - 1].get("role") or "").lower() == "developer"
+            and _responses_request_module._codex_message_text(items[end - 1])
+            in _edit_replay.LOOP_RECOVERY_MESSAGES
+        ):
+            end -= 1
+        if end != len(items):
+            request_kwargs = {**request_kwargs, "input": items[:end]}
     evidence = _responses_request_module._codex_replay_tool_loop_evidence(
         request_kwargs,
         detect_alternating=False,
     )
+    if evidence.tail_tool not in (
+        _responses_request_module._CODEX_DESCENDANT_LIFECYCLE_TOOLS | {"list_agents"}
+    ):
+        return 0
+    return max(
+        evidence.active_repeated_pairs,
+        evidence.active_lifecycle_repeated_pairs,
+    )
+
+
+def descendant_tool_loop_exhausted(request_kwargs: Optional[dict]) -> bool:
     return (
-        evidence.tail_tool
-        in (_responses_request_module._CODEX_DESCENDANT_LIFECYCLE_TOOLS | {"list_agents"})
-        and max(
-            evidence.active_repeated_pairs,
-            evidence.active_lifecycle_repeated_pairs,
-        ) >= _CODEX_DESCENDANT_TOOL_LOOP_EXHAUSTED_THRESHOLD
+        _descendant_snapshot_loop_count(request_kwargs)
+        >= _CODEX_DESCENDANT_TOOL_LOOP_EXHAUSTED_THRESHOLD
     )
 
 _INTERRUPTED_DESCENDANT_RECOVERY_MESSAGE = (
@@ -750,6 +778,23 @@ def with_descendant_cleanup_barrier(
             ):
                 required_tool_choice = {"type": "function", "name": "wait_agent"}
                 remembered_choice = "wait_agent"
+        elif runtime_state == "active_descendants":
+            # Live 2026-12-26: the root polled list_agents five times while
+            # three children were still running, the identical snapshots
+            # earned the edit-oriented recovery checkpoint, and the tenth
+            # poll failed the turn the model was already trying to answer.
+            # An unchanged snapshot run means polling cannot change anything;
+            # wait_agent is the one action that both makes progress possible
+            # and lets a timed-out result release the barrier.
+            if (
+                "wait_agent" in _responses_request_module._codex_declared_tool_names(
+                    request_kwargs
+                )
+                and _descendant_snapshot_loop_count(request_kwargs)
+                >= _CODEX_DESCENDANT_TOOL_LOOP_THRESHOLD
+            ):
+                required_tool_choice = {"type": "function", "name": "wait_agent"}
+                remembered_choice = "wait_agent"
         if request_kwargs.get("tool_choice") != required_tool_choice:
             modified_kwargs = _with_injected_tool_choice(modified_kwargs, required_tool_choice)
             changed = True
@@ -773,8 +818,10 @@ def required_tool_call_choice(request_kwargs: dict) -> Optional[str]:
     task is unfinished, so it is not enforced here.
 
     Missing or stale snapshots require ``list_agents``; an interrupted child
-    requires ``followup_task``; an active tree accepts any call. The caller's
-    own forced choice is not part of this contract and is never reported here.
+    requires ``followup_task``; an active tree accepts any call until its
+    unchanged snapshot run reaches the loop threshold, where the barrier
+    steers to ``wait_agent``. The caller's own forced choice is not part of
+    this contract and is never reported here.
     """
 
     if not _is_codex_responses_request(request_kwargs):
@@ -831,6 +878,15 @@ def required_tool_call_choice(request_kwargs: dict) -> Optional[str]:
         ):
             return "wait_agent"
         return "required"
+    if (
+        state == "active_descendants"
+        and "wait_agent" in _responses_request_module._codex_declared_tool_names(
+            request_kwargs
+        )
+        and _descendant_snapshot_loop_count(request_kwargs)
+        >= _CODEX_DESCENDANT_TOOL_LOOP_THRESHOLD
+    ):
+        return "wait_agent"
     return "required"
 
 

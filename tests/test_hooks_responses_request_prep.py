@@ -2282,6 +2282,74 @@ class HookResponsesRequestPrepTests(HookTestCase):
         self.assertTrue(contract.descendant_tool_loop_exhausted(continued))
         self.assertIsNone(contract.with_repeated_tool_loop_contract(continued))
 
+        # The unchanged snapshot run steers the barrier to the one call that
+        # can release it: wait_agent, whose timed-out result discharges the
+        # wait obligation (live 2026-12-26: five identical polls ended the
+        # turn instead of waiting for the running children).
+        wait_capable = deepcopy(request)
+        wait_capable["input"][0]["tools"][0]["tools"].append(
+            {"type": "function", "name": "wait_agent"}
+        )
+        steered = contract.with_descendant_cleanup_barrier(wait_capable)
+        self.assertIsNotNone(steered)
+        assert steered is not None
+        self.assertEqual(
+            steered["tool_choice"], {"type": "function", "name": "wait_agent"}
+        )
+        self.assertEqual(
+            contract.required_tool_call_choice(wait_capable), "wait_agent"
+        )
+        # The generic deployment wrapper appends the recovery checkpoint
+        # before the barrier runs. That note is the router's own steering,
+        # not new evidence: the barrier must still read the unchanged run.
+        noted = deepcopy(wait_capable)
+        noted["input"].append(
+            {
+                "type": "message",
+                "role": "developer",
+                "content": [
+                    {"type": "input_text", "text": contract._LOOP_RECOVERY_MESSAGE}
+                ],
+            }
+        )
+        noted_modified = contract.with_descendant_cleanup_barrier(noted)
+        self.assertIsNotNone(noted_modified)
+        assert noted_modified is not None
+        self.assertEqual(
+            noted_modified["tool_choice"],
+            {"type": "function", "name": "wait_agent"},
+        )
+        # Below the threshold an active tree still accepts any call.
+        short_run = self._loop_request_with_descendant()
+        short_run["input"][0]["tools"][0]["tools"].append(
+            {"type": "function", "name": "wait_agent"}
+        )
+        for index in range(contract._CODEX_DESCENDANT_TOOL_LOOP_THRESHOLD - 1):
+            append_snapshot(short_run, index)
+        short_modified = contract.with_descendant_cleanup_barrier(short_run)
+        self.assertIsNotNone(short_modified)
+        assert short_modified is not None
+        self.assertEqual(short_modified["tool_choice"], "required")
+        # Without wait_agent declared the barrier keeps the generic demand.
+        no_wait = contract.with_descendant_cleanup_barrier(deepcopy(request))
+        self.assertIsNotNone(no_wait)
+        assert no_wait is not None
+        self.assertEqual(no_wait["tool_choice"], "required")
+        # One timed-out wait releases the turn even though the snapshot run
+        # that preceded it is still in the replay.
+        waited = deepcopy(wait_capable)
+        self._append_collaboration_call(
+            waited,
+            call_id="call-loop-wait",
+            name="wait_agent",
+            arguments='{"timeout_ms":30000}',
+            output=json.dumps({"message": "Wait timed out.", "timed_out": True}),
+        )
+        self.assertIsNone(hooks._codex_descendant_cleanup_runtime_state(waited))
+        self.assertIsNone(contract.with_descendant_cleanup_barrier(waited))
+        self.assertIsNone(contract.required_tool_call_choice(waited))
+        self.assertFalse(contract.descendant_tool_loop_exhausted(waited))
+
         for source in ("goal", "user_goal"):
             with self.subTest(goal_context=source):
                 goal_turn = deepcopy(continued)
