@@ -1,0 +1,31 @@
+[package]
+name = "young-router-ui"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+[lib]
+crate-type = ["rlib", "cdylib"]
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png"] }
+serde_json = "1"
+toml = "0.9"
+base64 = "0.22"
+rfd = "0.15"
+eframe = { version = "0.34.3", default-features = false, features = ["accesskit", "default_fonts", "wgpu", "wayland", "x11"] }
+shadcn-egui = "0.7.0"
+web-time = "1"
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+reqwest = { version = "0.12", features = ["blocking", "json"] }
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+tray-icon = "0.21"
+[target.'cfg(target_os = "macos")'.dependencies]
+fontoxide-ttlib = { version = "0.2.0", default-features = false }
+fontoxide-varlib = "0.2.0"
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSAppleEventDescriptor", "NSAppleEventManager", "NSObject", "NSString", "objc2-core-services", "std"] }
+percent-encoding = "2"
+[target.wasm32-unknown-unknown.dependencies]
+ehttp = { version = "0.5", features = ["json"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = ["Window", "Navigator", "Document", "HtmlCanvasElement", "Location", "History"] }

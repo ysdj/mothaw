@@ -1,0 +1,438 @@
+use super::*;
+use axum::{Json, Router, extract::State, response::IntoResponse};
+use std::sync::{Arc, Mutex};
+
+fn events(raw: &str) -> Vec<Value> {
+    raw.lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str(data).unwrap_or_else(|error| panic!("{error}: {data:?}")))
+        .collect()
+}
+
+fn sse(events: impl IntoIterator<Item = Value>) -> String {
+    events
+        .into_iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect()
+}
+
+fn model_config(address: std::net::SocketAddr) -> String {
+    format!(
+        "general_settings: {{master_key: client}}\nmodel_list:\n  - model_name: Probe\n    litellm_params: {{model: openai/actual, api_key: fixture, api_base: http://{address}/v1}}\n    model_info: {{id: a1b2c3d4, upstream_url_surface: openai/responses, upstream_protocol_mode: fixed}}\n"
+    )
+}
+
+#[tokio::test]
+async fn reasoning_markers_are_cleaned_from_replay_and_finished_response() {
+    let calls = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen = calls.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let upstream = Router::new()
+        .fallback(
+            move |State(calls): State<Arc<Mutex<Vec<Value>>>>, Json(body): Json<Value>| {
+                let calls = calls.clone();
+                async move {
+                    calls.lock().unwrap().push(body);
+                    Json(json!({
+                        "id":"resp_clean",
+                        "object":"response",
+                        "status":"completed",
+                        "output_text":"[reasoning unavailable]<thinkingNow update</thinking>\nDone.",
+                        "output":[
+                            {
+                                "type":"reasoning",
+                                "id":"rs_clean",
+                                "summary":[{
+                                    "type":"summary_text",
+                                    "text":"[reasoning unavailable][reasoning unavailable]Build now.</thinking>"
+                                }],
+                                "content":[{
+                                    "type":"reasoning_text",
+                                    "text":"[reasoning unavailable]<thinkingThe window is open.</thinking>"
+                                }]
+                            },
+                            {
+                                "type":"message",
+                                "id":"msg_clean",
+                                "role":"assistant",
+                                "status":"completed",
+                                "content":[{
+                                    "type":"output_text",
+                                    "text":"[reasoning unavailable]<thinkingNow update</thinking>\nDone.",
+                                    "annotations":[]
+                                }]
+                            }
+                        ]
+                    }))
+                }
+            },
+        )
+        .with_state(seen);
+    let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let server = Server::start(&model_config(address));
+
+    let response = server
+        .http
+        .post(format!("{}/v1/responses", server.base))
+        .bearer_auth("client")
+        .json(&json!({
+            "model":"Probe",
+            "reasoning":{"summary":"auto"},
+            "input":[
+                {"role":"user","content":"[reasoning unavailable]ask"},
+                {"role":"assistant","content":"[reasoning unavailable]<thinking>Draft</thinking>\nVisible"},
+                {"role":"assistant","content":[
+                    {"type":"output_text","text":"Build now.</thinking>\n<thinkingNext step"},
+                    {"type":"input_image","image_url":"data:image/png;base64,AAAA"}
+                ]},
+                {
+                    "type":"reasoning",
+                    "summary":[{"type":"summary_text","text":"[reasoning unavailable][reasoning unavailable]Build now.</thinking>"}],
+                    "content":[{"type":"reasoning_text","text":"[reasoning unavailable]<thinkingThe window is open.</thinking>"}]
+                },
+                {"type":"function_call_output","call_id":"call_1","output":"[reasoning unavailable]tool"}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+
+    let sent = calls.lock().unwrap().pop().unwrap();
+    assert_eq!(sent["input"][0]["content"], "[reasoning unavailable]ask");
+    assert_eq!(sent["input"][1]["content"], "Draft\nVisible");
+    assert_eq!(
+        sent["input"][2]["content"][0]["text"],
+        "Build now.\nNext step"
+    );
+    assert_eq!(sent["input"][2]["content"][1]["type"], "input_image");
+    assert_eq!(sent["input"][3]["summary"][0]["text"], "Build now.");
+    assert_eq!(
+        sent["input"][3]["content"][0]["text"],
+        "The window is open."
+    );
+    assert_eq!(sent["input"][4]["output"], "[reasoning unavailable]tool");
+
+    assert_eq!(response["id"], "resp_clean");
+    assert_eq!(response["output_text"], "Now update\nDone.");
+    assert_eq!(response["output"][0]["id"], "rs_clean");
+    assert_eq!(response["output"][0]["summary"][0]["text"], "Build now.");
+    assert_eq!(
+        response["output"][0]["content"][0]["text"],
+        "The window is open."
+    );
+    assert_eq!(response["output"][1]["id"], "msg_clean");
+    assert_eq!(
+        response["output"][1]["content"][0]["text"],
+        "Now update\nDone."
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn streaming_cleanup_handles_split_markers_and_one_delivery_pass() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let raw = sse([
+        json!({"type":"response.created","response":{"id":"resp_stream"}}),
+        json!({"type":"response.output_item.added","output_index":0,"item":{"id":"msg_stream","type":"message","role":"assistant","status":"in_progress","content":[]}}),
+        json!({"type":"response.content_part.added","item_id":"msg_stream","output_index":0,"content_index":0,"part":{"type":"output_text","text":""}}),
+        json!({"type":"response.output_text.delta","item_id":"msg_stream","output_index":0,"delta":"<thin"}),
+        json!({"type":"response.output_text.delta","item_id":"msg_stream","output_index":0,"delta":"king>**Searching"}),
+        json!({"type":"response.output_text.delta","item_id":"msg_stream","output_index":0,"delta":" official sources**"}),
+        json!({"type":"response.output_text.done","item_id":"msg_stream","output_index":0,"text":"<thinking>**Searching official sources**"}),
+        json!({"type":"response.content_part.done","item_id":"msg_stream","output_index":0,"part":{"type":"output_text","text":"<thinking>**Searching official sources**"}}),
+        json!({"type":"response.output_item.done","output_index":0,"item":{"id":"msg_stream","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"<thinking>**Searching official sources**","annotations":[]}]}}),
+        json!({"type":"response.output_item.added","output_index":1,"item":{"id":"msg_double","type":"message","role":"assistant","status":"in_progress","content":[]}}),
+        json!({"type":"response.content_part.added","item_id":"msg_double","output_index":1,"content_index":0,"part":{"type":"output_text","text":""}}),
+        json!({"type":"response.output_text.delta","item_id":"msg_double","output_index":1,"delta":"[reasoning unavailable]<analysis>scratch</analysis>\n\n<sum"}),
+        json!({"type":"response.output_text.delta","item_id":"msg_double","output_index":1,"delta":"mary>answer</summary>"}),
+        json!({"type":"response.output_text.done","item_id":"msg_double","output_index":1,"text":"[reasoning unavailable]<analysis>scratch</analysis>\n\n<summary>answer</summary>"}),
+        json!({"type":"response.content_part.done","item_id":"msg_double","output_index":1,"part":{"type":"output_text","text":"[reasoning unavailable]<analysis>scratch</analysis>\n\n<summary>answer</summary>"}}),
+        json!({"type":"response.output_item.done","output_index":1,"item":{"id":"msg_double","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"[reasoning unavailable]<analysis>scratch</analysis>\n\n<summary>answer</summary>","annotations":[]}]}}),
+        json!({"type":"response.output_item.added","output_index":2,"item":{"id":"rs_split","type":"reasoning","status":"in_progress","summary":[]}}),
+        json!({"type":"response.reasoning_summary_text.delta","item_id":"rs_split","output_index":2,"delta":"Build now.</think"}),
+        json!({"type":"response.reasoning_summary_text.delta","item_id":"rs_split","output_index":2,"delta":"ing>\n<think"}),
+        json!({"type":"response.reasoning_summary_text.delta","item_id":"rs_split","output_index":2,"delta":"ingNext step"}),
+        json!({"type":"response.reasoning_summary_text.done","item_id":"rs_split","output_index":2,"text":"<thinkingThe window is open.</thinking>"}),
+        json!({"type":"response.output_item.done","output_index":2,"item":{"id":"rs_split","type":"reasoning","status":"completed","summary":[{"type":"summary_text","text":"Build now.</thinking>"}]}}),
+        json!({"type":"response.completed","response":{
+            "id":"resp_stream",
+            "status":"completed",
+            "output_text":"[reasoning unavailable]<thinkingNow update</thinking>\nDone.",
+            "output":[
+                {"id":"msg_double","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"[reasoning unavailable]<analysis>scratch</analysis>\n\n<summary>answer</summary>","annotations":[]}]},
+                {"id":"rs_split","type":"reasoning","summary":[{"type":"summary_text","text":"Build now.</thinking>"}],"content":[{"type":"reasoning_text","text":"[reasoning unavailable]<thinkingThe window is open.</thinking>"}]}
+            ]
+        }}),
+    ]);
+    let body = raw.clone();
+    let upstream = Router::new().fallback(move || {
+        let body = body.clone();
+        async move { ([("content-type", "text/event-stream")], body).into_response() }
+    });
+    let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let server = Server::start(&model_config(address));
+    let raw = server
+        .http
+        .post(format!("{}/v1/responses", server.base))
+        .bearer_auth("client")
+        .json(&json!({
+            "model":"Probe",
+            "stream":true,
+            "reasoning":{"effort":"high","summary":"auto"},
+            "input":"Continue."
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let frames = events(&raw);
+
+    let stream_deltas: String = frames
+        .iter()
+        .filter(|frame| {
+            frame["type"] == "response.output_text.delta" && frame["item_id"] == "msg_stream"
+        })
+        .filter_map(|frame| frame["delta"].as_str())
+        .collect();
+    assert_eq!(stream_deltas, "**Searching official sources**");
+
+    let double_deltas: String = frames
+        .iter()
+        .filter(|frame| {
+            frame["type"] == "response.output_text.delta" && frame["item_id"] == "msg_double"
+        })
+        .filter_map(|frame| frame["delta"].as_str())
+        .collect();
+    assert_eq!(double_deltas, "answer");
+    assert!(!double_deltas.contains("</summary>"));
+
+    let reasoning_deltas: String = frames
+        .iter()
+        .filter(|frame| {
+            frame["type"] == "response.reasoning_summary_text.delta"
+                && frame["item_id"] == "rs_split"
+        })
+        .filter_map(|frame| frame["delta"].as_str())
+        .collect();
+    assert_eq!(reasoning_deltas, "Build now.\nNext step");
+    let reasoning_done = frames
+        .iter()
+        .find(|frame| frame["type"] == "response.reasoning_summary_text.done")
+        .unwrap();
+    assert_eq!(reasoning_done["text"], "The window is open.");
+
+    assert!(!raw.contains("scratch"));
+    assert!(!raw.contains("</summary>"));
+    assert!(!raw.contains("[reasoning unavailable]"));
+    assert!(!raw.contains(" Build now.</thinking>"));
+    let completed = frames.last().unwrap();
+    assert_eq!(completed["type"], "response.completed");
+    assert_eq!(completed["response"]["output_text"], "Now update\nDone.");
+    assert_eq!(
+        completed["response"]["output"][0]["content"][0]["text"],
+        "answer"
+    );
+    assert_eq!(
+        completed["response"]["output"][1]["summary"][0]["text"],
+        "Build now."
+    );
+    assert_eq!(
+        completed["response"]["output"][1]["content"][0]["text"],
+        "The window is open."
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn codex_drops_synthetic_whitespace_commentary_and_keeps_indices_aligned() {
+    let empty_id = "msg_synthetic_space_synthetic_fixture";
+    let part = json!({"type":"output_text","text":" ","annotations":[],"logprobs":[]});
+    let empty = json!({
+        "id":empty_id,
+        "type":"message",
+        "role":"assistant",
+        "status":"completed",
+        "synthetic":true,
+        "content":[part.clone()]
+    });
+    let answer = json!({
+        "id":"msg_answer",
+        "type":"message",
+        "role":"assistant",
+        "status":"completed",
+        "content":[{"type":"output_text","text":"Checking the file.","annotations":[]}]
+    });
+    let call = json!({
+        "id":"fc_check",
+        "type":"function_call",
+        "call_id":"call_check",
+        "name":"check",
+        "arguments":"{}",
+        "status":"completed"
+    });
+    let body = sse([
+        json!({"type":"response.created","response":{"id":"resp_codex"}}),
+        json!({"type":"response.output_item.added","output_index":0,"synthetic":true,"item":{
+            "id":empty_id,"type":"message","role":"assistant","status":"in_progress",
+            "phase":"commentary","synthetic":true,"content":[]
+        }}),
+        json!({"type":"response.content_part.added","item_id":empty_id,"output_index":0,"content_index":0,"synthetic":true,"part":{"type":"output_text","text":""}}),
+        json!({"type":"response.content_part.done","item_id":empty_id,"output_index":0,"content_index":0,"synthetic":true,"part":part}),
+        json!({"type":"response.output_item.done","output_index":0,"synthetic":true,"item":empty}),
+        json!({"type":"response.output_item.added","output_index":1,"item":{
+            "id":"msg_answer","type":"message","role":"assistant","status":"in_progress","content":[]
+        }}),
+        json!({"type":"response.content_part.added","item_id":"msg_answer","output_index":1,"content_index":0,"part":{"type":"output_text","text":""}}),
+        json!({"type":"response.output_text.delta","item_id":"msg_answer","output_index":1,"content_index":0,"delta":"Checking the file."}),
+        json!({"type":"response.output_text.done","item_id":"msg_answer","output_index":1,"content_index":0,"text":"Checking the file."}),
+        json!({"type":"response.content_part.done","item_id":"msg_answer","output_index":1,"content_index":0,"part":{"type":"output_text","text":"Checking the file.","annotations":[]}}),
+        json!({"type":"response.output_item.done","output_index":1,"item":answer}),
+        json!({"type":"response.output_item.added","output_index":2,"item":{
+            "id":"fc_check","type":"function_call","call_id":"call_check","name":"check","arguments":"","status":"in_progress"
+        }}),
+        json!({"type":"response.function_call_arguments.delta","item_id":"fc_check","output_index":2,"delta":"{}"}),
+        json!({"type":"response.function_call_arguments.done","item_id":"fc_check","output_index":2,"arguments":"{}"}),
+        json!({"type":"response.output_item.done","output_index":2,"item":call}),
+        json!({"type":"response.completed","response":{
+            "id":"resp_codex","status":"completed",
+            "output":[answer,call],
+            "output_text":"Checking the file."
+        }}),
+    ]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let upstream = Router::new().fallback(move || {
+        let body = body.clone();
+        async move { ([("content-type", "text/event-stream")], body).into_response() }
+    });
+    let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let server = Server::start(&model_config(address));
+    let raw = server
+        .http
+        .post(format!("{}/v1/responses", server.base))
+        .bearer_auth("client")
+        .header("originator", "codex_cli_rs")
+        .json(&json!({"model":"Probe","stream":true,"input":"Check the file."}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let frames = events(&raw);
+    assert!(!frames.iter().any(|frame| {
+        frame.get("item_id").and_then(Value::as_str) == Some(empty_id)
+            || frame
+                .get("item")
+                .and_then(|item| item.get("id"))
+                .and_then(Value::as_str)
+                == Some(empty_id)
+    }));
+    let done: Vec<_> = frames
+        .iter()
+        .filter(|frame| frame["type"] == "response.output_item.done")
+        .map(|frame| (frame["output_index"].clone(), frame["item"].clone()))
+        .collect();
+    assert_eq!(
+        done,
+        vec![(json!(0), answer.clone()), (json!(1), call.clone())]
+    );
+    let completed = frames.last().unwrap();
+    assert_eq!(completed["response"]["output"], json!([answer, call]));
+    assert_eq!(completed["response"]["output_text"], "Checking the file.");
+    task.abort();
+}
+
+#[tokio::test]
+async fn codex_desktop_marks_tool_prefacing_text_as_commentary_until_close() {
+    let answer = json!({
+        "id":"msg_progress",
+        "type":"message",
+        "role":"assistant",
+        "status":"completed",
+        "content":[{"type":"output_text","text":"Checking the file.","annotations":[]}]
+    });
+    let call = json!({
+        "id":"fc_check",
+        "type":"function_call",
+        "call_id":"call_check",
+        "name":"check",
+        "arguments":"{}",
+        "status":"completed"
+    });
+    let body = sse([
+        json!({"type":"response.created","response":{"id":"resp_desktop"}}),
+        json!({"type":"response.output_item.added","output_index":0,"item":{
+            "id":"msg_progress","type":"message","role":"assistant","status":"in_progress","content":[]
+        }}),
+        json!({"type":"response.content_part.added","item_id":"msg_progress","output_index":0,"content_index":0,"part":{"type":"output_text","text":""}}),
+        json!({"type":"response.output_text.delta","item_id":"msg_progress","output_index":0,"content_index":0,"delta":"Checking the file."}),
+        json!({"type":"response.output_text.done","item_id":"msg_progress","output_index":0,"content_index":0,"text":"Checking the file."}),
+        json!({"type":"response.content_part.done","item_id":"msg_progress","output_index":0,"content_index":0,"part":{"type":"output_text","text":"Checking the file.","annotations":[]}}),
+        json!({"type":"response.output_item.done","output_index":0,"item":answer}),
+        json!({"type":"response.output_item.added","output_index":1,"item":{
+            "id":"fc_check","type":"function_call","call_id":"call_check","name":"check","arguments":"","status":"in_progress"
+        }}),
+        json!({"type":"response.function_call_arguments.delta","item_id":"fc_check","output_index":1,"delta":"{}"}),
+        json!({"type":"response.function_call_arguments.done","item_id":"fc_check","output_index":1,"arguments":"{}"}),
+        json!({"type":"response.output_item.done","output_index":1,"item":call}),
+        json!({"type":"response.completed","response":{
+            "id":"resp_desktop","status":"completed",
+            "output":[answer,call],
+            "output_text":"Checking the file."
+        }}),
+    ]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let upstream = Router::new().fallback(move || {
+        let body = body.clone();
+        async move { ([("content-type", "text/event-stream")], body).into_response() }
+    });
+    let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let server = Server::start(&model_config(address));
+    let raw = server
+        .http
+        .post(format!("{}/v1/responses", server.base))
+        .bearer_auth("client")
+        .header("originator", "Codex Desktop")
+        .json(&json!({"model":"Probe","stream":true,"input":"Check the file."}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let frames = events(&raw);
+    let added = frames
+        .iter()
+        .find(|frame| {
+            frame["type"] == "response.output_item.added" && frame["item"]["id"] == "msg_progress"
+        })
+        .unwrap();
+    assert_eq!(added["item"]["phase"], "commentary");
+    let done = frames
+        .iter()
+        .find(|frame| {
+            frame["type"] == "response.output_item.done" && frame["item"]["id"] == "msg_progress"
+        })
+        .unwrap();
+    assert_eq!(done["item"]["phase"], "commentary");
+    let completed = frames.last().unwrap();
+    assert_eq!(completed["response"]["output"][0]["phase"], "commentary");
+    task.abort();
+}

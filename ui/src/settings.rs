@@ -1,0 +1,9509 @@
+use crate::Api;
+use crate::SemiboldText;
+use crate::record_child_viewport;
+use crate::theme::ThemeTokens;
+use eframe::egui::{self, RichText};
+use serde_json::{Value, json};
+use std::{collections::HashMap, hash::Hash};
+
+#[derive(Default)]
+pub(crate) struct Settings {
+    original: Value,
+    draft: Value,
+    pending: Option<(u64, bool)>,
+    tab: usize,
+    filter: String,
+    log: Option<Value>,
+    logs_id: Option<u64>,
+    logs_request_tab: Option<&'static str>,
+    logs_control_pending: Option<(u64, &'static str)>,
+    log_error: Option<String>,
+    log_selected: Option<usize>,
+    route_trace_scroll: RouteTraceScrollState,
+    log_run_selected: Option<usize>,
+    log_detail: Option<Value>,
+    log_detail_open: bool,
+    log_detail_mode: u8,
+    log_filter_changed_at: Option<f64>,
+    log_filter_queued: bool,
+    log_last_poll: Option<f64>,
+    online_usage_source: String,
+    online_usage_pending_source: Option<String>,
+    online_usage_pending_action: Option<&'static str>,
+    online_usage_range: String,
+    online_usage_page_draft: String,
+    online_usage_page_loaded: u64,
+    online_usage_range_prompt: bool,
+    online_usage_range_draft: String,
+    online_usage_range_saved: String,
+    online_usage_range_error: Option<String>,
+    log_clear_confirm: bool,
+    /// Widths the reader dragged out for a log column, keyed by tab and field.
+    /// A user-resized column keeps its width across polls, as the original
+    /// AppKit table's user-resized columns do.
+    log_column_widths: HashMap<(&'static str, &'static str), f32>,
+    service_preference_pending: Option<(u64, &'static str)>,
+    hide_window_requested: bool,
+    service_action_pending: Option<(u64, &'static str)>,
+    service_reclaim_confirm: bool,
+    runtime_values: Value,
+    runtime_original: Value,
+    runtime_category: String,
+    runtime_pending: Option<(u64, String, String, String)>,
+    runtime_secrets: HashMap<String, SecretField>,
+    runtime_dsh_sync_token: String,
+    general_master_key: SecretField,
+    general_web_key: SecretField,
+    general_port: String,
+    general_port_original: String,
+    general_port_dirty: bool,
+    general_port_pending: Option<u64>,
+    general_port_error: Option<String>,
+    general_web_url_request: Option<u64>,
+    webdav_open: bool,
+    webdav_sync_pending: Option<(u64, &'static str)>,
+    webdav_compare_pending: Option<(u64, String)>,
+    webdav_conflict_open: bool,
+    webdav_conflict_document: String,
+    webdav_conflict_pair: Option<Value>,
+    webdav_password: SecretField,
+    webdav_secret_staged: bool,
+    webdav_error: Option<String>,
+    webdav_status: Option<String>,
+}
+
+const ROUTE_TRACE_SCROLL_IDLE_SECONDS: f64 = 0.15;
+
+#[derive(Default)]
+struct RouteTraceScrollState {
+    visible: Vec<RouteTraceRequest>,
+    pending: Option<Vec<RouteTraceRequest>>,
+    scrolling: bool,
+    idle_at: Option<f64>,
+    sidebar_offset: egui::Vec2,
+    timeline_offset: egui::Vec2,
+}
+
+impl RouteTraceScrollState {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Keep the list that was on screen while either route-trace scroller is moving.  The
+    /// original `RouteTraceWorkspace` keeps `visibleRequests` untouched until
+    /// 150 ms after the last scroll event, then takes the latest prop value.
+    fn requests_for_frame(
+        &mut self,
+        requests: Vec<RouteTraceRequest>,
+        now: f64,
+    ) -> Vec<RouteTraceRequest> {
+        if self.idle_at.is_some_and(|deadline| now >= deadline) {
+            self.scrolling = false;
+            self.idle_at = None;
+            if let Some(pending) = self.pending.take() {
+                self.visible = pending;
+            }
+        }
+        if self.scrolling {
+            self.pending = Some(requests);
+        } else {
+            self.visible = requests;
+            self.pending = None;
+        }
+        self.visible.clone()
+    }
+
+    fn observe_sidebar_scroll(&mut self, offset: egui::Vec2, now: f64) -> bool {
+        let moved = (offset - self.sidebar_offset).length_sq() > 0.01;
+        self.sidebar_offset = offset;
+        if moved {
+            self.scrolling = true;
+            self.idle_at = Some(now + ROUTE_TRACE_SCROLL_IDLE_SECONDS);
+        }
+        moved
+    }
+
+    fn observe_timeline_scroll(&mut self, offset: egui::Vec2, now: f64) -> bool {
+        let moved = (offset - self.timeline_offset).length_sq() > 0.01;
+        self.timeline_offset = offset;
+        if moved {
+            self.scrolling = true;
+            self.idle_at = Some(now + ROUTE_TRACE_SCROLL_IDLE_SECONDS);
+        }
+        moved
+    }
+}
+
+#[derive(Clone)]
+enum SecretStep {
+    ReadCapability,
+    ReadValue,
+    StageCapability { value: String, clear: bool },
+    StageValue,
+}
+
+#[derive(Default)]
+pub(crate) struct SecretField {
+    pub(crate) value: String,
+    baseline: String,
+    present: bool,
+    loaded: bool,
+    pending: Option<(u64, SecretStep)>,
+    pub(crate) error: Option<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SecretOutcome {
+    Loaded,
+    Staged,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DecisionResult {
+    Open,
+    Cancel,
+    Confirm,
+}
+
+/// AppKit
+/// `presentDecisionPanel` and Windows `RunOwnedModalWindow` both draw each
+/// confirmation as a borderless child window, not as a floating window inside
+/// the settings viewport. Keep the embedded-window branch for browsers, where
+/// eframe has no secondary viewport to host it.
+pub(crate) fn show_decision_viewport(
+    ctx: &egui::Context,
+    viewport_name: &'static str,
+    window_id: egui::Id,
+    title: &str,
+    size: egui::Vec2,
+    mut contents: impl FnMut(&mut egui::Ui, bool) -> DecisionResult,
+) -> DecisionResult {
+    let mut result = DecisionResult::Open;
+    if ctx.embed_viewports() {
+        let (answer, closed) =
+            crate::providers::viewport::web_dialog(ctx, window_id, title, size, |ui| {
+                contents(ui, false)
+            });
+        return if closed && answer == DecisionResult::Open {
+            DecisionResult::Cancel
+        } else {
+            answer
+        };
+    }
+    let viewport_id = egui::ViewportId::from_hash_of(("decision-viewport", viewport_name));
+    let builder = egui::ViewportBuilder::default()
+        .with_title(title)
+        .with_inner_size(size)
+        .with_resizable(false)
+        .with_decorations(false)
+        .with_transparent(true)
+        .with_movable_by_background(true)
+        .with_has_shadow(true);
+    ctx.show_viewport_immediate(viewport_id, builder, |ctx, _| {
+        record_child_viewport(ctx, viewport_id);
+        let tokens = ctx.tokens();
+        let native_close = ctx.input(|input| {
+            input.viewport().close_requested() || input.key_pressed(egui::Key::Escape)
+        });
+        egui::CentralPanel::default()
+            .frame(
+                egui::Frame::NONE
+                    .fill(tokens.card)
+                    .stroke(egui::Stroke::new(1.0_f32, tokens.border))
+                    .corner_radius(11.)
+                    .inner_margin(egui::Margin::same(20)),
+            )
+            .show_inside(ctx, |ui| {
+                ui.spacing_mut().item_spacing = egui::Vec2::new(6., 0.);
+                let answer = contents(ui, true);
+                if answer != DecisionResult::Open {
+                    result = answer;
+                }
+            });
+        if native_close && result == DecisionResult::Open {
+            result = DecisionResult::Cancel;
+        }
+    });
+    result
+}
+
+pub(crate) fn decision_buttons(
+    ui: &mut egui::Ui,
+    cancel: &str,
+    confirm: &str,
+    primary_blue: bool,
+) -> DecisionResult {
+    let spacing = 8.;
+    let width = ((ui.available_width() - spacing) * 0.5).max(68.);
+    let default_pressed = ui.input(|input| input.key_pressed(egui::Key::Enter));
+    let mut result = DecisionResult::Open;
+    ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = spacing;
+            if crate::providers::native_action_button(
+                ui,
+                cancel,
+                egui::Vec2::new(width, 28.),
+                true,
+                false,
+                crate::providers::NativeButtonKind::Secondary,
+            )
+            .clicked()
+            {
+                result = DecisionResult::Cancel;
+            }
+            let kind = if primary_blue {
+                crate::providers::NativeButtonKind::Primary
+            } else {
+                crate::providers::NativeButtonKind::Destructive
+            };
+            if crate::providers::native_action_button(
+                ui,
+                confirm,
+                egui::Vec2::new(width, 28.),
+                true,
+                false,
+                kind,
+            )
+            .clicked()
+            {
+                result = DecisionResult::Confirm;
+            }
+        });
+    });
+    if default_pressed {
+        result = DecisionResult::Confirm;
+    }
+    result
+}
+
+impl SecretField {
+    pub(crate) fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub(crate) fn load(&mut self, api: &mut Api, domain: &str, field: &str, target: &str) {
+        if self.loaded || self.pending.is_some() || self.error.is_some() {
+            return;
+        }
+        let mut payload = json!({"domain":domain,"field":field});
+        if !target.is_empty() {
+            payload["target"] = target.into();
+        }
+        self.pending = Some((
+            api.host("/host/secret/read-capability", payload),
+            SecretStep::ReadCapability,
+        ));
+    }
+
+    pub(crate) fn stage(
+        &mut self,
+        api: &mut Api,
+        domain: &str,
+        field: &str,
+        target: &str,
+        clear: bool,
+    ) {
+        if self.pending.is_some() {
+            return;
+        }
+        self.error = None;
+        let mut payload = json!({"domain":domain,"field":field,"purpose":"settings"});
+        if !target.is_empty() {
+            payload["target"] = target.into();
+        }
+        self.pending = Some((
+            api.host("/host/secret/capability", payload),
+            SecretStep::StageCapability {
+                value: self.value.trim().to_owned(),
+                clear,
+            },
+        ));
+    }
+
+    pub(crate) fn changed(&self) -> bool {
+        self.value.trim() != self.baseline.trim()
+    }
+
+    pub(crate) fn present(&self) -> bool {
+        self.present
+    }
+
+    pub(crate) fn loaded(&self) -> bool {
+        self.loaded
+    }
+
+    pub(crate) fn adopt(&mut self, value: String) {
+        if self.loaded {
+            return;
+        }
+        self.present = !value.is_empty();
+        self.value = value;
+        self.baseline.clone_from(&self.value);
+        self.loaded = true;
+        self.error = None;
+    }
+
+    pub(crate) fn discard_prefilled(&mut self) {
+        self.value.clear();
+        self.baseline.clear();
+        self.present = false;
+        self.loaded = true;
+        self.error = None;
+    }
+
+    pub(crate) fn replace_clean(&mut self, value: String) {
+        self.present = !value.is_empty();
+        self.value.clone_from(&value);
+        self.baseline = value;
+        self.loaded = true;
+        self.error = None;
+    }
+
+    pub(crate) fn poll(&mut self, api: &mut Api) -> Option<SecretOutcome> {
+        let Some((id, step)) = self.pending.clone() else {
+            return None;
+        };
+        let Some(result) = api.take(id) else {
+            return None;
+        };
+        self.pending = None;
+        match (step, result) {
+            (SecretStep::ReadCapability, Ok(value)) => {
+                let Some(token) = value["secret_read_token"].as_str() else {
+                    self.error = Some(if api.english() {
+                        "The service did not issue a secret read lease.".into()
+                    } else {
+                        "服务没有签发密钥读取租约。".into()
+                    });
+                    return Some(SecretOutcome::Failed);
+                };
+                self.pending = Some((
+                    api.host("/host/secret/read", json!({"secret_read_token":token})),
+                    SecretStep::ReadValue,
+                ));
+                None
+            }
+            (SecretStep::ReadCapability, Err(error)) => {
+                self.error = Some(error);
+                Some(SecretOutcome::Failed)
+            }
+            (SecretStep::ReadValue, Ok(value)) => {
+                self.value = value["value"].as_str().unwrap_or_default().to_owned();
+                self.baseline.clone_from(&self.value);
+                self.present = !self.value.is_empty();
+                self.loaded = true;
+                self.error = None;
+                Some(SecretOutcome::Loaded)
+            }
+            (SecretStep::ReadValue, Err(error)) => {
+                self.loaded = true;
+                self.error = Some(error);
+                Some(SecretOutcome::Failed)
+            }
+            (SecretStep::StageCapability { value, clear }, Ok(capability)) => {
+                let Some(token) = capability["secret_token"].as_str() else {
+                    self.error = Some(if api.english() {
+                        "The service did not issue a secret write lease.".into()
+                    } else {
+                        "服务没有签发密钥写入租约。".into()
+                    });
+                    return Some(SecretOutcome::Failed);
+                };
+                let payload = if clear {
+                    json!({"secret_token":token,"clear":true})
+                } else {
+                    json!({"secret_token":token,"value":value})
+                };
+                self.pending = Some((
+                    api.host("/host/secret/stage", payload),
+                    SecretStep::StageValue,
+                ));
+                None
+            }
+            (SecretStep::StageCapability { .. }, Err(error)) => {
+                self.error = Some(error);
+                Some(SecretOutcome::Failed)
+            }
+            (SecretStep::StageValue, Ok(value)) => {
+                self.present = value["present"] == true;
+                if !self.present {
+                    self.value.clear();
+                }
+                self.baseline.clone_from(&self.value);
+                self.error = None;
+                api.refresh();
+                Some(SecretOutcome::Staged)
+            }
+            (SecretStep::StageValue, Err(error)) => {
+                self.error = Some(error);
+                Some(SecretOutcome::Failed)
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.value.clone_from(&self.baseline);
+        self.error = None;
+    }
+}
+
+impl Settings {
+    pub(crate) fn open_logs_tab(&mut self, tab: &str) {
+        self.tab = match tab {
+            "route-trace" => 1,
+            "service" => 2,
+            "actions" => 3,
+            "recovery" => 4,
+            "online-usage" => 5,
+            "scheduled-tasks" => 6,
+            _ => 0,
+        };
+        self.log = None;
+        self.log_error = None;
+        self.filter.clear();
+        self.log_filter_queued = false;
+        self.log_filter_changed_at = None;
+        self.log_selected = None;
+        self.route_trace_scroll.reset();
+        self.log_run_selected = None;
+        self.log_detail = None;
+        self.online_usage_pending_source = None;
+        self.online_usage_pending_action = None;
+        self.log_last_poll = None;
+    }
+
+    pub(crate) fn open_webdav_settings(&mut self) {
+        self.webdav_open = true;
+    }
+
+    pub fn general(
+        &mut self,
+        ui: &mut egui::Ui,
+        api: &mut Api,
+        language: &mut crate::language::Language,
+    ) {
+        let en = api.english();
+        if let Some(outcome) = self.general_master_key.poll(api) {
+            match outcome {
+                SecretOutcome::Loaded => {}
+                SecretOutcome::Staged => api.notice(if en { "Saved." } else { "已保存。" }),
+                SecretOutcome::Failed => {
+                    if let Some(error) = self.general_master_key.error.clone() {
+                        api.error(error)
+                    }
+                }
+            }
+        }
+        if let Some(outcome) = self.general_web_key.poll(api) {
+            match outcome {
+                SecretOutcome::Loaded => {}
+                SecretOutcome::Staged => api.notice(if en { "Saved." } else { "已保存。" }),
+                SecretOutcome::Failed => {
+                    if let Some(error) = self.general_web_key.error.clone() {
+                        api.error(error)
+                    }
+                }
+            }
+        }
+        self.general_master_key
+            .load(api, "runtime", "setting", "YOUNG_ROUTER_MASTER_KEY");
+        self.general_web_key
+            .load(api, "runtime", "setting", "YOUNG_ROUTER_WEB_PASSWORD");
+        if let Some((id, action)) = self.service_action_pending
+            && let Some(result) = api.take(id)
+        {
+            self.service_action_pending = None;
+            match result {
+                Ok(_) => {
+                    let port = api.snapshot["service"]["port"].as_u64().unwrap_or(12390);
+                    let message = if en {
+                        match action {
+                            "reclaim" => {
+                                format!(
+                                    "Ended the process on port {port} and restarted the service"
+                                )
+                            }
+                            "restart" => "Service restarted".into(),
+                            _ => "Service started".into(),
+                        }
+                    } else {
+                        match action {
+                            "reclaim" => {
+                                format!("已结束占用端口 {port} 的进程并重启服务")
+                            }
+                            "restart" => "服务已重启".into(),
+                            _ => "服务已启动".into(),
+                        }
+                    };
+                    api.notice(message);
+                    api.refresh();
+                }
+                Err(error) => {
+                    api.error(error);
+                    api.refresh();
+                }
+            }
+        }
+        if let Some(id) = self.general_web_url_request
+            && let Some(result) = api.take(id)
+        {
+            self.general_web_url_request = None;
+            match result {
+                Ok(value) => {
+                    if let Some(url) = value["url"].as_str() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                    }
+                }
+                Err(error) => api.error(error),
+            }
+        }
+        if let Some(id) = self.general_port_pending
+            && let Some(result) = api.take(id)
+        {
+            self.general_port_pending = None;
+            if let Err(error) = result {
+                self.general_port_error = Some(error);
+                self.general_port_dirty = false;
+            }
+        }
+        let port_item = api.snapshot["domains"]["runtime"]["settings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|item| {
+                item["id"].as_str().or_else(|| item["key"].as_str()) == Some("LITELLM_PORT")
+            })
+            .cloned();
+        let host_stated = port_item
+            .as_ref()
+            .is_some_and(|item| item["host_stated"] == true);
+        let port_default = port_item
+            .as_ref()
+            .and_then(|item| item["default"].as_str())
+            .filter(|value| !value.is_empty())
+            .unwrap_or("12390")
+            .to_owned();
+        let stored_port = port_item
+            .as_ref()
+            .and_then(|item| item["value"].as_str())
+            .or_else(|| api.snapshot["domains"]["runtime"]["values"]["LITELLM_PORT"].as_str())
+            .unwrap_or("12390")
+            .to_owned();
+        if !self.general_port_dirty {
+            self.general_port.clone_from(&stored_port);
+            self.general_port_original.clone_from(&stored_port);
+        } else if self.general_port_dirty
+            && !api.loading
+            && !api.committing
+            && stored_port == self.general_port
+        {
+            self.general_port_original.clone_from(&self.general_port);
+            self.general_port_dirty = false;
+            self.general_port_error = None;
+        }
+
+        ui.add(egui::Label::new(
+            RichText::new(if en { "Interface" } else { "界面" })
+                .size(13.)
+                .semibold(),
+        ));
+        ui.add_space(4.);
+        ui.vertical(|ui| {
+            settings_field_row(ui, if en { "Language" } else { "语言" }, |ui| {
+                language.show(ui, api, en);
+            });
+        });
+
+        if !api.is_web() {
+            ui.add_space(20.);
+            ui.add(egui::Label::new(
+                RichText::new(if en { "Startup" } else { "启动" })
+                    .size(13.)
+                    .semibold(),
+            ));
+            ui.add_space(4.);
+            self.service_preferences(ui, api);
+        }
+
+        ui.add_space(20.);
+        ui.add(egui::Label::new(
+            RichText::new(if en { "Service" } else { "服务" })
+                .size(13.)
+                .semibold(),
+        ));
+        ui.add_space(4.);
+        let service = api.snapshot["service"].clone();
+        let state = service["state"].as_str().unwrap_or("unknown");
+        let port = api.snapshot["service"]["port"]
+            .as_u64()
+            .or_else(|| self.general_port.parse::<u64>().ok())
+            .unwrap_or(12390);
+        let service_label = match (state, en) {
+            ("running", true) => format!("Running (port {port})"),
+            ("running", false) => format!("运行中 (端口 {port})"),
+            ("starting", true) => "Starting".into(),
+            ("starting", false) => "启动中".into(),
+            ("unhealthy", true) => "Unhealthy".into(),
+            ("unhealthy", false) => "不健康".into(),
+            ("stopped", true) => "Stopped".into(),
+            ("stopped", false) => "已停止".into(),
+            (_, true) => "Unknown".into(),
+            (_, false) => "未知".into(),
+        };
+        let conflict_port = service["port_conflict"]["port"]
+            .as_u64()
+            .map(|port| port.to_string())
+            .unwrap_or_default();
+        let restart = matches!(state, "unhealthy" | "starting");
+        let reclaim = !conflict_port.is_empty() && !restart;
+        let action_available = state == "stopped" || restart || reclaim;
+        let action_title = action_available.then(|| {
+            if reclaim {
+                if en {
+                    "End the process and restart"
+                } else {
+                    "结束占用进程并重启"
+                }
+            } else if restart {
+                if en {
+                    "Restart service"
+                } else {
+                    "重启服务"
+                }
+            } else if en {
+                "Start service"
+            } else {
+                "启动服务"
+            }
+        });
+        let action_width = action_title
+            .map(|title| (crate::providers::native_tight_button_width(ui, title) + 16.).max(72.))
+            .unwrap_or(72.);
+        ui.vertical(|ui| {
+            settings_field_row(ui, if en { "Proxy service" } else { "代理服务" }, |ui| {
+                let service_width = if api.is_web() {
+                    (ui.available_width() - action_width - 18.).clamp(64., 420.)
+                } else { 420. };
+                ui.allocate_ui_with_layout(
+                    egui::Vec2::new(service_width, 26.),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_min_width(service_width);
+                        ui.add(egui::Label::new(service_label).truncate());
+                    },
+                );
+                ui.add_space(6.);
+                ui.allocate_ui_with_layout(
+                    egui::Vec2::new(action_width, 26.),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_min_width(action_width);
+                        if let Some(title) = action_title {
+                            let service_busy = self.service_action_pending.is_some();
+                            let enabled = crate::providers::busy_action_enabled(
+                                service_busy,
+                                api.busy || api.committing || api.loading,
+                            );
+                            let kind = if restart {
+                                crate::providers::NativeButtonKind::Secondary
+                            } else {
+                                crate::providers::NativeButtonKind::Primary
+                            };
+                            if crate::providers::native_action_button(
+                                ui,
+                                title,
+                                egui::Vec2::new(action_width, 20.),
+                                enabled,
+                                service_busy,
+                                kind,
+                            )
+                            .clicked()
+                                && !service_busy
+                            {
+                                if reclaim {
+                                    self.service_reclaim_confirm = true;
+                                } else {
+                                    let operation = if restart {
+                                        "service.restart"
+                                    } else {
+                                        "service.start"
+                                    };
+                                    self.service_action_pending = Some((
+                                        api.service(operation, json!({})),
+                                        if restart { "restart" } else { "start" },
+                                    ));
+                                }
+                            }
+                        }
+                    },
+                );
+            });
+            let failure_detail = service["detail"].as_str().unwrap_or_default();
+            if state != "running" && conflict_port.is_empty() && !failure_detail.is_empty() {
+                let reason = if let Some(code) = failure_detail.strip_prefix("exit ") {
+                    if en {
+                        format!("exit code {code}")
+                    } else {
+                        format!("退出码 {code}")
+                    }
+                } else if failure_detail == "timeout" {
+                    if en {
+                        "health check timed out".to_owned()
+                    } else {
+                        "健康检查超时".to_owned()
+                    }
+                } else {
+                    failure_detail.to_owned()
+                };
+                ui.horizontal(|ui| {
+                    ui.add_space(142.);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(if en {
+                                format!(
+                                    "Last service start failed: {reason}. See server.log for details."
+                                )
+                            } else {
+                                format!("服务上次启动失败：{reason}。详情请查看 server.log。")
+                            })
+                            .size(12.),
+                        )
+                        .wrap(),
+                    );
+                });
+            }
+            ui.add_space(6.);
+            settings_field_row(ui, if en { "Local port" } else { "本地端口" }, |ui| {
+                let response = native_text_field_invalid(
+                    ui,
+                    "general-port",
+                    &mut self.general_port,
+                    84.,
+                    !host_stated,
+                    &port_default,
+                    self.general_port_error.is_some(),
+                );
+                self.general_port_dirty |= response.changed();
+                let submitted =
+                    response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                if self.general_port_dirty
+                    && (response.lost_focus() || submitted)
+                    && self.general_port_pending.is_none()
+                {
+                    let trimmed = self.general_port.trim();
+                    match trimmed.parse::<u16>().ok().filter(|port| *port > 0) {
+                        Some(port) if trimmed != self.general_port_original => {
+                            self.general_port_error = None;
+                            self.general_port_pending = Some(api.dispatch_apply(
+                                "runtime",
+                                "set_setting",
+                                json!({"key":"LITELLM_PORT","value":port.to_string()}),
+                            ));
+                        }
+                        Some(_) => {
+                            self.general_port_dirty = false;
+                            self.general_port_error = None;
+                        }
+                        None => {
+                            self.general_port_error = Some(if en {
+                                "Enter a value between 1 and 65535".into()
+                            } else {
+                                "请输入 1 - 65535 之间的值".into()
+                            });
+                        }
+                    }
+                }
+            });
+            if let Some(error) = &self.general_port_error {
+                ui.horizontal(|ui| {
+                    ui.add_space(142.);
+                    ui.colored_label(ui.tokens().destructive, error);
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.add_space(142.);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(if en {
+                            if !conflict_port.is_empty() {
+                                format!(
+                                    "Port {conflict_port} is occupied: a start stays on this port instead of moving to another one."
+                                )
+                            } else if host_stated {
+                                "This host states the port its reverse proxy and health probe name; change the port where that service is configured."
+                                    .into()
+                            } else {
+                                format!(
+                                    "Default: {port_default} · An occupied port stops the service from starting; end the process holding it from the service row above."
+                                )
+                            }
+                        } else {
+                            if !conflict_port.is_empty() {
+                                format!(
+                                    "端口 {conflict_port} 已被占用：启动会停在这个端口上，不会换到别的端口。"
+                                )
+                            } else if host_stated {
+                                "端口由这台主机的服务自己声明（反向代理和健康检查都指向它）；要换端口，改的是那个服务的配置。"
+                                    .into()
+                            } else {
+                                format!(
+                                    "默认值: {port_default} · 端口被占用时服务不会启动，需要在上面「服务」一行结束占用它的进程。"
+                                )
+                            }
+                        })
+                        .size(12.)
+                        .color(ui.tokens().muted_foreground),
+                    )
+                    .wrap(),
+                );
+            });
+            ui.add_space(6.);
+            settings_field_row(ui, if en { "API key" } else { "API 密钥" }, |ui| {
+                let enabled = self.general_master_key.loaded()
+                    && !self.general_master_key.busy()
+                    && !api.committing;
+                let response = native_password_field(
+                    ui,
+                    "general-master-key",
+                    &mut self.general_master_key.value,
+                    ui.available_width().min(420.),
+                    enabled,
+                    if en {
+                        "Enter the proxy API key"
+                    } else {
+                        "输入代理 API 密钥"
+                    },
+                );
+                if self.general_master_key.changed()
+                    && (response.lost_focus()
+                        || response.has_focus()
+                            && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+                {
+                    if self.general_master_key.value.trim().is_empty() {
+                        api.error(if en {
+                            "Fill in the required fields to continue."
+                        } else {
+                            "请填写必填项后继续。"
+                        });
+                    } else {
+                        self.general_master_key.stage(
+                            api,
+                            "runtime",
+                            "setting",
+                            "YOUNG_ROUTER_MASTER_KEY",
+                            false,
+                        );
+                    }
+                }
+                if let Some(error) = &self.general_master_key.error {
+                    ui.colored_label(ui.tokens().destructive, error);
+                }
+            });
+        });
+
+        ui.add_space(20.);
+        ui.add(egui::Label::new(
+            RichText::new(if en { "Web page" } else { "网页" })
+                .size(13.)
+                .semibold(),
+        ));
+        ui.add_space(6.);
+        ui.vertical(|ui| {
+            settings_field_row(ui, if en { "Web key" } else { "网页密钥" }, |ui| {
+                let enabled = self.general_web_key.loaded()
+                    && !self.general_web_key.busy()
+                    && !api.committing;
+                let response = native_password_field(
+                    ui,
+                    "general-web-key",
+                    &mut self.general_web_key.value,
+                    ui.available_width().min(420.),
+                    enabled,
+                    if en { "Enter a web key" } else { "输入网页密钥" },
+                );
+                if self.general_web_key.changed()
+                    && (response.lost_focus()
+                        || response.has_focus()
+                            && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+                {
+                    if self.general_web_key.value.trim().is_empty() {
+                        api.error(if en {
+                            "Fill in the required fields to continue."
+                        } else {
+                            "请填写必填项后继续。"
+                        });
+                    } else {
+                        self.general_web_key.stage(
+                            api,
+                            "runtime",
+                            "setting",
+                            "YOUNG_ROUTER_WEB_PASSWORD",
+                            false,
+                        );
+                    }
+                }
+                if let Some(error) = &self.general_web_key.error {
+                    ui.colored_label(ui.tokens().destructive, error);
+                }
+            });
+            ui.add_space(6.);
+            settings_field_row(ui, if en { "Address" } else { "地址" }, |ui| {
+                #[cfg(target_arch = "wasm32")]
+                if let Some(location) = web_sys::window().map(|window| window.location()) {
+                    if let (Ok(origin), Ok(path)) = (location.origin(), location.pathname()) {
+                        ui.hyperlink(format!("{origin}{path}"));
+                    }
+                }
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                let address = format!("http://127.0.0.1:{port}/ui");
+                if general_web_address_link(ui, &address).clicked()
+                    && self.general_web_url_request.is_none()
+                {
+                    self.general_web_url_request =
+                        Some(api.ipc("web_launch_url", json!({})));
+                }
+                }
+            });
+            #[cfg(not(target_arch = "wasm32"))]
+            ui.horizontal(|ui| {
+                ui.add_space(142.);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(if en {
+                            "Open this address in a browser on this machine and sign in with the key. The page needs no separate install."
+                        } else {
+                            "在本机浏览器打开下面的地址，用这个密钥登录。无需单独安装。"
+                        })
+                        .size(12.)
+                        .color(ui.tokens().muted_foreground),
+                    )
+                    .wrap(),
+                );
+            });
+        });
+        if self.service_reclaim_confirm {
+            let port = conflict_port.clone();
+            let title = if en {
+                format!("Port {port} is occupied")
+            } else {
+                format!("端口 {port} 被占用")
+            };
+            let message = if en {
+                format!(
+                    "Young Router serves on port {port}, so it cannot start while another program holds it. This ends the process listening there and starts the service on that same port. Unsaved work in that program is lost."
+                )
+            } else {
+                "漾路由固定在这个端口上提供服务，其他程序占着它时无法启动。这会结束正在监听该端口的进程，并在同一端口启动服务；那个程序里未保存的内容会丢失。".to_owned()
+            };
+            let result = show_decision_viewport(
+                ui.ctx(),
+                "service-reclaim-confirm",
+                egui::Id::new("service-reclaim-confirm"),
+                &title,
+                egui::Vec2::new(420., if en { 170. } else { 154. }),
+                |ui, native| {
+                    if native {
+                        ui.add(
+                            egui::Label::new(RichText::new(&title).size(13.).semibold()).truncate(),
+                        );
+                        ui.add_space(11.);
+                    }
+                    ui.add(egui::Label::new(RichText::new(&message).size(13.)).wrap());
+                    ui.add_space(11.);
+                    decision_buttons(
+                        ui,
+                        if en { "Cancel" } else { "取消" },
+                        if en {
+                            "End the process and restart"
+                        } else {
+                            "结束占用进程并重启"
+                        },
+                        false,
+                    )
+                },
+            );
+            match result {
+                DecisionResult::Confirm => {
+                    self.service_reclaim_confirm = false;
+                    self.service_action_pending =
+                        Some((api.service("service.reclaim_port", json!({})), "reclaim"));
+                }
+                DecisionResult::Cancel => self.service_reclaim_confirm = false,
+                DecisionResult::Open => {}
+            }
+        }
+    }
+
+    pub fn service_preferences(&mut self, ui: &mut egui::Ui, api: &mut Api) {
+        let en = api.english();
+        if let Some((id, operation)) = self.service_preference_pending
+            && let Some(result) = api.take(id)
+        {
+            self.service_preference_pending = None;
+            match result {
+                Ok(_) => {
+                    if operation == "service.launch_background_enable" {
+                        self.hide_window_requested = true;
+                    }
+                    api.notice(if en { "Saved." } else { "已保存。" });
+                    api.refresh();
+                }
+                Err(error) => api.error(error),
+            }
+        }
+        let service = api.snapshot["service"].clone();
+        let rows = [
+            (
+                "autostart",
+                service["auto_start_state"] == "enabled",
+                if en {
+                    "Launch at login"
+                } else {
+                    "开机自启动"
+                },
+            ),
+            (
+                "background",
+                service["launch_background_state"] == "enabled",
+                if en {
+                    "Run in background at startup"
+                } else {
+                    "启动后在后台运行"
+                },
+            ),
+        ];
+        ui.add_enabled_ui(
+            self.service_preference_pending.is_none() && !api.loading,
+            |ui| {
+                for (kind, current, label) in rows {
+                    let mut next = current;
+                    let interactive = kind == "background" || !api.is_web();
+                    settings_field_row(ui, label, |ui| {
+                        let changed = ui
+                            .push_id(("service-preference", kind), |ui| {
+                                ui.add_enabled_ui(interactive, |ui| switch(ui, &mut next))
+                            })
+                            .inner
+                            .inner
+                            .changed();
+                        if changed {
+                            let operation = match (kind, next) {
+                                ("autostart", true) => "service.autostart_enable",
+                                ("autostart", false) => "service.autostart_disable",
+                                ("background", true) => "service.launch_background_enable",
+                                ("background", false) => "service.launch_background_disable",
+                                _ => unreachable!(),
+                            };
+                            self.service_preference_pending = Some((
+                                api.service(operation, serde_json::json!({})),
+                                operation,
+                            ));
+                        }
+                    });
+                    ui.add_space(6.);
+                    if kind == "autostart" && api.is_web() {
+                        ui.horizontal(|ui| {
+                            ui.add_space(142.);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(if en {
+                                        "Only the desktop app can register a login item, so this switch is off here."
+                                    } else {
+                                        "开机自启动只能由桌面应用登记，此页面不提供。"
+                                    })
+                                    .size(12.)
+                                    .color(ui.tokens().muted_foreground),
+                                )
+                                .wrap(),
+                            );
+                        });
+                    }
+                }
+                if !api.is_web() {
+                    let mut updates = service["auto_update_enabled"] == true;
+                    settings_field_row(
+                        ui,
+                        if en {
+                            "Automatic updates"
+                        } else {
+                            "自动更新"
+                        },
+                        |ui| {
+                            if switch(ui, &mut updates).changed() {
+                                let operation = if updates {
+                                    "service.auto_update_enable"
+                                } else {
+                                    "service.auto_update_disable"
+                                };
+                                self.service_preference_pending = Some((
+                                    api.service(operation, serde_json::json!({})),
+                                    operation,
+                                ));
+                            }
+                        },
+                    );
+                    ui.horizontal(|ui| {
+                        ui.add_space(142.);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(if en {
+                                    "Release builds install stable updates in the background and restart the app."
+                                } else {
+                                    "正式版会在后台安装稳定更新，并自动重启应用。"
+                                })
+                                .size(12.)
+                                .color(ui.tokens().muted_foreground),
+                            )
+                            .wrap(),
+                        );
+                    });
+                }
+            },
+        );
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn take_hide_window_request(&mut self) -> bool {
+        std::mem::take(&mut self.hide_window_requested)
+    }
+
+    pub fn changed(&self) -> bool {
+        self.original != self.draft
+    }
+    pub fn runtime_changed(&self) -> bool {
+        self.runtime_values != self.runtime_original
+    }
+    pub fn log_line_count(&self) -> Option<u64> {
+        let log = self.log.as_ref()?;
+        log["line_count"]
+            .as_u64()
+            .or_else(|| log["records"].as_array().map(|rows| rows.len() as u64))
+    }
+    pub fn reset(&mut self) {
+        self.original = Value::Null;
+        self.draft = Value::Null;
+    }
+    pub fn reset_runtime(&mut self) {
+        self.runtime_values = self.runtime_original.clone();
+    }
+
+    pub fn runtime(&mut self, ui: &mut egui::Ui, api: &mut Api) {
+        let en = api.english();
+        if let Some((id, _, _, _)) = self.runtime_pending
+            && let Some(result) = api.take(id)
+        {
+            let (_, key, _, previous) = self.runtime_pending.take().expect("runtime pending id");
+            if let Err(error) = result {
+                self.runtime_original[key.as_str()] = previous.clone().into();
+                self.runtime_values[key.as_str()] = previous.into();
+                api.error(error);
+            }
+        }
+        let secret_keys: Vec<String> = self.runtime_secrets.keys().cloned().collect();
+        for key in secret_keys {
+            if let Some(field) = self.runtime_secrets.get_mut(&key) {
+                if let Some(SecretOutcome::Staged) = field.poll(api) {
+                    if key == DSH_VISION_ROUTER_CONFIG_KEY && field.value.is_empty() {
+                        let fallback = api.snapshot["domains"]["runtime"]["settings"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .find(|item| txt(item, "key") == DSH_VISION_ROUTER_CONFIG_KEY)
+                            .map(runtime_default)
+                            .unwrap_or_default()
+                            .to_owned();
+                        field.replace_clean(fallback);
+                    }
+                    api.notice(if en { "Saved." } else { "已保存。" });
+                }
+            }
+        }
+        let runtime = &api.snapshot["domains"]["runtime"];
+        if runtime.is_object()
+            && !self.runtime_changed()
+            && self.runtime_pending.is_none()
+            && self.runtime_original != runtime["values"]
+        {
+            self.runtime_original = runtime["values"].clone();
+            self.reset_runtime();
+        }
+        let Some(settings) = runtime["settings"].as_array() else {
+            ui.weak(if en {
+                "No runtime settings."
+            } else {
+                "暂无运行设置。"
+            });
+            return;
+        };
+        let items: Vec<Value> = settings
+            .iter()
+            .filter(|item| item["hidden"] != true)
+            .cloned()
+            .collect();
+        let dsh_sync_token = DSH_VISION_ROUTER_QUICK_KEYS
+            .iter()
+            .map(|key| {
+                let value = items
+                    .iter()
+                    .find(|item| txt(item, "key") == *key)
+                    .map(|item| txt(item, "value"))
+                    .unwrap_or_default();
+                format!("{key}:{value}")
+            })
+            .collect::<Vec<_>>()
+            .join("|");
+        if self.runtime_dsh_sync_token != dsh_sync_token {
+            self.runtime_dsh_sync_token = dsh_sync_token;
+            self.runtime_secrets.remove(DSH_VISION_ROUTER_CONFIG_KEY);
+        }
+        let mut categories: Vec<(String, String)> = Vec::new();
+        for item in &items {
+            let category = txt(item, "category");
+            if !categories.iter().any(|(id, _)| id == category) {
+                categories.push((
+                    category.to_owned(),
+                    localized(item, en, "category", "category_zh").to_owned(),
+                ));
+            }
+        }
+        if !categories
+            .iter()
+            .any(|(id, _)| id == &self.runtime_category)
+        {
+            self.runtime_category = categories
+                .first()
+                .map(|(id, _)| id.clone())
+                .unwrap_or_default();
+        }
+        let category_label = categories
+            .iter()
+            .find(|(id, _)| id == &self.runtime_category)
+            .map(|(_, label)| label.clone())
+            .unwrap_or_default();
+        let mut edit: Option<(String, String)> = None;
+        let selected_category = self.runtime_category.clone();
+        ui.scope(|ui| {
+            let selected_category =
+                crate::settings_shell(ui, &categories, selected_category, |ui| {
+                    ui.add_space(16.);
+                    egui::Frame::NONE
+                        .inner_margin(egui::Margin::symmetric(24, 0))
+                        .show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.add(egui::Label::new(
+                                egui::RichText::new(&category_label).semibold(),
+                            ));
+                        });
+                    ui.add_space(6.);
+                    crate::scroll::PersistentVertical::new()
+                        .id_salt(("runtime-category", self.runtime_category.as_str()))
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            egui::Frame::NONE
+                                .inner_margin(egui::Margin {
+                                    left: 24,
+                                    right: 24,
+                                    top: 0,
+                                    bottom: 24,
+                                })
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    let mut shown = false;
+                                    for item in &items {
+                                        if txt(item, "category") != self.runtime_category {
+                                            continue;
+                                        }
+                                        shown = true;
+                                        let key = txt(item, "key").to_owned();
+                                        if item["secret"] == true || txt(item, "kind") == "json" {
+                                            let is_json = txt(item, "kind") == "json";
+                                            let field = self
+                                                .runtime_secrets
+                                                .entry(key.clone())
+                                                .or_default();
+                                            if is_json {
+                                                if item["value"] == "configured" {
+                                                    field.load(api, "runtime", "setting", &key);
+                                                } else {
+                                                    let raw = item["value"]
+                                                        .as_str()
+                                                        .unwrap_or_default()
+                                                        .trim();
+                                                    let value = if raw.is_empty()
+                                                        || serde_json::from_str::<Value>(raw)
+                                                            .is_ok()
+                                                    {
+                                                        raw.to_owned()
+                                                    } else {
+                                                        runtime_default(item).to_owned()
+                                                    };
+                                                    field.adopt(value);
+                                                }
+                                            }
+                                            let mut clear = false;
+                                            let mut commit = false;
+                                            ui.push_id(&key, |ui| {
+                                                if is_json {
+                                                    (clear, commit) =
+                                                        runtime_json_control(ui, item, field, en);
+                                                } else {
+                                                    (clear, commit) =
+                                                        runtime_secret_control(ui, item, field, en);
+                                                }
+                                            });
+                                            if clear {
+                                                field.stage(api, "runtime", "setting", &key, true);
+                                            } else if commit {
+                                                field.stage(api, "runtime", "setting", &key, false);
+                                            }
+                                        } else if let Some(Value::String(value)) =
+                                            self.runtime_values.get_mut(&key)
+                                        {
+                                            let key_for_edit = key.clone();
+                                            ui.push_id(&key, |ui| {
+                                                if let Some(next) =
+                                                    runtime_control(ui, item, value, en)
+                                                {
+                                                    edit = Some((key_for_edit, next));
+                                                }
+                                            });
+                                        }
+                                    }
+                                    if !shown {
+                                        ui.weak(if en {
+                                            "This category has no settings."
+                                        } else {
+                                            "此分类暂无设置。"
+                                        });
+                                    }
+                                });
+                        });
+                });
+            self.runtime_category = selected_category;
+        });
+        if let Some((key, next)) = edit {
+            let previous = self.runtime_original[&key]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned();
+            if next != previous {
+                self.runtime_original[key.as_str()] = next.clone().into();
+                self.runtime_values[key.as_str()] = next.clone().into();
+                let id =
+                    api.dispatch_apply("runtime", "set_setting", json!({"key":key,"value":next}));
+                self.runtime_pending = Some((id, key, next, previous));
+            }
+        }
+    }
+    fn diff(&self) -> Value {
+        let mut diff = json!({});
+        for key in [
+            "enabled",
+            "url",
+            "username",
+            "sync_interval_minutes",
+            "timeout_seconds",
+        ] {
+            if self.original[key] != self.draft[key] {
+                diff[key] = self.draft[key].clone()
+            }
+        }
+        diff
+    }
+    fn webdav_poll(&mut self, api: &mut Api) {
+        let en = api.english();
+        if let Some((id, operation)) = self.webdav_sync_pending
+            && let Some(reply) = api.take(id)
+        {
+            self.webdav_sync_pending = None;
+            match reply {
+                Ok(value) => {
+                    let decision = value["action_summary"]["action"].as_str().unwrap_or("sync");
+                    let message = if en {
+                        format!("WebDAV sync completed: {decision}.")
+                    } else {
+                        match decision {
+                            "push" => "WebDAV 同步完成：已上传本地配置。",
+                            "pull" => "WebDAV 同步完成：已采用远端配置。",
+                            "merge" => "WebDAV 同步完成：已合并两端配置。",
+                            _ => "WebDAV 同步完成：两端已经一致。",
+                        }
+                        .to_owned()
+                    };
+                    self.webdav_error = None;
+                    api.notice(message);
+                    if operation.starts_with("resolve-") {
+                        self.webdav_conflict_open = false;
+                        self.webdav_conflict_pair = None;
+                    }
+                    api.refresh();
+                }
+                Err(error) => {
+                    self.webdav_error = Some(error.clone());
+                    api.error(error);
+                    api.refresh();
+                }
+            }
+        }
+        if let Some((id, document)) = self.webdav_compare_pending.clone()
+            && let Some(reply) = api.take(id)
+        {
+            self.webdav_compare_pending = None;
+            match reply {
+                Ok(pair) => {
+                    if self.webdav_conflict_document == document {
+                        self.webdav_conflict_pair = Some(pair);
+                    }
+                }
+                Err(_) => {
+                    // The comparison surface has one reader-facing meaning for
+                    // a failed read: the two texts are unavailable. Core's raw
+                    // error names editor leases and document ids that this
+                    // window cannot act on, so keep that detail out of the
+                    // conflict footer and let either side still be kept.
+                    self.webdav_error = Some(webdav_conflict_unavailable(en).into());
+                }
+            }
+        }
+        if !self.webdav_conflict_open {
+            self.webdav_compare_pending = None;
+            self.webdav_conflict_pair = None;
+        }
+    }
+    fn request_webdav_conflict(&mut self, api: &mut Api, document: String) {
+        if self.webdav_compare_pending.is_some() {
+            return;
+        }
+        self.webdav_conflict_document.clone_from(&document);
+        self.webdav_conflict_pair = None;
+        self.webdav_error = None;
+        self.webdav_compare_pending = Some((
+            api.ipc("editor", json!({"domain":"webdav","document":document})),
+            document,
+        ));
+    }
+    fn start_webdav_sync(&mut self, api: &mut Api, action: &'static str) {
+        if self.webdav_sync_pending.is_some() {
+            return;
+        }
+        self.webdav_error = None;
+        self.webdav_sync_pending = Some((
+            api.operation(
+                "webdav",
+                action,
+                json!({"sections":["runtime","providers_models"]}),
+            ),
+            action,
+        ));
+    }
+    pub fn webdav(&mut self, ui: &mut egui::Ui, api: &mut Api) {
+        self.webdav_poll(api);
+        let en = api.english();
+        let tokens = ui.tokens();
+        let dav = api.snapshot["domains"]["webdav"].clone();
+        let enabled = dav["enabled"] == true;
+        let host = webdav_host(dav["url"].as_str().unwrap_or_default());
+        webdav_detail_header(ui, if en { "Sync" } else { "同步" });
+        // The band above names the pane and stays put; only the body scrolls,
+        // as it does in the original.
+        crate::scroll::PersistentVertical::new()
+            .id_salt("webdav-body")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                egui::Frame::NONE
+                    .fill(tokens.background)
+                    .inner_margin(egui::Margin {
+                        left: 24,
+                        right: 24,
+                        top: 2,
+                        bottom: 24,
+                    })
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.;
+                            ui.add_space(8.);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.;
+                                ui.add(egui::Label::new(RichText::new(if en {
+                                    "WebDAV Sync"
+                                } else {
+                                    "WebDAV 同步"
+                                })));
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 12.;
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(if enabled {
+                                                if en { "On" } else { "已开启" }
+                                            } else if en {
+                                                "Off"
+                                            } else {
+                                                "未开启"
+                                            })
+                                            .size(12.)
+                                            .color(tokens.muted_foreground),
+                                        )
+                                        .truncate(),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(if en {
+                                                format!(
+                                                    "Server: {}",
+                                                    if host.is_empty() { "Not set" } else { &host }
+                                                )
+                                            } else {
+                                                format!(
+                                                    "服务器：{}",
+                                                    if host.is_empty() {
+                                                        "未设置"
+                                                    } else {
+                                                        &host
+                                                    }
+                                                )
+                                            })
+                                            .size(12.)
+                                            .color(tokens.muted_foreground),
+                                        )
+                                        .truncate(),
+                                    );
+                                    if let Some(at) = dav["last_sync"]["at"].as_str() {
+                                        let time = format_action_timestamp(at);
+                                        let failed = dav["last_result"]["ok"] == false
+                                            && matches!(
+                                                dav["last_result"]["action"].as_str(),
+                                                Some("sync" | "push" | "pull")
+                                            );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(if en {
+                                                    format!(
+                                                        "Last sync: {time}{}",
+                                                        if failed { " failed" } else { "" }
+                                                    )
+                                                } else {
+                                                    format!(
+                                                        "上次同步：{time}{}",
+                                                        if failed { "（失败）" } else { "" }
+                                                    )
+                                                })
+                                                .size(12.)
+                                                .color(if failed {
+                                                    tokens.destructive
+                                                } else {
+                                                    tokens.muted_foreground
+                                                }),
+                                            )
+                                            .truncate(),
+                                        );
+                                        if failed {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(webdav_failure_remedy(
+                                                        dav["last_result"]["code"]
+                                                            .as_str()
+                                                            .unwrap_or(""),
+                                                        en,
+                                                    ))
+                                                    .size(12.)
+                                                    .color(tokens.muted_foreground),
+                                                )
+                                                .truncate(),
+                                            );
+                                        }
+                                    }
+                                });
+                            });
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let label = if en { "Settings" } else { "设置" };
+                                    if crate::providers::native_action_button(
+                                        ui,
+                                        label,
+                                        egui::Vec2::new(
+                                            crate::providers::native_tight_button_width(ui, label)
+                                                .max(72.),
+                                            20.,
+                                        ),
+                                        true,
+                                        false,
+                                        crate::providers::NativeButtonKind::Secondary,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.webdav_open = true;
+                                        self.webdav_conflict_open = false;
+                                    }
+                                },
+                            );
+                        });
+                    });
+            });
+        if let Some(error) = &self.webdav_error {
+            ui.colored_label(ui.tokens().destructive, error);
+        }
+        if self.webdav_open {
+            let ctx = ui.ctx().clone();
+            let title = if en {
+                "WebDAV Sync Settings"
+            } else {
+                "WebDAV 同步设置"
+            };
+            let conflict = self.webdav_conflict_open;
+            // AppKit places this child's content in a 600 x 401 point area,
+            // which makes the measured outer window 600 x 433.  The conflict
+            // comparison is explicitly resized to 900 x 620 (inside its
+            // native frame).  winit's inner size is the area below the title
+            // bar, so using the outer numbers here added 32 pt to the window.
+            let inner_size = if conflict {
+                egui::Vec2::new(900., 620.)
+            } else {
+                egui::Vec2::new(600., 401.)
+            };
+            let min_inner_size = if cfg!(target_os = "macos") {
+                // The AppKit route minimum is a frame minimum (520 x 400).
+                egui::Vec2::new(520., 368.)
+            } else {
+                egui::Vec2::new(520., 400.)
+            };
+            let viewport_id = egui::ViewportId::from_hash_of("webdav-settings-viewport");
+            let builder = crate::providers::viewport::native_child_viewport(
+                title,
+                inner_size,
+                min_inner_size,
+                true,
+            );
+            let dav_clone = dav.clone();
+            let mut viewport_close = false;
+            if ctx.embed_viewports() {
+                let (_, closed) = crate::providers::viewport::web_dialog(
+                    &ctx,
+                    egui::Id::new("webdav-settings-window"),
+                    title,
+                    inner_size,
+                    |ui| {
+                        if conflict {
+                            self.webdav_conflict_window(ui, api, &dav_clone);
+                        } else {
+                            self.webdav_form(ui, api);
+                        }
+                    },
+                );
+                viewport_close = closed;
+            } else {
+                ctx.show_viewport_immediate(viewport_id, builder, |ctx, _| {
+                    let tokens = ctx.tokens();
+                    record_child_viewport(ctx, viewport_id);
+                    let escape = ctx.input(|input| input.key_pressed(egui::Key::Escape));
+                    viewport_close = ctx.input(|input| input.viewport().close_requested())
+                        || (escape && !egui::Popup::is_any_open(ctx));
+                    egui::CentralPanel::default()
+                        .frame(if conflict {
+                            egui::Frame::NONE
+                                .fill(tokens.background)
+                                .inner_margin(egui::Margin::same(24))
+                        } else {
+                            egui::Frame::NONE.fill(tokens.background)
+                        })
+                        .show_inside(ctx, |ui| {
+                            if conflict {
+                                crate::scroll::PersistentVertical::new()
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        self.webdav_conflict_window(ui, api, &dav_clone);
+                                    });
+                            } else {
+                                self.webdav_form(ui, api);
+                            }
+                        });
+                });
+            }
+            let open = self.webdav_open && !viewport_close;
+            if !open {
+                if !api.committing {
+                    if self.webdav_secret_staged {
+                        self.webdav_secret_staged = false;
+                        api.commit("webdav", false);
+                    }
+                    self.webdav_password.reset();
+                    self.webdav_error = None;
+                    self.reset();
+                }
+                self.webdav_conflict_open = false;
+            }
+            self.webdav_open = open;
+        }
+    }
+
+    fn webdav_conflict_window(&mut self, ui: &mut egui::Ui, api: &mut Api, dav: &Value) {
+        let en = api.english();
+        let files = webdav_conflict_files(dav);
+        if !files.iter().any(|(_, _, changed)| *changed) {
+            self.webdav_conflict_open = false;
+            return;
+        }
+        if self.webdav_conflict_document.is_empty() {
+            self.webdav_conflict_document = files
+                .iter()
+                .find(|(_, _, changed)| *changed)
+                .map(|(document, _, _)| document.clone())
+                .unwrap_or_default();
+        }
+        let comparable = dav["conflict"]["comparable"] == true;
+        if comparable
+            && self.webdav_conflict_pair.is_none()
+            && self.webdav_compare_pending.is_none()
+            && self.webdav_error.is_none()
+        {
+            let document = self.webdav_conflict_document.clone();
+            self.request_webdav_conflict(api, document);
+        }
+        let offered: Vec<_> = files
+            .iter()
+            .filter(|(_, _, changed)| *changed)
+            .cloned()
+            .collect();
+        let offered = if offered.is_empty() {
+            files.clone()
+        } else {
+            offered
+        };
+        if offered.len() > 1 {
+            ui.horizontal_wrapped(|ui| {
+                for (document, label, _) in &offered {
+                    let selected = self.webdav_conflict_document == *document;
+                    let title = match document.as_str() {
+                        "disabled_models" if en => "Disabled Models",
+                        "disabled_models" => "停用的模型",
+                        "relay_accounts" if en => "Relay Accounts",
+                        "relay_accounts" => "中转站账号",
+                        _ if en => "Configuration",
+                        _ => "配置",
+                    };
+                    if ui.selectable_label(selected, title).clicked() && !selected {
+                        let document = document.clone();
+                        if comparable {
+                            self.request_webdav_conflict(api, document);
+                        } else {
+                            self.webdav_conflict_document = document;
+                        }
+                    }
+                    let _ = label;
+                }
+            });
+            ui.add_space(6.);
+        }
+        if self.webdav_compare_pending.is_some() {
+            ui.horizontal(|ui| {
+                crate::spinner::show(ui);
+                ui.label(if en {
+                    "Reading both sides…"
+                } else {
+                    "正在读取两侧…"
+                });
+            });
+        } else if let Some(pair) = &self.webdav_conflict_pair {
+            let local = pair["text"].as_str().unwrap_or_default();
+            let remote = pair["baseline"].as_str().unwrap_or_default();
+            let language = webdav_conflict_language(&self.webdav_conflict_document);
+            webdav_conflict_editor(
+                ui,
+                local,
+                remote,
+                language,
+                en,
+                &self.webdav_conflict_document,
+            );
+        } else {
+            let message = self
+                .webdav_error
+                .as_deref()
+                .unwrap_or_else(|| webdav_conflict_unavailable(en));
+            ui.add_space(64.);
+            ui.vertical_centered(|ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(message)
+                            .size(12.)
+                            .color(ui.tokens().muted_foreground),
+                    )
+                    .wrap(),
+                );
+            });
+        }
+        ui.add_space(8.);
+        ui.separator();
+        let busy = self.webdav_sync_pending.is_some();
+        let footer = webdav_conflict_footer(
+            en,
+            self.webdav_compare_pending.is_some(),
+            busy,
+            self.webdav_error.as_deref(),
+            self.webdav_conflict_pair.is_some(),
+            dav["conflict"]["at"].as_str().unwrap_or(""),
+        );
+        ui.horizontal(|ui| {
+            ui.add(egui::Label::new(RichText::new(footer).size(12.)).truncate());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.;
+                let pending_action = self.webdav_sync_pending.as_ref().map(|(_, action)| *action);
+                let keep_local = if en {
+                    "Keep This Mac"
+                } else {
+                    "以本机为准"
+                };
+                if crate::providers::native_action_button(
+                    ui,
+                    keep_local,
+                    egui::Vec2::new(
+                        crate::providers::native_tight_button_width(ui, keep_local) + 16.,
+                        20.,
+                    ),
+                    !busy,
+                    pending_action == Some("resolve-local"),
+                    crate::providers::NativeButtonKind::Primary,
+                )
+                .clicked()
+                {
+                    self.start_webdav_sync(api, "push");
+                    if let Some((id, action)) = &mut self.webdav_sync_pending {
+                        *action = "resolve-local";
+                        let _ = id;
+                    }
+                }
+                let keep_remote = if en {
+                    "Keep the Remote"
+                } else {
+                    "以远端为准"
+                };
+                if crate::providers::native_action_button(
+                    ui,
+                    keep_remote,
+                    egui::Vec2::new(
+                        crate::providers::native_tight_button_width(ui, keep_remote) + 16.,
+                        20.,
+                    ),
+                    !busy,
+                    pending_action == Some("resolve-remote"),
+                    crate::providers::NativeButtonKind::Secondary,
+                )
+                .clicked()
+                {
+                    self.start_webdav_sync(api, "pull");
+                    if let Some((id, action)) = &mut self.webdav_sync_pending {
+                        *action = "resolve-remote";
+                        let _ = id;
+                    }
+                }
+                let back = if en {
+                    "Back to Settings"
+                } else {
+                    "返回设置"
+                };
+                if crate::providers::native_action_button(
+                    ui,
+                    back,
+                    egui::Vec2::new(crate::providers::native_tight_button_width(ui, back), 20.),
+                    !busy,
+                    false,
+                    crate::providers::NativeButtonKind::Secondary,
+                )
+                .clicked()
+                {
+                    self.webdav_conflict_open = false;
+                }
+            });
+        });
+    }
+
+    fn webdav_form(&mut self, ui: &mut egui::Ui, api: &mut Api) {
+        let en = api.english();
+        if let Some(outcome) = self.webdav_password.poll(api) {
+            match outcome {
+                SecretOutcome::Loaded => {}
+                SecretOutcome::Staged => {
+                    self.webdav_secret_staged = true;
+                    self.webdav_error = None;
+                }
+                SecretOutcome::Failed => {
+                    let error = self
+                        .webdav_password
+                        .error
+                        .clone()
+                        .unwrap_or_else(|| "无法暂存密码。".into());
+                    self.webdav_error = Some(error);
+                }
+            }
+        }
+        if let Some((id, probe)) = self.pending
+            && let Some(result) = api.take(id)
+        {
+            self.pending = None;
+            match result {
+                Err(message) => {
+                    self.webdav_error = Some(message);
+                    self.webdav_status = None;
+                }
+                Ok(v) if probe => {
+                    if v["ok"] != true {
+                        self.webdav_error = Some(if en {
+                            "Connection failed. Check the server address, credentials, and network."
+                        } else {
+                            "连接失败，请核对服务器地址、凭证和网络。"
+                        }
+                        .into());
+                        self.webdav_status = None;
+                    } else {
+                        self.webdav_error = None;
+                        self.webdav_status = Some(if v["writable"] == false {
+                            if en {
+                                "Connected; the collection is read-only."
+                            } else {
+                                "连接成功，目录只读。"
+                            }
+                        } else if v["detail"] == "WebDAV collection does not exist yet" {
+                            if en {
+                                "Connected; the remote collection will be created on first sync."
+                            } else {
+                                "连接成功，远端目录尚未创建。"
+                            }
+                        } else if en {
+                            "Connection succeeded."
+                        } else {
+                            "连接成功。"
+                        }
+                        .into());
+                    }
+                    if !self.changed() {
+                        api.refresh()
+                    }
+                }
+                Ok(_) => {
+                    self.webdav_secret_staged = false;
+                    self.webdav_error = None;
+                    self.webdav_status = None;
+                    self.webdav_open = false;
+                    self.reset();
+                }
+            }
+        }
+        let dav = api.snapshot["domains"]["webdav"].clone();
+        if !dav["error"].is_null() {
+            ui.colored_label(
+                ui.tokens().destructive,
+                if en {
+                    "Cannot read WebDAV settings. Check webdav-sync.json and reload."
+                } else {
+                    "无法读取 WebDAV 设置。请检查 webdav-sync.json 后重载。"
+                },
+            );
+            return;
+        }
+        if !self.changed() && self.webdav_secret_staged && dav["password_configured"] == true {
+            self.original = dav.clone();
+            self.draft = dav.clone();
+        } else if !self.changed() && dav != self.original {
+            self.original = dav.clone();
+            self.draft = self.original.clone();
+        }
+        let mut interval_text = webdav_number_text(&self.draft["sync_interval_minutes"], "30");
+        let mut timeout_text = webdav_number_text(&self.draft["timeout_seconds"], "30");
+        let interval_error = webdav_number_error(&interval_text, 0, 1440, en);
+        let timeout_error = webdav_number_error(&timeout_text, 1, 600, en);
+        let conflict_files = webdav_conflict_files(&dav);
+        let conflict_changed = conflict_files.iter().any(|(_, _, changed)| *changed);
+        let conflict_comparable = dav["conflict"]["comparable"] == true;
+        let mut enabled = self.draft["enabled"] == true;
+        let saving = self.pending.as_ref().is_some_and(|(_, probe)| !*probe) || api.committing;
+        let syncing = self.webdav_sync_pending.is_some();
+        let field_locked = saving || api.loading;
+        let compact = ui.available_width() < 468.;
+        let status = if self.pending.as_ref().is_some_and(|(_, probe)| *probe) {
+            Some(
+                if en {
+                    "Testing connection…"
+                } else {
+                    "正在测试连接…"
+                }
+                .to_owned(),
+            )
+        } else if saving {
+            Some(if en { "Saving…" } else { "正在保存…" }.to_owned())
+        } else if syncing {
+            Some(if en { "Syncing…" } else { "正在同步…" }.to_owned())
+        } else {
+            self.webdav_error
+                .clone()
+                .or_else(|| self.webdav_status.clone())
+        };
+        let inset = if compact { 8 } else { 20 };
+        let status = status.map(|text| {
+            ui.painter().layout(
+                text,
+                egui::FontId::proportional(13.),
+                if self.webdav_error.is_some() {
+                    ui.tokens().destructive
+                } else {
+                    ui.tokens().muted_foreground
+                },
+                (ui.available_width() - 2. * inset as f32).max(1.),
+            )
+        });
+        let gap = ui.spacing().item_spacing.y;
+        let status_height = status.as_ref().map_or(0., |text| text.size().y + gap);
+        let body_height = (ui.available_height() - 46. - gap - status_height).max(120.);
+        let mut close_requested = false;
+        let mut save_requested = false;
+        ui.allocate_ui_with_layout(
+            egui::Vec2::new(ui.available_width(), body_height),
+            egui::Layout::top_down(egui::Align::LEFT),
+            |ui| {
+                crate::scroll::PersistentVertical::new()
+                    .id_salt("webdav-form-scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        egui::Frame::NONE
+                            .fill(ui.tokens().background)
+                            .inner_margin(egui::Margin::same(if compact { 8 } else { 24 }))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.spacing_mut().item_spacing.y = 10.;
+                                webdav_field(
+                                    ui,
+                                    if en {
+                                        "Enable WebDAV sync"
+                                    } else {
+                                        "启用 WebDAV 同步"
+                                    },
+                                    None,
+                                    |ui| {
+                                        ui.add_enabled_ui(!field_locked, |ui| {
+                                            if switch(ui, &mut enabled).changed() {
+                                                self.draft["enabled"] = enabled.into();
+                                            }
+                                        });
+                                    },
+                                );
+                                webdav_field(ui, "", None, |ui| {
+                                    let label = if en {
+                                        "Sync now"
+                                    } else {
+                                        "触发一次同步"
+                                    };
+                                    if crate::providers::native_action_button(
+                                        ui,
+                                        label,
+                                        egui::Vec2::new(
+                                            crate::providers::native_tight_button_width(ui, label)
+                                                .max(122.),
+                                            20.,
+                                        ),
+                                        self.draft["enabled"] == true && !saving,
+                                        syncing,
+                                        crate::providers::NativeButtonKind::Secondary,
+                                    )
+                                    .clicked()
+                                        && self.webdav_sync_pending.is_none()
+                                    {
+                                        self.start_webdav_sync(api, "sync");
+                                    }
+                                });
+                                if conflict_changed {
+                                    webdav_field(
+                                        ui,
+                                        if en {
+                                            "Both sides changed the same thing"
+                                        } else {
+                                            "两端改了同一处"
+                                        },
+                                        Some(if en {
+                                            "These two edits contradict each other, so they cannot be merged. Compare this Mac's files with the remote copy, then keep one side."
+                                        } else {
+                                            "这两份改动互相冲突，无法自动合并。比较本机与远端，然后保留其中的一侧。"
+                                        }),
+                                        |ui| {
+                                            let label = if en {
+                                                "Compare and Choose…"
+                                            } else {
+                                                "比较并选择…"
+                                            };
+                                            if crate::providers::native_action_button(
+                                                ui,
+                                                label,
+                                                egui::Vec2::new(
+                                                    crate::providers::native_tight_button_width(
+                                                        ui, label,
+                                                    )
+                                                    .max(136.),
+                                                    20.,
+                                                ),
+                                                !saving,
+                                                false,
+                                                crate::providers::NativeButtonKind::Secondary,
+                                            )
+                                            .clicked()
+                                            {
+                                                self.webdav_conflict_open = true;
+                                                let document = conflict_files
+                                                    .iter()
+                                                    .find(|(_, _, changed)| *changed)
+                                                    .map(|(document, _, _)| document.clone())
+                                                    .unwrap_or_else(|| "config".into());
+                                                if conflict_comparable {
+                                                    self.request_webdav_conflict(api, document);
+                                                } else {
+                                                    self.webdav_conflict_document = document;
+                                                    self.webdav_conflict_pair = None;
+                                                    self.webdav_compare_pending = None;
+                                                    self.webdav_error = None;
+                                                }
+                                            }
+                                        },
+                                    );
+                                }
+                                webdav_field(ui, "WebDAV URL", None, |ui| {
+                                    if let Value::String(s) = &mut self.draft["url"] {
+                                        let width = ui.available_width().clamp(160., 420.);
+                                        native_text_field(
+                                            ui,
+                                            "webdav-url",
+                                            s,
+                                            width,
+                                            !field_locked,
+                                            "https://dav.example.com/remote.php/dav/files/me",
+                                        );
+                                    }
+                                });
+                                webdav_field(ui, if en { "Username" } else { "用户名" }, None, |ui| {
+                                    if let Value::String(s) = &mut self.draft["username"] {
+                                        native_text_field(
+                                            ui,
+                                            "webdav-username",
+                                            s,
+                                            if compact { ui.available_width() } else { 160. },
+                                            !field_locked,
+                                            "",
+                                        );
+                                    }
+                                });
+                                webdav_field(ui, if en { "Password" } else { "密码" }, None, |ui| {
+                                    let configured = self.original["password_configured"] == true
+                                        || self.webdav_secret_staged;
+                                    let password_enabled =
+                                        !field_locked && !self.webdav_password.busy();
+                                    let response = native_password_field(
+                                        ui,
+                                        "webdav-password",
+                                        &mut self.webdav_password.value,
+                                        if compact { ui.available_width() } else { 260. },
+                                        password_enabled,
+                                        if configured {
+                                            if en {
+                                                "leave blank to keep current password"
+                                            } else {
+                                                "留空以保留当前密码"
+                                            }
+                                        } else if en {
+                                            "optional"
+                                        } else {
+                                            "可选"
+                                        },
+                                    );
+                                    if !self.webdav_password.value.trim().is_empty()
+                                        && (response.lost_focus()
+                                            || response.has_focus()
+                                                && ui.input(|input| {
+                                                    input.key_pressed(egui::Key::Enter)
+                                                }))
+                                    {
+                                        self.webdav_password.stage(
+                                            api,
+                                            "webdav",
+                                            "password",
+                                            "",
+                                            false,
+                                        );
+                                    }
+                                });
+                                webdav_field(
+                                    ui,
+                                    if en { "Remote File" } else { "远端文件" },
+                                    None,
+                                    |ui| {
+                                        let label = if en {
+                                            "Test connection"
+                                        } else {
+                                            "测试连接"
+                                        };
+                                        let button_width =
+                                            (crate::providers::native_tight_button_width(ui, label)
+                                                + 16.)
+                                            .max(92.);
+                                        let text_width =
+                                            (ui.available_width() - button_width - 6.).max(80.);
+                                        ui.add_sized(
+                                            [text_width, 26.],
+                                            egui::Label::new(
+                                                RichText::new(
+                                                    dav["remote_name"]
+                                                        .as_str()
+                                                        .unwrap_or("young-router-config.json"),
+                                                )
+                                                .size(13.)
+                                                .color(ui.tokens().muted_foreground),
+                                            )
+                                            .selectable(true)
+                                            .truncate(),
+                                        );
+                                        let testing = self
+                                            .pending
+                                            .as_ref()
+                                            .is_some_and(|(_, probe)| *probe);
+                                        if crate::providers::native_action_button(
+                                            ui,
+                                            label,
+                                            egui::Vec2::new(button_width, 20.),
+                                            !saving && (self.pending.is_none() || testing),
+                                            testing,
+                                            crate::providers::NativeButtonKind::Secondary,
+                                        )
+                                        .clicked()
+                                            && self.pending.is_none()
+                                        {
+                                            let mut p = json!({"domain":"webdav"});
+                                            if self.changed() {
+                                                let mut v = self.diff();
+                                                v.as_object_mut().unwrap().remove("enabled");
+                                                p["values"] = v;
+                                            }
+                                            self.webdav_error = None;
+                                            self.webdav_status = None;
+                                            self.pending = Some((api.ipc("probe", p), true));
+                                        }
+                                    },
+                                );
+                                let interval_invalid = interval_error.is_some();
+                                webdav_field(
+                                    ui,
+                                    if en { "Sync Every" } else { "同步间隔" },
+                                    Some(if en {
+                                        "Once sync is on, an automatic sync runs on this interval. 0 means only when you press the button."
+                                    } else {
+                                        "开启同步后按此间隔自动同步，填 0 表示只手动同步。"
+                                    }),
+                                    |ui| {
+                                        let response = native_text_field_invalid(
+                                            ui,
+                                            "webdav-sync-interval",
+                                            &mut interval_text,
+                                            84.,
+                                            !field_locked,
+                                            "",
+                                            interval_invalid,
+                                        );
+                                        if response.changed() {
+                                            self.draft["sync_interval_minutes"] = interval_text
+                                                .parse::<u64>()
+                                                .map(Into::into)
+                                                .unwrap_or_else(|_| json!(interval_text));
+                                        }
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(if en { "minutes" } else { "分钟" })
+                                                    .size(13.)
+                                                    .color(ui.tokens().foreground),
+                                            )
+                                            .truncate(),
+                                        );
+                                    },
+                                );
+                                let timeout_invalid = timeout_error.is_some();
+                                webdav_field(
+                                    ui,
+                                    if en { "HTTP Timeout" } else { "HTTP 超时" },
+                                    None,
+                                    |ui| {
+                                        let response = native_text_field_invalid(
+                                            ui,
+                                            "webdav-timeout",
+                                            &mut timeout_text,
+                                            84.,
+                                            !field_locked,
+                                            "",
+                                            timeout_invalid,
+                                        );
+                                        if response.changed() {
+                                            self.draft["timeout_seconds"] = timeout_text
+                                                .parse::<f64>()
+                                                .map(Into::into)
+                                                .unwrap_or_else(|_| json!(timeout_text));
+                                        }
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(if en { "seconds" } else { "秒" })
+                                                    .size(13.)
+                                                    .color(ui.tokens().foreground),
+                                            )
+                                            .truncate(),
+                                        );
+                                    },
+                                );
+                            });
+                    });
+            },
+        );
+        let pending_write = self.changed() || self.webdav_secret_staged;
+        egui::Frame::NONE
+            .fill(ui.tokens().background)
+            .inner_margin(egui::Margin {
+                left: inset,
+                right: inset,
+                top: 8,
+                bottom: 8,
+            })
+            .show(ui, |ui| {
+                if let Some(status) = status {
+                    ui.label(status);
+                }
+                ui.horizontal(|ui| {
+                    ui.set_min_height(30.);
+                    ui.spacing_mut().item_spacing.x = 6.;
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let save_enabled = !api.committing && !saving && !syncing && pending_write;
+                        let save_label = if en {
+                            "Save and Close"
+                        } else {
+                            "保存并关闭"
+                        };
+                        if crate::providers::native_action_button(
+                            ui,
+                            save_label,
+                            egui::Vec2::new(
+                                (crate::providers::native_tight_button_width(ui, save_label) + 16.)
+                                    .max(108.),
+                                20.,
+                            ),
+                            save_enabled,
+                            saving,
+                            crate::providers::NativeButtonKind::Primary,
+                        )
+                        .clicked()
+                        {
+                            save_requested = true;
+                        }
+                        let close_label = if en { "Close" } else { "关闭" };
+                        if crate::providers::native_action_button(
+                            ui,
+                            close_label,
+                            egui::Vec2::new(
+                                crate::providers::native_tight_button_width(ui, close_label)
+                                    .max(76.),
+                                20.,
+                            ),
+                            !saving,
+                            false,
+                            crate::providers::NativeButtonKind::Secondary,
+                        )
+                        .clicked()
+                        {
+                            close_requested = true;
+                        }
+                    });
+                });
+            });
+        if save_requested {
+            if let Some(error) = interval_error.or(timeout_error) {
+                self.webdav_error = Some(error);
+                self.webdav_status = None;
+            } else {
+                self.webdav_error = None;
+                self.webdav_status = None;
+                self.pending = Some((api.dispatch_apply("webdav", "patch", self.diff()), false));
+            }
+        }
+        if close_requested {
+            self.webdav_open = false;
+            if self.webdav_secret_staged {
+                self.webdav_secret_staged = false;
+                api.commit("webdav", false);
+            }
+            self.webdav_password.reset();
+            self.webdav_error = None;
+            self.webdav_status = None;
+            self.reset();
+        }
+    }
+    fn request_logs(&mut self, api: &mut Api, tab: &str) {
+        if self.logs_id.is_some() {
+            return;
+        }
+        self.logs_request_tab = Some(match tab {
+            "requests" => "requests",
+            "route-trace" => "route-trace",
+            "service" => "service",
+            "actions" => "actions",
+            "recovery" => "recovery",
+            "online-usage" => "online-usage",
+            "scheduled-tasks" => "scheduled-tasks",
+            _ => "requests",
+        });
+        self.logs_id = Some(api.ipc("logs", json!({"tab": tab})));
+    }
+
+    fn control_logs(&mut self, api: &mut Api, tab: &str, action: &'static str, payload: Value) {
+        if self.logs_control_pending.is_some() || self.logs_id.is_some() {
+            return;
+        }
+        self.log_error = None;
+        if tab == "online-usage" {
+            self.online_usage_pending_action = Some(action);
+        }
+        let mut fields = payload.as_object().cloned().unwrap_or_default();
+        fields.insert("tab".into(), tab.into());
+        self.logs_control_pending =
+            Some((api.operation("logs", action, Value::Object(fields)), action));
+    }
+
+    pub fn logs(&mut self, ui: &mut egui::Ui, api: &mut Api) {
+        let en = api.english();
+        const TABS: [(&str, &str, &str); 7] = [
+            ("requests", "Requests", "请求"),
+            ("route-trace", "Route Trace", "路由跟踪"),
+            ("service", "Service", "服务"),
+            ("actions", "Menu", "操作"),
+            ("recovery", "Recovery / Cooldown", "恢复 / 冷却"),
+            ("online-usage", "Online Usage", "在线用量"),
+            ("scheduled-tasks", "Scheduled Tasks", "定时任务"),
+        ];
+        let current_tab = TABS[self.tab].0;
+        let now = ui.ctx().input(|input| input.time);
+        let poll_interval = match current_tab {
+            "requests" | "recovery" => 1.0,
+            "online-usage" => 15.0,
+            _ => 5.0,
+        };
+        if self.log_last_poll.is_none() {
+            self.log_last_poll = Some(now);
+        }
+        if let Some(id) = self.logs_id
+            && let Some(reply) = api.take(id)
+        {
+            self.logs_id = None;
+            let requested_tab = self.logs_request_tab.take().unwrap_or(current_tab);
+            let online_request = requested_tab == "online-usage";
+            let requested_source =
+                online_request && self.online_usage_pending_source.take().is_some();
+            if online_request {
+                self.online_usage_pending_action = None;
+            }
+            match reply {
+                Ok(mut v) => {
+                    self.log_error = None;
+                    if requested_tab != current_tab {
+                        self.log_last_poll = Some(now);
+                        self.request_logs(api, current_tab);
+                    } else {
+                        if !v["log"].is_null() {
+                            if !self.log_filter_queued
+                                && let Some(filter) = v["log"]["filter"].as_str()
+                                && self.filter != filter
+                            {
+                                self.filter = filter.to_owned();
+                            }
+                            if let Some(rows) = v["log"]["records"].as_array()
+                                && self
+                                    .log_selected
+                                    .is_some_and(|selected| selected >= rows.len())
+                            {
+                                self.log_selected = None;
+                            }
+                            if let Some(source) = v["log"]["source_id"].as_str() {
+                                self.online_usage_source = source.to_owned();
+                            }
+                            if requested_tab == "online-usage" {
+                                let page = v["log"]["page"].as_u64().unwrap_or(1).max(1);
+                                if self.online_usage_page_loaded != page
+                                    || self.online_usage_page_draft.is_empty()
+                                {
+                                    self.online_usage_page_draft = page.to_string();
+                                    self.online_usage_page_loaded = page;
+                                }
+                            }
+                            self.log = Some(v["log"].take());
+                        } else {
+                            if requested_source {
+                                self.log = None;
+                            } else if self.log.is_none() {
+                                self.log = Some(Value::Null);
+                            }
+                        }
+                    }
+                }
+                Err(e) => {
+                    if requested_source {
+                        // The rows still in hand belong to the previous relay;
+                        // showing them under the newly selected source would
+                        // misattribute another account's usage.
+                        self.log = None;
+                    }
+                    if requested_tab != current_tab {
+                        self.log_last_poll = Some(now);
+                        self.request_logs(api, current_tab);
+                    }
+                    self.log_error = Some(e.clone());
+                    api.error(e);
+                }
+            }
+        }
+        if let Some((id, action)) = self.logs_control_pending
+            && let Some(reply) = api.take(id)
+        {
+            self.logs_control_pending = None;
+            let online_action =
+                action == "logs.refresh_online_usage" || current_tab == "online-usage";
+            match reply {
+                Ok(_) => {
+                    self.log_error = None;
+                    if action == "logs.clear_recovery_and_cooldowns" {
+                        self.log_selected = None;
+                        self.log_detail = None;
+                    }
+                    if action == "logs.set_time_range"
+                        && current_tab == "online-usage"
+                        && self.online_usage_source.is_empty()
+                        && self.online_usage_range != "all"
+                    {
+                        self.online_usage_range_error = Some(
+                            if en {
+                                "Select a relay above to read its usage."
+                            } else {
+                                "请在上方选择一个中转站以查看其用量。"
+                            }
+                            .into(),
+                        );
+                    }
+                    self.log_last_poll = Some(now);
+                    self.request_logs(api, current_tab);
+                    if current_tab != "online-usage" {
+                        self.online_usage_pending_source = None;
+                        self.online_usage_pending_action = None;
+                    }
+                }
+                Err(error) => {
+                    if online_action {
+                        self.online_usage_pending_source = None;
+                        self.online_usage_pending_action = None;
+                    }
+                    if action == "logs.set_time_range" {
+                        self.online_usage_range = "all".into();
+                        self.online_usage_range_error = Some(
+                            if en {
+                                "Something went wrong"
+                            } else {
+                                "发生错误"
+                            }
+                            .into(),
+                        );
+                    }
+                    self.log_error = Some(error.clone());
+                    api.error(error);
+                }
+            }
+        }
+        if current_tab != "scheduled-tasks"
+            && self.log_filter_queued
+            && self.logs_id.is_none()
+            && self.logs_control_pending.is_none()
+            && self
+                .log_filter_changed_at
+                .is_some_and(|changed| now - changed >= 0.25)
+        {
+            self.log_filter_queued = false;
+            let filter = self.filter.clone();
+            self.control_logs(
+                api,
+                current_tab,
+                "logs.set_filter",
+                json!({"filter":filter}),
+            );
+        }
+        if self.logs_id.is_none()
+            && self.logs_control_pending.is_none()
+            && self
+                .log_last_poll
+                .is_some_and(|last| now - last >= poll_interval)
+        {
+            self.log_last_poll = Some(now);
+            self.request_logs(api, current_tab);
+        }
+        if self.log.is_none() && self.logs_id.is_none() && self.logs_control_pending.is_none() {
+            self.log_last_poll = Some(now);
+            self.request_logs(api, current_tab);
+        }
+        let has_older = self.log.as_ref().and_then(|log| log["has_older"].as_bool()) == Some(true);
+        let online_sources: Vec<(String, String, bool)> = self
+            .log
+            .as_ref()
+            .and_then(|log| log["sources"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|source| match source {
+                Value::String(id) => Some((id.clone(), id.clone(), true)),
+                value => value["id"].as_str().map(|id| {
+                    (
+                        id.to_owned(),
+                        value["label"]
+                            .as_str()
+                            .or_else(|| value["name"].as_str())
+                            .unwrap_or(id)
+                            .to_owned(),
+                        value["available"].as_bool().unwrap_or(true),
+                    )
+                }),
+            })
+            .collect();
+        let mut switch_tab = false;
+        let controls_enabled = self.logs_id.is_none() && self.logs_control_pending.is_none();
+        let labels = TABS.map(|(_, english, chinese)| if en { english } else { chinese });
+        let previous = self.tab;
+        crate::section_tabs(ui, "activity-tabs", &mut self.tab, &labels);
+        if self.tab != previous {
+            self.log = None;
+            self.log_error = None;
+            self.filter.clear();
+            self.log_filter_queued = false;
+            self.log_filter_changed_at = None;
+            self.log_selected = None;
+            self.route_trace_scroll.reset();
+            self.log_run_selected = None;
+            self.log_detail = None;
+            self.online_usage_pending_source = None;
+            self.online_usage_pending_action = None;
+            self.log_last_poll = Some(now);
+            switch_tab = true;
+        }
+        ui.add_space(shadcn_egui::components::tabs::Tabs::content_gap(ui));
+        if current_tab != "scheduled-tasks" {
+            ui.horizontal(|ui| {
+                ui.set_min_height(24.);
+                ui.spacing_mut().item_spacing.x = 6.;
+                ui.label(if en { "Filter" } else { "筛选" });
+                let action_reserve = match current_tab {
+                    "requests" if has_older => 94.,
+                    "recovery" => 102.,
+                    "online-usage" => 308.,
+                    _ => 0.,
+                };
+                // The filter takes every point the row has left; only a
+                // window too narrow for the actions keeps the 50 pt floor
+                // the original macOS row declares.
+                let filter_width = (ui.available_width() - action_reserve).max(50.);
+                let response = native_text_field(
+                    ui,
+                    "logs-filter",
+                    &mut self.filter,
+                    filter_width,
+                    true,
+                    if en {
+                        "Filter current tab"
+                    } else {
+                        "筛选当前标签"
+                    },
+                );
+                if response.changed() {
+                    self.log_filter_queued = true;
+                    self.log_filter_changed_at = Some(now);
+                    self.log_selected = None;
+                }
+                if current_tab == "online-usage" {
+                    let range = self.online_usage_range.as_str();
+                    let range_label = match range {
+                        "today" if en => "Today",
+                        "today" => "今天",
+                        "7d" if en => "Last 7 days",
+                        "7d" => "近 7 天",
+                        "30d" if en => "Last 30 days",
+                        "30d" => "近 30 天",
+                        "custom" if en => "Time range (local time)",
+                        "custom" => "时间范围（本机时间）",
+                        _ if en => "All time",
+                        _ => "全部时间",
+                    };
+                    with_native_settings_picker(ui, |ui| {
+                        egui::ComboBox::from_id_salt("online-usage-range")
+                            .width(120.)
+                            .selected_text(range_label)
+                            .icon(crate::providers::native_picker_icon)
+                            .show_ui(ui, |ui| {
+                                for (value, english, chinese) in [
+                                    ("all", "All time", "全部时间"),
+                                    ("today", "Today", "今天"),
+                                    ("7d", "Last 7 days", "近 7 天"),
+                                    ("30d", "Last 30 days", "近 30 天"),
+                                    ("custom", "Time range (local time)", "时间范围（本机时间）"),
+                                ] {
+                                    if ui
+                                        .selectable_label(
+                                            self.online_usage_range == value,
+                                            if en { english } else { chinese },
+                                        )
+                                        .clicked()
+                                    {
+                                        self.online_usage_range_error = None;
+                                        if value == "custom" {
+                                            self.online_usage_range_draft
+                                                .clone_from(&self.online_usage_range_saved);
+                                            self.online_usage_range_prompt = true;
+                                            continue;
+                                        }
+                                        self.online_usage_range = value.to_owned();
+                                        let now_ms = web_time::SystemTime::now()
+                                            .duration_since(web_time::UNIX_EPOCH)
+                                            .map(|value| value.as_millis() as i64)
+                                            .unwrap_or_default();
+                                        let mut payload = json!({"until":now_ms});
+                                        match value {
+                                            "today" => {
+                                                payload["since"] =
+                                                    json!(local_day_start_ms(now_ms));
+                                            }
+                                            "7d" => {
+                                                payload["since"] = json!(now_ms - 7 * 86_400_000)
+                                            }
+                                            "30d" => {
+                                                payload["since"] = json!(now_ms - 30 * 86_400_000)
+                                            }
+                                            _ => {
+                                                if let Some(object) = payload.as_object_mut() {
+                                                    object.remove("until");
+                                                }
+                                            }
+                                        }
+                                        self.control_logs(
+                                            api,
+                                            current_tab,
+                                            "logs.set_time_range",
+                                            payload,
+                                        );
+                                    }
+                                }
+                            })
+                    });
+                }
+                if current_tab == "requests" && has_older {
+                    let older_pending =
+                        matches!(self.logs_control_pending, Some((_, "logs.load_older")));
+                    let clicked = logs_busy_button(
+                        ui,
+                        if en { "Load older" } else { "加载更早" },
+                        egui::vec2(88., 22.),
+                        older_pending,
+                        controls_enabled && !older_pending,
+                        true,
+                    );
+                    if clicked {
+                        self.control_logs(api, current_tab, "logs.load_older", json!({}));
+                    }
+                }
+                if current_tab == "recovery" {
+                    let clear_pending = matches!(
+                        self.logs_control_pending,
+                        Some((_, "logs.clear_recovery_and_cooldowns"))
+                    );
+                    let clicked = logs_busy_button(
+                        ui,
+                        if en {
+                            "Reset Recovery / Cooldown"
+                        } else {
+                            "重置恢复和冷却"
+                        },
+                        egui::vec2(96., 22.),
+                        clear_pending,
+                        controls_enabled || clear_pending,
+                        true,
+                    );
+                    if clicked && !clear_pending {
+                        self.log_clear_confirm = true;
+                    }
+                }
+                if current_tab == "online-usage" {
+                    let picker_source = self
+                        .online_usage_pending_source
+                        .clone()
+                        .unwrap_or_else(|| self.online_usage_source.clone());
+                    let selected_source = online_sources
+                        .iter()
+                        .find(|(id, _, _)| id == &picker_source)
+                        .map(|(_, label, _)| label.clone())
+                        .unwrap_or_else(|| {
+                            if en {
+                                "Select a relay".into()
+                            } else {
+                                "选择中转站".into()
+                            }
+                        });
+                    let picker_enabled = controls_enabled
+                        && self.online_usage_pending_source.is_none()
+                        && self.online_usage_pending_action.is_none();
+                    with_native_settings_picker(ui, |ui| {
+                        ui.add_enabled_ui(picker_enabled, |ui| {
+                            egui::ComboBox::from_id_salt("online-usage-source")
+                                .width(176.)
+                                .selected_text(selected_source)
+                                .icon(crate::providers::native_picker_icon)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .add(egui::Button::selectable(
+                                            picker_source.is_empty(),
+                                            if en {
+                                                "Select a relay"
+                                            } else {
+                                                "选择中转站"
+                                            },
+                                        ))
+                                        .clicked()
+                                    {
+                                        self.online_usage_pending_source = Some(String::new());
+                                        self.log_selected = None;
+                                        self.log_detail = None;
+                                        self.control_logs(
+                                            api,
+                                            current_tab,
+                                            "logs.refresh_online_usage",
+                                            json!({"source_id": ""}),
+                                        );
+                                    }
+                                    if online_sources.is_empty() {
+                                        ui.weak(if en {
+                                            "No relay login is available"
+                                        } else {
+                                            "没有可用的中转站登录"
+                                        });
+                                    }
+                                    for (id, label, available) in &online_sources {
+                                        if ui
+                                            .add_enabled(
+                                                *available,
+                                                egui::Button::selectable(
+                                                    &picker_source == id,
+                                                    label,
+                                                ),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.online_usage_pending_source = Some(id.clone());
+                                            self.log_selected = None;
+                                            self.log_detail = None;
+                                            self.control_logs(
+                                                api,
+                                                current_tab,
+                                                "logs.refresh_online_usage",
+                                                json!({"source_id":id}),
+                                            );
+                                        }
+                                    }
+                                })
+                        });
+                    });
+                }
+            });
+        }
+        if current_tab != "scheduled-tasks" {
+            ui.add_space(4.);
+        }
+        if current_tab == "online-usage"
+            && let Some(error) = &self.online_usage_range_error
+        {
+            // `logRangeMessageSlot` is one 16 pt line: the message and its hint
+            // share the row instead of pushing the table down by a band.
+            let invalid = if en {
+                "Use YYYY-MM-DD HH:MM - YYYY-MM-DD HH:MM."
+            } else {
+                "时间格式应为 YYYY-MM-DD HH:MM - YYYY-MM-DD HH:MM。"
+            };
+            let (slot, _) =
+                ui.allocate_exact_size(egui::vec2(ui.available_width(), 16.), egui::Sense::hover());
+            let mut row = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(slot)
+                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            );
+            row.spacing_mut().item_spacing.x = 8.;
+            let tokens = row.tokens();
+            row.add(
+                egui::Label::new(
+                    RichText::new(error.as_str())
+                        .size(12.)
+                        .color(crate::theme::WARNING),
+                )
+                .truncate(),
+            );
+            if error == invalid {
+                row.add(
+                    egui::Label::new(
+                        RichText::new(if en {
+                            "The range uses local time; apply an empty range to show all time."
+                        } else {
+                            "起止时间采用本机时间；留空并应用可显示全部时间。"
+                        })
+                        .size(12.)
+                        .color(tokens.muted_foreground),
+                    )
+                    .truncate(),
+                );
+            }
+            ui.add_space(4.);
+        }
+        if switch_tab {
+            self.log_last_poll = Some(now);
+            self.request_logs(api, TABS[self.tab].0);
+        }
+        if self.log_clear_confirm {
+            let title = if en {
+                "Reset recovery and cooldown for every deployment?"
+            } else {
+                "重置所有部署的恢复与冷却？"
+            };
+            let message = if en {
+                "This clears the saved failure cooldowns and recovery marks for the whole app, not just the rows on screen, so every deployment held back becomes eligible again for the next request. It cannot be undone."
+            } else {
+                "这会清除整个应用保存的失败冷却与恢复标记，不只是屏幕上显示的行；被暂缓的部署会立刻重新参与下一次请求的路由。此操作无法撤销。"
+            };
+            let result = show_decision_viewport(
+                ui.ctx(),
+                "logs-clear-confirm",
+                egui::Id::new("logs-clear-confirm"),
+                title,
+                egui::Vec2::new(420., if en { 170. } else { 154. }),
+                |ui, native| {
+                    if native {
+                        ui.add(
+                            egui::Label::new(RichText::new(title).size(13.).semibold()).truncate(),
+                        );
+                        ui.add_space(11.);
+                    }
+                    ui.add(egui::Label::new(RichText::new(message).size(13.)).wrap());
+                    ui.add_space(11.);
+                    decision_buttons(
+                        ui,
+                        if en { "Cancel" } else { "取消" },
+                        if en {
+                            "Reset Recovery / Cooldown"
+                        } else {
+                            "重置恢复和冷却"
+                        },
+                        false,
+                    )
+                },
+            );
+            match result {
+                DecisionResult::Confirm => {
+                    self.log_clear_confirm = false;
+                    self.control_logs(
+                        api,
+                        current_tab,
+                        "logs.clear_recovery_and_cooldowns",
+                        json!({}),
+                    );
+                }
+                DecisionResult::Cancel => self.log_clear_confirm = false,
+                DecisionResult::Open => {}
+            }
+        }
+        if self.online_usage_range_prompt {
+            let mut apply_range = false;
+            let mut cancel_range = false;
+            let title = if en {
+                "Time range (local time)"
+            } else {
+                "时间范围（本机时间）"
+            };
+            let draft = &mut self.online_usage_range_draft;
+            let result = show_decision_viewport(
+                ui.ctx(),
+                "online-usage-range-prompt",
+                egui::Id::new("online-usage-range-prompt"),
+                title,
+                egui::Vec2::new(260., 130.),
+                |ui, native| {
+                    if native {
+                        ui.add(
+                            egui::Label::new(RichText::new(title).size(13.).semibold()).truncate(),
+                        );
+                        ui.add_space(11.);
+                    }
+                    ui.add_sized(
+                        egui::Vec2::new(ui.available_width(), 24.),
+                        egui::TextEdit::singleline(draft)
+                            .id(egui::Id::new("online-usage-range-input"))
+                            .vertical_align(egui::Align::Center)
+                            .hint_text("YYYY-MM-DD HH:MM - YYYY-MM-DD HH:MM"),
+                    );
+                    let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    ui.add_space(11.);
+                    let buttons = decision_buttons(
+                        ui,
+                        if en { "Close" } else { "关闭" },
+                        if en { "Apply" } else { "应用" },
+                        true,
+                    );
+                    if buttons != DecisionResult::Open {
+                        buttons
+                    } else if enter {
+                        DecisionResult::Confirm
+                    } else {
+                        DecisionResult::Open
+                    }
+                },
+            );
+            match result {
+                DecisionResult::Cancel => cancel_range = true,
+                DecisionResult::Confirm => apply_range = true,
+                DecisionResult::Open => {}
+            }
+            if cancel_range {
+                self.online_usage_range_prompt = false;
+                self.online_usage_range_draft
+                    .clone_from(&self.online_usage_range_saved);
+            } else if apply_range {
+                let raw = self.online_usage_range_draft.trim();
+                self.online_usage_range_saved = raw.to_owned();
+                self.online_usage_range_prompt = false;
+                if raw.is_empty() {
+                    self.online_usage_range = "all".into();
+                    self.online_usage_range_error = None;
+                    self.control_logs(api, current_tab, "logs.set_time_range", json!({}));
+                } else {
+                    let pair = raw.split_once(" - ");
+                    let bounds = pair.and_then(|(start, end)| {
+                        Some((
+                            parse_log_range_time(start, false)?,
+                            parse_log_range_time(end, true)?,
+                        ))
+                    });
+                    match bounds {
+                        Some((since, until)) if since <= until => {
+                            self.online_usage_range = "custom".into();
+                            self.online_usage_range_error = None;
+                            self.control_logs(
+                                api,
+                                current_tab,
+                                "logs.set_time_range",
+                                json!({"since":since,"until":until}),
+                            );
+                        }
+                        _ => {
+                            self.online_usage_range_error = Some(if en {
+                                "Use YYYY-MM-DD HH:MM - YYYY-MM-DD HH:MM.".into()
+                            } else {
+                                "时间格式应为 YYYY-MM-DD HH:MM - YYYY-MM-DD HH:MM。".into()
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        // A failed read is not a read in progress: the surface says so while the
+        // tab's own poll reconciles it, which is the whole reason the original
+        // pane needs no retry control here.
+        if self.log_error.is_some() && self.log.is_none() {
+            log_empty_surface(
+                ui,
+                if en {
+                    "The log could not be read."
+                } else {
+                    "日志读取失败。"
+                },
+                false,
+            );
+            return;
+        }
+        let Some(log) = self.log.clone() else {
+            log_empty_surface(
+                ui,
+                if en {
+                    "Loading log summary..."
+                } else {
+                    "正在加载日志摘要…"
+                },
+                true,
+            );
+            return;
+        };
+        if log["available"] == false && current_tab != "online-usage" {
+            log_empty_surface(
+                ui,
+                if en {
+                    "This log is currently unavailable."
+                } else {
+                    "此日志当前不可用。"
+                },
+                false,
+            );
+            return;
+        }
+        if current_tab == "scheduled-tasks" {
+            self.scheduled_tasks_log(ui, log, en);
+            self.log_detail_window(ui.ctx(), en);
+            return;
+        }
+        if current_tab == "route-trace" {
+            let requests = route_trace_requests(&log, &self.filter, en);
+            let requests = self.route_trace_scroll.requests_for_frame(requests, now);
+            self.route_trace_log(ui, requests, en);
+            self.log_detail_window(ui.ctx(), en);
+            return;
+        }
+        let needle = self.filter.trim().to_lowercase();
+        if current_tab == "online-usage"
+            && (self.online_usage_pending_source.is_some()
+                || log["records"].as_array().is_none_or(Vec::is_empty))
+        {
+            let busy = self.online_usage_pending_source.is_some()
+                || self.online_usage_pending_action.is_some()
+                || self.logs_id.is_some()
+                || self.logs_control_pending.is_some();
+            let text = if busy {
+                // The wait names the relay it reads, so a reader with several
+                // logins knows which one is answering.
+                let source_id = self
+                    .online_usage_pending_source
+                    .as_deref()
+                    .unwrap_or(&self.online_usage_source);
+                let label = online_sources
+                    .iter()
+                    .find(|(id, _, _)| id == source_id)
+                    .map(|(_, label, _)| label.as_str())
+                    .unwrap_or_default();
+                let head = if en {
+                    "Reading relay usage..."
+                } else {
+                    "正在读取中转站用量…"
+                };
+                if label.is_empty() {
+                    head.to_owned()
+                } else {
+                    format!("{head} {label}")
+                }
+            } else if self.online_usage_source.is_empty() {
+                if en {
+                    "Select a relay above to read its usage."
+                } else {
+                    "请在上方选择一个中转站以查看其用量。"
+                }
+                .to_owned()
+            } else if let Some(reason) =
+                online_usage_reason(log["reason"].as_str().unwrap_or_default(), en)
+            {
+                reason.to_owned()
+            } else if needle.is_empty() {
+                if en {
+                    "No log entries yet."
+                } else {
+                    "还没有日志条目。"
+                }
+                .to_owned()
+            } else if en {
+                "No log entries match the current view.".to_owned()
+            } else {
+                "当前视图没有匹配的日志条目。".to_owned()
+            };
+            log_empty_surface(ui, &text, busy);
+            self.log_detail_window(ui.ctx(), en);
+            return;
+        }
+        let rows: Vec<&Value> = log["records"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|row| {
+                if needle.is_empty() {
+                    return true;
+                }
+                row.to_string().to_lowercase().contains(&needle)
+            })
+            .collect();
+        if rows.is_empty() {
+            log_empty_surface(
+                ui,
+                if needle.is_empty() {
+                    if en {
+                        "No log entries yet."
+                    } else {
+                        "还没有日志条目。"
+                    }
+                } else if en {
+                    "No log entries match the current view."
+                } else {
+                    "当前视图没有匹配的日志条目。"
+                },
+                false,
+            );
+            self.log_detail_window(ui.ctx(), en);
+            return;
+        }
+        let tab_key = TABS[self.tab].0;
+        let mut columns = fit_log_columns(ui, log_columns(tab_key, en, &rows), &rows, en);
+        for (_, width, field) in &mut columns {
+            if let Some(stored) = self.log_column_widths.get(&(tab_key, *field)) {
+                *width = *stored;
+            }
+        }
+        let mut total_width: f32 = columns.iter().map(|column| column.1).sum();
+        let table_height = ui.available_height().max(180.);
+        let tokens = ui.tokens();
+        // The original frame is a plain 1 pt separator bezel drawn by
+        // `LiteLLMTableFrameView`: square corners, no rounding.
+        egui::Frame::NONE
+            .stroke(egui::Stroke::new(1.0_f32, tokens.border))
+            .corner_radius(0.)
+            .show(ui, |ui| {
+                ui.set_min_width(ui.available_width());
+                egui::ScrollArea::horizontal()
+                    .scroll_bar_visibility(
+                        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                    )
+                    .id_salt(("logs-table-horizontal", TABS[self.tab].0))
+                    .max_height(table_height - 2.)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.;
+                        ui.set_min_width(total_width);
+                        let (header_rect, _) = ui.allocate_exact_size(
+                            egui::vec2(total_width, 24.),
+                            egui::Sense::hover(),
+                        );
+                        ui.painter().rect_filled(header_rect, 0., tokens.background);
+                        let mut x = header_rect.left();
+                        let mut resize: Option<(usize, f32)> = None;
+                        for (index, (label, width, field)) in columns.iter().enumerate() {
+                            let cell = egui::Rect::from_min_size(
+                                egui::pos2(x, header_rect.top()),
+                                egui::vec2(*width, 24.),
+                            );
+                            if x > header_rect.left() {
+                                ui.painter().vline(
+                                    x,
+                                    egui::Rangef::new(
+                                        header_rect.top() + 5.,
+                                        header_rect.bottom() - 4.,
+                                    ),
+                                    egui::Stroke::new(1.0_f32, tokens.border),
+                                );
+                            }
+                            let mut job = egui::text::LayoutJob::simple_singleline(
+                                (*label).to_owned(),
+                                crate::table_header_font(),
+                                tokens.foreground,
+                            );
+                            job.wrap = egui::text::TextWrapping {
+                                max_width: (*width - LOG_CELL_PADDING).max(0.),
+                                max_rows: 1,
+                                break_anywhere: true,
+                                overflow_character: Some('…'),
+                            };
+                            let galley = ui.painter().layout_job(job);
+                            ui.painter().with_clip_rect(cell).galley(
+                                egui::pos2(
+                                    cell.left() + 8.,
+                                    cell.center().y - galley.size().y / 2.,
+                                ),
+                                galley,
+                                tokens.foreground,
+                            );
+                            x += width;
+                            if index + 1 < columns.len()
+                                && let Some(delta) = log_column_resize(
+                                    ui,
+                                    x,
+                                    header_rect,
+                                    ui.id().with(("logs-column-resize", tab_key, *field)),
+                                )
+                                && delta != 0.
+                            {
+                                resize = Some((index, (*width + delta).max(40.)));
+                            }
+                        }
+                        if let Some((index, new_width)) = resize {
+                            let field = columns[index].2;
+                            self.log_column_widths.insert((tab_key, field), new_width);
+                            columns[index].1 = new_width;
+                            total_width = columns.iter().map(|column| column.1).sum();
+                            ui.ctx().request_repaint();
+                        }
+                        ui.painter().hline(
+                            header_rect.x_range(),
+                            header_rect.bottom(),
+                            egui::Stroke::new(1.0_f32, tokens.border),
+                        );
+                        crate::scroll::PersistentVertical::new()
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                            )
+                            .id_salt(("logs-table", TABS[self.tab].0))
+                            .max_height((table_height - 26.).max(80.))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.set_min_width(total_width);
+                                for (row_index, row) in rows.iter().enumerate() {
+                                    let selected = self.log_selected == Some(row_index);
+                                    let (rect, response) = ui.allocate_exact_size(
+                                        egui::vec2(total_width, 22.),
+                                        egui::Sense::click(),
+                                    );
+                                    response.widget_info(|| {
+                                        egui::WidgetInfo::selected(
+                                            egui::WidgetType::SelectableLabel,
+                                            true,
+                                            selected,
+                                            if en { "Log row" } else { "日志行" },
+                                        )
+                                    });
+                                    if selected {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            0.,
+                                            crate::providers::table_selected_fill(ui),
+                                        );
+                                    } else if response.hovered() {
+                                        ui.painter().rect_filled(rect, 0., tokens.muted);
+                                    }
+                                    ui.painter().hline(
+                                        rect.x_range(),
+                                        rect.bottom() - 0.5,
+                                        egui::Stroke::new(1_f32, tokens.border),
+                                    );
+                                    // A cell states its whole text under the
+                                    // pointer only while the column could not
+                                    // hold it; the original cells do the same
+                                    // through `NSTextField.hoverText`.
+                                    let pointer = response.hover_pos();
+                                    let mut tip = None;
+                                    let mut x = rect.left();
+                                    for (column_index, (_, width, field)) in
+                                        columns.iter().enumerate()
+                                    {
+                                        let cell = egui::Rect::from_min_size(
+                                            egui::pos2(x, rect.top()),
+                                            egui::vec2(*width, 22.),
+                                        );
+                                        let text = log_cell(row, field, en);
+                                        let color = if matches!(
+                                            *field,
+                                            "status"
+                                                | "request_status"
+                                                | "online_status"
+                                                | "recovery_status"
+                                        ) && is_error_status(&text)
+                                        {
+                                            tokens.destructive
+                                        } else if selected {
+                                            crate::providers::table_selected_ink(ui, true)
+                                        } else {
+                                            tokens.foreground
+                                        };
+                                        let galley =
+                                            log_cell_galley(ui, text.clone(), *width, color);
+                                        let clipped = galley.elided;
+                                        let top = cell.center().y - galley.size().y / 2.;
+                                        ui.painter()
+                                            .with_clip_rect(cell.shrink2(egui::vec2(6., 0.)))
+                                            .galley(
+                                                egui::pos2(cell.left() + 8., top),
+                                                galley,
+                                                color,
+                                            );
+                                        if clipped
+                                            && let Some(pos) = pointer
+                                            && cell.contains(pos)
+                                        {
+                                            tip = Some((column_index, text));
+                                        }
+                                        let declared =
+                                            log_cell_tooltip(row, current_tab, field, en);
+                                        if !declared.is_empty()
+                                            && let Some(pos) = pointer
+                                            && cell.contains(pos)
+                                        {
+                                            tip = Some((column_index, declared));
+                                        }
+                                        x += width;
+                                    }
+                                    if let Some((column_index, text)) = tip {
+                                        egui::Tooltip::always_open(
+                                            ui.ctx().clone(),
+                                            ui.layer_id(),
+                                            egui::Id::new((
+                                                "log-cell-tooltip",
+                                                TABS[self.tab].0,
+                                                row_index,
+                                                column_index,
+                                            )),
+                                            egui::PopupAnchor::Pointer,
+                                        )
+                                        .gap(6.0)
+                                        .show(|ui| {
+                                            ui.label(text);
+                                        });
+                                    }
+                                    if response.clicked() {
+                                        self.log_selected = Some(row_index);
+                                    }
+                                    if response.double_clicked() {
+                                        self.log_selected = Some(row_index);
+                                        self.log_detail = Some((*row).clone());
+                                        self.log_detail_open = true;
+                                        self.log_detail_mode =
+                                            u8::from(current_tab == "online-usage");
+                                    }
+                                    response.context_menu(|ui| {
+                                        if ui
+                                            .button(if en {
+                                                "View original record"
+                                            } else {
+                                                "查看原始记录"
+                                            })
+                                            .clicked()
+                                        {
+                                            self.log_selected = Some(row_index);
+                                            self.log_detail = Some((*row).clone());
+                                            self.log_detail_open = true;
+                                            self.log_detail_mode =
+                                                u8::from(current_tab == "online-usage");
+                                            ui.close();
+                                        }
+                                    });
+                                }
+                            });
+                    });
+            });
+        self.log_detail_window(ui.ctx(), en);
+    }
+
+    /// Draws the Logs page contribution to the window's single bottom status
+    /// strip. The caller keeps the enclosing strip; this method owns its text
+    /// and the online-usage pager so every log tab reports through one bar.
+    pub fn log_status_bar(&mut self, ui: &mut egui::Ui, api: &mut Api) {
+        let en = api.english();
+        let tab = match self.tab {
+            1 => "route-trace",
+            2 => "service",
+            3 => "actions",
+            4 => "recovery",
+            5 => "online-usage",
+            6 => "scheduled-tasks",
+            _ => "requests",
+        };
+        let log = self.log.clone().unwrap_or(Value::Null);
+        let active = !log.is_null();
+        let line_count = log["line_count"]
+            .as_u64()
+            .or_else(|| log["records"].as_array().map(|rows| rows.len() as u64))
+            .unwrap_or(0);
+        let limit = log["limit"].as_u64().unwrap_or(10_000);
+        let status = if !active {
+            if tab == "scheduled-tasks" {
+                String::new()
+            } else if tab == "route-trace" {
+                if en {
+                    "Requests: 0 · Trace events: 0".to_owned()
+                } else {
+                    "0 个请求 · 0 条跟踪事件".to_owned()
+                }
+            } else if en {
+                "0 lines".to_owned()
+            } else {
+                "0 行".to_owned()
+            }
+        } else if tab == "scheduled-tasks" {
+            let count = log["records"].as_array().map_or(0, Vec::len);
+            if en {
+                format!("Tasks: {count}")
+            } else {
+                format!("{count} 类任务")
+            }
+        } else if tab == "route-trace" {
+            route_trace_totals(&log, &self.filter, en)
+        } else if line_count >= limit {
+            if en {
+                format!("Latest {line_count} lines (view limit)")
+            } else {
+                format!("最近 {line_count} 行 (视图上限)")
+            }
+        } else if en {
+            format!("{line_count} lines")
+        } else {
+            format!("{line_count} 行")
+        };
+
+        let controls = if tab == "online-usage" {
+            let page = log["page"].as_u64().unwrap_or(1).max(1);
+            let page_count = log["page_count"].as_u64().unwrap_or(1).max(page);
+            let page_rows = log["page_rows"].as_u64().unwrap_or(300).max(1);
+            let remaining = log["remaining"].as_u64().unwrap_or(0);
+            let busy = self.online_usage_pending_source.is_some()
+                || self.online_usage_pending_action.is_some()
+                || self.logs_control_pending.is_some()
+                || self.logs_id.is_some();
+            let next_busy = matches!(
+                self.online_usage_pending_action,
+                Some("logs.next_page" | "logs.load_more")
+            );
+            Some((page, page_count, page_rows, remaining, busy, next_busy))
+        } else {
+            None
+        };
+        let tokens = ui.tokens();
+
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.;
+            if !status.is_empty() {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(status)
+                            .size(12.)
+                            .color(tokens.muted_foreground),
+                    )
+                    .truncate(),
+                );
+            }
+            if let Some((page, page_count, page_rows, remaining, busy, next_busy)) = controls {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    with_native_settings_picker(ui, |ui| {
+                        ui.add_enabled_ui(!busy, |ui| {
+                            egui::ComboBox::from_id_salt("online-usage-page-rows")
+                                .selected_text(if en {
+                                    format!("{page_rows} per page")
+                                } else {
+                                    format!("每页 {page_rows} 条")
+                                })
+                                .width(108.)
+                                .icon(crate::providers::native_picker_icon)
+                                .show_ui(ui, |ui| {
+                                    for rows in [50_u64, 100, 200, 300, 500, 1000] {
+                                        if ui
+                                            .selectable_label(
+                                                page_rows == rows,
+                                                if en {
+                                                    format!("{rows} per page")
+                                                } else {
+                                                    format!("每页 {rows} 条")
+                                                },
+                                            )
+                                            .clicked()
+                                        {
+                                            self.control_logs(
+                                                api,
+                                                "online-usage",
+                                                "logs.set_page_rows",
+                                                json!({"rows_per_page":rows}),
+                                            );
+                                        }
+                                    }
+                                })
+                        });
+                    });
+                    if logs_busy_button(
+                        ui,
+                        if en { "Last" } else { "末页" },
+                        egui::vec2(44., 20.),
+                        false,
+                        !busy && page < page_count,
+                        false,
+                    ) {
+                        self.control_logs(api, "online-usage", "logs.last_page", json!({}));
+                    }
+                    let next_label = if en { "Next" } else { "下一页" };
+                    if logs_busy_button(
+                        ui,
+                        next_label,
+                        egui::vec2(44., 20.),
+                        next_busy,
+                        !busy && remaining > 0,
+                        true,
+                    ) {
+                        self.control_logs(api, "online-usage", "logs.next_page", json!({}));
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("/ {page_count}"))
+                                .size(12.)
+                                .color(tokens.muted_foreground),
+                        )
+                        .truncate(),
+                    );
+                    let page_response = ui.add_enabled(
+                        !busy && page_count > 1,
+                        egui::TextEdit::singleline(&mut self.online_usage_page_draft)
+                            .desired_width(42.)
+                            .vertical_align(egui::Align::Center),
+                    );
+                    if page_response.lost_focus() {
+                        let target = self
+                            .online_usage_page_draft
+                            .trim()
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|value| value.is_finite() && *value >= 1.)
+                            .map(|value| (value.round() as u64).clamp(1, page_count));
+                        self.online_usage_page_draft = target.unwrap_or(page).to_string();
+                        if let Some(target) = target
+                            && target != page
+                        {
+                            self.control_logs(
+                                api,
+                                "online-usage",
+                                "logs.goto_page",
+                                json!({"page":target}),
+                            );
+                        }
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(if en { "Page" } else { "页码" })
+                                .size(12.)
+                                .color(tokens.muted_foreground),
+                        )
+                        .truncate(),
+                    );
+                    if logs_busy_button(
+                        ui,
+                        if en { "Prev" } else { "上一页" },
+                        egui::vec2(44., 20.),
+                        false,
+                        !busy && page > 1,
+                        false,
+                    ) {
+                        self.control_logs(api, "online-usage", "logs.previous_page", json!({}));
+                    }
+                    if logs_busy_button(
+                        ui,
+                        if en { "First" } else { "首页" },
+                        egui::vec2(44., 20.),
+                        false,
+                        !busy && page > 1,
+                        false,
+                    ) {
+                        self.control_logs(api, "online-usage", "logs.first_page", json!({}));
+                    }
+                });
+            }
+        });
+    }
+
+    fn route_trace_log(&mut self, ui: &mut egui::Ui, requests: Vec<RouteTraceRequest>, en: bool) {
+        if requests.is_empty() {
+            ui.add_space(28.);
+            ui.vertical_centered(|ui| {
+                ui.weak(if self.filter.trim().is_empty() {
+                    if en {
+                        "No log entries yet."
+                    } else {
+                        "还没有日志条目。"
+                    }
+                } else if en {
+                    "No log entries match the current view."
+                } else {
+                    "当前视图没有匹配的日志条目。"
+                });
+            });
+            return;
+        }
+        if self
+            .log_selected
+            .is_some_and(|selected| selected >= requests.len())
+        {
+            self.log_selected = None;
+        }
+        let selected_index = self.log_selected.unwrap_or(0);
+        self.log_selected = Some(selected_index);
+        let height = ui.available_height().max(280.);
+        let workspace_width = ui.available_width();
+        let sidebar_width = (workspace_width * 0.31).clamp(252., 360.);
+        let detail_width = (workspace_width - sidebar_width - 6.).max(240.);
+        let tokens = ui.tokens();
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.;
+            ui.allocate_ui_with_layout(
+                egui::vec2(sidebar_width, height),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    egui::Frame::NONE
+                        .fill(tokens.background)
+                        .stroke(egui::Stroke::new(1.0_f32, tokens.border))
+                        .show(ui, |ui| {
+                            ui.set_min_size(egui::vec2(sidebar_width, height));
+                            ui.set_max_width(sidebar_width);
+                            let sidebar = crate::scroll::PersistentVertical::new()
+                                .id_salt("route-trace-sidebar")
+                                .max_height(height - 2.)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.;
+                                    for (index, request) in requests.iter().enumerate() {
+                                        let selected = index == selected_index;
+                                        let (rect, response) = ui.allocate_exact_size(
+                                            egui::vec2(ui.available_width(), 70.),
+                                            egui::Sense::click(),
+                                        );
+                                        if selected {
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                0.,
+                                                crate::providers::table_selected_fill(ui),
+                                            );
+                                        } else if response.hovered() {
+                                            ui.painter().rect_filled(rect, 0., tokens.muted);
+                                        }
+                                        ui.painter().hline(
+                                            rect.x_range(),
+                                            rect.bottom(),
+                                            egui::Stroke::new(1.0_f32, tokens.border),
+                                        );
+                                        let label_color = if selected {
+                                            crate::providers::table_selected_ink(ui, true)
+                                        } else {
+                                            tokens.foreground
+                                        };
+                                        let meta = if request.time.is_empty() {
+                                            if en { "N/A" } else { "不适用" }
+                                        } else {
+                                            request.time.as_str()
+                                        };
+                                        ui.painter().text(
+                                            rect.left_top() + egui::vec2(9., 8.),
+                                            egui::Align2::LEFT_TOP,
+                                            if request.model.is_empty() {
+                                                if en { "N/A" } else { "不适用" }
+                                            } else {
+                                                request.model.as_str()
+                                            },
+                                            egui::FontId::proportional(13.),
+                                            label_color,
+                                        );
+                                        ui.painter().text(
+                                            rect.right_top() + egui::vec2(-9., 9.),
+                                            egui::Align2::RIGHT_TOP,
+                                            meta,
+                                            egui::FontId::proportional(11.),
+                                            label_color,
+                                        );
+                                        ui.painter()
+                                            .with_clip_rect(rect.shrink2(egui::vec2(9., 0.)))
+                                            .text(
+                                                rect.left_top() + egui::vec2(9., 30.),
+                                                egui::Align2::LEFT_TOP,
+                                                if request.route_summary.is_empty() {
+                                                    if en {
+                                                        "No upstream route"
+                                                    } else {
+                                                        "未选择上游路由"
+                                                    }
+                                                } else {
+                                                    request.route_summary.as_str()
+                                                },
+                                                egui::FontId::proportional(12.),
+                                                label_color,
+                                            );
+                                        let outcome = trace_outcome_label(&request.outcome, en);
+                                        ui.painter().text(
+                                            rect.left_bottom() + egui::vec2(9., -8.),
+                                            egui::Align2::LEFT_BOTTOM,
+                                            outcome,
+                                            egui::FontId::proportional(11.),
+                                            if selected {
+                                                crate::providers::table_selected_ink(ui, true)
+                                            } else if request.outcome == "failed" {
+                                                tokens.destructive
+                                            } else {
+                                                tokens.muted_foreground
+                                            },
+                                        );
+                                        if response.clicked() {
+                                            self.log_selected = Some(index);
+                                        }
+                                    }
+                                });
+                            if self.route_trace_scroll.observe_sidebar_scroll(
+                                sidebar.state.offset,
+                                ui.ctx().input(|input| input.time),
+                            ) {
+                                ui.ctx()
+                                    .request_repaint_after(std::time::Duration::from_secs_f64(
+                                        ROUTE_TRACE_SCROLL_IDLE_SECONDS,
+                                    ));
+                            }
+                        });
+                },
+            );
+            ui.add_space(6.);
+            let request = &requests[selected_index];
+            ui.allocate_ui_with_layout(
+                egui::vec2(detail_width, height),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    egui::Frame::NONE
+                        .fill(tokens.background)
+                        .stroke(egui::Stroke::new(1.0_f32, tokens.border))
+                        .inner_margin(0.)
+                        .show(ui, |ui| {
+                            ui.set_min_size(egui::vec2(detail_width, height));
+                            ui.set_max_width(detail_width);
+                            egui::Frame::NONE
+                                .fill(tokens.muted)
+                                .inner_margin(egui::Margin::symmetric(24, 8))
+                                .show(ui, |ui| {
+                                    ui.set_min_height(34.);
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.label(
+                                                RichText::new(if request.model.is_empty() {
+                                                    if en { "N/A" } else { "不适用" }
+                                                } else {
+                                                    request.model.as_str()
+                                                })
+                                                .semibold(),
+                                            );
+                                            ui.small(format!(
+                                                "{} · {}",
+                                                if request.time.is_empty() {
+                                                    if en { "N/A" } else { "不适用" }
+                                                } else {
+                                                    request.time.as_str()
+                                                },
+                                                trace_outcome_label(&request.outcome, en)
+                                            ));
+                                        });
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let original_label = if en {
+                                                    "Original Log Record"
+                                                } else {
+                                                    "日志原文"
+                                                };
+                                                let width =
+                                                    crate::providers::native_navigation_link_width(
+                                                        ui,
+                                                        original_label,
+                                                    );
+                                                let (link_rect, _) = ui.allocate_exact_size(
+                                                    egui::vec2(width.max(1.), 22.),
+                                                    egui::Sense::hover(),
+                                                );
+                                                if crate::providers::native_navigation_link(
+                                                    ui,
+                                                    link_rect,
+                                                    "log-original-record",
+                                                    original_label,
+                                                    original_label,
+                                                    true,
+                                                )
+                                                .clicked()
+                                                {
+                                                    self.log_detail =
+                                                        Some(Value::Array(request.rows.clone()));
+                                                    self.log_detail_open = true;
+                                                    self.log_detail_mode = 0;
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                            ui.separator();
+                            ui.add_space(4.);
+                            ui.horizontal(|ui| {
+                                ui.add_space(14.);
+                                ui.label(
+                                    RichText::new(if en {
+                                        "Routes involved"
+                                    } else {
+                                        "参与线路"
+                                    })
+                                    .semibold(),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.add_space(14.);
+                                        ui.small(if en {
+                                            format!("Routes: {}", request.attempts.len())
+                                        } else {
+                                            format!("共 {} 条线路", request.attempts.len())
+                                        });
+                                    },
+                                );
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                ui.add_space(14.);
+                                ui.label(if request.route_summary.is_empty() {
+                                    if en {
+                                        "No upstream route"
+                                    } else {
+                                        "未选择上游路由"
+                                    }
+                                } else {
+                                    request.route_summary.as_str()
+                                });
+                            });
+                            ui.add_space(10.);
+                            ui.separator();
+                            // The original timeline is a PersistentScrollView:
+                            // its vertical scroller is the app's persistent
+                            // capsule and its horizontal indicator is the
+                            // explicit track drawn by PersistentVertical::both.
+                            let timeline_needs_horizontal_scroll = ui.available_width() < 400.;
+                            let timeline = crate::scroll::PersistentVertical::both()
+                                .id_salt("route-trace-timeline")
+                                .max_height((height - 155.).max(150.))
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.set_min_width(400.);
+                                    egui::Frame::NONE
+                                        .inner_margin(egui::Margin::symmetric(14, 14))
+                                        .show(ui, |ui| {
+                                            timeline_card(
+                                                ui,
+                                                "0",
+                                                "start",
+                                                if en { "Start" } else { "起点" },
+                                                if en {
+                                                    "Requested model"
+                                                } else {
+                                                    "请求模型"
+                                                },
+                                                if request.model.is_empty() {
+                                                    if en { "N/A" } else { "不适用" }
+                                                } else {
+                                                    request.model.as_str()
+                                                },
+                                                "",
+                                                en,
+                                                request.attempts.len() > 0,
+                                            );
+                                            for (index, attempt) in
+                                                request.attempts.iter().enumerate()
+                                            {
+                                                let state = trace_attempt_label(&attempt.state, en);
+                                                timeline_card(
+                                                    ui,
+                                                    &(index + 1).to_string(),
+                                                    &attempt.state,
+                                                    if en {
+                                                        format!(
+                                                            "Route {} of {}",
+                                                            index + 1,
+                                                            request.attempts.len()
+                                                        )
+                                                    } else {
+                                                        format!(
+                                                            "线路 {}/{}",
+                                                            index + 1,
+                                                            request.attempts.len()
+                                                        )
+                                                    },
+                                                    state,
+                                                    &attempt.label,
+                                                    &attempt.detail,
+                                                    en,
+                                                    index + 1 < request.attempts.len(),
+                                                );
+                                            }
+                                        });
+                                    if timeline_needs_horizontal_scroll {
+                                        ui.add_space(12.);
+                                    }
+                                });
+                            if self.route_trace_scroll.observe_timeline_scroll(
+                                timeline.state.offset,
+                                ui.ctx().input(|input| input.time),
+                            ) {
+                                ui.ctx()
+                                    .request_repaint_after(std::time::Duration::from_secs_f64(
+                                        ROUTE_TRACE_SCROLL_IDLE_SECONDS,
+                                    ));
+                            }
+                        });
+                },
+            );
+        });
+    }
+
+    fn scheduled_tasks_log(&mut self, ui: &mut egui::Ui, log: Value, en: bool) {
+        let records: Vec<Value> = log["records"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .cloned()
+            .collect();
+        if records.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(24.);
+                ui.weak(if en {
+                    "No scheduled tasks."
+                } else {
+                    "暂无定时任务。"
+                });
+            });
+            return;
+        }
+        if self
+            .log_selected
+            .is_some_and(|index| index >= records.len())
+        {
+            self.log_selected = None;
+        }
+        let selected_index = self.log_selected.unwrap_or(0);
+        self.log_selected = Some(selected_index);
+        let height = ui.available_height().max(260.);
+        let now_ms = web_time::SystemTime::now()
+            .duration_since(web_time::UNIX_EPOCH)
+            .map(|time| time.as_millis() as i64)
+            .unwrap_or_default();
+        let workspace_width = ui.available_width();
+        let sidebar_width = (workspace_width * 0.31).clamp(252., 360.);
+        let detail_width = (workspace_width - sidebar_width - 6.).max(240.);
+        let selected_record = &records[selected_index];
+        let history = selected_record["history"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if self
+            .log_run_selected
+            .is_some_and(|index| index >= history.len())
+        {
+            self.log_run_selected = None;
+        }
+        let tokens = ui.tokens();
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.;
+            ui.allocate_ui_with_layout(
+                egui::vec2(sidebar_width, height),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    egui::Frame::NONE
+                        .fill(tokens.background)
+                        .stroke(egui::Stroke::new(1.0_f32, tokens.border))
+                        .show(ui, |ui| {
+                            ui.set_min_size(egui::vec2(sidebar_width, height));
+                            ui.set_max_width(sidebar_width);
+                            crate::scroll::PersistentVertical::new()
+                                .id_salt("scheduled-task-sidebar")
+                                .max_height(height - 2.)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.;
+                                    for (index, record) in records.iter().enumerate() {
+                                        let selected = index == selected_index;
+                                        let (rect, response) = ui.allocate_exact_size(
+                                            egui::vec2(ui.available_width(), 52.),
+                                            egui::Sense::click(),
+                                        );
+                                        let grid = if selected {
+                                            crate::providers::table_selected_fill(ui)
+                                        } else if response.hovered() {
+                                            tokens.muted
+                                        } else {
+                                            tokens.background
+                                        };
+                                        ui.painter().rect_filled(rect, 0., grid);
+                                        if !selected {
+                                            ui.painter().hline(
+                                                rect.x_range(),
+                                                rect.bottom(),
+                                                egui::Stroke::new(1.0_f32, tokens.border),
+                                            );
+                                        }
+                                        let ink = if selected {
+                                            crate::providers::table_selected_ink(ui, true)
+                                        } else {
+                                            tokens.foreground
+                                        };
+                                        let latest = &record["history"][0];
+                                        let last = latest["started_at"]
+                                            .as_str()
+                                            .filter(|value| !value.is_empty())
+                                            .map(|value| format_task_schedule_time(value, now_ms))
+                                            .unwrap_or_else(|| {
+                                                if en { "N/A" } else { "不适用" }.into()
+                                            });
+                                        let next = record["next_run_at"]
+                                            .as_str()
+                                            .filter(|value| !value.is_empty())
+                                            .map(|value| format_task_schedule_time(value, now_ms))
+                                            .unwrap_or_else(|| {
+                                                if en { "N/A" } else { "不适用" }.into()
+                                            });
+                                        ui.painter().text(
+                                            rect.left_top() + egui::vec2(9., 8.),
+                                            egui::Align2::LEFT_TOP,
+                                            scheduled_task_label(&record["id"], en),
+                                            egui::FontId::proportional(13.),
+                                            ink,
+                                        );
+                                        ui.painter().text(
+                                            rect.left_bottom() + egui::vec2(9., -8.),
+                                            egui::Align2::LEFT_BOTTOM,
+                                            if en {
+                                                format!("Last {last} · Next {next}")
+                                            } else {
+                                                format!("上次 {last} · 下次 {next}")
+                                            },
+                                            egui::FontId::proportional(12.),
+                                            ink,
+                                        );
+                                        if response.clicked() {
+                                            if index != selected_index {
+                                                self.log_run_selected = None;
+                                            }
+                                            self.log_selected = Some(index);
+                                        }
+                                    }
+                                });
+                        });
+                },
+            );
+            let record = &records[selected_index];
+            ui.allocate_ui_with_layout(
+                egui::vec2(detail_width, height),
+                egui::Layout::top_down(egui::Align::LEFT),
+                |ui| {
+                    egui::Frame::NONE
+                        .fill(tokens.background)
+                        .stroke(egui::Stroke::new(1.0_f32, tokens.border))
+                        .show(ui, |ui| {
+                            ui.set_min_size(egui::vec2(detail_width, height));
+                            ui.set_max_width(detail_width);
+                            egui::Frame::NONE
+                                .fill(tokens.background)
+                                .inner_margin(egui::Margin {
+                                    left: 24,
+                                    right: 24,
+                                    top: 12,
+                                    bottom: 9,
+                                })
+                                .show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    ui.add(egui::Label::new(
+                                        RichText::new(scheduled_task_label(&record["id"], en))
+                                            .size(crate::SOURCE_LIST_FONT_SIZE)
+                                            .semibold(),
+                                    ));
+                                    ui.add_space(8.);
+                                    let facts = [
+                                        (
+                                            if en { "Status" } else { "状态" },
+                                            scheduled_state_label(
+                                                record["state"].as_str().unwrap_or(""),
+                                                en,
+                                            ),
+                                        ),
+                                        (
+                                            if en { "Interval" } else { "执行间隔" },
+                                            record["interval_seconds"]
+                                                .as_f64()
+                                                .map(|seconds| scheduled_interval(seconds, en))
+                                                .unwrap_or_else(|| {
+                                                    if en { "N/A" } else { "不适用" }.into()
+                                                }),
+                                        ),
+                                        (
+                                            if record["running_since"].is_string() {
+                                                if en { "Running Since" } else { "本次开始" }
+                                            } else if en {
+                                                "Next Run"
+                                            } else {
+                                                "下次执行"
+                                            },
+                                            record["running_since"]
+                                                .as_str()
+                                                .or_else(|| record["next_run_at"].as_str())
+                                                .filter(|value| !value.is_empty())
+                                                .map(format_log_time)
+                                                .unwrap_or_else(|| {
+                                                    if en { "N/A" } else { "不适用" }.into()
+                                                }),
+                                        ),
+                                    ];
+                                    let fact_width = ((ui.available_width() - 16.) / 3.).max(60.);
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.;
+                                        for (index, (label, value)) in facts.into_iter().enumerate()
+                                        {
+                                            ui.allocate_ui_with_layout(
+                                                egui::vec2(fact_width, 36.),
+                                                egui::Layout::top_down(egui::Align::LEFT),
+                                                |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(label)
+                                                                .size(12.)
+                                                                .color(tokens.muted_foreground),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                    let color = if index == 0
+                                                        && record["state"] == "running"
+                                                    {
+                                                        tokens.primary
+                                                    } else if index == 0
+                                                        && record["state"] == "blocked"
+                                                    {
+                                                        crate::theme::WARNING
+                                                    } else {
+                                                        tokens.foreground
+                                                    };
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(value)
+                                                                .size(13.)
+                                                                .color(color),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                },
+                                            );
+                                        }
+                                    });
+                                });
+                            let (divider, _) = ui.allocate_exact_size(
+                                egui::vec2(ui.available_width(), 1.),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(divider, 0., tokens.border);
+                            egui::Frame::NONE
+                                .inner_margin(egui::Margin {
+                                    left: 24,
+                                    right: 24,
+                                    top: 8,
+                                    bottom: 8,
+                                })
+                                .show(ui, |ui| {
+                                    ui.add(egui::Label::new(
+                                        RichText::new(if en {
+                                            "Recent Runs"
+                                        } else {
+                                            "近期执行记录"
+                                        })
+                                        .size(13.)
+                                        .semibold(),
+                                    ));
+                                });
+                            if history.is_empty() {
+                                egui::Frame::NONE
+                                    .inner_margin(egui::Margin::symmetric(24, 12))
+                                    .show(ui, |ui| {
+                                        ui.weak(if en {
+                                            "No runs recorded yet."
+                                        } else {
+                                            "暂无执行记录。"
+                                        });
+                                    });
+                                return;
+                            }
+                            let show_counts = history.iter().any(|run| {
+                                ["succeeded", "failed", "skipped"]
+                                    .iter()
+                                    .any(|key| run[*key].is_number())
+                            });
+                            let content_width = ui.available_width();
+                            let inner_width = (content_width - 48.).max(180.);
+                            let gap = 8.;
+                            let unit = ((inner_width - gap * 3.) / 6.2).max(1.);
+                            let time_width = unit * 1.5;
+                            let result_width = unit;
+                            let first_x = 24.;
+                            let second_x = first_x + time_width + gap;
+                            let result_x = second_x + time_width + gap;
+                            let counts_x = result_x + result_width + gap;
+                            let (header, _) = ui.allocate_exact_size(
+                                egui::vec2(content_width, 30.),
+                                egui::Sense::hover(),
+                            );
+                            ui.painter().rect_filled(header, 0., tokens.background);
+                            ui.painter().hline(
+                                header.x_range(),
+                                header.top(),
+                                egui::Stroke::new(1.0_f32, tokens.border),
+                            );
+                            ui.painter().hline(
+                                header.x_range(),
+                                header.bottom(),
+                                egui::Stroke::new(1.0_f32, tokens.border),
+                            );
+                            let header_ink = tokens.muted_foreground;
+                            let header_font = egui::FontId::proportional(12.);
+                            ui.painter().text(
+                                header.left_center() + egui::vec2(first_x, 0.),
+                                egui::Align2::LEFT_CENTER,
+                                if en { "Started" } else { "开始时间" },
+                                header_font.clone(),
+                                header_ink,
+                            );
+                            ui.painter().text(
+                                header.left_center() + egui::vec2(second_x, 0.),
+                                egui::Align2::LEFT_CENTER,
+                                if en { "Finished" } else { "结束时间" },
+                                header_font.clone(),
+                                header_ink,
+                            );
+                            ui.painter().text(
+                                header.left_center() + egui::vec2(result_x, 0.),
+                                egui::Align2::LEFT_CENTER,
+                                if en { "Result" } else { "结果" },
+                                header_font.clone(),
+                                header_ink,
+                            );
+                            if show_counts {
+                                ui.painter().text(
+                                    header.left_center() + egui::vec2(counts_x, 0.),
+                                    egui::Align2::LEFT_CENTER,
+                                    if en { "Counts" } else { "处理统计" },
+                                    header_font,
+                                    header_ink,
+                                );
+                            }
+                            crate::scroll::PersistentVertical::new()
+                                .id_salt("scheduled-task-history")
+                                .max_height((height - 150.).max(120.))
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 0.;
+                                    for (run_index, run) in history.iter().enumerate() {
+                                        let selected_run = self.log_run_selected == Some(run_index);
+                                        let (rect, response) = ui.allocate_exact_size(
+                                            egui::vec2(ui.available_width(), 31.),
+                                            egui::Sense::click(),
+                                        );
+                                        if selected_run {
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                0.,
+                                                tokens.menu_active(),
+                                            );
+                                        } else if response.hovered() {
+                                            ui.painter().rect_filled(rect, 0., tokens.muted);
+                                        }
+                                        ui.painter().hline(
+                                            rect.x_range(),
+                                            rect.bottom(),
+                                            egui::Stroke::new(1.0_f32, tokens.border),
+                                        );
+                                        let started = format_log_time(
+                                            run["started_at"].as_str().unwrap_or_default(),
+                                        );
+                                        let finished = format_log_time(
+                                            run["finished_at"].as_str().unwrap_or_default(),
+                                        );
+                                        let outcome = match (run["outcome"].as_str(), en) {
+                                            (Some("succeeded"), true) => "Succeeded",
+                                            (Some("succeeded"), false) => "成功",
+                                            (Some("partial"), true) => "Partial",
+                                            (Some("partial"), false) => "部分成功",
+                                            (Some("failed"), true) => "Failed",
+                                            (Some("failed"), false) => "失败",
+                                            (Some("skipped"), true) => "Skipped",
+                                            (Some("skipped"), false) => "已跳过",
+                                            (other, _) => other.unwrap_or("Unknown"),
+                                        };
+                                        let ink = if selected_run {
+                                            tokens.menu_ink(true)
+                                        } else {
+                                            tokens.foreground
+                                        };
+                                        let font = egui::FontId::proportional(13.);
+                                        ui.painter().text(
+                                            rect.left_center() + egui::vec2(first_x, 0.),
+                                            egui::Align2::LEFT_CENTER,
+                                            started,
+                                            font.clone(),
+                                            ink,
+                                        );
+                                        ui.painter().text(
+                                            rect.left_center() + egui::vec2(second_x, 0.),
+                                            egui::Align2::LEFT_CENTER,
+                                            finished,
+                                            font.clone(),
+                                            ink,
+                                        );
+                                        let outcome_ink = if selected_run {
+                                            tokens.menu_ink(true)
+                                        } else if run["outcome"] == "failed" {
+                                            tokens.destructive
+                                        } else if run["outcome"] == "partial" {
+                                            crate::theme::WARNING
+                                        } else if run["outcome"] == "skipped" {
+                                            tokens.muted_foreground
+                                        } else {
+                                            ink
+                                        };
+                                        ui.painter().text(
+                                            rect.left_center() + egui::vec2(result_x, 0.),
+                                            egui::Align2::LEFT_CENTER,
+                                            outcome,
+                                            font.clone(),
+                                            outcome_ink,
+                                        );
+                                        if show_counts {
+                                            let counts = ["succeeded", "failed", "skipped"]
+                                                .into_iter()
+                                                .filter_map(|key| {
+                                                    run[key].as_u64().map(|count| {
+                                                        if en {
+                                                            match key {
+                                                                "succeeded" => {
+                                                                    format!("Succeeded: {count}")
+                                                                }
+                                                                "failed" => {
+                                                                    format!("Failed: {count}")
+                                                                }
+                                                                _ => format!("Skipped: {count}"),
+                                                            }
+                                                        } else {
+                                                            match key {
+                                                                "succeeded" => {
+                                                                    format!("成功 {count}")
+                                                                }
+                                                                "failed" => format!("失败 {count}"),
+                                                                _ => format!("跳过 {count}"),
+                                                            }
+                                                        }
+                                                    })
+                                                })
+                                                .collect::<Vec<_>>()
+                                                .join(" · ");
+                                            ui.painter()
+                                                .with_clip_rect(egui::Rect::from_min_max(
+                                                    egui::pos2(rect.left() + counts_x, rect.top()),
+                                                    egui::pos2(rect.right() - 16., rect.bottom()),
+                                                ))
+                                                .text(
+                                                    rect.left_center() + egui::vec2(counts_x, 0.),
+                                                    egui::Align2::LEFT_CENTER,
+                                                    counts,
+                                                    font,
+                                                    if selected_run {
+                                                        tokens.menu_ink(true)
+                                                    } else {
+                                                        tokens.muted_foreground
+                                                    },
+                                                );
+                                        }
+                                        if response.clicked() {
+                                            self.log_run_selected = Some(run_index);
+                                        }
+                                        if response.double_clicked() {
+                                            self.log_run_selected = Some(run_index);
+                                            let failure_not_recorded = run["detail"].is_null()
+                                                && run["issues"]
+                                                    .as_array()
+                                                    .is_none_or(Vec::is_empty)
+                                                && (run["outcome"] == "failed"
+                                                    || run["outcome"] == "partial"
+                                                        && run["failed"]
+                                                            .as_u64()
+                                                            .unwrap_or_default()
+                                                            != 0);
+                                            let execution = if failure_not_recorded {
+                                                let mut copy = run.clone();
+                                                copy["detail"] = json!({
+                                                    "note": if en {
+                                                        "This run did not record a failure reason."
+                                                    } else {
+                                                        "这条执行记录没有保存失败原因。"
+                                                    }
+                                                });
+                                                copy
+                                            } else {
+                                                run.clone()
+                                            };
+                                            self.log_detail = Some(json!({
+                                                "task": {
+                                                    "id": record["id"],
+                                                    "name": scheduled_task_label(&record["id"], en),
+                                                },
+                                                "execution": execution,
+                                            }));
+                                            self.log_detail_open = true;
+                                        }
+                                        response.on_hover_text(if en {
+                                            "Double-click to view the original record"
+                                        } else {
+                                            "双击查看原始记录"
+                                        });
+                                    }
+                                });
+                        });
+                },
+            );
+        });
+    }
+
+    fn log_detail_window(&mut self, ctx: &egui::Context, en: bool) {
+        if !self.log_detail_open {
+            return;
+        }
+        let Some(record) = self.log_detail.clone() else {
+            self.log_detail_open = false;
+            return;
+        };
+        let title = if self.log_detail_mode == 1 {
+            if en { "Usage Detail" } else { "用量详情" }
+        } else if en {
+            "Original Log Record"
+        } else {
+            "日志原文"
+        };
+        let text = if self.log_detail_mode == 1 {
+            online_usage_detail(&record, en)
+        } else if let Some(rows) = record.as_array() {
+            rows.iter()
+                .map(|row| serde_json::to_string_pretty(row).unwrap_or_default())
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        } else {
+            serde_json::to_string_pretty(&record).unwrap_or_default()
+        };
+        let viewport_id = egui::ViewportId::from_hash_of("log-detail-viewport");
+        let inner_size = if cfg!(target_os = "windows") {
+            egui::Vec2::new(760., 520.)
+        } else {
+            egui::Vec2::new(760., 560.)
+        };
+        let builder = crate::providers::viewport::native_child_viewport(
+            title,
+            inner_size,
+            if cfg!(target_os = "macos") {
+                // NSWindow.minSize is the frame size (560 x 380); winit applies
+                // the minimum to the area below the native title bar.
+                egui::Vec2::new(560., 348.)
+            } else {
+                egui::Vec2::ZERO
+            },
+            true,
+        );
+        let mut viewport_close = false;
+        let tokens = ctx.tokens();
+        if ctx.embed_viewports() {
+            let (_, closed) = crate::providers::viewport::web_dialog(
+                ctx,
+                egui::Id::new("log-record-window"),
+                title,
+                inner_size,
+                |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(text.as_str()).monospace())
+                            .selectable(true)
+                            .wrap(),
+                    );
+                },
+            );
+            viewport_close = closed;
+        } else {
+            ctx.show_viewport_immediate(viewport_id, builder, |ctx, _| {
+                record_child_viewport(ctx, viewport_id);
+                viewport_close = ctx.input(|input| {
+                    input.viewport().close_requested() || input.key_pressed(egui::Key::Escape)
+                });
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE.fill(tokens.background))
+                    .show_inside(ctx, |ui| {
+                        egui::Frame::NONE
+                            .inner_margin(egui::Margin::same(16))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.add(
+                                    egui::Label::new(RichText::new(title).size(13.).semibold())
+                                        .truncate(),
+                                );
+                                ui.add_space(12.);
+                                let button_height = 20.;
+                                let editor_height =
+                                    (ui.available_height() - 14. - button_height).max(120.);
+                                egui::Frame::NONE
+                                    .fill(tokens.background)
+                                    .stroke(egui::Stroke::new(1.0_f32, tokens.border))
+                                    .show(ui, |ui| {
+                                        let inner_height = (editor_height - 2.).max(100.);
+                                        ui.set_min_size(egui::Vec2::new(
+                                            ui.available_width(),
+                                            inner_height,
+                                        ));
+                                        ui.set_max_height(inner_height);
+                                        egui::ScrollArea::both()
+                                            .auto_shrink([false, false])
+                                            .max_height(inner_height)
+                                            .show(ui, |ui| {
+                                                ui.add_space(8.);
+                                                ui.horizontal(|ui| {
+                                                    ui.add_space(8.);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(text.as_str())
+                                                                .monospace(),
+                                                        )
+                                                        .selectable(true)
+                                                        .wrap(),
+                                                    );
+                                                });
+                                                ui.add_space(8.);
+                                            });
+                                    });
+                                ui.add_space(14.);
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let label = if en { "Close" } else { "关闭" };
+                                        if crate::providers::native_action_button(
+                                            ui,
+                                            label,
+                                            egui::Vec2::new(
+                                                crate::providers::native_tight_button_width(
+                                                    ui, label,
+                                                )
+                                                .max(70.),
+                                                button_height,
+                                            ),
+                                            true,
+                                            false,
+                                            crate::providers::NativeButtonKind::Secondary,
+                                        )
+                                        .clicked()
+                                        {
+                                            viewport_close = true;
+                                        }
+                                    },
+                                );
+                            });
+                    });
+            });
+        }
+        let open = !viewport_close;
+        self.log_detail_open = open;
+        if !open {
+            self.log_detail = None;
+            self.log_detail_mode = 0;
+        }
+    }
+}
+
+/// The General pane's web address: a System `linkColor` value with the plain
+/// `SETTINGS_FIELD_VALUE_TEXT` weight.  The original Pressable carries no
+/// decoration or cursor style (`generalWebAddressText: { color:
+/// systemColors.link }`), so the text keeps the link ink alone.
+#[cfg(not(target_arch = "wasm32"))]
+fn general_web_address_link(ui: &mut egui::Ui, address: &str) -> egui::Response {
+    ui.add(
+        egui::Label::new(RichText::new(address).size(13.).color(ui.tokens().primary))
+            .sense(egui::Sense::click())
+            .selectable(false),
+    )
+}
+
+fn webdav_detail_header(ui: &mut egui::Ui, title: &str) {
+    egui::Frame::NONE
+        .fill(ui.tokens().background)
+        .inner_margin(egui::Margin {
+            left: 24,
+            right: 24,
+            top: 16,
+            bottom: 8,
+        })
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.add(egui::Label::new(RichText::new(title).size(13.).semibold()).truncate());
+        });
+}
+
+fn webdav_field(
+    ui: &mut egui::Ui,
+    label: &str,
+    help: Option<&str>,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.;
+        if ui.available_width() < 420. {
+            if !label.is_empty() {
+                ui.label(RichText::new(label).semibold());
+            }
+            ui.horizontal_wrapped(add_contents);
+            if let Some(help) = help {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(help)
+                            .size(12.)
+                            .color(ui.tokens().muted_foreground),
+                    )
+                    .wrap(),
+                );
+            }
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.;
+            ui.add_space(8.);
+            settings_label(ui, label);
+            add_contents(ui);
+        });
+        if let Some(help) = help {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.;
+                ui.add_space(142.);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(help)
+                            .size(12.)
+                            .color(ui.tokens().muted_foreground),
+                    )
+                    .wrap(),
+                );
+            });
+        }
+    });
+}
+
+fn webdav_host(url: &str) -> String {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let authority = trimmed
+        .split_once("://")
+        .map_or(trimmed, |(_, rest)| rest)
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host)
+        .to_owned()
+}
+
+fn webdav_failure_remedy(code: &str, en: bool) -> &'static str {
+    match code {
+        "webdav_sync_conflict" if en => {
+            "Both sides changed the same thing, so it cannot be merged — open Settings, compare them, and keep one side"
+        }
+        "webdav_sync_conflict" => "两端改了同一处，无法自动合并，请在设置里比较后保留其中一侧",
+        "webdav_sync_unsaved" if en => "Save or reload this Mac's changes, then sync again",
+        "webdav_sync_unsaved" => "请先保存或重新加载本机的改动，再同步",
+        "webdav_sync_incompatible" if en => {
+            "The remote was written by an older version — the next sync keeps a copy and replaces it"
+        }
+        "webdav_sync_incompatible" => "远端文件由旧版本创建，下次同步会先另存一份再覆盖它",
+        _ if en => "Connection failed — test the connection in Settings",
+        _ => "连接失败，请在设置里测试连接",
+    }
+}
+
+fn webdav_conflict_files(dav: &Value) -> Vec<(String, String, bool)> {
+    dav["conflict"]["files"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|file| {
+            let document = file["name"]
+                .as_str()
+                .or_else(|| file["document"].as_str())?;
+            let label = match document {
+                "disabled_models" => "config.disabled-models.yaml",
+                "relay_accounts" => "relay-accounts.json",
+                _ => "config.yaml",
+            };
+            Some((
+                document.to_owned(),
+                label.to_owned(),
+                file["changed"] == true,
+            ))
+        })
+        .collect()
+}
+
+fn webdav_conflict_language(document: &str) -> crate::assistant::EditorLanguage {
+    if document == "relay_accounts" {
+        crate::assistant::EditorLanguage::Json
+    } else {
+        crate::assistant::EditorLanguage::Yaml
+    }
+}
+
+fn webdav_conflict_unavailable(en: bool) -> &'static str {
+    if en {
+        "The remote copy is no longer kept, so there is nothing to compare. You can still keep either side."
+    } else {
+        "远端的副本已不在，无法比较。仍可选择以哪一侧为准。"
+    }
+}
+
+fn webdav_conflict_footer(
+    en: bool,
+    comparing: bool,
+    syncing: bool,
+    error: Option<&str>,
+    has_texts: bool,
+    recorded_at: &str,
+) -> String {
+    if comparing {
+        return if en {
+            "Reading both sides…"
+        } else {
+            "正在读取两侧…"
+        }
+        .into();
+    }
+    if syncing {
+        return if en { "Syncing…" } else { "正在同步…" }.into();
+    }
+    if let Some(error) = error {
+        return error.to_owned();
+    }
+    if !has_texts {
+        return webdav_conflict_unavailable(en).into();
+    }
+    let legend = if en {
+        "+ only on this Mac    − only on the remote"
+    } else {
+        "+ 只有本机有    − 只有远端有"
+    };
+    if recorded_at.trim().is_empty() {
+        legend.into()
+    } else {
+        let time = format_action_timestamp(recorded_at);
+        if en {
+            format!("{legend}  ·  Compared at {time}")
+        } else {
+            format!("{legend}  ·  比较于 {time}")
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConflictDiffKind {
+    Context,
+    Added,
+    Removed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ConflictDiffRow {
+    kind: ConflictDiffKind,
+    remote_line: Option<usize>,
+    local_line: Option<usize>,
+    text: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConflictDiffHunkKind {
+    Added,
+    Changed,
+    Deleted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ConflictDiffHunk {
+    kind: ConflictDiffHunkKind,
+    added: usize,
+    changed: usize,
+    deleted: usize,
+    range: String,
+    before: Vec<String>,
+    after: Vec<String>,
+}
+
+fn webdav_conflict_hunks(rows: &[ConflictDiffRow]) -> Vec<ConflictDiffHunk> {
+    let mut hunks = Vec::new();
+    let mut before = Vec::new();
+    let mut after = Vec::new();
+    let mut before_start = None;
+    let mut before_end = None;
+    let mut after_start = None;
+    let mut after_end = None;
+    let flush = |hunks: &mut Vec<ConflictDiffHunk>,
+                 before: &mut Vec<String>,
+                 after: &mut Vec<String>,
+                 before_start: &mut Option<usize>,
+                 before_end: &mut Option<usize>,
+                 after_start: &mut Option<usize>,
+                 after_end: &mut Option<usize>| {
+        if before.is_empty() && after.is_empty() {
+            return;
+        }
+        let changed = before.len().min(after.len());
+        let added = after.len().saturating_sub(before.len());
+        let deleted = before.len().saturating_sub(after.len());
+        let (first, last, kind) = if after.is_empty() {
+            (
+                before_start.unwrap_or(1),
+                before_end.unwrap_or_else(|| before_start.unwrap_or(1)),
+                ConflictDiffHunkKind::Deleted,
+            )
+        } else if before.is_empty() {
+            (
+                after_start.unwrap_or(1),
+                after_end.unwrap_or_else(|| after_start.unwrap_or(1)),
+                ConflictDiffHunkKind::Added,
+            )
+        } else {
+            (
+                after_start.unwrap_or(1),
+                after_end.unwrap_or_else(|| after_start.unwrap_or(1)),
+                ConflictDiffHunkKind::Changed,
+            )
+        };
+        let range = if first == last {
+            format!("L{first}")
+        } else {
+            format!("L{first}–L{last}")
+        };
+        hunks.push(ConflictDiffHunk {
+            kind,
+            added,
+            changed,
+            deleted,
+            range,
+            before: std::mem::take(before),
+            after: std::mem::take(after),
+        });
+        *before_start = None;
+        *before_end = None;
+        *after_start = None;
+        *after_end = None;
+    };
+    for row in rows {
+        match row.kind {
+            ConflictDiffKind::Context => flush(
+                &mut hunks,
+                &mut before,
+                &mut after,
+                &mut before_start,
+                &mut before_end,
+                &mut after_start,
+                &mut after_end,
+            ),
+            ConflictDiffKind::Removed => {
+                let line = row.remote_line.unwrap_or(1);
+                before_start.get_or_insert(line);
+                before_end = Some(line);
+                before.push(row.text.clone());
+            }
+            ConflictDiffKind::Added => {
+                let line = row.local_line.unwrap_or(1);
+                after_start.get_or_insert(line);
+                after_end = Some(line);
+                after.push(row.text.clone());
+            }
+        }
+    }
+    flush(
+        &mut hunks,
+        &mut before,
+        &mut after,
+        &mut before_start,
+        &mut before_end,
+        &mut after_start,
+        &mut after_end,
+    );
+    hunks
+}
+
+fn webdav_conflict_rows(local: &str, remote: &str) -> Vec<ConflictDiffRow> {
+    // The remote copy is the baseline, matching the read-only Ace diff. Keep
+    // common lines on both sides so an edit in the middle does not make the
+    // whole tail look replaced. Preserve a trailing empty line as the editor
+    // does, and normalize CRLF/CR before comparing.
+    fn lines(text: &str) -> Vec<String> {
+        text.replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .split('\n')
+            .map(str::to_owned)
+            .collect()
+    }
+    #[derive(Clone, Copy)]
+    enum Op {
+        Equal,
+        Delete,
+        Insert,
+    }
+    let remote = lines(remote);
+    let local = lines(local);
+    let mut prefix = 0;
+    while prefix < remote.len() && prefix < local.len() && remote[prefix] == local[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < remote.len().saturating_sub(prefix)
+        && suffix < local.len().saturating_sub(prefix)
+        && remote[remote.len() - suffix - 1] == local[local.len() - suffix - 1]
+    {
+        suffix += 1;
+    }
+    let remote_end = remote.len() - suffix;
+    let local_end = local.len() - suffix;
+    let before = &remote[prefix..remote_end];
+    let after = &local[prefix..local_end];
+    let mut operations = Vec::new();
+    if before.len().saturating_mul(after.len()) > 1_000_000 {
+        operations.extend(std::iter::repeat_n(Op::Delete, before.len()));
+        operations.extend(std::iter::repeat_n(Op::Insert, after.len()));
+    } else {
+        let width = after.len() + 1;
+        let mut lcs = vec![0_u32; (before.len() + 1) * width];
+        for row in (0..before.len()).rev() {
+            for column in (0..after.len()).rev() {
+                lcs[row * width + column] = if before[row] == after[column] {
+                    lcs[(row + 1) * width + column + 1] + 1
+                } else {
+                    lcs[(row + 1) * width + column].max(lcs[row * width + column + 1])
+                };
+            }
+        }
+        let (mut row, mut column) = (0, 0);
+        while row < before.len() || column < after.len() {
+            if row < before.len() && column < after.len() && before[row] == after[column] {
+                operations.push(Op::Equal);
+                row += 1;
+                column += 1;
+            } else if column < after.len()
+                && (row == before.len()
+                    || lcs[row * width + column + 1] >= lcs[(row + 1) * width + column])
+            {
+                operations.push(Op::Insert);
+                column += 1;
+            } else {
+                operations.push(Op::Delete);
+                row += 1;
+            }
+        }
+    }
+    let mut rows = Vec::new();
+    for index in 0..prefix {
+        rows.push(ConflictDiffRow {
+            kind: ConflictDiffKind::Context,
+            remote_line: Some(index + 1),
+            local_line: Some(index + 1),
+            text: remote[index].clone(),
+        });
+    }
+    let (mut remote_index, mut local_index) = (prefix, prefix);
+    for operation in operations {
+        match operation {
+            Op::Equal => {
+                rows.push(ConflictDiffRow {
+                    kind: ConflictDiffKind::Context,
+                    remote_line: Some(remote_index + 1),
+                    local_line: Some(local_index + 1),
+                    text: remote[remote_index].clone(),
+                });
+                remote_index += 1;
+                local_index += 1;
+            }
+            Op::Delete => {
+                rows.push(ConflictDiffRow {
+                    kind: ConflictDiffKind::Removed,
+                    remote_line: Some(remote_index + 1),
+                    local_line: None,
+                    text: remote[remote_index].clone(),
+                });
+                remote_index += 1;
+            }
+            Op::Insert => {
+                rows.push(ConflictDiffRow {
+                    kind: ConflictDiffKind::Added,
+                    remote_line: None,
+                    local_line: Some(local_index + 1),
+                    text: local[local_index].clone(),
+                });
+                local_index += 1;
+            }
+        }
+    }
+    for offset in 0..suffix {
+        let remote_line = remote_end + offset;
+        let local_line = local_end + offset;
+        rows.push(ConflictDiffRow {
+            kind: ConflictDiffKind::Context,
+            remote_line: Some(remote_line + 1),
+            local_line: Some(local_line + 1),
+            text: remote[remote_line].clone(),
+        });
+    }
+    rows
+}
+
+fn webdav_conflict_editor(
+    ui: &mut egui::Ui,
+    local: &str,
+    remote: &str,
+    language: crate::assistant::EditorLanguage,
+    en: bool,
+    document: &str,
+) {
+    let rows = webdav_conflict_rows(local, remote);
+    let hunks = webdav_conflict_hunks(&rows);
+    ui.horizontal_top(|ui| {
+        let width = ui.available_width();
+        // Match the original editor's responsive split. Keeping the sidebar
+        // bounded prevents its cards from forcing the footer outside the
+        // child window when a long conflict line is present.
+        let summary_width = (width * 0.28).clamp(132., 184.);
+        let editor_width = (width - summary_width - 6.).max(240.);
+        ui.allocate_ui_with_layout(
+            egui::Vec2::new(editor_width.min(width), ui.available_height()),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                let mut text = local.to_owned();
+                let editor_id = ui.make_persistent_id(("webdav-conflict-local-editor", document));
+                let response = crate::assistant::code_editor_ui(
+                    ui, &mut text, language, editor_id, 390., true,
+                );
+                webdav_conflict_editor_menu(&response, editor_id, &text, en);
+            },
+        );
+        ui.add_space(6.);
+        ui.allocate_ui_with_layout(
+            egui::Vec2::new(summary_width, ui.available_height()),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| webdav_conflict_summary(ui, &hunks, language, en),
+        );
+    });
+}
+
+/// The read-only conflict document keeps the original CodeEditorWeb
+/// context menu: the same entry order and the menu semantics of the Ace
+/// page. Copying still works in read-only; editing actions stay disabled.
+fn webdav_conflict_editor_menu(
+    response: &egui::Response,
+    editor_id: egui::Id,
+    text: &str,
+    en: bool,
+) {
+    let labels = if en {
+        ["Undo", "Redo", "Cut", "Copy", "Paste", "Select all"]
+    } else {
+        ["撤销", "重做", "剪切", "复制", "粘贴", "全选"]
+    };
+    response.context_menu(|ui| {
+        ui.set_min_width(136.);
+        let _ = ui.add_enabled(false, egui::Button::new(labels[0]));
+        let _ = ui.add_enabled(false, egui::Button::new(labels[1]));
+        ui.separator();
+        let _ = ui.add_enabled(false, egui::Button::new(labels[2]));
+        if ui.button(labels[3]).clicked() {
+            let cursor = egui::TextEdit::load_state(ui.ctx(), editor_id)
+                .and_then(|state| state.cursor.char_range())
+                .unwrap_or_default();
+            ui.ctx()
+                .copy_text(crate::assistant::code_editor_copy_text(text, &cursor));
+            ui.memory_mut(|memory| memory.request_focus(editor_id));
+            ui.close();
+        }
+        let _ = ui.add_enabled(false, egui::Button::new(labels[4]));
+        ui.separator();
+        if ui.button(labels[5]).clicked() {
+            let mut state = egui::TextEdit::load_state(ui.ctx(), editor_id).unwrap_or_default();
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(text.chars().count()),
+                )));
+            state.store(ui.ctx(), editor_id);
+            ui.memory_mut(|memory| memory.request_focus(editor_id));
+            ui.close();
+        }
+    });
+}
+
+fn webdav_conflict_summary(
+    ui: &mut egui::Ui,
+    hunks: &[ConflictDiffHunk],
+    language: crate::assistant::EditorLanguage,
+    en: bool,
+) {
+    let added: usize = hunks.iter().map(|hunk| hunk.added).sum();
+    let changed: usize = hunks.iter().map(|hunk| hunk.changed).sum();
+    let deleted: usize = hunks.iter().map(|hunk| hunk.deleted).sum();
+    let total = [(added, "+"), (changed, "~"), (deleted, "−")]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, mark)| format!("{mark}{count}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let tokens = ui.tokens();
+    egui::Frame::NONE
+        .fill(tokens.muted)
+        .stroke(egui::Stroke::new(1_f32, tokens.input))
+        .corner_radius(5.)
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Δ").strong());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add(egui::Label::new(RichText::new(total).size(11.)).truncate());
+                });
+            });
+            egui::Frame::NONE
+                .stroke(egui::Stroke::new(0.5_f32, tokens.border))
+                .show(ui, |ui| {
+                    crate::scroll::PersistentVertical::new()
+                        .id_salt("webdav-conflict-summary")
+                        .max_height(390.)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 5.;
+                            for hunk in hunks.iter().take(24) {
+                                let (kind, accent, background) = match hunk.kind {
+                                    ConflictDiffHunkKind::Added => {
+                                        ("+", tokens.success(), tokens.success_surface())
+                                    }
+                                    ConflictDiffHunkKind::Changed => {
+                                        ("~", crate::theme::WARNING, tokens.warning_surface())
+                                    }
+                                    ConflictDiffHunkKind::Deleted => {
+                                        ("−", tokens.destructive, tokens.destructive_surface())
+                                    }
+                                };
+                                egui::Frame::NONE
+                                    .fill(tokens.background)
+                                    .stroke(egui::Stroke::new(1_f32, tokens.border))
+                                    .corner_radius(4.)
+                                    .show(ui, |ui| {
+                                        ui.set_min_width(ui.available_width());
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{kind} {}",
+                                                    if hunk.kind == ConflictDiffHunkKind::Added {
+                                                        hunk.added
+                                                    } else if hunk.kind
+                                                        == ConflictDiffHunkKind::Deleted
+                                                    {
+                                                        hunk.deleted
+                                                    } else {
+                                                        hunk.changed
+                                                    }
+                                                ))
+                                                .strong()
+                                                .color(accent)
+                                                .size(11.),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&hunk.range)
+                                                                .size(10.)
+                                                                .color(tokens.muted_foreground),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                        if !hunk.before.is_empty() {
+                                            egui::Frame::NONE
+                                                .fill(tokens.destructive_surface())
+                                                .inner_margin(egui::Margin::symmetric(5, 3))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(ui.available_width());
+                                                    for line in hunk.before.iter().take(4) {
+                                                        let mut job =
+                                                            crate::assistant::syntax_layout_job(
+                                                                &format!("− {line}"),
+                                                                language,
+                                                                ui.available_width(),
+                                                            );
+                                                        job.wrap.break_anywhere = true;
+                                                        ui.add(
+                                                            egui::Label::new(job)
+                                                                .wrap()
+                                                                .selectable(true),
+                                                        );
+                                                    }
+                                                    if hunk.before.len() > 4 {
+                                                        ui.weak("…");
+                                                    }
+                                                });
+                                        }
+                                        if !hunk.after.is_empty() {
+                                            egui::Frame::NONE
+                                                .fill(background)
+                                                .inner_margin(egui::Margin::symmetric(5, 3))
+                                                .show(ui, |ui| {
+                                                    ui.set_width(ui.available_width());
+                                                    for line in hunk.after.iter().take(4) {
+                                                        let mut job =
+                                                            crate::assistant::syntax_layout_job(
+                                                                &format!("+ {line}"),
+                                                                language,
+                                                                ui.available_width(),
+                                                            );
+                                                        job.wrap.break_anywhere = true;
+                                                        ui.add(
+                                                            egui::Label::new(job)
+                                                                .wrap()
+                                                                .selectable(true),
+                                                        );
+                                                    }
+                                                    if hunk.after.len() > 4 {
+                                                        ui.weak("…");
+                                                    }
+                                                });
+                                        }
+                                    });
+                            }
+                            if hunks.len() > 24 {
+                                ui.centered_and_justified(|ui| {
+                                    ui.weak("…");
+                                });
+                            }
+                            if hunks.is_empty() {
+                                ui.centered_and_justified(|ui| {
+                                    ui.weak(if en { "—" } else { "—" });
+                                });
+                            }
+                        });
+                });
+        });
+}
+
+fn webdav_number_text(value: &Value, default: &str) -> String {
+    match value {
+        Value::String(text) if !text.trim().is_empty() => text.clone(),
+        Value::String(_) | Value::Null => default.to_owned(),
+        Value::Number(number) => number
+            .as_i64()
+            .map(|n| n.to_string())
+            .or_else(|| number.as_f64().map(|n| n.to_string()))
+            .unwrap_or_else(|| default.to_owned()),
+        _ => default.to_owned(),
+    }
+}
+
+fn webdav_number_error(raw: &str, min: u64, max: u64, en: bool) -> Option<String> {
+    let text = raw.trim();
+    let Ok(value) = text.parse::<u64>() else {
+        return Some(if en {
+            "Enter a whole number.".into()
+        } else {
+            "请输入整数。".into()
+        });
+    };
+    if (min..=max).contains(&value) {
+        None
+    } else {
+        Some(if en {
+            format!("Enter a value from {min} to {max}.")
+        } else {
+            format!("请输入 {min} 到 {max} 之间的数值。")
+        })
+    }
+}
+
+#[derive(Clone)]
+struct TraceAttempt {
+    identity: String,
+    label: String,
+    state: String,
+    detail: String,
+    has_surface: bool,
+}
+
+#[derive(Clone)]
+struct RouteTraceRequest {
+    time: String,
+    model: String,
+    attempts: Vec<TraceAttempt>,
+    rows: Vec<Value>,
+    route_summary: String,
+    outcome: String,
+}
+
+fn trace_attempt_label(state: &str, en: bool) -> &'static str {
+    match state {
+        "failed" => {
+            if en {
+                "Failed"
+            } else {
+                "失败"
+            }
+        }
+        "not_used" => {
+            if en {
+                "Not used"
+            } else {
+                "未采用"
+            }
+        }
+        "interrupted" => {
+            if en {
+                "Interrupted"
+            } else {
+                "已中断"
+            }
+        }
+        "succeeded" => {
+            if en {
+                "Success"
+            } else {
+                "成功"
+            }
+        }
+        "selected" => {
+            if en {
+                "Selected"
+            } else {
+                "已选中"
+            }
+        }
+        _ => {
+            if en {
+                "Attempted"
+            } else {
+                "已尝试"
+            }
+        }
+    }
+}
+
+fn trace_outcome_label(outcome: &str, en: bool) -> &'static str {
+    match outcome {
+        "failed" => {
+            if en {
+                "Route failed"
+            } else {
+                "路由失败"
+            }
+        }
+        "interrupted" => {
+            if en {
+                "Interrupted"
+            } else {
+                "已中断"
+            }
+        }
+        "succeeded" => {
+            if en {
+                "Success"
+            } else {
+                "成功"
+            }
+        }
+        _ => {
+            if en {
+                "No outcome recorded"
+            } else {
+                "结果未记录"
+            }
+        }
+    }
+}
+
+fn route_protocol_label(value: &str, en: bool) -> String {
+    let normalized = value.trim().to_ascii_lowercase();
+    if normalized.contains("responses") {
+        "Responses".into()
+    } else if normalized.contains("chat") {
+        "Chat".into()
+    } else if normalized.contains("messages") || normalized.contains("anthropic") {
+        "Messages".into()
+    } else if normalized.contains("image") {
+        "Images".into()
+    } else if value.trim().is_empty() {
+        String::new()
+    } else {
+        format!("{} {}", if en { "Upstream" } else { "上游" }, value.trim())
+    }
+}
+
+fn route_trace_requests(log: &Value, filter: &str, en: bool) -> Vec<RouteTraceRequest> {
+    let needle = filter.trim().to_ascii_lowercase();
+    let rows: Vec<&Value> = log["records"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|row| needle.is_empty() || row.to_string().to_lowercase().contains(&needle))
+        .collect();
+    let mut order: Vec<String> = Vec::new();
+    let mut groups: HashMap<String, (String, String, Vec<Value>)> = HashMap::new();
+    for (index, row) in rows.iter().enumerate() {
+        let time = format_log_time(&first_log_value(
+            row,
+            &[
+                "ts",
+                "timestamp",
+                "time",
+                "created_at",
+                "updated_at",
+                "checked_at",
+                "heartbeat_at",
+                "started_at",
+            ],
+        ));
+        let mut model =
+            first_log_value(row, &["public_model", "model_group", "model", "model_name"]);
+        if model.is_empty() {
+            model = first_log_value(row, &["upstream_model", "upstream_model_name"]);
+        }
+        let explicit = first_log_value(row, &["request_id", "requestId", "session_id"]);
+        let explicit = if explicit.is_empty() {
+            first_log_value(&row["session"], &["id"])
+        } else {
+            explicit
+        };
+        let key = if explicit.is_empty() {
+            format!("row:{index}:{time}:{model}")
+        } else {
+            explicit
+        };
+        let entry = groups.entry(key.clone()).or_insert_with(|| {
+            order.push(key);
+            (time.clone(), model.clone(), Vec::new())
+        });
+        if entry.1.is_empty() && !model.is_empty() {
+            entry.1.clone_from(&model);
+        }
+        if entry.0.is_empty() && !time.is_empty() {
+            entry.0.clone_from(&time);
+        }
+        entry.2.push((*row).clone());
+    }
+    let mut output = Vec::new();
+    for key in order {
+        let Some((time, model, group_rows)) = groups.remove(&key) else {
+            continue;
+        };
+        let mut attempts: Vec<TraceAttempt> = Vec::new();
+        for row in group_rows.iter().rev() {
+            let raw_event = first_log_value(row, &["event"]);
+            let event_lower = raw_event.to_ascii_lowercase();
+            if matches!(
+                event_lower.as_str(),
+                "concurrency_slot_release"
+                    | "filter_deployments"
+                    | "stream_hedge_start"
+                    | "stream_hedge_won"
+                    | "stream_hedge_error"
+            ) {
+                continue;
+            }
+            let fallback_provider = first_log_value(row, &["provider", "provider_id"]);
+            let fallback_upstream = compact_upstream_model(&first_log_value(
+                row,
+                &["upstream_model", "upstream_model_name"],
+            ));
+            let fallback_model =
+                first_log_value(row, &["public_model", "model_group", "model", "model_name"]);
+            let explicit_route = row["route"]
+                .as_object()
+                .filter(|route| !route.is_empty())
+                .map(|_| row["route"].clone());
+            let legacy_flat = explicit_route.is_none()
+                && row["failed_route"]
+                    .as_object()
+                    .is_none_or(|route| route.is_empty())
+                && ["provider", "upstream_model", "protocol"]
+                    .iter()
+                    .any(|field| !row[*field].is_null());
+            let route = explicit_route.unwrap_or_else(|| {
+                if legacy_flat {
+                    let mut route = row.clone();
+                    if route["surface"].is_null() && !route["protocol"].is_null() {
+                        route["surface"] = route["protocol"].clone();
+                    }
+                    route
+                } else {
+                    Value::Null
+                }
+            });
+            let route_identity = |route: &Value,
+                                  fallback_provider: &str,
+                                  fallback_upstream: &str,
+                                  fallback_model: &str|
+             -> (String, String, bool) {
+                let Some(object) = route.as_object().filter(|object| !object.is_empty()) else {
+                    return (String::new(), String::new(), false);
+                };
+                let _ = object;
+                let provider = first_log_value(route, &["provider"]);
+                let provider = if provider.is_empty() {
+                    fallback_provider.to_owned()
+                } else {
+                    provider
+                };
+                let upstream = compact_upstream_model(&first_log_value(route, &["upstream_model"]));
+                let upstream = if upstream.is_empty() {
+                    fallback_upstream.to_owned()
+                } else {
+                    upstream
+                };
+                let public = first_log_value(route, &["public_model"]);
+                let public = if public.is_empty() {
+                    fallback_model.to_owned()
+                } else {
+                    public
+                };
+                let identity = [
+                    provider,
+                    if upstream.is_empty() {
+                        public
+                    } else {
+                        upstream
+                    },
+                ]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(" / ");
+                if identity.is_empty() {
+                    return (String::new(), String::new(), false);
+                }
+                let order = first_log_value(route, &["order"]);
+                let base = if order.is_empty() {
+                    identity
+                } else if en {
+                    format!("{identity} · Order {order}")
+                } else {
+                    format!("{identity} · 顺序 {order}")
+                };
+                let surface = first_log_value(route, &["surface"]);
+                let suffix = if surface.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {}", route_protocol_label(&surface, en))
+                };
+                let has_surface = !suffix.is_empty();
+                (
+                    first_log_value(route, &["deployment_id"]).to_owned(),
+                    format!("{base}{suffix}"),
+                    has_surface,
+                )
+            };
+            let (mut identity, mut label, mut has_surface) = route_identity(
+                &route,
+                &fallback_provider,
+                &fallback_upstream,
+                &fallback_model,
+            );
+            if identity.is_empty() {
+                identity.clone_from(&label);
+            }
+            let failed_route = &row["failed_route"];
+            let (mut failed_identity, mut failed_label, mut failed_has_surface) = route_identity(
+                failed_route,
+                &fallback_provider,
+                &fallback_upstream,
+                &fallback_model,
+            );
+            if failed_identity.is_empty() {
+                failed_identity.clone_from(&failed_label);
+            }
+            let same_route =
+                !failed_label.is_empty() && !label.is_empty() && identity == failed_identity;
+            if !label.is_empty() && same_route && !failed_has_surface && !has_surface {
+                let failed_surface = first_log_value(failed_route, &["surface"]);
+                if !failed_surface.is_empty() {
+                    failed_label =
+                        format!("{label} · {}", route_protocol_label(&failed_surface, en));
+                    failed_has_surface = true;
+                }
+            }
+            if !label.is_empty() && same_route && !has_surface && failed_has_surface {
+                label.clone_from(&failed_label);
+                has_surface = true;
+            }
+            let raw_status = first_log_value(row, &["status", "result"]);
+            let status_lower = raw_status.to_ascii_lowercase();
+            let event_failed = event_lower.contains("error")
+                || event_lower.contains("failed")
+                || event_lower.contains("timeout");
+            let failed = same_route
+                || (failed_label.is_empty()
+                    && (!row["error"].is_null() || status_lower == "error" || event_failed));
+            let route_state = |failed: bool| -> &'static str {
+                if matches!(status_lower.as_str(), "not_used" | "interrupted") {
+                    if status_lower == "not_used" {
+                        "not_used"
+                    } else {
+                        "interrupted"
+                    }
+                } else if failed {
+                    "failed"
+                } else if raw_event == "deployment_success" {
+                    "succeeded"
+                } else if raw_event == "selected_deployment" {
+                    "selected"
+                } else {
+                    "attempted"
+                }
+            };
+            let mut detail = if raw_event == "deployment_success" {
+                String::new()
+            } else {
+                row_log_detail(row, "route-trace", en)
+            };
+            let reason = first_log_value(row, &["reason"]);
+            if !reason.is_empty() {
+                let reason_label = route_reason_label(&reason, en);
+                if !detail.contains(&reason_label) {
+                    if !detail.is_empty() {
+                        detail.push_str(" | ");
+                    }
+                    detail.push_str(&reason_label);
+                }
+            }
+            let mut push_attempt = |identity: String,
+                                    label: String,
+                                    state: &str,
+                                    detail: String,
+                                    has_surface: bool| {
+                if label.is_empty() {
+                    return;
+                }
+                if let Some(existing) = attempts
+                    .iter_mut()
+                    .find(|attempt| attempt.identity == identity)
+                {
+                    if state != "attempted"
+                        && !(existing.state == "succeeded" && state == "selected")
+                    {
+                        existing.state = state.to_owned();
+                        existing.detail = detail;
+                    }
+                    if has_surface && !existing.has_surface {
+                        existing.label = label;
+                        existing.has_surface = true;
+                    }
+                } else {
+                    attempts.push(TraceAttempt {
+                        identity,
+                        label,
+                        state: state.to_owned(),
+                        detail,
+                        has_surface,
+                    });
+                }
+            };
+            if !label.is_empty() {
+                push_attempt(
+                    identity,
+                    label.clone(),
+                    route_state(failed),
+                    detail.clone(),
+                    has_surface,
+                );
+            }
+            if !failed_label.is_empty() && (!label.is_empty() && !same_route || label.is_empty()) {
+                push_attempt(
+                    failed_identity,
+                    failed_label,
+                    route_state(true),
+                    detail,
+                    failed_has_surface,
+                );
+            }
+        }
+        if attempts.is_empty() {
+            continue;
+        }
+        let outcome = if attempts.iter().any(|attempt| attempt.state == "succeeded") {
+            "succeeded"
+        } else if attempts
+            .iter()
+            .any(|attempt| attempt.state == "interrupted")
+        {
+            "interrupted"
+        } else {
+            let used: Vec<&TraceAttempt> = attempts
+                .iter()
+                .filter(|attempt| attempt.state != "not_used")
+                .collect();
+            if !used.is_empty() && used.iter().all(|attempt| attempt.state == "failed") {
+                "failed"
+            } else {
+                "unknown"
+            }
+        };
+        output.push(RouteTraceRequest {
+            time,
+            model,
+            route_summary: attempts
+                .iter()
+                .map(|attempt| attempt.label.clone())
+                .collect::<Vec<_>>()
+                .join("  |  "),
+            attempts,
+            rows: group_rows,
+            outcome: outcome.into(),
+        });
+    }
+    output
+}
+
+fn route_trace_totals(log: &Value, filter: &str, en: bool) -> String {
+    let needle = filter.trim().to_ascii_lowercase();
+    let events = log["records"]
+        .as_array()
+        .map(|rows| {
+            rows.iter()
+                .filter(|row| needle.is_empty() || row.to_string().to_lowercase().contains(&needle))
+                .count()
+        })
+        .unwrap_or_else(|| log["line_count"].as_u64().unwrap_or(0) as usize);
+    let requests = route_trace_requests(log, filter, en).len();
+    if en {
+        format!("Requests: {requests} · Trace events: {events}")
+    } else {
+        format!("{requests} 个请求 · {events} 条跟踪事件")
+    }
+}
+
+fn timeline_card(
+    ui: &mut egui::Ui,
+    node: &str,
+    state: &str,
+    number: impl AsRef<str>,
+    label: impl Into<String>,
+    title: impl Into<String>,
+    detail: &str,
+    en: bool,
+    draw_line: bool,
+) {
+    let _ = en;
+    let label = label.into();
+    let title = title.into();
+    let tokens = ui.tokens();
+    ui.horizontal_top(|ui| {
+        let rail = ui
+            .allocate_exact_size(egui::vec2(22., 68.), egui::Sense::hover())
+            .0;
+        let center = egui::pos2(rail.center().x, rail.top() + 16.);
+        if draw_line {
+            ui.painter().line_segment(
+                [
+                    egui::pos2(center.x, center.y + 9.),
+                    egui::pos2(center.x, rail.bottom() + 4.),
+                ],
+                egui::Stroke::new(2.0_f32, tokens.border),
+            );
+        }
+        let (node_color, text_color) = match state {
+            "start" => (tokens.muted_foreground, tokens.background),
+            "selected" => (tokens.primary, tokens.primary_foreground),
+            "succeeded" => (tokens.success(), tokens.primary_foreground),
+            "failed" => (tokens.destructive, tokens.destructive_foreground),
+            _ => (tokens.muted, tokens.muted_foreground),
+        };
+        ui.painter().circle_filled(center, 9., node_color);
+        if matches!(state, "attempted" | "interrupted" | "not_used") {
+            ui.painter().circle_stroke(
+                center,
+                9.,
+                egui::Stroke::new(1.0_f32, tokens.muted_foreground),
+            );
+        }
+        ui.painter().text(
+            center,
+            egui::Align2::CENTER_CENTER,
+            node,
+            egui::FontId::proportional(10.),
+            text_color,
+        );
+        ui.add_space(10.);
+        let border = match state {
+            "selected" => tokens.primary,
+            "succeeded" => tokens.success(),
+            "failed" => tokens.destructive,
+            _ => tokens.border,
+        };
+        egui::Frame::NONE
+            .fill(tokens.background)
+            .stroke(egui::Stroke::new(
+                if matches!(state, "selected" | "succeeded" | "failed") {
+                    2.0_f32
+                } else {
+                    1.0_f32
+                },
+                border,
+            ))
+            .corner_radius(6.)
+            .inner_margin(egui::Margin::symmetric(11, 9))
+            .show(ui, |ui| {
+                ui.set_min_width((ui.available_width() - 12.).max(180.));
+                ui.horizontal(|ui| {
+                    ui.small(number.as_ref());
+                    if state == "start" {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.small(label);
+                        });
+                    } else {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let icon = match state {
+                                "failed" => "×",
+                                "succeeded" => "✓",
+                                _ => "•",
+                            };
+                            ui.label(RichText::new(format!("{icon} {label}")).semibold());
+                        });
+                    }
+                });
+                ui.label(RichText::new(title).semibold());
+                if !detail.is_empty() {
+                    ui.add(egui::Label::new(RichText::new(detail).size(11.)).wrap());
+                }
+            });
+    });
+    ui.add_space(10.);
+}
+
+fn scheduled_task_label(id: &Value, en: bool) -> String {
+    match id.as_str().unwrap_or_default() {
+        "relay-login" if en => "Relay Session Checks".into(),
+        "relay-login" => "中转站登录检查".into(),
+        "relay-groups" if en => "Relay Group Sync".into(),
+        "relay-groups" => "中转站自动分组".into(),
+        "relay-negative-balance" if en => "Negative Balances".into(),
+        "relay-negative-balance" => "欠费账号余额检查".into(),
+        "relay-signed-in-balance" if en => "Signed-in Balances".into(),
+        "relay-signed-in-balance" => "已登录账号余额检查".into(),
+        "webdav-sync" if en => "WebDAV Sync".into(),
+        "webdav-sync" => "WebDAV 同步".into(),
+        "client-model-sync" if en => "Client Model Sync".into(),
+        "client-model-sync" => "客户端模型同步".into(),
+        "image-context-cleanup" if en => "Image Context Sweep".into(),
+        "image-context-cleanup" => "图像上下文清理".into(),
+        "proxy-supervision" if en => "Proxy Supervision".into(),
+        "proxy-supervision" => "代理服务监控".into(),
+        other => other.to_owned(),
+    }
+}
+
+fn scheduled_state_label(state: &str, en: bool) -> String {
+    match (state, en) {
+        ("running", true) => "Running".into(),
+        ("running", false) => "执行中".into(),
+        ("waiting", true) => "Scheduled".into(),
+        ("waiting", false) => "等待执行".into(),
+        ("idle", true) => "Idle".into(),
+        ("idle", false) => "空闲".into(),
+        ("blocked", true) => "Blocked".into(),
+        ("blocked", false) => "暂不可执行".into(),
+        (other, _) => other.into(),
+    }
+}
+
+fn scheduled_interval(seconds: f64, en: bool) -> String {
+    if seconds >= 3600. && (seconds % 3600.).abs() < 0.5 {
+        if en {
+            format!("{} h", (seconds / 3600.).round() as u64)
+        } else {
+            format!("{} 小时", (seconds / 3600.).round() as u64)
+        }
+    } else if seconds >= 60. && (seconds % 60.).abs() < 0.5 {
+        if en {
+            format!("{} min", (seconds / 60.).round() as u64)
+        } else {
+            format!("{} 分钟", (seconds / 60.).round() as u64)
+        }
+    } else {
+        if en {
+            format!("{} s", seconds.round() as u64)
+        } else {
+            format!("{} 秒", seconds.round() as u64)
+        }
+    }
+}
+
+fn log_local_offset_seconds() -> i64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+        return *OFFSET.get_or_init(|| {
+            #[cfg(target_os = "windows")]
+            let output = std::process::Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-Command",
+                    "[DateTimeOffset]::Now.Offset.TotalSeconds",
+                ])
+                .output();
+            #[cfg(not(target_os = "windows"))]
+            let output = std::process::Command::new("date").arg("+%z").output();
+            let Ok(output) = output else {
+                return 0;
+            };
+            let text = String::from_utf8_lossy(&output.stdout);
+            let trimmed = text.trim();
+            if let Ok(seconds) = trimmed.parse::<i64>() {
+                return seconds;
+            }
+            if trimmed.len() == 5 {
+                let sign = if trimmed.starts_with('-') { -1 } else { 1 };
+                let hours = trimmed[1..3].parse::<i64>().unwrap_or_default();
+                let minutes = trimmed[3..5].parse::<i64>().unwrap_or_default();
+                return sign * (hours * 3600 + minutes * 60);
+            }
+            0
+        });
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        -(web_sys::js_sys::Date::new_0().get_timezone_offset() as i64) * 60
+    }
+}
+
+fn local_day_start_ms(now_ms: i64) -> i64 {
+    let offset_ms = log_local_offset_seconds() * 1000;
+    let local_now = now_ms.saturating_add(offset_ms);
+    let local_midnight = local_now.div_euclid(86_400_000) * 86_400_000;
+    local_midnight.saturating_sub(offset_ms)
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = year - i64::from(month <= 2);
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let month_prime = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * month_prime + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    year += i64::from(month <= 2);
+    (year, month, day)
+}
+
+fn parse_datetime_parts(text: &str) -> Option<(i64, i64, i64, i64, i64, i64)> {
+    let trimmed = text.trim();
+    if trimmed.len() < 16 {
+        return None;
+    }
+    let split = trimmed.find(['T', ' '])?;
+    let date = &trimmed[..split];
+    let time = &trimmed[split + 1..];
+    if date.len() != 10 || &date[4..5] != "-" || &date[7..8] != "-" {
+        return None;
+    }
+    let year = date[0..4].parse().ok()?;
+    let month = date[5..7].parse().ok()?;
+    let day = date[8..10].parse().ok()?;
+    let hour = time.get(0..2)?.parse().ok()?;
+    let minute = time.get(3..5)?.parse().ok()?;
+    let second = time
+        .get(6..8)
+        .filter(|value| value.chars().all(|ch| ch.is_ascii_digit()))
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return None;
+    }
+    Some((year, month, day, hour, minute, second))
+}
+
+fn parse_log_timestamp_ms(raw: &str) -> Option<i64> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Ok(number) = text.parse::<f64>() {
+        return Some(if number.abs() < 100_000_000_000.0 {
+            (number * 1000.0) as i64
+        } else {
+            number as i64
+        });
+    }
+    let (year, month, day, hour, minute, second) = parse_datetime_parts(text)?;
+    let days = days_from_civil(year, month, day);
+    let mut seconds = days * 86_400 + hour * 3600 + minute * 60 + second;
+    let suffix = text.get(19..).unwrap_or_default();
+    if suffix.starts_with('+') || suffix.starts_with('-') {
+        let digits: String = suffix
+            .chars()
+            .skip(1)
+            .take_while(|ch| ch.is_ascii_digit())
+            .collect();
+        if digits.len() >= 4 {
+            let offset =
+                digits[0..2].parse::<i64>().ok()? * 3600 + digits[2..4].parse::<i64>().ok()? * 60;
+            if suffix.starts_with('+') {
+                seconds -= offset;
+            } else {
+                seconds += offset;
+            }
+        }
+    }
+    Some(seconds * 1000)
+}
+
+fn format_log_time(raw: &str) -> String {
+    let Some(milliseconds) = parse_log_timestamp_ms(raw) else {
+        return raw.to_owned();
+    };
+    let seconds = milliseconds.div_euclid(1000) + log_local_offset_seconds();
+    let days = seconds.div_euclid(86_400);
+    let daytime = seconds.rem_euclid(86_400);
+    let (_, month, day) = civil_from_days(days);
+    format!(
+        "{month:02}-{day:02} {:02}:{:02}:{:02}",
+        daytime / 3600,
+        (daytime % 3600) / 60,
+        daytime % 60
+    )
+}
+
+/// The compact timestamp the original uses beside a client file: the time of
+/// day while it happened today, the date first once it is older.
+pub(crate) fn format_action_timestamp(raw: &str) -> String {
+    let Some(milliseconds) = parse_log_timestamp_ms(raw) else {
+        return raw.to_owned();
+    };
+    let offset = log_local_offset_seconds();
+    let seconds = milliseconds.div_euclid(1000) + offset;
+    let days = seconds.div_euclid(86_400);
+    let daytime = seconds.rem_euclid(86_400);
+    let today = web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or_default()
+        .div_euclid(86_400)
+        + offset / 86_400;
+    let (_, month, day) = civil_from_days(days);
+    let clock = format!("{:02}:{:02}", daytime / 3600, (daytime % 3600) / 60);
+    if days == today {
+        clock
+    } else {
+        format!("{month:02}-{day:02} {clock}")
+    }
+}
+
+fn format_task_schedule_time(raw: &str, now_ms: i64) -> String {
+    let Some(milliseconds) = parse_log_timestamp_ms(raw) else {
+        return raw.to_owned();
+    };
+    let offset = log_local_offset_seconds();
+    let seconds = milliseconds.div_euclid(1000) + offset;
+    let now_seconds = now_ms.div_euclid(1000) + offset;
+    let days = seconds.div_euclid(86_400);
+    let daytime = seconds.rem_euclid(86_400);
+    let (_, month, day) = civil_from_days(days);
+    if days == now_seconds.div_euclid(86_400) {
+        format!(
+            "{:02}:{:02}:{:02}",
+            daytime / 3600,
+            (daytime % 3600) / 60,
+            daytime % 60
+        )
+    } else {
+        format!(
+            "{month:02}-{day:02} {:02}:{:02}",
+            daytime / 3600,
+            (daytime % 3600) / 60
+        )
+    }
+}
+
+fn parse_log_range_time(raw: &str, end: bool) -> Option<i64> {
+    let text = raw.trim();
+    let has_time = text.contains(['T', ' ']);
+    let normalized = if has_time {
+        text.to_owned()
+    } else {
+        format!("{text} {}", if end { "23:59" } else { "00:00" })
+    };
+    let (year, month, day, hour, minute, mut second) = parse_datetime_parts(&normalized)?;
+    if !text.contains(':') && end {
+        second = 59;
+    }
+    let utc_ms =
+        (days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second) * 1000;
+    Some(utc_ms - log_local_offset_seconds() * 1000)
+}
+
+fn compact_log_value(value: &Value) -> String {
+    let raw = match value {
+        Value::String(text) => text.split_whitespace().collect::<Vec<_>>().join(" "),
+        Value::Null => String::new(),
+        Value::Bool(value) => value.to_string(),
+        Value::Number(value) => value.to_string(),
+        Value::Array(values) => values
+            .iter()
+            .map(compact_log_value)
+            .filter(|value| !value.is_empty())
+            .collect::<Vec<_>>()
+            .join(", "),
+        Value::Object(_) => value.to_string(),
+    };
+    raw.trim().to_owned()
+}
+
+fn first_log_value(row: &Value, keys: &[&str]) -> String {
+    keys.iter()
+        .map(|key| compact_log_value(&row[*key]))
+        .find(|value| !value.is_empty())
+        .unwrap_or_default()
+}
+
+fn compact_upstream_model(value: &str) -> String {
+    value
+        .split_once('/')
+        .map(|(_, model)| model)
+        .unwrap_or(value)
+        .to_owned()
+}
+
+fn format_log_duration(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let Ok(milliseconds) = raw.parse::<f64>() else {
+        return raw.to_owned();
+    };
+    if !milliseconds.is_finite() {
+        return raw.to_owned();
+    }
+    if milliseconds > 0.0 && milliseconds < 100.0 {
+        "<0.1".into()
+    } else {
+        format!("{:.1}", (milliseconds / 100.0).round() / 10.0)
+    }
+}
+
+fn format_log_tokens(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let Ok(tokens) = raw.parse::<f64>() else {
+        return raw.to_owned();
+    };
+    if !tokens.is_finite() {
+        return raw.to_owned();
+    }
+    if tokens > 0.0 && tokens < 100.0 {
+        "<0.1".into()
+    } else {
+        format!("{:.1}", (tokens / 100.0).round() / 10.0)
+    }
+}
+
+fn format_log_cache_hit(cached: &str, input: &str, written: &str) -> String {
+    let cached_tokens = cached.parse::<f64>().unwrap_or_default();
+    if cached.is_empty() || cached_tokens <= 0.0 {
+        let written_tokens = written.parse::<f64>().unwrap_or_default();
+        return if !written.is_empty() && written_tokens > 0.0 {
+            "0%".into()
+        } else {
+            String::new()
+        };
+    }
+    let input_tokens = input.parse::<f64>().unwrap_or_default();
+    if input.is_empty() || input_tokens <= 0.0 {
+        return String::new();
+    }
+    let share = (cached_tokens / input_tokens).clamp(0.0, 1.0);
+    format!("{}%", (share * 100.0).round() as u64)
+}
+
+fn format_log_cost(raw: &str) -> String {
+    let Ok(amount) = raw.parse::<f64>() else {
+        return String::new();
+    };
+    if !amount.is_finite() {
+        return String::new();
+    }
+    if amount <= 0.0 {
+        return "$0".into();
+    }
+    if amount < 0.0001 {
+        return "<$0.0001".into();
+    }
+    let decimals = if amount >= 100.0 {
+        0
+    } else if amount >= 10.0 {
+        1
+    } else {
+        ((-amount.log10()).ceil() as usize + 2).min(6)
+    };
+    let mut formatted = format!("{amount:.decimals$}");
+    if formatted.contains('.') {
+        while formatted.ends_with('0') {
+            formatted.pop();
+        }
+        if formatted.ends_with('.') {
+            formatted.pop();
+        }
+    }
+    format!("${formatted}")
+}
+
+fn format_log_token_speed(first_ms: &str, duration_ms: &str, output_tokens: &str) -> String {
+    let (Ok(wait), Ok(duration), Ok(output)) = (
+        first_ms.parse::<f64>(),
+        duration_ms.parse::<f64>(),
+        output_tokens.parse::<f64>(),
+    ) else {
+        return String::new();
+    };
+    let generation = duration - wait;
+    if wait < 0.0 || generation <= 0.0 || output <= 0.0 {
+        return String::new();
+    }
+    let rate = output * 1000.0 / generation;
+    if rate < 0.1 {
+        "<0.1".into()
+    } else {
+        format!("{:.1}", (rate * 10.0).round() / 10.0)
+    }
+}
+
+fn request_status_label(value: &str, en: bool) -> String {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "pending" | "sending" => {
+            if en {
+                "Awaiting response"
+            } else {
+                "等待响应"
+            }
+        }
+        "stream" => {
+            if en {
+                "Receiving"
+            } else {
+                "接收中"
+            }
+        }
+        "success" | "succeeded" => {
+            if en {
+                "Success"
+            } else {
+                "成功"
+            }
+        }
+        "failure" | "failed" | "error" => {
+            if en {
+                "Failed"
+            } else {
+                "失败"
+            }
+        }
+        "stuck" => {
+            if en {
+                "Timed out"
+            } else {
+                "已超时"
+            }
+        }
+        "queued" => {
+            if en {
+                "Queued upstream"
+            } else {
+                "上游排队中"
+            }
+        }
+        "aborted" => {
+            if en {
+                "Interrupted"
+            } else {
+                "已中断"
+            }
+        }
+        _ => return value.to_owned(),
+    }
+    .to_owned()
+}
+
+struct RequestPresentation {
+    status: String,
+    failed: bool,
+    aborted: bool,
+    queued: bool,
+}
+
+fn request_presentation(row: &Value, en: bool) -> RequestPresentation {
+    let mut raw = first_log_value(row, &["status", "result"])
+        .trim()
+        .to_ascii_lowercase();
+    if raw.is_empty() && !row["error"].is_null() && row["error"] != "" {
+        raw = "failure".into();
+    }
+    let active = matches!(raw.as_str(), "pending" | "sending" | "stream");
+    let failed = matches!(raw.as_str(), "failure" | "failed" | "error" | "stuck");
+    let reason = compact_log_value(&row["aborted"]["reason"]);
+    let unused = raw == "aborted"
+        && (reason == "head_hedge_lost"
+            || reason.is_empty() && row["attempt_outcome"] == "hedge_loser");
+    let unknown = reason == "stale" || reason == "no_terminal_callback";
+    let queued = active && row["queue_wait"]["reason"] == "upstream-queued";
+    let status = if unused {
+        if en { "Not used" } else { "未采用" }.to_owned()
+    } else if unknown {
+        if en {
+            "Unknown outcome"
+        } else {
+            "结果未知"
+        }
+        .to_owned()
+    } else if queued {
+        if en {
+            "Queued upstream"
+        } else {
+            "上游排队中"
+        }
+        .to_owned()
+    } else {
+        request_status_label(&raw, en)
+    };
+    RequestPresentation {
+        status,
+        failed,
+        aborted: raw == "aborted" && !unused,
+        queued,
+    }
+}
+
+fn recovery_status_label(value: &str, en: bool) -> String {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "waiting" => {
+            if en {
+                "Waiting"
+            } else {
+                "等待中"
+            }
+        }
+        "polling" => {
+            if en {
+                "Polling"
+            } else {
+                "轮询中"
+            }
+        }
+        "cooldown" => {
+            if en {
+                "Cooling down"
+            } else {
+                "冷却中"
+            }
+        }
+        "success" | "succeeded" => {
+            if en {
+                "Succeeded"
+            } else {
+                "恢复成功"
+            }
+        }
+        "failure" | "failed" | "error" => {
+            if en {
+                "Failed"
+            } else {
+                "恢复失败"
+            }
+        }
+        "" => "",
+        _ => {
+            if en {
+                "Other"
+            } else {
+                "其他"
+            }
+        }
+    }
+    .to_owned()
+}
+
+fn route_reason_label(value: &str, en: bool) -> String {
+    let normalized = value.trim().to_ascii_lowercase();
+    if let Some(status) = normalized.strip_prefix("upstream-status-") {
+        return if en {
+            format!("Upstream {status}")
+        } else {
+            format!("上游 {status}")
+        };
+    }
+    let translation = match normalized.as_str() {
+        "upstream-stream-start-timeout" | "upstream_stream_start_timeout" => {
+            ("Upstream first chunk timed out", "上游首字超时")
+        }
+        "upstream-stream-interrupted" | "upstream_stream_interrupted" => {
+            ("Upstream stream cut short", "上游流式响应中断")
+        }
+        "upstream-network-connectivity" | "network" => {
+            ("Upstream network connection failed", "上游网络连接失败")
+        }
+        "upstream-auth-or-balance" | "authentication" | "billing" => (
+            "Upstream authentication or balance issue",
+            "上游认证或余额异常",
+        ),
+        "rate_limit" | "rate-limit" => ("Rate limited", "触发限流"),
+        "timeout" => ("Upstream timed out", "上游超时"),
+        "context-size-refused" | "context_size_refused" => ("Context too long", "上下文过长"),
+        "model-not-configured" | "model_not_configured" => ("Model not configured", "模型未配置"),
+        "no-available-deployment" | "no_available_deployment" => {
+            ("No route available", "暂无可用路由")
+        }
+        "local-gateway-auth-rejected" | "gateway_auth_rejected" | "local_gateway_auth" => (
+            "The local gateway rejected the caller key",
+            "本机网关拒绝密钥",
+        ),
+        "model-concurrency-limit" | "local_capacity" => (
+            "This router's concurrency limit is full",
+            "本机并发额度已满",
+        ),
+        "upstream-queued" | "upstream_queued" => ("Upstream requested a wait", "上游排队中"),
+        "upstream-model-not-found" | "upstream_model_not_found" => {
+            ("Upstream model not found", "上游未找到模型")
+        }
+        "upstream-model-unavailable" | "upstream_model_unavailable" => (
+            "Upstream model temporarily unavailable",
+            "上游模型暂时不可用",
+        ),
+        _ => ("Unknown reason", "未知原因"),
+    };
+    if en { translation.0 } else { translation.1 }.to_owned()
+}
+
+fn recovery_reason_label(value: &str, en: bool) -> String {
+    let label = match value.trim() {
+        "billing" => ("Billing or credit limit", "余额或额度不足"),
+        "authentication" => ("Authentication rejected", "鉴权被拒绝"),
+        "network" => ("Network connection failed", "网络连接失败"),
+        "rate_limit" => ("Rate limited", "触发速率限制"),
+        "request_size" => ("Request body too large", "请求体过大"),
+        "local_capacity" => ("Local concurrency limit reached", "本机并发已满"),
+        "local_gateway_auth" => ("This router rejected the key", "本机网关拒绝密钥"),
+        "timeout" => ("Upstream timed out", "上游响应超时"),
+        "upstream_channel_refused" => ("Station channel refused", "站点通道拒绝"),
+        "upstream_model_unavailable" => {
+            ("Upstream model temporarily unavailable", "上游模型暂不可用")
+        }
+        "upstream_queued" => ("Upstream requested a wait", "上游要求排队"),
+        _ => ("Unknown reason", "原因未知"),
+    };
+    if en { label.0 } else { label.1 }.to_owned()
+}
+
+fn recovery_detail_label(value: &str, en: bool) -> String {
+    fn seconds_suffix(value: &str) -> Option<&str> {
+        value.strip_suffix('s').filter(|value| !value.is_empty())
+    }
+    value
+        .split(" · ")
+        .filter_map(|part| {
+            if let Some(value) = part
+                .strip_prefix("attempt=")
+                .filter(|value| !value.is_empty())
+            {
+                Some(if en {
+                    format!("Attempt {value}")
+                } else {
+                    format!("第 {value} 次尝试")
+                })
+            } else if let Some(value) = part.strip_prefix("timeout=").and_then(seconds_suffix) {
+                Some(if en {
+                    format!("Attempt budget {value}s")
+                } else {
+                    format!("本次尝试上限 {value} 秒")
+                })
+            } else if let Some(value) = part.strip_prefix("cooldown=").and_then(seconds_suffix) {
+                Some(if en {
+                    format!("Cooldown {value}s")
+                } else {
+                    format!("冷却 {value} 秒")
+                })
+            } else if let Some(value) = part.strip_prefix("failures=").filter(|value| {
+                !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit())
+            }) {
+                Some(if en {
+                    format!("{value} consecutive failed attempts")
+                } else {
+                    format!("连续 {value} 次尝试失败")
+                })
+            } else if let Some(value) = part.strip_prefix("retry=").and_then(seconds_suffix) {
+                Some(if en {
+                    format!("Poll interval {value}s")
+                } else {
+                    format!("轮询间隔 {value} 秒")
+                })
+            } else if let Some(value) = part
+                .strip_prefix("reason=")
+                .filter(|value| !value.is_empty())
+            {
+                Some(recovery_reason_label(value, en))
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+fn request_error_detail(value: &Value, en: bool) -> String {
+    if !value.is_object() {
+        return compact_log_value(value);
+    }
+    let reason = compact_log_value(&value["reason"]);
+    let local = value["local"] == true;
+    let timeout = matches!(
+        reason.as_str(),
+        "stream_start_timeout" | "stream_idle_timeout"
+    );
+    let http = if !local && !timeout {
+        compact_log_value(&value["status_code"])
+    } else {
+        String::new()
+    };
+    let explanation = if !reason.is_empty() && reason != format!("upstream-status-{http}") {
+        route_reason_label(&reason, en)
+    } else {
+        String::new()
+    };
+    let refusal = if local && explanation.is_empty() {
+        if en {
+            "Refused locally"
+        } else {
+            "本机拒绝"
+        }
+        .to_owned()
+    } else {
+        String::new()
+    };
+    let status_text = if http.is_empty() {
+        String::new()
+    } else {
+        format!("HTTP {http}")
+    };
+    let fallback = if reason.is_empty() && !local {
+        first_log_value(value, &["type", "code", "message"])
+    } else {
+        String::new()
+    };
+    [explanation, refusal, status_text, fallback]
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+fn menu_action_label(value: &str, en: bool) -> String {
+    let translation = match value.trim() {
+        "open-general-settings" => ("General", "常规"),
+        "open-providers-models" => ("Providers & Models", "供应商与模型"),
+        "open-runtime-settings" => ("Runtime", "运行时"),
+        "open-codex-settings" => ("External", "外部"),
+        "open-claude-settings" => ("Claude Settings", "Claude 设置"),
+        "open-relay-accounts" => ("Relay Accounts", "中转站账号"),
+        "open-data-management" => ("Backup & Sync", "备份与同步"),
+        "open-logs" => ("Tasks & Logs", "任务与日志"),
+        "toggle-autostart" => ("Auto Start at Login", "登录时自动启动"),
+        "service-start" => ("Start service", "启动服务"),
+        "service-stop" => ("Stop service", "停止服务"),
+        "service-restart" => ("Restart service", "重启服务"),
+        "service-reload" => ("Reload service", "重载服务"),
+        "service-health" => ("Check health", "检查健康状态"),
+        "runtime.settings" => ("Runtime", "运行时"),
+        "language.settings" => ("General", "常规"),
+        "webdav.settings" | "webdav.sync" => ("Backup & Sync", "备份与同步"),
+        "relay.login" | "relay.grouping" | "relay.balance" => ("Relay Accounts", "中转站账号"),
+        "provider.secret" | "probe" => ("Providers & Models", "供应商与模型"),
+        "service" => ("Service", "服务"),
+        other if other.starts_with("open-logs?tab=") => ("Tasks & Logs", "任务与日志"),
+        other => return other.to_owned(),
+    };
+    if en { translation.0 } else { translation.1 }.to_owned()
+}
+
+fn row_tokens(row: &Value) -> String {
+    let usage = &row["usage"];
+    let mut prompt = first_log_value(usage, &["input_tokens", "prompt_tokens"]);
+    if prompt.is_empty() {
+        prompt = first_log_value(row, &["input_tokens", "prompt_tokens"]);
+    }
+    let mut completion = first_log_value(usage, &["output_tokens", "completion_tokens"]);
+    if completion.is_empty() {
+        completion = first_log_value(row, &["output_tokens", "completion_tokens"]);
+    }
+    if !prompt.is_empty() && !completion.is_empty() {
+        let prompt_value = format_log_tokens(&prompt);
+        let completion_value = format_log_tokens(&completion);
+        return format!("{} / {}", prompt_value, completion_value);
+    }
+    let mut total = first_log_value(usage, &["total_tokens"]);
+    if total.is_empty() {
+        total = first_log_value(row, &["total_tokens"]);
+    }
+    format_log_tokens(&total)
+}
+
+fn online_row_tokens(row: &Value) -> String {
+    let prompt = compact_log_value(&row["prompt_tokens"]);
+    let completion = compact_log_value(&row["completion_tokens"]);
+    if !prompt.is_empty() || !completion.is_empty() {
+        let prompt = format_log_tokens(&prompt);
+        let completion = format_log_tokens(&completion);
+        return format!(
+            "{} / {}",
+            if prompt.is_empty() { "0" } else { &prompt },
+            if completion.is_empty() {
+                "0"
+            } else {
+                &completion
+            }
+        );
+    }
+    format_log_tokens(&compact_log_value(&row["total_tokens"]))
+}
+
+fn online_source(row: &Value, en: bool) -> String {
+    let value = compact_log_value(&row["source_label"]);
+    if value.is_empty() {
+        if en {
+            "Online usage source"
+        } else {
+            "在线用量来源"
+        }
+        .to_owned()
+    } else {
+        value
+    }
+}
+
+fn row_cache_values(row: &Value) -> (String, String, String) {
+    let usage = &row["usage"];
+    let mut cached = first_log_value(
+        usage,
+        &["cache_read_tokens", "cached_tokens", "cache_hit_tokens"],
+    );
+    if cached.is_empty() {
+        cached = first_log_value(row, &["cache_read_tokens", "cached_tokens", "cache_tokens"]);
+    }
+    let mut written = first_log_value(usage, &["cache_write_tokens"]);
+    if written.is_empty() {
+        written = first_log_value(row, &["cache_write_tokens"]);
+    }
+    let mut prompt = first_log_value(usage, &["input_tokens", "prompt_tokens"]);
+    if prompt.is_empty() {
+        prompt = first_log_value(row, &["input_tokens", "prompt_tokens"]);
+    }
+    (cached, prompt, written)
+}
+
+fn online_usage_reason(reason: &str, en: bool) -> Option<&'static str> {
+    match reason.trim() {
+        "config_unreadable" => Some(if en {
+            "The relay configuration could not be read."
+        } else {
+            "无法读取中转站配置。"
+        }),
+        "unknown_source" => Some(if en {
+            "That relay is no longer configured."
+        } else {
+            "该中转站已不在配置中。"
+        }),
+        "no_credential" => Some(if en {
+            "This relay exposes no readable credential for usage."
+        } else {
+            "该中转站没有可用于读取用量的凭据。"
+        }),
+        "unsupported" => Some(if en {
+            "This relay offers no usage-log endpoint."
+        } else {
+            "该中转站未提供用量日志接口。"
+        }),
+        "login_expired" => Some(if en {
+            "Your login to this relay has expired. Sign in again to read its usage."
+        } else {
+            "该中转站的登录已过期，请重新登录后再读取用量。"
+        }),
+        "no_rows" => Some(if en {
+            "This relay reported no recent usage."
+        } else {
+            "该中转站没有近期用量记录。"
+        }),
+        "unavailable" => Some(if en {
+            "Relay usage is unavailable."
+        } else {
+            "中转站用量不可用。"
+        }),
+        _ => None,
+    }
+}
+
+fn online_usage_detail(row: &Value, en: bool) -> String {
+    let source = compact_log_value(&row["source_label"]);
+    let source = if source.is_empty() {
+        if en {
+            "Online usage source"
+        } else {
+            "在线用量来源"
+        }
+        .to_owned()
+    } else {
+        source
+    };
+    let account = compact_log_value(&row["source_account"]);
+    let family = compact_log_value(&row["source_family"]);
+    let model = compact_log_value(&row["model"]);
+    let status = request_status_label(&first_log_value(row, &["status"]), en);
+    let tokens = online_row_tokens(row);
+    let cache_read = first_log_value(row, &["cache_read_tokens", "cache_tokens"]);
+    let cache_write = first_log_value(row, &["cache_write_tokens"]);
+    let cost = format_log_cost(&first_log_value(row, &["cost"]));
+    let fields = [
+        (if en { "SOURCE" } else { "来源" }, source),
+        (if en { "ACCOUNT" } else { "账号" }, account),
+        (if en { "TYPE" } else { "类型" }, family),
+        (if en { "Public model" } else { "公开模型" }, model),
+        (if en { "STATUS" } else { "状态" }, status),
+        (if en { "TOKENS" } else { "令牌数" }, tokens),
+        (
+            if en { "INPUT TOKENS" } else { "输入令牌" },
+            first_log_value(row, &["prompt_tokens"]),
+        ),
+        (
+            if en { "OUTPUT TOKENS" } else { "输出令牌" },
+            first_log_value(row, &["completion_tokens"]),
+        ),
+        (if en { "CACHE READ" } else { "缓存读取" }, cache_read),
+        (if en { "CACHE WRITE" } else { "缓存写入" }, cache_write),
+        (
+            if en { "CHANNEL" } else { "渠道" },
+            first_log_value(row, &["channel"]),
+        ),
+        (
+            if en { "GROUP" } else { "分组" },
+            first_log_value(row, &["group"]),
+        ),
+        (
+            if en { "KEY" } else { "密钥" },
+            first_log_value(row, &["key_name"]),
+        ),
+        (
+            if en { "TIME (s)" } else { "耗时(s)" },
+            compact_log_value(&row["duration"]),
+        ),
+        (if en { "COST" } else { "消耗" }, cost),
+    ];
+    let mut parts: Vec<String> = fields
+        .into_iter()
+        .filter(|(_, value)| !value.is_empty())
+        .map(|(label, value)| format!("{label}: {value}"))
+        .collect();
+    let detail = first_log_value(row, &["detail"]);
+    if !detail.is_empty() {
+        parts.insert(0, detail);
+    }
+    parts.join("\n")
+}
+
+fn row_log_detail(row: &Value, tab: &str, en: bool) -> String {
+    if tab == "online-usage" {
+        return online_usage_detail(row, en).replace('\n', " | ");
+    }
+    if tab == "service" {
+        return first_log_value(row, &["detail", "message", "error", "reason"]);
+    }
+    let presentation = (tab == "requests").then(|| request_presentation(row, en));
+    let mut details = Vec::new();
+    if presentation.as_ref().is_none_or(|request| request.aborted)
+        && let Some(aborted) = row.get("aborted").filter(|value| value.is_object())
+    {
+        let reason = compact_log_value(&aborted["reason"]);
+        let label = match reason.as_str() {
+            "no_terminal_callback" => ("No final status reported", "未收到结束状态"),
+            "service_restart" => ("Service restarted", "服务已重启"),
+            "worker_reload" => ("Worker restarted", "工作进程已重启"),
+            "stale" => ("No recent progress updates", "长时间未收到进度更新"),
+            "client_disconnect" => ("Client disconnected", "客户端已断开连接"),
+            _ => ("", ""),
+        };
+        let label = if en { label.0 } else { label.1 };
+        if !label.is_empty() {
+            let settled_at = if matches!(reason.as_str(), "service_restart" | "worker_reload") {
+                aborted["settled_at"]
+                    .as_str()
+                    .map(format_log_time)
+                    .filter(|value| !value.is_empty())
+                    .map(|value| format!(" · {value}"))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            details.push(format!("{label}{settled_at}"));
+        }
+    }
+    let error_value = &row["error"];
+    let error_applies = presentation.as_ref().is_none_or(|request| request.failed);
+    let error_detail = (error_applies && !error_value.is_null() && error_value != "")
+        .then(|| request_error_detail(error_value, en))
+        .filter(|detail| !detail.is_empty());
+    if let Some(translated) = &error_detail {
+        details.push(translated.clone());
+    }
+    let direct = first_log_value(row, &["detail", "message"]);
+    if error_detail.is_none() && !direct.is_empty() && (tab != "recovery" || row["error"].is_null())
+    {
+        let direct = if tab == "recovery" {
+            recovery_detail_label(&direct, en)
+        } else {
+            direct
+        };
+        if !direct.is_empty() {
+            details.push(direct);
+        }
+    }
+    if let Some(request) = &presentation {
+        if request.status == if en { "Not used" } else { "未采用" } {
+            details.push(
+                if en {
+                    "Another route responded first"
+                } else {
+                    "另一条线路先响应"
+                }
+                .into(),
+            );
+        }
+        let outcome = txt(row, "attempt_outcome");
+        if row["internal_attempt"] == "head_hedge"
+            || matches!(outcome, "hedge_winner" | "hedge_in_flight")
+        {
+            details.push(if en { "Parallel route" } else { "并行线路" }.into());
+        } else if row["dispatch_mode"] == "fallback"
+            || matches!(outcome, "fallback_winner" | "fallback_in_flight")
+        {
+            details.push(if en { "Backup route" } else { "备用线路" }.into());
+        } else if row["dispatch_mode"] == "recovery" {
+            details.push(
+                if en {
+                    "Recovery attempt"
+                } else {
+                    "恢复重试"
+                }
+                .into(),
+            );
+        } else if row["hedge_target"] == true {
+            details.push(if en { "Original route" } else { "原线路" }.into());
+        }
+        if matches!(
+            first_log_value(row, &["status", "result"]).as_str(),
+            "pending" | "sending" | "stream"
+        ) && row["parallel_attempt_active"] == true
+        {
+            details.push(
+                if en {
+                    "Both routes are active"
+                } else {
+                    "两条线路并行中"
+                }
+                .into(),
+            );
+        }
+        let wait = if request.queued {
+            row["queue_wait"]["retry_after_seconds"].as_f64()
+        } else if request.failed {
+            row["error"]["retry_after_seconds"].as_f64()
+        } else {
+            None
+        };
+        if let Some(wait) = wait {
+            let wait = if wait.fract() == 0.0 {
+                format!("{}", wait as i64)
+            } else {
+                format!("{wait}")
+            };
+            details.push(if en {
+                format!("Upstream suggested waiting {wait}s")
+            } else {
+                format!("上游建议等待 {wait} 秒")
+            });
+        }
+        if matches!(
+            row["late_callback"]["status"].as_str(),
+            Some("success" | "succeeded")
+        ) {
+            details.push(
+                if en {
+                    "Late success callback ignored"
+                } else {
+                    "已忽略迟到的成功回调"
+                }
+                .into(),
+            );
+        }
+    } else {
+        if let Some(mode) = row["dispatch_mode"].as_str() {
+            let label = match (mode, en) {
+                ("fallback", true) => "Backup route",
+                ("fallback", false) => "备用线路",
+                ("recovery", true) => "Recovery attempt",
+                ("recovery", false) => "恢复重试",
+                _ => "",
+            };
+            if !label.is_empty() {
+                details.push(label.to_owned());
+            }
+        }
+        if row["internal_attempt"] == "head_hedge" {
+            details.push(if en { "Parallel route" } else { "并行线路" }.into());
+        } else if row["hedge_target"] == true {
+            details.push(if en { "Original route" } else { "原线路" }.into());
+        }
+        if row["parallel_attempt_active"] == true {
+            details.push(
+                if en {
+                    "Both routes are active"
+                } else {
+                    "两条线路并行中"
+                }
+                .into(),
+            );
+        }
+    }
+    if tab == "recovery" {
+        let reason = first_log_value(row, &["reason"]);
+        if !reason.is_empty() {
+            details.push(route_reason_label(&reason, en));
+        }
+    }
+    if let Some(object) = row.as_object() {
+        let used = [
+            "ts",
+            "timestamp",
+            "time",
+            "created_at",
+            "updated_at",
+            "checked_at",
+            "started_at",
+            "heartbeat_at",
+            "source",
+            "provider",
+            "api_key_name",
+            "model_group",
+            "public_model",
+            "route_key",
+            "routing_state",
+            "status",
+            "result",
+            "detail",
+            "message",
+            "event",
+            "action",
+            "error",
+            "aborted",
+            "late_callback",
+            "heartbeat",
+            "attempt_call_id",
+            "attempt_outcome",
+            "hedge_target",
+            "queue_wait",
+            "has_image_input",
+            "has_image_generation_tool",
+            "call_type",
+            "upstream_model",
+            "model",
+            "client_surface",
+            "upstream_surface",
+            "stream",
+            "duration_ms",
+            "time_to_first_token_ms",
+            "usage",
+            "total_tokens",
+            "request_id",
+            "requestId",
+            "session",
+            "session_id",
+            "deployment_id",
+            "deployment_order",
+            "target_order",
+            "route",
+            "failed_route",
+            "failed_route_key",
+            "failed_deployment_id",
+            "candidate_routes",
+            "candidates",
+            "after_constraints",
+            "selected_candidates",
+            "cooldown_deployments",
+            "internal_attempt",
+            "dispatch_mode",
+            "hedge_parent",
+            "parallel_attempt_active",
+            "method",
+            "reason",
+        ];
+        for (key, value) in object {
+            if used.contains(&key.as_str()) {
+                continue;
+            }
+            let display = compact_log_value(value);
+            if !display.is_empty() {
+                details.push(format!("{key}: {display}"));
+            }
+        }
+    }
+    details.retain(|value| !value.is_empty());
+    details.join(" | ")
+}
+
+/// The long form of a cell the column had to abbreviate. The request's wire
+/// pair is the only cell this table shortens (`M→C`), and its hover spells both
+/// ends the way the route trace already phrases them; the status cell carries
+/// the row's detail so the reason a route was chosen or refused is readable
+/// without opening the record. Every other cell says its own text.
+fn log_cell_tooltip(row: &Value, tab: &str, field: &str, en: bool) -> String {
+    match field {
+        "protocol" if tab == "requests" => {
+            let client = route_protocol_label(&first_log_value(row, &["client_surface"]), en);
+            let upstream = route_protocol_label(&first_log_value(row, &["upstream_surface"]), en);
+            [client, upstream]
+                .into_iter()
+                .filter(|value| !value.is_empty())
+                .collect::<Vec<_>>()
+                .join(" → ")
+        }
+        "request_status" => log_cell(row, "detail", en),
+        _ => String::new(),
+    }
+}
+
+fn log_cell(row: &Value, field: &str, en: bool) -> String {
+    match field {
+        "time" => format_log_time(&first_log_value(
+            row,
+            &[
+                "ts",
+                "timestamp",
+                "time",
+                "created_at",
+                "updated_at",
+                "checked_at",
+                "heartbeat_at",
+                "started_at",
+            ],
+        )),
+        "protocol" => {
+            let client = first_log_value(row, &["client_surface"]);
+            let upstream = first_log_value(row, &["upstream_surface"]);
+            if !client.is_empty() || !upstream.is_empty() {
+                let short = |value: &str| {
+                    let value = value.to_ascii_lowercase();
+                    if value.contains("responses") {
+                        "R"
+                    } else if value.contains("chat") {
+                        "C"
+                    } else if value.contains("messages") || value.contains("anthropic") {
+                        "M"
+                    } else if value.contains("image") {
+                        "I"
+                    } else {
+                        "?"
+                    }
+                };
+                [short(&client), short(&upstream)]
+                    .into_iter()
+                    .filter(|value| !value.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("→")
+            } else {
+                let protocol = first_log_value(row, &["protocol", "path"]);
+                let value = protocol.to_ascii_lowercase();
+                if value.contains("responses") {
+                    "R".into()
+                } else if value.contains("chat") {
+                    "C".into()
+                } else if value.contains("messages") || value.contains("anthropic") {
+                    "M".into()
+                } else if value.contains("image") {
+                    "I".into()
+                } else {
+                    String::new()
+                }
+            }
+        }
+        "mode" => match row["stream"].as_bool() {
+            Some(true) => if en { "Streaming" } else { "流式" }.into(),
+            Some(false) => if en { "Non-streaming" } else { "非流式" }.into(),
+            None => first_log_value(row, &["mode"]),
+        },
+        "client_model" => {
+            first_log_value(row, &["public_model", "model_group", "model", "model_name"])
+        }
+        "upstream_model" => compact_upstream_model(&first_log_value(
+            row,
+            &["upstream_model", "upstream_model_name", "upstream"],
+        )),
+        "provider" => {
+            let value = first_log_value(row, &["provider", "provider_id"]);
+            if !value.is_empty() {
+                value
+            } else {
+                match row["routing_state"].as_str().unwrap_or_default() {
+                    "no_available_deployment" => if en {
+                        "No route available"
+                    } else {
+                        "暂无可用路由"
+                    }
+                    .into(),
+                    "model_not_configured" => if en {
+                        "Model not configured"
+                    } else {
+                        "模型未配置"
+                    }
+                    .into(),
+                    "gateway_auth_rejected" => if en {
+                        "Local gateway rejected the key"
+                    } else {
+                        "本机网关拒绝密钥"
+                    }
+                    .into(),
+                    "unselected" => if en {
+                        "Pre-route failure"
+                    } else {
+                        "路由前失败"
+                    }
+                    .into(),
+                    _ => String::new(),
+                }
+            }
+        }
+        "key_name" => first_log_value(row, &["api_key_name", "key_name", "key"]),
+        "status" => {
+            let raw = first_log_value(row, &["status", "result"]);
+            if raw.is_empty() && !row["error"].is_null() {
+                if en { "Failed" } else { "失败" }.into()
+            } else {
+                request_status_label(&raw, en)
+            }
+        }
+        "request_status" => request_presentation(row, en).status,
+        "online_status" => request_status_label(&first_log_value(row, &["status", "result"]), en),
+        "recovery_status" => {
+            recovery_status_label(&first_log_value(row, &["status", "result"]), en)
+        }
+        "action" => menu_action_label(&first_log_value(row, &["action", "method"]), en),
+        "source" => {
+            let value =
+                first_log_value(row, &["source", "source_label", "provider", "provider_id"]);
+            if value.is_empty() {
+                if en { "Service" } else { "服务" }.into()
+            } else {
+                value
+            }
+        }
+        "online_source" => online_source(row, en),
+        "online_account" => compact_log_value(&row["source_account"]),
+        "online_family" => compact_log_value(&row["source_family"]),
+        "online_model" => compact_log_value(&row["model"]),
+        "model" => first_log_value(row, &["model", "public_model"]),
+        "account" => first_log_value(row, &["source_account", "account"]),
+        "family" => first_log_value(row, &["source_family", "family"]),
+        "group" => first_log_value(row, &["group"]),
+        "ttft" => format_log_duration(&first_log_value(
+            row,
+            &["time_to_first_token_ms", "first_token_ms", "ttft_ms"],
+        )),
+        "duration" => format_log_duration(&first_log_value(row, &["duration_ms", "duration"])),
+        "speed" => {
+            let first = first_log_value(
+                row,
+                &["time_to_first_token_ms", "first_token_ms", "ttft_ms"],
+            );
+            let duration = first_log_value(row, &["duration_ms"]);
+            let usage = &row["usage"];
+            let mut output = first_log_value(row, &["output_tokens", "completion_tokens"]);
+            if output.is_empty() {
+                output = first_log_value(usage, &["output_tokens", "completion_tokens"]);
+            }
+            format_log_token_speed(&first, &duration, &output)
+        }
+        "tokens" => row_tokens(row),
+        "online_tokens" => online_row_tokens(row),
+        "cache" => {
+            let (cached, prompt, written) = row_cache_values(row);
+            format_log_cache_hit(&cached, &prompt, &written)
+        }
+        "online_cache" => {
+            let cached = first_log_value(row, &["cache_read_tokens", "cache_tokens"]);
+            let prompt = compact_log_value(&row["prompt_tokens"]);
+            let written = first_log_value(row, &["cache_write_tokens"]);
+            format_log_cache_hit(&cached, &prompt, &written)
+        }
+        "cost" => format_log_cost(&first_log_value(row, &["cost", "amount", "credit"])),
+        "detail" => row_log_detail(row, "requests", en),
+        "detail_service" => row_log_detail(row, "service", en),
+        "detail_recovery" => row_log_detail(row, "recovery", en),
+        "detail_online" => row_log_detail(row, "online-usage", en),
+        other => compact_log_value(&row[other]),
+    }
+}
+
+fn is_error_status(status: &str) -> bool {
+    let lower = status.to_ascii_lowercase();
+    lower.contains("error")
+        || lower.contains("fail")
+        || lower.contains("timeout")
+        || lower.contains("cancel")
+        || lower.contains("refus")
+        || status.contains("失败")
+        || status.contains("超时")
+        || status.contains("中断")
+        || status.contains("拒绝")
+        || status.parse::<u16>().is_ok_and(|code| code >= 400)
+}
+
+fn log_columns(tab: &str, en: bool, rows: &[&Value]) -> Vec<(&'static str, f32, &'static str)> {
+    let label = |english: &'static str, chinese: &'static str| if en { english } else { chinese };
+    let has_distinct = |mut values: Vec<String>| {
+        if values.len() < 2 {
+            return false;
+        }
+        let first = values.remove(0);
+        values.into_iter().any(|value| value != first)
+    };
+    match tab {
+        "requests" => {
+            let mut columns = vec![
+                (label("LOCAL TIME", "本地时间"), 120., "time"),
+                (label("PROTOCOL", "协议"), 90., "protocol"),
+                (label("MODE", "模式"), 96., "mode"),
+                (label("Client model", "客户端模型"), 150., "client_model"),
+                (label("Upstream model", "上游模型"), 150., "upstream_model"),
+                (label("Provider", "供应商"), 78., "provider"),
+                (label("KEY", "密钥名"), 144., "key_name"),
+                (label("Status", "状态"), 160., "request_status"),
+                (label("TTFT (s)", "首字耗时(s)"), 96., "ttft"),
+                (label("TOTAL (s)", "总耗时(s)"), 76., "duration"),
+                (label("TOKENS/s", "速度(tok/s)"), 96., "speed"),
+                (label("TOKENS (K)", "令牌数(k)"), 108., "tokens"),
+            ];
+            if rows
+                .iter()
+                .any(|row| !log_cell(row, "cache", en).is_empty())
+            {
+                columns.push((label("CACHE HIT", "缓存命中"), 68., "cache"));
+            }
+            columns.push((label("DETAIL", "详情"), 240., "detail"));
+            columns
+        }
+        "service" => vec![
+            (label("LOCAL TIME", "本地时间"), 120., "time"),
+            (label("SOURCE", "来源"), 132., "source"),
+            (label("Status", "状态"), 68., "status"),
+            (label("DETAIL", "详情"), 500., "detail_service"),
+        ],
+        "actions" => vec![
+            (label("LOCAL TIME", "本地时间"), 120., "time"),
+            (label("ACTION", "动作"), 180., "action"),
+            (label("Status", "状态"), 68., "status"),
+        ],
+        "recovery" => vec![
+            (label("LOCAL TIME", "本地时间"), 120., "time"),
+            (label("Client model", "客户端模型"), 142., "client_model"),
+            (label("Upstream model", "上游模型"), 142., "upstream_model"),
+            (label("Provider", "供应商"), 104., "provider"),
+            (label("KEY", "密钥名"), 144., "key_name"),
+            (label("Status", "状态"), 68., "recovery_status"),
+            (label("DETAIL", "详情"), 300., "detail_recovery"),
+        ],
+        "online-usage" => {
+            let has_source = has_distinct(
+                rows.iter()
+                    .map(|row| online_source(row, en))
+                    .collect::<Vec<_>>(),
+            );
+            let has_account = has_distinct(
+                rows.iter()
+                    .map(|row| compact_log_value(&row["source_account"]))
+                    .collect::<Vec<_>>(),
+            );
+            let has_family = rows.len() > 1
+                && rows
+                    .iter()
+                    .any(|row| row["source_family"] != rows[0]["source_family"]);
+            let has_group = rows
+                .iter()
+                .any(|row| !first_log_value(row, &["group"]).is_empty());
+            let has_status = rows.iter().any(|row| {
+                !request_status_label(&first_log_value(row, &["status"]), en).is_empty()
+            });
+            let has_cache = rows
+                .iter()
+                .any(|row| !log_cell(row, "online_cache", en).is_empty());
+            let has_cost = rows
+                .iter()
+                .any(|row| !format_log_cost(&first_log_value(row, &["cost"])).is_empty());
+            let mut columns = vec![(label("LOCAL TIME", "本地时间"), 120., "time")];
+            if has_source {
+                columns.push((label("SOURCE", "来源"), 118., "online_source"));
+            }
+            if has_account {
+                columns.push((label("ACCOUNT", "账号"), 96., "online_account"));
+            }
+            if has_family {
+                columns.push((label("TYPE", "类型"), 82., "online_family"));
+            }
+            columns.push((label("Public model", "公开模型"), 164., "online_model"));
+            if has_group {
+                columns.push((label("GROUP", "分组"), 96., "group"));
+            }
+            if has_status {
+                columns.push((label("Status", "状态"), 64., "online_status"));
+            }
+            columns.push((
+                label("TOKENS IN / OUT (K)", "令牌 输入 / 输出(k)"),
+                140.,
+                "online_tokens",
+            ));
+            if has_cache {
+                columns.push((label("CACHE HIT", "缓存命中"), 68., "online_cache"));
+            }
+            if has_cost {
+                columns.push((label("COST", "消耗"), 78., "cost"));
+            }
+            columns.push((label("TIME (s)", "耗时(s)"), 66., "duration"));
+            columns
+        }
+        _ => vec![
+            (label("LOCAL TIME", "本地时间"), 120., "time"),
+            (label("SOURCE", "来源"), 132., "source"),
+            (label("Status", "状态"), 68., "status"),
+            (label("DETAIL", "详情"), 500., "detail"),
+        ],
+    }
+}
+
+/// The points a log cell spends on its two side insets. A cell cuts its text
+/// where the column runs out, and the cut is what gives the pointer something
+/// to say, so both the paint and the hover read the same width.
+const LOG_CELL_PADDING: f32 = 16.;
+
+fn log_cell_galley(
+    ui: &egui::Ui,
+    text: String,
+    width: f32,
+    color: egui::Color32,
+) -> std::sync::Arc<egui::text::Galley> {
+    let mut job =
+        egui::text::LayoutJob::simple_singleline(text, egui::FontId::proportional(13.), color);
+    job.wrap = egui::text::TextWrapping {
+        max_width: (width - LOG_CELL_PADDING).max(0.),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    ui.painter().layout_job(job)
+}
+
+/// The one surface a log tab shows when it has no table to draw: the original
+/// `logEmptySurface` fills the pane, takes the separator bezel, and centers its
+/// single sentence. A read in flight draws the wheel beside that sentence in
+/// the same box, so the pane never shows an empty frame or a bar of its own.
+
+/// The divider between two log columns is the drag handle AppKit gives a
+/// resizable header. Returns the horizontal drag delta while it is dragged.
+fn log_column_resize(
+    ui: &mut egui::Ui,
+    boundary_x: f32,
+    header: egui::Rect,
+    id: egui::Id,
+) -> Option<f32> {
+    let handle = egui::Rect::from_center_size(
+        egui::pos2(boundary_x, header.center().y),
+        egui::vec2(9., 24.),
+    );
+    let response = ui.interact(handle, id, egui::Sense::click_and_drag());
+    if response.hovered() || response.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    response.dragged().then(|| response.drag_delta().x)
+}
+
+/// A log-toolbar button that reports its own wait: while busy the wheel is the
+/// leading content of the same-sized button (the original NativeButton busy
+/// contract), instead of the whole toolbar going dead.
+fn logs_busy_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    size: egui::Vec2,
+    busy: bool,
+    enabled: bool,
+    reserve_busy: bool,
+) -> bool {
+    let width = (crate::providers::native_tight_button_width(ui, label)
+        + if reserve_busy { 16. } else { 0. })
+    .max(size.x);
+    crate::providers::native_action_button(
+        ui,
+        label,
+        egui::vec2(width, 20.),
+        enabled,
+        busy,
+        crate::providers::NativeButtonKind::Secondary,
+    )
+    .clicked()
+}
+
+fn log_empty_surface(ui: &mut egui::Ui, text: &str, busy: bool) {
+    let tokens = ui.tokens();
+    let height = ui.available_height().max(120.);
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), height),
+        egui::Sense::hover(),
+    );
+    let painter = ui.painter();
+    painter.rect_filled(rect, 0., tokens.background);
+    painter.rect_stroke(
+        rect,
+        0.,
+        egui::Stroke::new(1.0_f32, tokens.border),
+        egui::StrokeKind::Inside,
+    );
+    let galley = painter.layout_no_wrap(
+        text.to_owned(),
+        egui::FontId::proportional(crate::UI_FONT_SIZE),
+        tokens.muted_foreground,
+    );
+    let spinner = 14.;
+    let gap = if busy { spinner + 8. } else { 0. };
+    let left = rect.center().x - (galley.size().x + gap) / 2.;
+    if busy {
+        ui.put(
+            egui::Rect::from_center_size(
+                egui::pos2(left + spinner / 2., rect.center().y),
+                egui::vec2(spinner, spinner),
+            ),
+            crate::spinner::Spinner(spinner),
+        );
+    }
+    ui.painter().galley(
+        egui::pos2(left + gap, rect.center().y - galley.size().y / 2.),
+        galley,
+        tokens.muted_foreground,
+    );
+}
+
+fn fit_log_columns(
+    ui: &egui::Ui,
+    mut columns: Vec<(&'static str, f32, &'static str)>,
+    rows: &[&Value],
+    en: bool,
+) -> Vec<(&'static str, f32, &'static str)> {
+    if rows.is_empty() {
+        return columns;
+    }
+    let available = (ui.available_width() - 2.).max(0.);
+    let ink = ui.tokens().foreground;
+    let mut detail = None;
+    for (index, (label, width, field)) in columns.iter_mut().enumerate() {
+        if field.starts_with("detail") {
+            detail = Some(index);
+            continue;
+        }
+        let header_font = crate::table_header_font();
+        let mut widest = ui
+            .painter()
+            .layout_no_wrap(label.to_string(), header_font, ink)
+            .size()
+            .x
+            * if label.is_ascii() { 1.2 } else { 1.0 };
+        for row in rows {
+            let value = log_cell(row, field, en);
+            let measured = ui
+                .painter()
+                .layout_no_wrap(value, egui::FontId::proportional(13.), ink)
+                .size()
+                .x;
+            widest = widest.max(measured);
+        }
+        let floor = match *field {
+            "time" => 120.,
+            "protocol" => 56.,
+            "mode" => 88.,
+            "client_model" | "upstream_model" => 140.,
+            _ => 0.,
+        };
+        *width = (*width).min((widest.ceil() + 18.).max(floor));
+    }
+    let total: f32 = columns.iter().map(|(_, width, _)| *width).sum();
+    if total < available
+        && let Some(index) = detail
+    {
+        columns[index].1 += available - total;
+    }
+    columns
+}
+
+fn txt<'a>(item: &'a Value, key: &str) -> &'a str {
+    item[key].as_str().unwrap_or_default()
+}
+fn localized<'a>(item: &'a Value, en: bool, english: &str, chinese: &str) -> &'a str {
+    txt(item, if en { english } else { chinese })
+}
+pub(crate) fn settings_field_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    add_contents: impl FnOnce(&mut egui::Ui),
+) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.;
+        ui.add_space(8.);
+        settings_label(ui, label);
+        add_contents(ui);
+    });
+}
+
+fn settings_label(ui: &mut egui::Ui, label: &str) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(egui::Vec2::new(128., 26.), egui::Sense::hover());
+    let mut label_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    let measured = label_ui.painter().layout_no_wrap(
+        label.to_owned(),
+        egui::FontId::proportional(crate::UI_FONT_SIZE),
+        ui.visuals().text_color(),
+    );
+    label_ui.add(egui::Label::new(label).truncate().halign(egui::Align::Min));
+    if measured.size().x > rect.width() {
+        response.on_hover_text(label)
+    } else {
+        response
+    }
+}
+
+fn with_native_settings_picker<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    ui.scope(|ui| {
+        ui.spacing_mut().interact_size.y = 20.;
+        ui.spacing_mut().button_padding = egui::Vec2::new(8., 1.);
+        crate::style_picker(ui);
+        add(ui)
+    })
+    .inner
+}
+
+pub(crate) fn native_text_field(
+    ui: &mut egui::Ui,
+    id_salt: impl Hash,
+    value: &mut String,
+    width: f32,
+    enabled: bool,
+    hint: &str,
+) -> egui::Response {
+    native_text_field_inner(ui, id_salt, value, width, enabled, hint, false, false)
+}
+
+pub(crate) fn native_password_field(
+    ui: &mut egui::Ui,
+    id_salt: impl Hash,
+    value: &mut String,
+    width: f32,
+    enabled: bool,
+    hint: &str,
+) -> egui::Response {
+    native_text_field_inner(ui, id_salt, value, width, enabled, hint, true, false)
+}
+
+fn native_text_field_invalid(
+    ui: &mut egui::Ui,
+    id_salt: impl Hash,
+    value: &mut String,
+    width: f32,
+    enabled: bool,
+    hint: &str,
+    invalid: bool,
+) -> egui::Response {
+    native_text_field_inner(ui, id_salt, value, width, enabled, hint, false, invalid)
+}
+
+fn native_text_field_inner(
+    ui: &mut egui::Ui,
+    id_salt: impl Hash,
+    value: &mut String,
+    width: f32,
+    enabled: bool,
+    hint: &str,
+    password: bool,
+    invalid: bool,
+) -> egui::Response {
+    let tokens = ui.tokens();
+    let id = ui.make_persistent_id(id_salt);
+    // Keep the inset inside the editor so a click on either end places the caret.
+    let width = width.max(38.);
+    let row_height =
+        ui.fonts_mut(|fonts| fonts.row_height(&ui.style().text_styles[&egui::TextStyle::Body]));
+    let extra_height = (26.0 - row_height).max(0.0).round() as i8;
+    let margin = egui::Margin {
+        left: 9,
+        right: 9,
+        top: extra_height / 2,
+        bottom: extra_height - extra_height / 2,
+    };
+    let background = ui.painter().add(egui::Shape::Noop);
+    let field = ui.add_enabled(
+        enabled,
+        egui::TextEdit::singleline(value)
+            .id(id)
+            .frame(egui::Frame::NONE.inner_margin(margin))
+            .desired_width(width - 18.)
+            .min_size(egui::vec2(width, 26.))
+            .text_color(tokens.foreground)
+            .font(egui::TextStyle::Body)
+            .vertical_align(egui::Align::Center)
+            .password(password)
+            .hint_text(hint),
+    );
+    let border = if invalid {
+        egui::Stroke::new(1_f32, tokens.destructive)
+    } else if field.enabled() && field.has_focus() {
+        egui::Stroke::new(2_f32, tokens.ring)
+    } else if field.hovered() {
+        egui::Stroke::new(1_f32, tokens.ring)
+    } else {
+        egui::Stroke::new(1_f32, tokens.input)
+    };
+    ui.painter().set(
+        background,
+        egui::epaint::RectShape::new(
+            field.rect,
+            4.,
+            if field.enabled() {
+                tokens.background
+            } else {
+                tokens.muted
+            },
+            border,
+            egui::StrokeKind::Inside,
+        ),
+    );
+    field
+}
+
+pub(crate) fn native_text_area(
+    ui: &mut egui::Ui,
+    id_salt: impl Hash,
+    value: &mut String,
+    width: f32,
+    height: f32,
+    enabled: bool,
+    invalid: bool,
+    code: bool,
+    hint: &str,
+) -> egui::Response {
+    let tokens = ui.tokens();
+    let id = ui.make_persistent_id(id_salt);
+    let width = width.max(36.);
+    let height = height.max(24.);
+    let font = if code {
+        ui.style().text_styles[&egui::TextStyle::Monospace].clone()
+    } else {
+        ui.style().text_styles[&egui::TextStyle::Body].clone()
+    };
+    let row_height = ui.fonts_mut(|fonts| fonts.row_height(&font)).max(1.0);
+    let rows = ((height - 12.0).max(row_height) / row_height)
+        .floor()
+        .max(1.0) as usize;
+    let residual = (height - (rows as f32 * row_height) - 12.0)
+        .max(0.0)
+        .round() as i8;
+    let margin = egui::Margin {
+        left: 8,
+        right: 8,
+        top: 6 + residual / 2,
+        bottom: 6 + residual - residual / 2,
+    };
+    let background = ui.painter().add(egui::Shape::Noop);
+    let field = ui.add_enabled(
+        enabled,
+        egui::TextEdit::multiline(value)
+            .id(id)
+            .frame(egui::Frame::NONE.inner_margin(margin))
+            .desired_width(width - 16.)
+            .min_size(egui::vec2(width, height))
+            .desired_rows(rows)
+            .text_color(tokens.foreground)
+            .font(if code {
+                egui::TextStyle::Monospace
+            } else {
+                egui::TextStyle::Body
+            })
+            .hint_text(hint),
+    );
+    let border = if invalid {
+        egui::Stroke::new(1_f32, tokens.destructive)
+    } else if field.enabled() && field.has_focus() {
+        egui::Stroke::new(2_f32, tokens.ring)
+    } else if field.hovered() {
+        egui::Stroke::new(1_f32, tokens.ring)
+    } else {
+        egui::Stroke::new(1_f32, tokens.input)
+    };
+    ui.painter().set(
+        background,
+        egui::epaint::RectShape::new(
+            field.rect,
+            4.,
+            if field.enabled() {
+                tokens.background
+            } else {
+                tokens.muted
+            },
+            border,
+            egui::StrokeKind::Inside,
+        ),
+    );
+    field
+}
+
+pub(crate) fn switch(ui: &mut egui::Ui, value: &mut bool) -> egui::Response {
+    ui.add(shadcn_egui::components::switch::Switch::new(value))
+}
+fn option_label<'a>(key: &str, option: &'a str, en: bool) -> &'a str {
+    let (english, chinese) = match option {
+        "on" => ("On", "开启"),
+        "off" if key == "YOUNG_ROUTER_CODEX_IMAGE_CONTEXT_FETCH" => {
+            ("Ask the user", "提示用户重发")
+        }
+        "off" => ("Off", "关闭"),
+        "manual" => ("Manual", "手动"),
+        "auto" => ("Auto", "自动"),
+        "path" => (
+            "File path (no config change)",
+            "文件路径（不改 Codex 配置）",
+        ),
+        "local" => ("Local", "本地"),
+        "api" => ("API", "API"),
+        "stdio" => (
+            "Local MCP (edits Codex config)",
+            "本地 MCP（会改 Codex 配置）",
+        ),
+        "http" => ("HTTP endpoint", "HTTP 端点"),
+        "error" => ("Error", "直接报错"),
+        "recovery" => ("Recover", "恢复"),
+        "recovery_cooldown" => ("Recover + cooldown", "恢复并冷却"),
+        "turn" => ("Also this turn", "也处理本轮"),
+        "history" => ("History only", "只处理历史"),
+        "inherit" => ("Inherit (advanced JSON)", "跟随（高级 JSON）"),
+        _ => return option,
+    };
+    if en { english } else { chinese }
+}
+
+const DSH_VISION_ROUTER_QUICK_KEYS: [&str; 7] = [
+    "YOUNG_ROUTER_DSH_VISION_ROUTER_ENABLED",
+    "YOUNG_ROUTER_DSH_VISION_ROUTER_BACKEND",
+    "YOUNG_ROUTER_DSH_VISION_ROUTER_FREE_FALLBACK",
+    "YOUNG_ROUTER_DSH_VISION_ROUTER_TIMEOUT_SECONDS",
+    "YOUNG_ROUTER_DSH_VISION_ROUTER_MAX_TOKENS",
+    "YOUNG_ROUTER_DSH_VISION_ROUTER_LOCAL_OLLAMA_ENABLED",
+    "YOUNG_ROUTER_DSH_VISION_ROUTER_LOCAL_LM_STUDIO_ENABLED",
+];
+const DSH_VISION_ROUTER_CONFIG_KEY: &str = "YOUNG_ROUTER_DSH_VISION_ROUTER_CONFIG_JSON";
+
+fn runtime_default<'a>(item: &'a Value) -> &'a str {
+    match txt(item, "key") {
+        "YOUNG_ROUTER_DSH_VISION_ROUTER_ENABLED"
+        | "YOUNG_ROUTER_DSH_VISION_ROUTER_FREE_FALLBACK" => "on",
+        "YOUNG_ROUTER_DSH_VISION_ROUTER_BACKEND" => "auto",
+        "YOUNG_ROUTER_DSH_VISION_ROUTER_TIMEOUT_SECONDS" => "45",
+        "YOUNG_ROUTER_DSH_VISION_ROUTER_MAX_TOKENS" => "4096",
+        "YOUNG_ROUTER_DSH_VISION_ROUTER_LOCAL_OLLAMA_ENABLED"
+        | "YOUNG_ROUTER_DSH_VISION_ROUTER_LOCAL_LM_STUDIO_ENABLED" => "off",
+        _ => txt(item, "default"),
+    }
+}
+
+fn runtime_quick_option(key: &str) -> bool {
+    DSH_VISION_ROUTER_QUICK_KEYS.contains(&key)
+}
+fn boolean_truth(value: &str) -> bool {
+    matches!(value, "1" | "true" | "yes" | "on" | "auto" | "enabled")
+}
+
+fn runtime_default_display(item: &Value, en: bool) -> String {
+    let key = txt(item, "key");
+    let kind = txt(item, "kind");
+    let default = runtime_default(item);
+    if matches!(kind, "boolean" | "toggle" | "bool" | "bool_auto") {
+        if boolean_truth(default) {
+            if en { "Enabled" } else { "已启用" }.into()
+        } else if en {
+            "Disabled".into()
+        } else {
+            "已停用".into()
+        }
+    } else if matches!(kind, "select" | "choice" | "enum") {
+        option_label(key, default, en).into()
+    } else if default.is_empty() {
+        if en { "(Empty)" } else { "(空)" }.into()
+    } else {
+        default.into()
+    }
+}
+
+fn runtime_meta_row(ui: &mut egui::Ui, item: &Value, en: bool) {
+    let secondary = ui.tokens().muted_foreground;
+    let default = runtime_default_display(item, en);
+    let help = localized(item, en, "help", "help_zh");
+    let meta = format!(
+        "{}: {default}{}",
+        if en { "Default" } else { "默认值" },
+        if help.is_empty() {
+            String::new()
+        } else {
+            format!(" · {help}")
+        }
+    );
+    // A plain horizontal row would sit its content on egui's interactive row
+    // line (interact_size.y / 2 below the cursor), which opened the gap under
+    // the field to 21 pt instead of the original's 12. An explicit top-aligned
+    // row keeps the help one 2 pt spacing below the field, like the original.
+    ui.allocate_ui_with_layout(
+        egui::Vec2::new(ui.available_width(), 0.),
+        egui::Layout::left_to_right(egui::Align::Min),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 0.;
+            ui.add_space(142.);
+            // A horizontal layout hands its children unbounded width, so the
+            // help sentence has to be given the pane's remaining width
+            // explicitly or it runs past the edge instead of wrapping.
+            let width = ui.available_width().max(120.);
+            ui.allocate_ui_with_layout(
+                egui::Vec2::new(width, 0.),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.add(egui::Label::new(RichText::new(meta).size(12.).color(secondary)).wrap());
+                },
+            );
+        },
+    );
+}
+
+fn runtime_error_row(ui: &mut egui::Ui, error: &str) {
+    let error_color = ui.tokens().destructive;
+    ui.allocate_ui_with_layout(
+        egui::Vec2::new(ui.available_width(), 0.),
+        egui::Layout::left_to_right(egui::Align::Min),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 0.;
+            ui.add_space(142.);
+            ui.add(egui::Label::new(RichText::new(error).size(12.).color(error_color)).wrap());
+        },
+    );
+}
+
+fn runtime_action_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
+    crate::providers::native_action_button(
+        ui,
+        label,
+        egui::Vec2::new(
+            crate::providers::native_tight_button_width(ui, label).max(72.),
+            20.,
+        ),
+        enabled,
+        false,
+        crate::providers::NativeButtonKind::Secondary,
+    )
+    .clicked()
+}
+
+fn paint_runtime_marker(ui: &egui::Ui, rect: egui::Rect, active: bool) {
+    if active {
+        let accent = ui.tokens().primary;
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(
+                egui::pos2(rect.left(), rect.top() + 3.),
+                egui::vec2(2., (rect.height() - 6.).max(16.)),
+            ),
+            1.,
+            accent,
+        );
+    }
+}
+
+fn paint_refresh_glyph(painter: &egui::Painter, center: egui::Pos2, color: egui::Color32) {
+    let radius = 5.2;
+    let mut points = Vec::with_capacity(13);
+    for index in 0..=12 {
+        let angle = -0.55 + index as f32 / 12. * 5.15;
+        points.push(center + egui::vec2(angle.cos() * radius, angle.sin() * radius));
+    }
+    let stroke = egui::Stroke::new(1.35_f32, color);
+    painter.add(egui::Shape::line(points, stroke));
+    let tip = center + egui::vec2(5.0, -2.1);
+    painter.line_segment([tip, tip + egui::vec2(-4.2, 0.1)], stroke);
+    painter.line_segment([tip, tip + egui::vec2(0.7, 4.1)], stroke);
+}
+
+fn runtime_reset_button(ui: &mut egui::Ui, en: bool) -> egui::Response {
+    let glyph = ui.tokens().muted_foreground;
+    let (rect, response) = ui.allocate_exact_size(egui::Vec2::new(28., 22.), egui::Sense::click());
+    let visuals = ui.style().interact(&response);
+    ui.painter().rect(
+        rect,
+        5.,
+        visuals.weak_bg_fill,
+        visuals.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
+    paint_refresh_glyph(ui.painter(), rect.center(), glyph);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            response.enabled(),
+            if en {
+                "Reset to default"
+            } else {
+                "恢复默认值"
+            },
+        )
+    });
+    response
+}
+
+fn runtime_secret_control(
+    ui: &mut egui::Ui,
+    item: &Value,
+    field: &mut SecretField,
+    en: bool,
+) -> (bool, bool) {
+    let key = txt(item, "key");
+    let label = localized(item, en, "label", "label_zh");
+    let default = runtime_default(item);
+    let snapshot_value = txt(item, "value");
+    let modified = !snapshot_value.is_empty() && snapshot_value != default;
+    let hint = if item["retained"] == true {
+        if en {
+            "Existing secret is retained until replaced or cleared."
+        } else {
+            "现有密钥会保留，直到被替换或清除。"
+        }
+    } else {
+        ""
+    };
+    let mut clear = false;
+    let mut commit = false;
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.;
+        let row = ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.;
+            ui.add_space(8.);
+            settings_label(ui, label);
+            ui.allocate_ui_with_layout(
+                egui::Vec2::new(160., 26.),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    let enabled = !field.busy();
+                    let response = native_password_field(
+                        ui,
+                        ("runtime-secret", key),
+                        &mut field.value,
+                        160.,
+                        enabled,
+                        hint,
+                    );
+                    commit |= field.changed()
+                        && (response.lost_focus()
+                            || response.has_focus()
+                                && ui.input(|input| input.key_pressed(egui::Key::Enter)));
+                },
+            );
+            ui.allocate_ui_with_layout(
+                egui::Vec2::new(72., 26.),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    clear = runtime_action_button(
+                        ui,
+                        if item["will_clear"] == true {
+                            if en { "Will Clear" } else { "将清除" }
+                        } else if en {
+                            "Clear"
+                        } else {
+                            "清除"
+                        },
+                        item["retained"] == true && item["will_clear"] != true && !field.busy(),
+                    );
+                },
+            );
+        });
+        paint_runtime_marker(ui, row.response.rect, modified);
+        if let Some(error) = &field.error {
+            runtime_error_row(ui, error);
+        }
+        runtime_meta_row(ui, item, en);
+        // With the outer list's 4 pt spacing this is the original 10 pt
+        // field-list gap.
+        ui.add_space(6.);
+    });
+    (clear, commit)
+}
+
+fn runtime_json_control(
+    ui: &mut egui::Ui,
+    item: &Value,
+    field: &mut SecretField,
+    en: bool,
+) -> (bool, bool) {
+    let key = txt(item, "key");
+    let label = localized(item, en, "label", "label_zh");
+    let help = localized(item, en, "help", "help_zh");
+    let default = runtime_default(item);
+    let snapshot_value = txt(item, "value");
+    let modified = !snapshot_value.is_empty() && snapshot_value != default;
+    let hint = if !field.loaded() {
+        if en {
+            "Reading the current configuration…"
+        } else {
+            "正在读取当前配置…"
+        }
+    } else if item["retained"] == true {
+        if en {
+            "Existing secret is retained until replaced or cleared."
+        } else {
+            "现有密钥会保留，直到被替换或清除。"
+        }
+    } else if en {
+        "Paste or type JSON here. It is validated when the settings are saved."
+    } else {
+        "在这里粘贴或输入 JSON；保存时会校验配置。"
+    };
+    let mut clear = false;
+    let mut commit = false;
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 0.;
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.;
+            ui.add_space(8.);
+            let (marker, _) =
+                ui.allocate_exact_size(egui::Vec2::new(2., 16.), egui::Sense::hover());
+            if modified {
+                ui.painter().rect_filled(marker, 1., ui.tokens().primary);
+            }
+            ui.add(egui::Label::new(RichText::new(label).semibold()));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                clear = runtime_action_button(
+                    ui,
+                    if item["will_clear"] == true {
+                        if en { "Will Clear" } else { "将清除" }
+                    } else if en {
+                        "Clear"
+                    } else {
+                        "清除"
+                    },
+                    item["retained"] == true && item["will_clear"] != true && !field.busy(),
+                );
+            });
+        });
+        let width = ui.available_width().max(120.);
+        let enabled = field.loaded() && !field.busy();
+        let invalid = field.error.is_some();
+        let response = native_text_area(
+            ui,
+            ("runtime-json", key),
+            &mut field.value,
+            width,
+            132.,
+            enabled,
+            invalid,
+            true,
+            hint,
+        );
+        if response.lost_focus() && field.loaded() && !field.busy() {
+            let next = field.value.trim();
+            if next != field.baseline.trim() {
+                if !next.is_empty() && serde_json::from_str::<Value>(next).is_err() {
+                    field.error = Some(
+                        if en {
+                            "This is not valid JSON, so the change was not saved."
+                        } else {
+                            "这不是有效的 JSON，改动未保存。"
+                        }
+                        .into(),
+                    );
+                } else {
+                    commit = true;
+                }
+            }
+        }
+        if let Some(error) = &field.error {
+            let error_color = ui.tokens().destructive;
+            ui.add(egui::Label::new(RichText::new(error).size(12.).color(error_color)).wrap());
+        }
+        ui.add_space(6.);
+        let secondary = ui.tokens().muted_foreground;
+        ui.add(
+            egui::Label::new(
+                RichText::new(if en {
+                    "Clear the field to restore the built-in template."
+                } else {
+                    "清除输入框即可恢复内置模板。"
+                })
+                .size(12.)
+                .semibold()
+                .color(secondary),
+            )
+            .wrap(),
+        );
+        if !help.is_empty() {
+            ui.add_space(3.);
+            ui.add(egui::Label::new(RichText::new(help).size(12.).color(secondary)).wrap());
+        }
+        ui.add_space(6.);
+    });
+    (clear, commit)
+}
+
+fn runtime_control(
+    ui: &mut egui::Ui,
+    item: &Value,
+    value: &mut String,
+    en: bool,
+) -> Option<String> {
+    let key = txt(item, "key");
+    let label = localized(item, en, "label", "label_zh");
+    let default = runtime_default(item);
+    let unit = localized(item, en, "unit", "unit_zh");
+    let kind = txt(item, "kind");
+    let storage_kind = txt(item, "storage_kind");
+    let boolean = matches!(kind, "boolean" | "toggle" | "bool" | "bool_auto");
+    let select = matches!(kind, "select" | "choice" | "enum");
+    let numeric = matches!(
+        storage_kind,
+        "number"
+            | "integer"
+            | "int"
+            | "float"
+            | "mb"
+            | "optional_int"
+            | "optional_float"
+            | "optional_mb"
+    ) || matches!(kind, "number" | "integer" | "int" | "float");
+    let optional = storage_kind.starts_with("optional");
+    let modified = !value.is_empty()
+        && if boolean {
+            let current = if boolean_truth(value.as_str()) {
+                "1"
+            } else {
+                "0"
+            };
+            let fallback = if boolean_truth(default) { "1" } else { "0" };
+            current != fallback
+        } else {
+            value != default
+        };
+    let text_value = !boolean && !select && !numeric;
+    let cell_width = if text_value {
+        (ui.available_width() - 8. - 128. - 6. - 72. - 6.).clamp(84., 420.)
+    } else {
+        160.
+    };
+    let mut commit: Option<String> = None;
+    let mut validation: Option<String> = None;
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.;
+        let row = ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.;
+            ui.add_space(8.);
+            settings_label(ui, label);
+            ui.allocate_ui_with_layout(
+                egui::Vec2::new(cell_width, 26.),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.;
+                    if boolean {
+                        let mut enabled = boolean_truth(value.as_str());
+                        if switch(ui, &mut enabled).changed() {
+                            let next = match (kind, enabled) {
+                                ("bool_auto", true) => "auto",
+                                ("bool_auto", false) => "off",
+                                (_, true) => "1",
+                                (_, false) => "0",
+                            };
+                            *value = next.to_owned();
+                            commit = Some(next.to_owned());
+                        }
+                    } else if select {
+                        let options: Vec<&str> = item["options"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .filter(|option| !(runtime_quick_option(key) && *option == "inherit"))
+                            .collect();
+                        let selected = if options.contains(&value.as_str()) {
+                            option_label(key, value, en).to_owned()
+                        } else {
+                            options
+                                .first()
+                                .map(|option| option_label(key, option, en))
+                                .unwrap_or(value.as_str())
+                                .to_owned()
+                        };
+                        with_native_settings_picker(ui, |ui| {
+                            egui::ComboBox::from_id_salt(("runtime-choice", key))
+                                .selected_text(selected)
+                                .width(160.)
+                                .icon(crate::providers::native_picker_icon)
+                                .show_ui(ui, |ui| {
+                                    for option in options {
+                                        if ui
+                                            .selectable_value(
+                                                value,
+                                                option.to_owned(),
+                                                option_label(key, option, en),
+                                            )
+                                            .changed()
+                                        {
+                                            commit = Some(option.to_owned());
+                                        }
+                                    }
+                                });
+                        });
+                    } else {
+                        let trimmed_now = value.trim();
+                        let parsed_now = trimmed_now.parse::<f64>().ok();
+                        let invalid = numeric
+                            && ((!optional && trimmed_now.is_empty())
+                                || (!trimmed_now.is_empty()
+                                    && (if matches!(storage_kind, "integer" | "int") {
+                                        trimmed_now.parse::<i64>().is_err()
+                                    } else {
+                                        parsed_now.is_none()
+                                    }))
+                                || item["minimum"]
+                                    .as_f64()
+                                    .zip(parsed_now)
+                                    .is_some_and(|(min, number)| number < min)
+                                || item["maximum"]
+                                    .as_f64()
+                                    .zip(parsed_now)
+                                    .is_some_and(|(max, number)| number > max));
+                        let response = native_text_field_invalid(
+                            ui,
+                            ("runtime-value", key),
+                            value,
+                            if numeric { 84. } else { cell_width },
+                            true,
+                            if optional {
+                                if en { "Use default" } else { "使用默认值" }
+                            } else {
+                                ""
+                            },
+                            invalid,
+                        );
+                        if !unit.is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(unit).size(13.).color(ui.tokens().foreground),
+                                )
+                                .truncate(),
+                            );
+                        }
+                        if response.changed() {
+                            validation = None;
+                        }
+                        if response.lost_focus()
+                            || response.has_focus()
+                                && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                        {
+                            let trimmed = value.trim();
+                            if numeric {
+                                if trimmed.is_empty() {
+                                    if optional {
+                                        commit = Some(String::new());
+                                    } else {
+                                        validation = Some(
+                                            if en {
+                                                "Enter a number"
+                                            } else {
+                                                "请输入数字"
+                                            }
+                                            .into(),
+                                        );
+                                    }
+                                } else if matches!(storage_kind, "integer" | "int")
+                                    && trimmed.parse::<i64>().is_err()
+                                {
+                                    validation = Some(
+                                        if en {
+                                            "Enter a whole number"
+                                        } else {
+                                            "请输入整数"
+                                        }
+                                        .into(),
+                                    );
+                                } else if let Ok(number) = trimmed.parse::<f64>() {
+                                    if item["minimum"].as_f64().is_some_and(|min| number < min)
+                                        || item["maximum"].as_f64().is_some_and(|max| number > max)
+                                    {
+                                        validation = Some(
+                                            match (
+                                                item["minimum"].as_f64(),
+                                                item["maximum"].as_f64(),
+                                            ) {
+                                                (Some(min), Some(max)) if en => {
+                                                    format!("Enter a value between {min} and {max}")
+                                                }
+                                                (Some(min), Some(max)) => {
+                                                    format!("请输入 {min} - {max} 之间的值")
+                                                }
+                                                (Some(min), _) if en => {
+                                                    format!("Enter a value of at least {min}.")
+                                                }
+                                                (Some(min), _) => {
+                                                    format!("请输入不小于 {min} 的值。")
+                                                }
+                                                (_, Some(max)) if en => {
+                                                    format!("Enter a value no greater than {max}.")
+                                                }
+                                                (_, Some(max)) => {
+                                                    format!("请输入不大于 {max} 的值。")
+                                                }
+                                                _ => if en {
+                                                    "Enter a number"
+                                                } else {
+                                                    "请输入数字"
+                                                }
+                                                .into(),
+                                            },
+                                        );
+                                    } else if value.trim() != txt(item, "value") {
+                                        commit = Some(value.clone());
+                                    }
+                                } else {
+                                    validation = Some(
+                                        if en {
+                                            "Enter a number"
+                                        } else {
+                                            "请输入数字"
+                                        }
+                                        .into(),
+                                    );
+                                }
+                            } else if value != txt(item, "value") {
+                                commit = Some(value.clone());
+                            }
+                        }
+                    }
+                },
+            );
+            ui.allocate_ui_with_layout(
+                egui::Vec2::new(72., 26.),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    if modified && runtime_reset_button(ui, en).clicked() {
+                        *value = default.to_owned();
+                        validation = None;
+                        commit = Some(default.to_owned());
+                    }
+                },
+            );
+        });
+        paint_runtime_marker(ui, row.response.rect, modified);
+        if let Some(error) = &validation {
+            runtime_error_row(ui, error);
+        }
+        runtime_meta_row(ui, item, en);
+        // With the outer list's 4 pt spacing this is the original 10 pt
+        // field-list gap.
+        ui.add_space(6.);
+    });
+    commit
+}
+
+#[cfg(test)]
+#[test]
+fn log_column_divider_reports_horizontal_drag_delta() {
+    use egui::{Event, PointerButton, RawInput};
+
+    let context = egui::Context::default();
+    let start = std::cell::Cell::new(None);
+    let delta = std::cell::Cell::new(None);
+    let frame = |events| {
+        let _ = context.run(
+            RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(320., 120.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let header =
+                        egui::Rect::from_min_size(egui::pos2(10., 10.), egui::vec2(300., 24.));
+                    let boundary = 110.;
+                    start.set(Some(egui::pos2(boundary, header.center().y)));
+                    delta.set(log_column_resize(
+                        ui,
+                        boundary,
+                        header,
+                        egui::Id::new("test-log-column-resize"),
+                    ));
+                });
+            },
+        );
+    };
+    frame(vec![]);
+    let press = start.get().expect("header renders");
+    frame(vec![
+        Event::PointerMoved(press),
+        Event::PointerButton {
+            pos: press,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]);
+    let mut moved = 0.;
+    let mut seen = None;
+    for _ in 0..8 {
+        moved += 8.;
+        frame(vec![Event::PointerMoved(egui::pos2(
+            press.x + moved,
+            press.y,
+        ))]);
+        if let Some(value) = delta.get() {
+            seen = Some(value);
+        }
+    }
+    assert!(seen.is_some_and(|value| value > 0.), "drag delta {seen:?}");
+    frame(vec![Event::PointerButton {
+        pos: egui::pos2(press.x + moved, press.y),
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+}
+
+#[test]
+fn decision_buttons_treat_return_as_the_default_answer() {
+    use egui::{Event, Key, Modifiers, RawInput};
+
+    for primary_blue in [true, false] {
+        let context = egui::Context::default();
+        let answer = std::cell::Cell::new(DecisionResult::Open);
+        let _ = context.run(
+            RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(420., 160.),
+                )),
+                events: vec![Event::Key {
+                    key: Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    answer.set(decision_buttons(
+                        ui,
+                        "Keep Editing",
+                        if primary_blue {
+                            "Reload"
+                        } else {
+                            "Discard changes"
+                        },
+                        primary_blue,
+                    ));
+                });
+            },
+        );
+        assert_eq!(answer.get(), DecisionResult::Confirm);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn runtime_reset_button_keeps_its_hit_area_and_click_action() {
+    use egui::{Event, PointerButton, RawInput};
+
+    let context = egui::Context::default();
+    let rect = std::cell::Cell::new(None);
+    let clicked = std::cell::Cell::new(false);
+    let frame = |events| {
+        let _ = context.run(
+            RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(320., 80.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let response = runtime_reset_button(ui, true);
+                    rect.set(Some(response.rect));
+                    clicked.set(response.clicked());
+                });
+            },
+        );
+    };
+    frame(vec![]);
+    let button = rect.get().expect("reset button renders");
+    assert_eq!(button.size(), egui::vec2(28., 22.));
+    let point = button.center();
+    frame(vec![
+        Event::PointerMoved(point),
+        Event::PointerButton {
+            pos: point,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        },
+        Event::PointerButton {
+            pos: point,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]);
+    assert!(clicked.get());
+}
+
+#[cfg(test)]
+#[test]
+fn runtime_fields_render_defaults_and_keep_private_json_out_of_plain_controls() {
+    use egui::{RawInput, epaint::Shape};
+    let context = egui::Context::default();
+    let toggle = json!({"key":"toggle","label":"Parallel requests","kind":"toggle","value":"1","default":"1"});
+    let optional = json!({"key":"opt","label":"Optional timeout","kind":"integer","storage_kind":"optional_int","value":"","default":"","minimum":0,"maximum":120,"help":"Leave empty for no limit"});
+    let mut enabled = String::from("1");
+    let mut optional_value = String::new();
+    let mut draw = |events| {
+        let out = context.run(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.push_id("toggle", |ui| {
+                        let _ = runtime_control(ui, &toggle, &mut enabled, true);
+                    });
+                    ui.push_id("opt", |ui| {
+                        let _ = runtime_control(ui, &optional, &mut optional_value, true);
+                    });
+                });
+            },
+        );
+        out.shapes
+            .into_iter()
+            .filter_map(|clipped| match clipped.shape {
+                Shape::Text(t) => Some((
+                    t.galley.text().to_owned(),
+                    t.visual_bounding_rect().center(),
+                )),
+                _ => None,
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    let rendered = draw(vec![]);
+    assert_eq!(enabled, "1");
+    assert!(rendered.contains_key("Parallel requests"));
+    assert!(rendered.contains_key("Optional timeout"));
+    assert!(
+        rendered
+            .keys()
+            .any(|text| text.contains("Default: Enabled"))
+    );
+    assert_eq!(optional_value, "");
+}
+
+#[test]
+fn settings_text_field_is_centered_and_focuses_from_its_side_inset() {
+    use egui::{Event, PointerButton, RawInput};
+
+    let ctx = egui::Context::default();
+    let mut value = String::new();
+    let mut frame = |ctx: &egui::Context, events| {
+        let mut measured = None;
+        let _ = ctx.run(
+            RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(640., 240.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let response =
+                        native_text_field(ui, "settings-test", &mut value, 220., true, "");
+                    measured = Some((response.id, response.rect, response.has_focus()));
+                });
+            },
+        );
+        measured.expect("the test panel rendered")
+    };
+    let (id, rect, focused) = frame(&ctx, vec![]);
+    assert!(!focused);
+    assert!((rect.width() - 220.).abs() < 0.1, "{rect:?}");
+    assert!((rect.height() - 26.).abs() < 0.1, "{rect:?}");
+
+    let side_inset = egui::pos2(rect.left() + 4., rect.center().y);
+    let clicked = frame(
+        &ctx,
+        vec![
+            Event::PointerMoved(side_inset),
+            Event::PointerButton {
+                pos: side_inset,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            Event::PointerButton {
+                pos: side_inset,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    assert_eq!(clicked.0, id);
+    assert!(clicked.2, "clicking the side inset should focus the editor");
+}
+
+#[test]
+fn settings_picker_uses_compact_native_control_height() {
+    use egui::RawInput;
+
+    let context = egui::Context::default();
+    let mut height = None;
+    let _ = context.run(
+        RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(320., 120.),
+            )),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let picker = with_native_settings_picker(ui, |ui| {
+                    egui::ComboBox::from_id_salt("settings-picker-size")
+                        .selected_text("English")
+                        .width(160.)
+                        .show_ui(ui, |ui| {
+                            ui.label("English");
+                        })
+                });
+                height = Some(picker.response.rect.height());
+            });
+        },
+    );
+    assert_eq!(height, Some(20.));
+}
+
+#[test]
+fn a_short_log_cell_states_its_long_form_under_the_pointer() {
+    let row = json!({
+        "client_surface": "openai-chat-completions",
+        "upstream_surface": "anthropic-messages",
+        "status": "refused",
+        "reason": "no_available_deployment",
+    });
+    // The one cell this table abbreviates still answers in full on hover, and
+    // a cell that only ever showed its own text declares no hover tip at all.
+    assert_eq!(log_cell(&row, "protocol", true), "C→M");
+    assert_eq!(
+        log_cell_tooltip(&row, "requests", "protocol", true),
+        "Chat → Messages"
+    );
+    // The status cell hovers to the row's detail, which is the same sentence
+    // the detail column carries.
+    assert_eq!(
+        log_cell_tooltip(&row, "requests", "request_status", true),
+        log_cell(&row, "detail", true)
+    );
+    assert!(log_cell_tooltip(&row, "requests", "time", true).is_empty());
+    assert!(log_cell_tooltip(&row, "service", "protocol", true).is_empty());
+}
+
+#[test]
+fn log_empty_surface_fills_the_pane_and_centers_its_sentence() {
+    use egui::{RawInput, epaint::Shape};
+    let context = egui::Context::default();
+    crate::install_style(&context);
+    let mut pane = None;
+    let output = context.run(
+        RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800., 400.),
+            )),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                pane = Some(ui.available_rect_before_wrap());
+                log_empty_surface(ui, "还没有日志条目。", false);
+            });
+        },
+    );
+    let pane = pane.expect("pane");
+    let mut text = None;
+    let mut bezel = None;
+    for clipped in output.shapes {
+        match clipped.shape {
+            Shape::Text(shape) if shape.galley.text() == "还没有日志条目。" => {
+                text = Some(shape.visual_bounding_rect());
+            }
+            Shape::Rect(shape) if shape.stroke.width > 0. => bezel = Some(shape.rect),
+            _ => {}
+        }
+    }
+    let text = text.expect("the sentence is drawn");
+    let bezel = bezel.expect("the surface takes the separator bezel");
+    assert!((bezel.width() - pane.width()).abs() < 1., "{bezel:?}");
+    assert!((bezel.height() - pane.height()).abs() < 1., "{bezel:?}");
+    // The ink of a full-width closing mark stops short of the line's advance,
+    // so the drawn bounds sit a couple of points left of the layout center.
+    assert!((text.center().x - bezel.center().x).abs() < 8., "{text:?}");
+    assert!((text.center().y - bezel.center().y).abs() < 2., "{text:?}");
+}
+
+#[test]
+fn a_log_cell_is_cut_with_an_ellipsis_only_when_the_column_cannot_hold_it() {
+    use egui::RawInput;
+    let context = egui::Context::default();
+    crate::install_style(&context);
+    let mut measured = None;
+    let _ = context.run(
+        RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(400., 200.),
+            )),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let fits = log_cell_galley(ui, "success".into(), 90., egui::Color32::BLACK);
+                let cut = log_cell_galley(
+                    ui,
+                    "deepseek-v4.1-flash-1214".into(),
+                    90.,
+                    egui::Color32::BLACK,
+                );
+                let roomy = log_cell_galley(
+                    ui,
+                    "deepseek-v4.1-flash-1214".into(),
+                    260.,
+                    egui::Color32::BLACK,
+                );
+                measured = Some((
+                    fits.elided,
+                    cut.elided,
+                    roomy.elided,
+                    cut.rows.len(),
+                    cut.job.wrap.overflow_character,
+                ));
+            });
+        },
+    );
+    let (fits, cut, roomy, rows, character) = measured.expect("cell galleys");
+    assert!(!fits);
+    assert!(cut);
+    assert!(!roomy);
+    assert_eq!(rows, 1);
+    assert_eq!(character, Some('…'));
+}
+
+#[test]
+fn request_log_columns_fit_content_and_keep_original_floors() {
+    use egui::RawInput;
+    let rows = vec![json!({
+        "time": "12-21 21:18:50",
+        "protocol": "responses",
+        "stream": true,
+        "public_model": "deepseek-v4.1-flash",
+        "upstream_model": "deepseek-v4.1-flash-1214",
+        "provider": "hanbao",
+        "api_key_name": "default",
+        "status": "success",
+        "time_to_first_token_ms": 5500,
+        "duration_ms": 6100,
+        "usage": {"output_tokens": 250},
+        "cache_read_tokens": 409,
+        "prompt_tokens": 410
+    })];
+    let refs = rows.iter().collect::<Vec<_>>();
+    let context = egui::Context::default();
+    crate::install_style(&context);
+    let mut widths = None;
+    let _ = context.run(
+        RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(790., 600.),
+            )),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let columns =
+                    fit_log_columns(ui, log_columns("requests", false, &refs), &refs, false);
+                assert_eq!(columns[6].0, "密钥名");
+                widths = Some(
+                    columns
+                        .into_iter()
+                        .map(|(_, width, _)| width)
+                        .collect::<Vec<_>>(),
+                );
+            });
+        },
+    );
+    let widths = widths.expect("columns");
+    assert_eq!(&widths[..3], &[120., 56., 88.]);
+    assert!((140. ..=150.).contains(&widths[3]));
+    assert!((140. ..=150.).contains(&widths[4]));
+    assert!(widths[6] <= 144.);
+}
+
+#[cfg(test)]
+#[test]
+fn general_web_address_link_keeps_the_system_link_ink_without_decoration() {
+    let ctx = egui::Context::default();
+    crate::install_style(&ctx);
+    let rect = std::cell::Cell::new(egui::Rect::NOTHING);
+    let run = |pointer: Option<egui::Pos2>| {
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(260., 60.),
+                )),
+                events: pointer
+                    .map(|point| vec![egui::Event::PointerMoved(point)])
+                    .unwrap_or_default(),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let response = general_web_address_link(ui, "http://127.0.0.1:12390/ui");
+                    rect.set(response.rect);
+                });
+            },
+        );
+        let (color, underline) = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(shape) if shape.galley.text() == "http://127.0.0.1:12390/ui" => {
+                    Some((
+                        shape.galley.job.sections[0].format.color,
+                        shape.underline.width,
+                    ))
+                }
+                _ => None,
+            })
+            .expect("the address text should be painted");
+        (color, underline, output.platform_output.cursor_icon)
+    };
+
+    let (color, underline, cursor) = run(None);
+    assert_eq!(color, crate::theme::Tokens::from_context(&ctx).primary);
+    assert_eq!(underline, 0., "the address carries no underline");
+    assert_eq!(cursor, egui::CursorIcon::Default);
+
+    let (_, _, hover_cursor) = run(Some(rect.get().center()));
+    assert_eq!(
+        hover_cursor,
+        egui::CursorIcon::Default,
+        "the original Pressable sets no pointer cursor"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn action_timestamps_use_the_clock_today_and_the_date_once_older() {
+    let now = web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
+        .expect("clock")
+        .as_millis();
+    let today = format_action_timestamp(&format!("{now}"));
+    assert_eq!(today.len(), 5, "{today}");
+    assert_eq!(today.as_bytes()[2], b':', "{today}");
+    let older = format_action_timestamp("946684800000");
+    assert_eq!(older.len(), 11, "{older}");
+    assert_eq!(older.as_bytes()[5], b' ', "{older}");
+    assert_eq!(format_action_timestamp("not a time"), "not a time");
+}
+
+#[cfg(test)]
+#[test]
+fn requests_cache_column_appears_only_when_a_page_states_cache_usage() {
+    let plain = vec![json!({"status": "success", "usage": {"input_tokens": 100}})];
+    let plain_refs = plain.iter().collect::<Vec<_>>();
+    assert!(
+        !log_columns("requests", true, &plain_refs)
+            .iter()
+            .any(|(_, _, field)| *field == "cache")
+    );
+
+    let measured = vec![json!({
+        "status": "success",
+        "usage": {"input_tokens": 100},
+        "cache_read_tokens": 25
+    })];
+    let measured_refs = measured.iter().collect::<Vec<_>>();
+    let columns = log_columns("requests", true, &measured_refs);
+    let cache = columns
+        .iter()
+        .position(|(_, _, field)| *field == "cache")
+        .expect("cache share adds its column");
+    assert_eq!(columns[cache + 1].2, "detail");
+    assert_eq!(log_cell(measured_refs[0], "cache", true), "25%");
+}
+
+#[cfg(test)]
+#[test]
+fn recovery_details_translate_every_structured_field_and_drop_bad_units() {
+    let raw = "attempt=2 · timeout=30s · cooldown=12s · failures=3 · retry=5s · reason=rate_limit";
+    assert_eq!(
+        recovery_detail_label(raw, true),
+        "Attempt 2 | Attempt budget 30s | Cooldown 12s | 3 consecutive failed attempts | Poll interval 5s | Rate limited"
+    );
+    assert_eq!(
+        recovery_detail_label(raw, false),
+        "第 2 次尝试 | 本次尝试上限 30 秒 | 冷却 12 秒 | 连续 3 次尝试失败 | 轮询间隔 5 秒 | 触发速率限制"
+    );
+    assert_eq!(
+        recovery_detail_label("timeout=30 · failures=abc · cooldown=4 · retry=2", true),
+        ""
+    );
+    assert_eq!(
+        recovery_detail_label("reason=upstream_channel_refused", false),
+        "站点通道拒绝"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn webdav_conflict_rows_use_remote_as_baseline_and_preserve_content() {
+    let rows = webdav_conflict_rows(
+        "shared: true\nlocal-only: yes\n",
+        "shared: true\nremote-only: yes\n",
+    );
+    assert_eq!(rows.len(), 4);
+    assert_eq!(rows[0].kind, ConflictDiffKind::Context);
+    assert_eq!(
+        (rows[0].remote_line, rows[0].local_line),
+        (Some(1), Some(1))
+    );
+    assert_eq!(rows[1].kind, ConflictDiffKind::Added);
+    assert_eq!((rows[1].remote_line, rows[1].local_line), (None, Some(2)));
+    assert_eq!(rows[2].kind, ConflictDiffKind::Removed);
+    assert_eq!((rows[2].remote_line, rows[2].local_line), (Some(2), None));
+    assert_eq!(rows[1].text, "local-only: yes");
+    assert_eq!(rows[2].text, "remote-only: yes");
+    assert_eq!(rows[3].kind, ConflictDiffKind::Context);
+    assert_eq!(
+        (rows[3].remote_line, rows[3].local_line),
+        (Some(3), Some(3))
+    );
+    assert!(rows[3].text.is_empty());
+
+    let middle = webdav_conflict_rows(
+        "first\nlocal change\nlast\n",
+        "first\nremote change\nlast\n",
+    );
+    assert_eq!(middle.len(), 5);
+    assert_eq!(middle[3].kind, ConflictDiffKind::Context);
+    assert_eq!(middle[3].text, "last");
+    assert_eq!(
+        (middle[3].remote_line, middle[3].local_line),
+        (Some(3), Some(3))
+    );
+    let empty = webdav_conflict_rows("", "");
+    assert_eq!(empty.len(), 1);
+    assert_eq!(empty[0].kind, ConflictDiffKind::Context);
+    assert!(empty[0].text.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn webdav_conflict_summary_splits_hunks_and_uses_side_specific_ranges() {
+    let rows = webdav_conflict_rows(
+        "a\nlocal one\nb\nlocal two\nc\n",
+        "a\nremote one\nb\nremote two\nc\n",
+    );
+    let hunks = webdav_conflict_hunks(&rows);
+    assert_eq!(hunks.len(), 2);
+    assert_eq!(hunks[0].kind, ConflictDiffHunkKind::Changed);
+    assert_eq!(hunks[0].range, "L2");
+    assert_eq!(hunks[0].before, ["remote one"]);
+    assert_eq!(hunks[0].after, ["local one"]);
+    assert_eq!(hunks[1].kind, ConflictDiffHunkKind::Changed);
+    assert_eq!(hunks[1].range, "L4");
+    assert_eq!(hunks[1].before, ["remote two"]);
+    assert_eq!(hunks[1].after, ["local two"]);
+    assert_eq!(hunks.iter().map(|hunk| hunk.changed).sum::<usize>(), 2);
+
+    let added = webdav_conflict_hunks(&webdav_conflict_rows("a\nb\n", "a\n"));
+    assert_eq!(added[0].kind, ConflictDiffHunkKind::Added);
+    assert_eq!(added[0].range, "L2");
+    assert_eq!(added[0].added, 1);
+    assert!(added[0].before.is_empty());
+
+    let deleted = webdav_conflict_hunks(&webdav_conflict_rows("a\n", "a\nb\n"));
+    assert_eq!(deleted[0].kind, ConflictDiffHunkKind::Deleted);
+    assert_eq!(deleted[0].range, "L2");
+    assert_eq!(deleted[0].deleted, 1);
+    assert!(deleted[0].after.is_empty());
+}
+
+#[cfg(test)]
+#[test]
+fn webdav_conflict_uses_the_original_file_language_and_syntax_highlighting() {
+    assert_eq!(
+        webdav_conflict_language("relay_accounts"),
+        crate::assistant::EditorLanguage::Json
+    );
+    assert_eq!(
+        webdav_conflict_language("disabled_models"),
+        crate::assistant::EditorLanguage::Yaml
+    );
+    assert_eq!(
+        webdav_conflict_language("config"),
+        crate::assistant::EditorLanguage::Yaml
+    );
+
+    let json_source = r#"{"account":"relay"}"#;
+    let json = crate::assistant::syntax_layout_job(
+        json_source,
+        webdav_conflict_language("relay_accounts"),
+        400.,
+    );
+    assert!(json.sections.iter().any(|section| {
+        &json_source[section.byte_range.clone()] == r#""account""#
+            && section.format.color == egui::Color32::from_rgb(49, 132, 149)
+    }));
+    assert!(json.sections.iter().any(|section| {
+        &json_source[section.byte_range.clone()] == "\"relay\""
+            && section.format.color == egui::Color32::from_rgb(3, 106, 7)
+    }));
+
+    let yaml_source = "providers: {}";
+    let yaml =
+        crate::assistant::syntax_layout_job(yaml_source, webdav_conflict_language("config"), 400.);
+    assert!(yaml.sections.iter().any(|section| {
+        &yaml_source[section.byte_range.clone()] == "providers"
+            && section.format.color == egui::Color32::from_rgb(0, 22, 142)
+    }));
+}
+
+#[cfg(test)]
+#[test]
+fn webdav_conflict_footer_reports_state_and_recorded_time() {
+    let now = web_time::SystemTime::now()
+        .duration_since(web_time::UNIX_EPOCH)
+        .expect("clock")
+        .as_millis()
+        .to_string();
+    let time = format_action_timestamp(&now);
+    assert_eq!(
+        webdav_conflict_footer(true, true, false, None, false, &now),
+        "Reading both sides…"
+    );
+    assert_eq!(
+        webdav_conflict_footer(true, false, true, None, true, &now),
+        "Syncing…"
+    );
+    assert_eq!(
+        webdav_conflict_footer(false, false, true, None, true, &now),
+        "正在同步…"
+    );
+    assert_eq!(
+        webdav_conflict_footer(true, false, false, None, true, &now),
+        format!("+ only on this Mac    − only on the remote  ·  Compared at {time}")
+    );
+    assert_eq!(
+        webdav_conflict_footer(false, false, false, None, false, &now),
+        webdav_conflict_unavailable(false)
+    );
+    assert_eq!(
+        webdav_conflict_footer(true, false, false, Some("choose failed"), true, &now),
+        "choose failed"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn route_trace_totals_use_the_same_filter_as_the_visible_requests() {
+    let log = json!({
+        "line_count": 2,
+        "records": [
+            {"request_id":"alpha", "time":"2026-12-21T10:00:00Z", "model":"m", "route":{"provider":"p", "upstream_model":"u", "deployment_id":"d1"}},
+            {"request_id":"beta", "time":"2026-12-21T10:00:01Z", "model":"m", "route":{"provider":"p", "upstream_model":"u", "deployment_id":"d2"}}
+        ]
+    });
+    assert_eq!(
+        route_trace_totals(&log, "alpha", true),
+        "Requests: 1 · Trace events: 1"
+    );
+    assert_eq!(
+        route_trace_totals(&log, "alpha", false),
+        "1 个请求 · 1 条跟踪事件"
+    );
+    assert_eq!(
+        route_trace_totals(&log, "", true),
+        "Requests: 2 · Trace events: 2"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn route_trace_visible_requests_wait_for_scroll_idle() {
+    fn request(model: &str) -> RouteTraceRequest {
+        RouteTraceRequest {
+            time: String::new(),
+            model: model.into(),
+            attempts: Vec::new(),
+            rows: Vec::new(),
+            route_summary: String::new(),
+            outcome: String::new(),
+        }
+    }
+
+    let mut state = RouteTraceScrollState::default();
+    assert_eq!(
+        state.requests_for_frame(vec![request("one")], 1.0)[0].model,
+        "one"
+    );
+    assert!(state.observe_timeline_scroll(egui::vec2(0., 20.), 1.0));
+    assert_eq!(
+        state.requests_for_frame(vec![request("two")], 1.05)[0].model,
+        "one"
+    );
+    assert_eq!(
+        state.requests_for_frame(vec![request("three")], 1.10)[0].model,
+        "one"
+    );
+    assert!(state.observe_timeline_scroll(egui::vec2(0., 30.), 1.10));
+    assert_eq!(
+        state.requests_for_frame(vec![request("four")], 1.20)[0].model,
+        "one"
+    );
+    assert_eq!(
+        state.requests_for_frame(vec![request("four")], 1.251)[0].model,
+        "four"
+    );
+    assert_eq!(
+        state.requests_for_frame(vec![request("five")], 1.30)[0].model,
+        "five"
+    );
+    state.reset();
+    assert_eq!(
+        state.requests_for_frame(vec![request("after-reset")], 2.0)[0].model,
+        "after-reset"
+    );
+    assert!(!state.scrolling);
+    assert!(state.idle_at.is_none());
+
+    let mut sidebar = RouteTraceScrollState::default();
+    let _ = sidebar.requests_for_frame(vec![request("first")], 1.0);
+    assert!(sidebar.observe_sidebar_scroll(egui::vec2(0., 12.), 1.0));
+    assert_eq!(
+        sidebar.requests_for_frame(vec![request("second")], 1.05)[0].model,
+        "first"
+    );
+    assert!(!sidebar.observe_timeline_scroll(egui::Vec2::ZERO, 1.05));
+}
+
+#[cfg(test)]
+#[test]
+fn deep_link_log_tabs_reset_the_view_and_unknown_tabs_return_to_requests() {
+    let mut settings = Settings::default();
+    settings.tab = 4;
+    settings.filter = "stale".into();
+    settings.log = Some(json!({"records": []}));
+    settings.log_error = Some("old error".into());
+    settings.log_filter_queued = true;
+    settings.log_filter_changed_at = Some(3.);
+    settings.log_selected = Some(2);
+    settings.log_run_selected = Some(1);
+    settings.log_detail = Some(json!({"row": 2}));
+    settings.online_usage_pending_source = Some("relay".into());
+    settings.online_usage_pending_action = Some("refresh");
+    settings.log_last_poll = Some(7.);
+
+    settings.open_logs_tab("online-usage");
+    assert_eq!(settings.tab, 5);
+    assert!(settings.filter.is_empty());
+    assert!(settings.log.is_none());
+    assert!(settings.log_error.is_none());
+    assert!(!settings.log_filter_queued);
+    assert!(settings.log_filter_changed_at.is_none());
+    assert!(settings.log_selected.is_none());
+    assert!(settings.log_run_selected.is_none());
+    assert!(settings.log_detail.is_none());
+    assert!(settings.online_usage_pending_source.is_none());
+    assert!(settings.online_usage_pending_action.is_none());
+    assert!(settings.log_last_poll.is_none());
+
+    settings.open_logs_tab("not-a-tab");
+    assert_eq!(settings.tab, 0);
+
+    settings.open_webdav_settings();
+    assert!(settings.webdav_open);
+}
+
+#[cfg(test)]
+#[test]
+fn webdav_conflict_editor_menu_uses_the_original_read_only_entries() {
+    use egui::{Event, PointerButton, RawInput};
+
+    fn texts(shape: &egui::Shape, out: &mut Vec<String>) {
+        match shape {
+            egui::Shape::Text(text) => out.push(text.galley.text().to_owned()),
+            egui::Shape::Vec(shapes) => {
+                for shape in shapes {
+                    texts(shape, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn text_center(shape: &egui::Shape, needle: &str) -> Option<egui::Pos2> {
+        match shape {
+            egui::Shape::Text(text) if text.galley.text() == needle => {
+                Some(text.visual_bounding_rect().center())
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().find_map(|shape| text_center(shape, needle)),
+            _ => None,
+        }
+    }
+
+    fn draw(
+        context: &egui::Context,
+        text: &mut String,
+        id: egui::Id,
+        area: &std::cell::Cell<egui::Rect>,
+        events: Vec<Event>,
+    ) -> egui::FullOutput {
+        context.run(
+            RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(480., 300.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let response = egui::TextEdit::multiline(text)
+                        .id(id)
+                        .interactive(true)
+                        .show(ui)
+                        .response;
+                    area.set(response.rect);
+                    webdav_conflict_editor_menu(&response, id, text, true);
+                });
+            },
+        )
+    }
+
+    let context = egui::Context::default();
+    let id = egui::Id::new("webdav-conflict-menu-test-editor");
+    let mut text = "alpha\nbeta\n".to_owned();
+    let area = std::cell::Cell::new(egui::Rect::NOTHING);
+    let _ = draw(&context, &mut text, id, &area, vec![]);
+    let point = area.get().center();
+    let output = draw(
+        &context,
+        &mut text,
+        id,
+        &area,
+        vec![
+            Event::PointerMoved(point),
+            Event::PointerButton {
+                pos: point,
+                button: PointerButton::Secondary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            Event::PointerButton {
+                pos: point,
+                button: PointerButton::Secondary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    let follow_up = draw(&context, &mut text, id, &area, vec![]);
+    let mut labels = Vec::new();
+    for clipped in output.shapes.iter().chain(follow_up.shapes.iter()) {
+        texts(&clipped.shape, &mut labels);
+    }
+    for label in ["Undo", "Redo", "Cut", "Copy", "Paste", "Select all"] {
+        assert!(
+            labels.contains(&label.to_owned()),
+            "missing {label}: {labels:?}"
+        );
+    }
+    let ordered = ["Undo", "Redo", "Cut", "Copy", "Paste", "Select all"]
+        .map(|label| labels.iter().position(|text| text == label).expect("label"));
+    assert!(ordered.windows(2).all(|pair| pair[0] < pair[1]));
+
+    let select_all = follow_up
+        .shapes
+        .iter()
+        .find_map(|clipped| text_center(&clipped.shape, "Select all"))
+        .expect("Select all item");
+    let _ = draw(
+        &context,
+        &mut text,
+        id,
+        &area,
+        vec![
+            Event::PointerMoved(select_all),
+            Event::PointerButton {
+                pos: select_all,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            },
+            Event::PointerButton {
+                pos: select_all,
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ],
+    );
+    let range = egui::TextEdit::load_state(&context, id)
+        .expect("editor state")
+        .cursor
+        .char_range()
+        .expect("cursor range");
+    assert_eq!(range.as_sorted_char_range(), 0..text.chars().count());
+}

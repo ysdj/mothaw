@@ -1,1 +1,0 @@
-"""WebDAV configuration synchronization implementation."""

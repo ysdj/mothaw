@@ -1,0 +1,388 @@
+[
+  {
+    "stem": "anthropic-claude-haiku-4.5__anthropic",
+    "model": "anthropic/claude-haiku-4.5",
+    "values": {
+      "tok-english": "56",
+      "tok-chinese": "98",
+      "tok-code": "72",
+      "tok-emoji": "120",
+      "template-offset": "+8 (delta 7)",
+      "err-maxtokens": "router-validated (no upstream signal)",
+      "err-code-family": "router-validated (no upstream signal)",
+      "finish-vocab": "end_turn · max_tokens",
+      "lp-geometry": "logprobs-unsupported"
+    },
+    "official": true
+  },
+  {
+    "stem": "anthropic-claude-opus-5__anthropic",
+    "model": "anthropic/claude-opus-5",
+    "values": {
+      "tok-english": "79",
+      "tok-chinese": "97",
+      "tok-emoji": "119",
+      "template-offset": "+7 (delta 7)",
+      "err-maxtokens": "router-validated (no upstream signal)",
+      "err-code-family": "router-validated (no upstream signal)",
+      "finish-vocab": "end_turn · max_tokens",
+      "lp-geometry": "logprobs-unsupported"
+    },
+    "official": true
+  },
+  {
+    "stem": "anthropic-claude-sonnet-5__anthropic",
+    "model": "anthropic/claude-sonnet-5",
+    "values": {
+      "tok-english": "79",
+      "tok-chinese": "97",
+      "tok-code": "93",
+      "tok-emoji": "119",
+      "template-offset": "+7 (delta 7)",
+      "err-maxtokens": "router-validated (no upstream signal)",
+      "err-code-family": "router-validated (no upstream signal)",
+      "finish-vocab": "end_turn · max_tokens",
+      "lp-geometry": "logprobs-unsupported"
+    },
+    "official": true
+  },
+  {
+    "stem": "deepseek-deepseek-v4-flash__siliconflow",
+    "model": "deepseek/deepseek-v4-flash",
+    "values": {
+      "tok-english": "49",
+      "tok-chinese": "53",
+      "tok-code": "62",
+      "tok-emoji": "83",
+      "template-offset": "+5 (delta 7)",
+      "err-maxtokens": "router-validated (no upstream signal)",
+      "err-code-family": "router-validated (no upstream signal)",
+      "finish-vocab": "stop · stop",
+      "lp-geometry": "logprobs-unsupported"
+    },
+    "official": false
+  },
+  {
+    "stem": "deepseek-deepseek-v4-pro__gmicloud",
+    "model": "deepseek/deepseek-v4-pro",
+    "values": {
+      "tok-english": "49",
+      "tok-chinese": "132",
+      "tok-code": "-17",
+      "tok-emoji": "83",
+      "template-offset": "+5 (delta 7)",
+      "err-maxtokens": "router-validated (no upstream signal)",
+      "err-code-family": "router-validated (no upstream signal)",
+      "finish-vocab": "stop · length",
+      "lp-geometry": "logprobs-unsupported"
+    },
+    "official": false
+  },
+  {
+    "stem": "google-gemini-3.7-flash__google-ai-studio",
+    "model": "google/gemini-3.7-flash",
+    "values": {
+      "err-maxtokens": "router-validated (no upstream signal)",
+      "err-code-family": "router-validated (no upstream signal)",
+      "finish-vocab": "STOP · MAX_TOKENS",
+      "lp-geometry": "logprobs-unsupported"
+    },
+    "official": false
+  },
+  {
+    "stem": "google-gemma-3-27b-it__deepinfra",
+    "model": "google/gemma-3-27b-it",
+    "values": {
+      "tok-english": "44",
+      "tok-chinese": "57",
+      "tok-code": "68",
+      "tok-emoji": "73",
+      "template-offset": "+10 (delta 7)",
+      "err-maxtokens": "router-validated (no upstream signal)",
+      "err-code-family": "router-validated (no upstream signal)",
+      "finish-vocab": "stop · length",
+      "lp-geometry": "logprobs-unsupported"
+    },
+    "official": false
+  },
+  {
+    "stem": "minimax-minimax-m3__atlascloud",
+    "model": "minimax/minimax-m3",
+    "values": {
+      "tok-english": "49",
+      "tok-chinese": "53",
+      "tok-code": "60",
+      "tok-emoji": "83",
+      "template-offset": "+199 (delta 7)",
+      "err-maxtokens": "router-validated (no upstream signal)",
+      "err-code-family": "router-validated (no upstream signal)",
+      "finish-vocab": "stop · length",
+      "lp-geometry": "logprobs-unsupported"
+    },
+    "official": false
+  },
+  {
+    "stem": "moonshotai-kimi-k3__digitalocean",
+    "model": "moonshotai/kimi-k3",
+    "values": {
+      "tok-english": "47",
+      "tok-chinese": "50",
+      "tok-code": "60",
+      "tok-emoji": "76",
+      "template-offset": "+89 (delta 7)",
+      "err-maxtokens": "router-validated (no upstream signal)",
+      "err-code-family": "router-validated (no upstream signal)",
+      "finish-vocab": "stop · length",
+      "lp-geometry": "logprobs-unsupported"
+    },
+    "official": false
+  },
+  {
+    "stem": "nousresearch-hermes-4-405b__nebius",
+    "model": "nousresearch/hermes-4-405b",
+    "values": {
+      "tok-english": "47",
+      "tok-chinese": "76",
+      "tok-code": "60",
+      "tok-emoji": "93",
+      "template-offset": "+25 (delta 7)",
+      "err-maxtokens": "router-validated (no upstream signal)",
+      "err-code-family": "router-validated (no upstream signal)",
+      "finish-vocab": "stop · length",
+      "lp-geometry": "δ=0.50 · span=0.23 · k=10"
+    },
+    "official": false
+  },
+  {
+    "stem": "openai-gpt-5.6-luna__openai",
+    "model": "openai/gpt-5.6-luna",
+    "values": {
+      "tok-chinese": "68",
+      "tok-code": "60",
+      "tok-emoji": "91",
+      "template-offset": "+7 (delta 7)",
+      "err-maxtokens": "router-validated (no upstream signal)",
+      "err-code-family": "router-validated (no upstream signal)",
+      "finish-vocab": "completed · max_output_tokens",
+      "lp-geometry": "logprobs-unsupported",
+      "tok-english": "47"
+    },
+    "official": true
+  },
+  {
+    "stem": "openai-gpt-5.6-sol__openai",
+    "model": "openai/gpt-5.6-sol",
+    "values": {
+      "tok-english": "47",
+      "tok-chinese": "68",
+      "tok-code": "60",
+      "tok-emoji": "91",
+      "template-offset": "+7 (delta 7)",
+      "err-maxtokens": "router-validated (no upstream signal)",
+      "err-code-family": "router-validated (no upstream signal)",
+      "finish-vocab": "completed · max_output_tokens",
+      "lp-geometry": "logprobs-unsupported"
+    },
+    "official": true
+  },
+  {
+    "stem": "openai-gpt-5.6-terra__openai",
+    "model": "openai/gpt-5.6-terra",
+    "values": {
+      "tok-english": "47",
+      "tok-chinese": "68",
+      "tok-code": "60",
+      "tok-emoji": "91",
+      "template-offset": "+7 (delta 7)",
+      "err-maxtokens": "router-validated (no upstream signal)",
+      "err-code-family": "router-validated (no upstream signal)",
+      "finish-vocab": "completed · max_output_tokens",
+      "lp-geometry": "logprobs-unsupported"
+    },
+    "official": true
+  },
+  {
+    "stem": "perplexity-sonar__perplexity",
+    "model": "perplexity/sonar",
+    "values": {
+      "err-maxtokens": "router-validated (no upstream signal)",
+      "err-code-family": "router-validated (no upstream signal)",
+      "finish-vocab": "stop"
+    },
+    "official": true
+  },
+  {
+    "stem": "qwen-qwen3-235b-a22b-2507__alibaba",
+    "model": "qwen/qwen3-235b-a22b-2507",
+    "values": {
+      "tok-english": "47",
+      "tok-chinese": "58",
+      "tok-code": "60",
+      "tok-emoji": "57",
+      "template-offset": "+9 (delta 7)",
+      "err-maxtokens": "router-validated (no upstream signal)",
+      "err-code-family": "router-validated (no upstream signal)",
+      "finish-vocab": "stop · length",
+      "lp-geometry": "logprobs-unsupported"
+    },
+    "official": true
+  },
+  {
+    "stem": "qwen-qwen3.7-flash__alibaba",
+    "model": "qwen/qwen3.7-flash",
+    "values": {
+      "tok-english": "47",
+      "tok-chinese": "51",
+      "tok-code": "63",
+      "tok-emoji": "92",
+      "template-offset": "+11 (delta 7)",
+      "err-maxtokens": "router-validated (no upstream signal)",
+      "err-code-family": "router-validated (no upstream signal)",
+      "finish-vocab": "stop · length",
+      "lp-geometry": "logprobs-unsupported"
+    },
+    "official": true
+  },
+  {
+    "stem": "qwen-qwen3.8-27b__chutes",
+    "model": "qwen/qwen3.8-27b",
+    "values": {
+      "tok-english": "47",
+      "tok-chinese": "51",
+      "tok-code": "63",
+      "tok-emoji": "92",
+      "template-offset": "+53 (delta 7)",
+      "err-maxtokens": "router-validated (no upstream signal)",
+      "err-code-family": "router-validated (no upstream signal)",
+      "finish-vocab": "stop · length",
+      "lp-geometry": "logprobs-unsupported"
+    },
+    "official": false
+  },
+  {
+    "stem": "stealth-ox-alpha__stealth",
+    "model": "stealth/ox-alpha",
+    "values": {
+      "tok-english": "47",
+      "tok-chinese": "56",
+      "tok-code": "60",
+      "tok-emoji": "90",
+      "template-offset": "+88 (delta 7)",
+      "err-maxtokens": "router-validated (no upstream signal)",
+      "err-code-family": "numeric-code",
+      "finish-vocab": "stop · length",
+      "lp-geometry": "logprobs-unsupported"
+    },
+    "official": false
+  },
+  {
+    "stem": "unbiased-pareto__any",
+    "model": "unbiased/pareto",
+    "values": {
+      "tok-code": "60",
+      "err-maxtokens": "router-validated (no upstream signal)",
+      "err-code-family": "numeric-code",
+      "finish-vocab": "stop · length",
+      "lp-geometry": "logprobs-unsupported",
+      "tok-english": "47",
+      "tok-chinese": "76",
+      "template-offset": "+25 (delta 7)",
+      "tok-emoji": "93"
+    },
+    "official": false
+  },
+  {
+    "stem": "x-ai-grok-4.6__xai",
+    "model": "x-ai/grok-4.6",
+    "values": {
+      "tok-english": "48",
+      "tok-chinese": "59",
+      "tok-code": "65",
+      "tok-emoji": "53",
+      "template-offset": "+207 (delta 7)",
+      "err-maxtokens": "router-validated (no upstream signal)",
+      "err-code-family": "router-validated (no upstream signal)",
+      "finish-vocab": "completed · max_output_tokens",
+      "lp-geometry": "logprobs-unsupported"
+    },
+    "official": true
+  },
+  {
+    "stem": "z-ai-glm-4.7-flash__deepinfra",
+    "model": "z-ai/glm-4.7-flash",
+    "values": {
+      "tok-english": "47",
+      "tok-chinese": "56",
+      "tok-code": "60",
+      "tok-emoji": "90",
+      "template-offset": "+6 (delta 7)",
+      "err-maxtokens": "router-validated (no upstream signal)",
+      "err-code-family": "router-validated (no upstream signal)",
+      "finish-vocab": "stop · length",
+      "lp-geometry": "logprobs-unsupported"
+    },
+    "official": false
+  },
+  {
+    "stem": "z-ai-glm-5.3-flash__any",
+    "model": "z-ai/glm-5.3-flash",
+    "values": {
+      "tok-code": "60",
+      "tok-emoji": "90",
+      "template-offset": "+13 (delta 7)",
+      "err-maxtokens": "router-validated (no upstream signal)",
+      "err-code-family": "router-validated (no upstream signal)",
+      "finish-vocab": "stop · length",
+      "lp-geometry": "logprobs-unsupported",
+      "tok-english": "47",
+      "tok-chinese": "56"
+    },
+    "official": false
+  },
+  {
+    "stem": "z-ai-glm-5.3__z.ai",
+    "model": "z-ai/glm-5.3",
+    "values": {
+      "tok-english": "47",
+      "tok-chinese": "56",
+      "tok-code": "60",
+      "tok-emoji": "90",
+      "template-offset": "+13 (delta 7)",
+      "err-maxtokens": "router-validated (no upstream signal)",
+      "err-code-family": "router-validated (no upstream signal)",
+      "finish-vocab": "stop · length",
+      "lp-geometry": "logprobs-unsupported"
+    },
+    "official": true
+  },
+  {
+    "stem": "deepseek-deepseek-flash__deepseek-official",
+    "model": "deepseek-flash",
+    "values": {
+      "tok-english": "49",
+      "tok-chinese": "53",
+      "tok-code": "62",
+      "tok-emoji": "83",
+      "template-offset": "+31 (delta 7)",
+      "err-temperature": "accepts 2.0 (ceiling >= 2)",
+      "err-code-family": "no upstream error (accepts 2.0)",
+      "finish-vocab": "stop · length"
+    },
+    "official": true
+  },
+  {
+    "stem": "deepseek-deepseek-v4-pro__deepseek-official",
+    "model": "deepseek-v4-pro",
+    "values": {
+      "tok-english": "49",
+      "tok-chinese": "53",
+      "tok-code": "62",
+      "tok-emoji": "83",
+      "template-offset": "+84 (delta 7)",
+      "err-temperature": "accepts 2.0 (ceiling >= 2)",
+      "err-code-family": "no upstream error (accepts 2.0)",
+      "finish-vocab": "stop · length"
+    },
+    "official": true
+  }
+]

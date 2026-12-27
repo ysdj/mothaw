@@ -1,40 +1,12 @@
-config.yaml
-config.yaml.*
-config.disabled-models.yaml*
-.litellm-runtime/
-.litellm-runtime-state
-.env
-*.log
-*.pid
-*.db
-*.sqlite
-__pycache__/
-*.egg-info/
-build/
-dist/
-*.pyc
+/target/
+/ui/target/
+/ui/dist/
 .DS_Store
-.pytest_cache/
-.venv/
-node_modules/
-rn/vendor/react-native-macos-0.85/
-.playwright-cli/
-artifacts/
-Young Router.app/
-.young-router/
-.preview-verify/
-young.router.proxy.runtime.plist
-*audit*.png
-output/
-# Staged build output (the scripts/update_*.py stagers); never committed.  A
-# build stages into its own cache, but each stager takes any ``--output`` and
-# the adapters resolve these directory names beside themselves.
-young_router/adapters/veridrop/
-young_router/adapters/connect-workbuddy/
-young_router/adapters/dsh-vision-router/
-young_router/adapters/our-free-model/
-young_router/adapters/antigravity-proxy/
-# Persistent third-party staging cache for scripts/build-and-install-macos.sh.
-# A build reuses a staged release only when its own upstream lookup resolves
-# that exact release; deleting this directory is always safe.
-rn/.staging-cache/
+/.litellm-runtime/
+/config.yaml
+/model-contexts.json
+/YoungRouter.app/Contents/Resources/
+/GOAL.md
+.env
+/YoungRouter.app/Contents/MacOS/
+/YoungRouter.app/Contents/_CodeSignature/

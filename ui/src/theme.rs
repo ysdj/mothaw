@@ -1,0 +1,168 @@
+//! Shared semantic colours for the hand-painted controls that remain around
+//! the shadcn-egui component and style layer.
+//!
+//! The palette is always read from the theme installed on the egui context so
+//! a preset or light/dark change moves every migrated surface together.
+
+use eframe::egui::{Color32, Context, Ui};
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Tokens {
+    pub background: Color32,
+    pub sidebar: Color32,
+    pub foreground: Color32,
+    pub card: Color32,
+    pub card_foreground: Color32,
+    pub popover: Color32,
+    pub popover_foreground: Color32,
+    pub primary: Color32,
+    pub primary_foreground: Color32,
+    pub secondary: Color32,
+    pub secondary_foreground: Color32,
+    pub muted: Color32,
+    pub muted_foreground: Color32,
+    pub accent: Color32,
+    pub accent_foreground: Color32,
+    pub destructive: Color32,
+    pub destructive_foreground: Color32,
+    pub border: Color32,
+    pub input: Color32,
+    pub ring: Color32,
+    pub chart: [Color32; 5],
+}
+
+impl Tokens {
+    pub(crate) fn from_context(ctx: &Context) -> Self {
+        let theme = shadcn_egui::Theme::current(ctx);
+        let palette = theme.palette();
+        Self {
+            background: palette.background,
+            // shadcn/ui's default `--sidebar` sits at oklch(0.985 0 0), a
+            // near-white neutral distinct from the pure-white content surface.
+            sidebar: blend(palette.background, palette.foreground, 0.02),
+            foreground: palette.foreground,
+            card: palette.card,
+            card_foreground: palette.card_foreground,
+            popover: palette.popover,
+            popover_foreground: palette.popover_foreground,
+            primary: palette.primary,
+            primary_foreground: palette.primary_foreground,
+            secondary: palette.secondary,
+            secondary_foreground: palette.secondary_foreground,
+            muted: palette.muted,
+            muted_foreground: palette.muted_foreground,
+            accent: palette.accent,
+            accent_foreground: palette.accent_foreground,
+            destructive: palette.destructive,
+            destructive_foreground: palette.destructive_foreground,
+            border: palette.border,
+            input: palette.input,
+            ring: palette.ring,
+            chart: palette.chart,
+        }
+    }
+
+    pub(crate) fn control_hover(self) -> Color32 {
+        blend(self.secondary, self.foreground, 0.03)
+    }
+
+    pub(crate) fn control(self) -> Color32 {
+        self.secondary
+    }
+
+    pub(crate) fn control_pressed(self) -> Color32 {
+        blend(self.secondary, self.foreground, 0.14)
+    }
+
+    pub(crate) fn primary_hover(self) -> Color32 {
+        blend(self.primary, self.primary_foreground, 0.12)
+    }
+
+    pub(crate) fn primary_pressed(self) -> Color32 {
+        blend(self.primary, self.foreground, 0.55)
+    }
+
+    pub(crate) fn selected_unfocused(self) -> Color32 {
+        blend(self.background, self.foreground, 0.12)
+    }
+
+    pub(crate) fn selection_fill(self) -> Color32 {
+        // egui uses this surface for selectable menu rows as well as text
+        // selections, so it follows the same quiet neutral as active menus.
+        self.menu_active()
+    }
+
+    /// Hover feedback for navigation rows and other quiet menu surfaces. The
+    /// neutral accent sits just below the white page surface.
+    pub(crate) fn menu_hover(self) -> Color32 {
+        self.accent
+    }
+
+    /// Active navigation, tab and table surfaces use a light neutral mix so
+    /// they stay distinct from both the white page and the quieter accent
+    /// hover, without turning a menu row into a near-black primary block.
+    pub(crate) fn menu_active(self) -> Color32 {
+        blend(self.background, self.foreground, 0.08)
+    }
+
+    /// The title on an active menu row uses the paired foreground token.
+    pub(crate) fn menu_ink(self, selected: bool) -> Color32 {
+        if selected {
+            self.accent_foreground
+        } else {
+            self.foreground
+        }
+    }
+
+    pub(crate) fn warning_surface(self) -> Color32 {
+        blend(self.background, WARNING, 0.10)
+    }
+
+    pub(crate) fn warning_border(self) -> Color32 {
+        blend(self.background, WARNING, 0.45)
+    }
+
+    pub(crate) fn success(self) -> Color32 {
+        SUCCESS
+    }
+
+    pub(crate) fn success_surface(self) -> Color32 {
+        blend(self.background, SUCCESS, 0.10)
+    }
+
+    pub(crate) fn destructive_surface(self) -> Color32 {
+        blend(self.background, self.destructive, 0.08)
+    }
+}
+
+// shadcn's semantic palette has destructive and primary roles but no success
+// or warning role. Keep those two application-level status inks here so the
+// rest of the UI has one place to consult for colour.
+pub(crate) const SUCCESS: Color32 = Color32::from_rgb(40, 120, 75);
+pub(crate) const WARNING: Color32 = Color32::from_rgb(180, 110, 15);
+
+fn blend(from: Color32, to: Color32, amount: f32) -> Color32 {
+    let amount = amount.clamp(0.0, 1.0);
+    let mix = |a: u8, b: u8| -> u8 { (a as f32 + (b as f32 - a as f32) * amount).round() as u8 };
+    Color32::from_rgb(
+        mix(from.r(), to.r()),
+        mix(from.g(), to.g()),
+        mix(from.b(), to.b()),
+    )
+}
+
+pub(crate) trait ThemeTokens {
+    fn tokens(&self) -> Tokens;
+}
+
+impl ThemeTokens for Context {
+    fn tokens(&self) -> Tokens {
+        Tokens::from_context(self)
+    }
+}
+
+impl ThemeTokens for Ui {
+    fn tokens(&self) -> Tokens {
+        Tokens::from_context(self.ctx())
+    }
+}

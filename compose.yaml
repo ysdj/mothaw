@@ -1,20 +1,12 @@
 services:
-  young-router:
-    image: ${YOUNG_ROUTER_IMAGE:-ghcr.io/ysdj/young-router:main}
+  gateway:
+    build: .
     init: true
-    restart: unless-stopped
     ports:
-      - "127.0.0.1:${YOUNG_ROUTER_PORT:-12390}:12390"
-    environment:
-      LITELLM_NUM_WORKERS: ${YOUNG_ROUTER_WORKERS:-2}
+      - "${YOUNG_ROUTER_HTTP_BIND:-127.0.0.1}:${YOUNG_ROUTER_HTTP_PORT:-12390}:12390"
     volumes:
-      - router-data:/data
-    shm_size: 256m
-    # Chromium keeps its own sandbox; this profile permits only the namespace
-    # syscalls that Docker's default profile blocks for that sandbox.
-    security_opt:
-      - seccomp:./chromium-seccomp.json
-    stop_grace_period: 45s
+      - young-router-data:/data
+    restart: unless-stopped
 
 volumes:
-  router-data:
+  young-router-data:

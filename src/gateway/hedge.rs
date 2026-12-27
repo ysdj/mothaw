@@ -1,0 +1,148 @@
+use serde_json::Value;
+use std::{collections::HashSet, sync::Mutex, time::Duration};
+
+const ENABLED: &str = "YOUNG_ROUTER_STREAM_HEDGE_ENABLED";
+const DELAY: &str = "YOUNG_ROUTER_STREAM_HEDGE_DELAY_SECONDS";
+const DEFAULT_DELAY: f64 = 20.0;
+const HEAD_DELAY: f64 = 10.0;
+const FLOOR_BYTES_PER_SECOND: f64 = 16.0 * 1024.0;
+
+fn setting(settings: &crate::runtime::Runtime, key: &str) -> Option<String> {
+    settings.get(key).or_else(|| std::env::var(key).ok())
+}
+
+fn enabled(settings: &crate::runtime::Runtime) -> bool {
+    setting(settings, ENABLED).is_none_or(|value| {
+        !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "off" | "no" | "disabled"
+        )
+    })
+}
+
+fn image_request(body: &Value) -> bool {
+    if super::capability_state::request_has_image_generation_tool(body)
+        || body["modalities"].as_array().is_some_and(|modalities| {
+            modalities.iter().any(|value| {
+                value
+                    .as_str()
+                    .is_some_and(|s| s.trim().eq_ignore_ascii_case("image"))
+            })
+        })
+    {
+        return true;
+    }
+    let model = body["model"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    model.starts_with("image-")
+        || [
+            "-image",
+            "dall-e",
+            "imagen",
+            "flux",
+            "seedream",
+            "stable-diffusion",
+            "sdxl",
+            "wanx",
+            "kolors",
+            "recraft",
+            "museimage",
+            "nano-banana",
+        ]
+        .iter()
+        .any(|marker| model.contains(marker))
+}
+
+pub(super) fn delay(
+    settings: &crate::runtime::Runtime,
+    body: &mut Value,
+    first_event: Option<Duration>,
+) -> Option<Duration> {
+    // A losing sibling still pays for generating the image.
+    if body["specific_deployment"] == true || image_request(body) || !enabled(settings) {
+        return None;
+    }
+    let ceiling = setting(settings, DELAY)
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite())
+        .unwrap_or(DEFAULT_DELAY)
+        .max(0.0);
+    if ceiling <= 0.0 {
+        return None;
+    }
+    let upload = crate::responses_request::request_replay_payload_bytes(body).unwrap_or(0) as f64
+        / FLOOR_BYTES_PER_SECOND;
+    let mut delay = (HEAD_DELAY + upload).min(ceiling);
+    if let Some(first) = first_event {
+        delay = delay.min(first.as_secs_f64());
+    }
+    (delay > 0.0 && delay.is_finite()).then(|| Duration::from_secs_f64(delay))
+}
+
+#[derive(Default)]
+struct ClaimedRoutes {
+    ids: HashSet<String>,
+    order: Vec<String>,
+}
+
+#[derive(Default)]
+pub(super) struct Claims {
+    routes: Mutex<ClaimedRoutes>,
+}
+
+impl Claims {
+    pub fn try_claim(&self, id: &str) -> bool {
+        let mut routes = self.routes.lock().unwrap();
+        if !routes.ids.insert(id.to_owned()) {
+            return false;
+        }
+        routes.order.push(id.to_owned());
+        true
+    }
+
+    pub fn contains(&self, id: &str) -> bool {
+        self.routes.lock().unwrap().ids.contains(id)
+    }
+
+    pub fn snapshot(&self) -> Vec<String> {
+        self.routes.lock().unwrap().order.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn hedge_skips_pinned_and_image_turns_without_excluding_vision_input() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            temp.path().join("runtime-settings.env"),
+            format!("{ENABLED}=true\n{DELAY}=1\n"),
+        )
+        .unwrap();
+        let settings = crate::runtime::Runtime::open(temp.path()).unwrap();
+        for mut body in [
+            json!({"specific_deployment":true}),
+            json!({"modalities":["text"," IMAGE "]}),
+            json!({"tools":[{"type":"image_generation"}]}),
+            json!({"model":"openai/GPT-IMAGE-2"}),
+            json!({"model":"  image-foo"}),
+            json!({"model":"provider/Seedream-4"}),
+            json!({"model":"openai/MF-MuseImage2"}),
+            json!({"model":"gemini-nano-banana-3"}),
+        ] {
+            assert_eq!(delay(&settings, &mut body, None), None, "{body}");
+        }
+        let mut text =
+            json!({"model":"chat", "modalities":["text"], "input":[{"type":"input_image"}]});
+        assert_eq!(
+            delay(&settings, &mut text, None),
+            Some(Duration::from_secs(1))
+        );
+    }
+}
