@@ -7677,24 +7677,15 @@ pub(crate) fn settings_field_row(
     });
 }
 
-fn settings_label(ui: &mut egui::Ui, label: &str) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::Vec2::new(128., 26.), egui::Sense::hover());
-    let mut label_ui = ui.new_child(
-        egui::UiBuilder::new()
-            .max_rect(rect)
-            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+fn settings_label(ui: &mut egui::Ui, label: &str) {
+    ui.allocate_ui_with_layout(
+        egui::vec2(128., 26.),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_width(128.);
+            ui.add(egui::Label::new(label).wrap());
+        },
     );
-    let measured = label_ui.painter().layout_no_wrap(
-        label.to_owned(),
-        egui::FontId::proportional(crate::UI_FONT_SIZE),
-        ui.visuals().text_color(),
-    );
-    label_ui.add(egui::Label::new(label).truncate().halign(egui::Align::Min));
-    if measured.size().x > rect.width() {
-        response.on_hover_text(label)
-    } else {
-        response
-    }
 }
 
 fn with_native_settings_picker<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
@@ -8050,20 +8041,6 @@ fn paint_runtime_marker(ui: &egui::Ui, rect: egui::Rect, active: bool) {
     }
 }
 
-fn paint_refresh_glyph(painter: &egui::Painter, center: egui::Pos2, color: egui::Color32) {
-    let radius = 5.2;
-    let mut points = Vec::with_capacity(13);
-    for index in 0..=12 {
-        let angle = -0.55 + index as f32 / 12. * 5.15;
-        points.push(center + egui::vec2(angle.cos() * radius, angle.sin() * radius));
-    }
-    let stroke = egui::Stroke::new(1.35_f32, color);
-    painter.add(egui::Shape::line(points, stroke));
-    let tip = center + egui::vec2(5.0, -2.1);
-    painter.line_segment([tip, tip + egui::vec2(-4.2, 0.1)], stroke);
-    painter.line_segment([tip, tip + egui::vec2(0.7, 4.1)], stroke);
-}
-
 fn runtime_reset_button(ui: &mut egui::Ui, en: bool) -> egui::Response {
     let glyph = ui.tokens().muted_foreground;
     let (rect, response) = ui.allocate_exact_size(egui::Vec2::new(28., 22.), egui::Sense::click());
@@ -8075,7 +8052,13 @@ fn runtime_reset_button(ui: &mut egui::Ui, en: bool) -> egui::Response {
         visuals.bg_stroke,
         egui::StrokeKind::Inside,
     );
-    paint_refresh_glyph(ui.painter(), rect.center(), glyph);
+    shadcn_egui::components::icon::paint_icon(
+        ui.painter(),
+        egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(14.)),
+        &shadcn_egui::icons::lucide::ROTATE_CCW,
+        glyph,
+        1.6,
+    );
     response.widget_info(|| {
         egui::WidgetInfo::labeled(
             egui::WidgetType::Button,
@@ -8114,12 +8097,19 @@ fn runtime_secret_control(
     let mut commit = false;
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 2.;
+        let stacked = ui.available_width() < 390.;
+        if stacked {
+            ui.label(label);
+        }
         let row = ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.;
-            ui.add_space(8.);
-            settings_label(ui, label);
+            if !stacked {
+                ui.add_space(8.);
+                settings_label(ui, label);
+            }
+            let width = (ui.available_width() - 78.).min(160.);
             ui.allocate_ui_with_layout(
-                egui::Vec2::new(160., 26.),
+                egui::Vec2::new(width, 26.),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     let enabled = !field.busy();
@@ -8127,7 +8117,7 @@ fn runtime_secret_control(
                         ui,
                         ("runtime-secret", key),
                         &mut field.value,
-                        160.,
+                        width,
                         enabled,
                         hint,
                     );

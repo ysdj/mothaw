@@ -350,7 +350,12 @@ fn settings_shell<T: Clone + PartialEq>(
             .iter()
             .position(|(value, _)| *value == selected)
             .unwrap_or_default();
-        section_tabs(ui, "settings-tabs", &mut index, &labels);
+        let inset = if area.width() >= 700. { 32 } else { 8 };
+        egui::Frame::NONE
+            .inner_margin(egui::Margin::symmetric(inset, 4))
+            .show(ui, |ui| {
+                section_tabs(ui, "settings-tabs", &mut index, &labels)
+            });
         selected = rows[index].0.clone();
         ui.add_space(8.);
         add_detail(ui);
