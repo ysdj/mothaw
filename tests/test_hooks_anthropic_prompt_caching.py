@@ -37,6 +37,7 @@ PROBE = textwrap.dedent(
 
     import litellm
     from young_router.proxy import patches
+    from young_router.proxy.hook import YoungRouterHook
 
     patches.install_all()
 
@@ -90,6 +91,19 @@ PROBE = textwrap.dedent(
             }]}],
             max_tokens=16,
         )
+        litellm.callbacks = [YoungRouterHook()]
+        for count in (33, 34):
+            blocks = [{"type": "text", "text": str(i)} for i in range(count)]
+            blocks[-2]["cache_control"] = {"type": "ephemeral", "ttl": "1h"}
+            blocks[-1]["cache_control"] = {"type": "ephemeral"}
+            blocks.extend([{"type": "text", "text": "end"}, {"type": "text", "text": "review"}])
+            await litellm.anthropic_messages(
+                model="anthropic/claude-opus-5-5",
+                api_base=base,
+                api_key="sk-test-anthropic",
+                messages=[{"role": "user", "content": blocks}],
+                max_tokens=16,
+            )
 
     asyncio.run(main())
     server.shutdown()
@@ -118,6 +132,33 @@ def _cache_marks(body: dict[str, Any]) -> list[Any]:
 
 
 class AnthropicPromptCachingTests(unittest.TestCase):
+    def test_grouping_only_applies_to_one_plain_user_history_with_paired_tail_marks(self) -> None:
+        from young_router.proxy.hook import _group_cached_text_history
+
+        blocks = [{"type": "text", "text": str(i)} for i in range(48)]
+        for i in (-4, -3):
+            blocks[i]["cache_control"] = {"type": "ephemeral"}
+        message = {"role": "user", "content": blocks}
+        request = {"model": "claude-opus-5-5", "messages": [message]}
+        grouped = _group_cached_text_history(request)
+        self.assertIsNotNone(grouped)
+        self.assertEqual([message], request["messages"])
+        self.assertIsNone(_group_cached_text_history(grouped))
+        self.assertIsNone(_group_cached_text_history(dict(request, model="other")))
+        self.assertIsNone(_group_cached_text_history(dict(request, messages=[message, message])))
+        for changed in (
+            dict(message, role="assistant"),
+            dict(message, cache_control={"type": "ephemeral"}),
+            dict(message, content=blocks[-10:]),
+            dict(message, content=blocks[:-3]),
+            dict(message, content=blocks[:10]),
+            dict(message, content=blocks + blocks[:24]),
+            dict(message, content=[{"type": "image"}, *blocks]),
+            dict(message, content=[{"type": "tool_result", "content": "result"}, *blocks]),
+            dict(message, content=[{"type": "thinking", "signature": "signed"}, *blocks]),
+        ):
+            self.assertIsNone(_group_cached_text_history(dict(request, messages=[changed])))
+
     def test_a_responses_turn_marks_the_prefix_and_keeps_client_marks(self) -> None:
         completed = subprocess.run(
             [sys.executable, "-c", PROBE],
@@ -138,9 +179,9 @@ class AnthropicPromptCachingTests(unittest.TestCase):
         )
         self.assertEqual(0, completed.returncode, completed.stderr[-4000:])
         result = json.loads(completed.stdout.strip().splitlines()[-1])
-        self.assertEqual(["/v1/messages", "/v1/messages"], result["paths"])
+        self.assertEqual(["/v1/messages"] * 4, result["paths"])
 
-        responses_body, chat_body = result["bodies"]
+        responses_body, chat_body, previous, current = result["bodies"]
         responses_marks = _cache_marks(responses_body)
         self.assertEqual(1, len(responses_marks), responses_body)
         self.assertEqual("ephemeral", responses_marks[0]["type"])
@@ -148,6 +189,16 @@ class AnthropicPromptCachingTests(unittest.TestCase):
         chat_marks = _cache_marks(chat_body)
         self.assertEqual(1, len(chat_marks), chat_body)
         self.assertEqual({"type": "ephemeral", "ttl": "1h"}, chat_marks[0])
+
+        for count, body in ((33, previous), (34, current)):
+            messages = body["messages"]
+            self.assertGreater(len(messages), 1)
+            self.assertTrue(all(m["role"] == "user" for m in messages))
+            flat = [b for m in messages for b in m["content"]]
+            self.assertEqual([str(i) for i in range(count)] + ["end", "review"], [b["text"] for b in flat])
+            self.assertEqual([count - 2, count - 1], [i for i, b in enumerate(flat) if "cache_control" in b])
+            self.assertEqual([{"type": "ephemeral", "ttl": "1h"}, {"type": "ephemeral"}], _cache_marks(body))
+        self.assertEqual(previous["messages"][:-1], current["messages"][:-2])
 
 
 if __name__ == "__main__":

@@ -561,6 +561,11 @@ class YoungRouterHook(CustomLogger):
             self._record_recent_request_started(kwargs)
         modified_kwargs = kwargs
         changed = False
+        if _call_type_is_anthropic_messages(call_type):
+            grouped = _group_cached_text_history(kwargs)
+            if grouped is not None:
+                modified_kwargs = grouped
+                changed = True
         for update_request in (
             _codex_fast_tier_module._with_codex_fast_default_service_tier,
             _reasoning_module._with_model_reasoning_mapping,
@@ -1444,6 +1449,49 @@ class YoungRouterHook(CustomLogger):
             )
         ):
             yield chunk
+
+
+def _group_cached_text_history(request: dict) -> Optional[dict]:
+    """Keep complete spans of a growing, single-turn transcript reusable.
+
+    Some Messages relays cache at message boundaries even with two adjacent
+    block marks. Moving the boundary with those marks loses the entire turn.
+    Anthropic combines consecutive user messages into one turn. Group only
+    the unmarked prefix, leaving the client's blocks and both TTLs intact.
+    """
+    messages = request.get("messages")
+    if not isinstance(messages, list) or len(messages) != 1:
+        return None
+    message = messages[0]
+    if not isinstance(message, dict) or message.keys() != {"role", "content"}:
+        return None
+    blocks = message["content"]
+    if message["role"] != "user" or not isinstance(blocks, list) or len(blocks) <= 20:
+        return None
+    if not _claude_aliases_module.names_an_anthropic_model(request.get("model")):
+        return None
+    marks = []
+    for index, block in enumerate(blocks):
+        if (
+            not isinstance(block, dict)
+            or block.get("type") != "text"
+            or not isinstance(block.get("text"), str)
+        ):
+            return None
+        if block.get("cache_control") is not None:
+            marks.append(index)
+    if len(marks) != 2 or marks[1] != marks[0] + 1 or len(blocks) - marks[0] > 20:
+        return None
+    span = 8
+    boundary = marks[0] // span * span
+    if not boundary:
+        return None
+    grouped = [
+        {"role": "user", "content": blocks[start : start + span]}
+        for start in range(0, boundary, span)
+    ]
+    grouped.append({"role": "user", "content": blocks[boundary:]})
+    return {**request, "messages": grouped}
 
 
 def _call_type_is_anthropic_messages(call_type: Any) -> bool:
