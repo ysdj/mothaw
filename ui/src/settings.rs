@@ -683,6 +683,10 @@ impl Settings {
             .unwrap_or(72.);
         ui.vertical(|ui| {
             settings_field_row(ui, if en { "Proxy service" } else { "代理服务" }, |ui| {
+                if action_title.is_none() {
+                    ui.label(service_label);
+                    return;
+                }
                 let service_width = if api.is_web() {
                     (ui.available_width() - action_width - 18.).clamp(64., 420.)
                 } else { 420. };
@@ -1286,18 +1290,21 @@ impl Settings {
         let mut edit: Option<(String, String)> = None;
         let selected_category = self.runtime_category.clone();
         ui.scope(|ui| {
+            let compact = cfg!(target_arch = "wasm32") && ui.max_rect().width() < 760.;
             let selected_category =
                 crate::settings_shell(ui, &categories, selected_category, |ui| {
-                    ui.add_space(16.);
-                    egui::Frame::NONE
-                        .inner_margin(egui::Margin::symmetric(24, 0))
-                        .show(ui, |ui| {
-                            ui.set_min_width(ui.available_width());
-                            ui.add(egui::Label::new(
-                                egui::RichText::new(&category_label).semibold(),
-                            ));
-                        });
-                    ui.add_space(6.);
+                    if !compact {
+                        ui.add_space(16.);
+                        egui::Frame::NONE
+                            .inner_margin(egui::Margin::symmetric(24, 0))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width());
+                                ui.add(egui::Label::new(
+                                    egui::RichText::new(&category_label).semibold(),
+                                ));
+                            });
+                        ui.add_space(6.);
+                    }
                     crate::scroll::PersistentVertical::new()
                         .id_salt(("runtime-category", self.runtime_category.as_str()))
                         .auto_shrink([false, false])
@@ -7981,7 +7988,9 @@ fn runtime_meta_row(ui: &mut egui::Ui, item: &Value, en: bool) {
         egui::Layout::left_to_right(egui::Align::Min),
         |ui| {
             ui.spacing_mut().item_spacing.x = 0.;
-            ui.add_space(142.);
+            if ui.available_width() >= 390. {
+                ui.add_space(142.);
+            }
             // A horizontal layout hands its children unbounded width, so the
             // help sentence has to be given the pane's remaining width
             // explicitly or it runs past the edge instead of wrapping.
@@ -8004,7 +8013,9 @@ fn runtime_error_row(ui: &mut egui::Ui, error: &str) {
         egui::Layout::left_to_right(egui::Align::Min),
         |ui| {
             ui.spacing_mut().item_spacing.x = 0.;
-            ui.add_space(142.);
+            if ui.available_width() >= 390. {
+                ui.add_space(142.);
+            }
             ui.add(egui::Label::new(RichText::new(error).size(12.).color(error_color)).wrap());
         },
     );
@@ -8310,8 +8321,10 @@ fn runtime_control(
             value != default
         };
     let text_value = !boolean && !select && !numeric;
+    let stacked = ui.available_width() < 390.;
+    let indent = if stacked { 0. } else { 142. };
     let cell_width = if text_value {
-        (ui.available_width() - 8. - 128. - 6. - 72. - 6.).clamp(84., 420.)
+        (ui.available_width() - indent - 72. - 6.).clamp(84., 420.)
     } else {
         160.
     };
@@ -8319,10 +8332,15 @@ fn runtime_control(
     let mut validation: Option<String> = None;
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 2.;
+        if stacked {
+            ui.label(label);
+        }
         let row = ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.;
-            ui.add_space(8.);
-            settings_label(ui, label);
+            if !stacked {
+                ui.add_space(8.);
+                settings_label(ui, label);
+            }
             ui.allocate_ui_with_layout(
                 egui::Vec2::new(cell_width, 26.),
                 egui::Layout::left_to_right(egui::Align::Center),

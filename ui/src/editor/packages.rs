@@ -906,22 +906,21 @@ fn import_intro(
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.spacing_mut().item_spacing.y = 10.;
+            let stacked = ui.available_width() < 360.;
+            let label = localized(en, "Import file", "导入文件");
+            if stacked {
+                ui.label(label);
+            }
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.;
-                ui.add_space(8.);
-                let (rect, _) =
-                    ui.allocate_exact_size(egui::Vec2::new(128., 26.), egui::Sense::hover());
-                let mut label_ui = ui.new_child(
-                    egui::UiBuilder::new()
-                        .max_rect(rect)
-                        .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                );
-                label_ui.add(
-                    egui::Label::new(localized(en, "Import file", "导入文件"))
-                        .truncate()
-                        .halign(egui::Align::Min),
-                );
-                ui.add_space(6.);
+                if !stacked {
+                    ui.add_space(8.);
+                    ui.add_sized(
+                        [128., 26.],
+                        egui::Label::new(label).halign(egui::Align::Min),
+                    );
+                    ui.add_space(6.);
+                }
                 let choose = localized(en, "Choose file…", "选择文件…");
                 let choose_width = action_button_width(ui, choose) + 16.;
                 let reserved = choose_width + 6.;

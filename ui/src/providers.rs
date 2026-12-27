@@ -1059,9 +1059,15 @@ impl Providers {
                     let divider_range = egui::Rangef::new(header.top() + 8., header.bottom() - 8.);
                     header_painter.vline(header.left() + first, divider_range, egui::Stroke::new(1_f32, ui.tokens().border));
                     header_painter.vline(header.left() + first + second, divider_range, egui::Stroke::new(1_f32, ui.tokens().border));
-                    header_painter.text(egui::pos2(header.left() + 8., header.center().y), egui::Align2::LEFT_CENTER, if en { "Upstream model" } else { "上游模型" }, crate::table_header_font(), ui.tokens().foreground);
-                    header_painter.text(egui::pos2(header.left() + first + 8., header.center().y), egui::Align2::LEFT_CENTER, if en { "Public model" } else { "公开模型" }, crate::table_header_font(), ui.tokens().foreground);
-                    header_painter.text(egui::pos2(header.left() + first + second + 8., header.center().y), egui::Align2::LEFT_CENTER, if en && stacked && model_width < 380. { "×" } else if en { "Multiplier" } else { "倍率" }, crate::table_header_font(), ui.tokens().foreground);
+                    let titles = match (en, model_width < 300.) {
+                        (true, true) => ["Upstream", "Public", "×"],
+                        (true, false) => ["Upstream model", "Public model", if model_width < 430. { "×" } else { "Multiplier" }],
+                        (false, true) => ["上游", "公开", "×"],
+                        (false, false) => ["上游模型", "公开模型", "倍率"],
+                    };
+                    for (offset, title) in [0., first, first + second].into_iter().zip(titles) {
+                        header_painter.text(egui::pos2(header.left() + offset + 8., header.center().y), egui::Align2::LEFT_CENTER, title, crate::table_header_font(), ui.tokens().foreground);
+                    }
                     header_painter.hline(header.x_range(), header.bottom(), egui::Stroke::new(1_f32, ui.tokens().border));
                     let integration_models = self.integration_models.clone()
                         .filter(|_| self.integration_models_provider == self.selected_provider);
@@ -1152,13 +1158,19 @@ impl Providers {
                         .unwrap_or_else(|| {
                             if en { "Default key" } else { "默认密钥" }.to_owned()
                         });
-                    let fetch_label = if en { "Fetch models" } else { "获取模型" };
-                    let fetch_width = (native_tight_button_width(ui, fetch_label) + 16.).max(90.);
+                    let fetch_label = match (en, model_width < 240.) {
+                        (true, true) => "Fetch",
+                        (true, false) => "Fetch models",
+                        (false, true) => "获取",
+                        (false, false) => "获取模型",
+                    };
+                    let fetch_width = (native_tight_button_width(ui, fetch_label) + 16.).max(60.);
+                    ui.spacing_mut().item_spacing.x = 0.;
                     native_picker(
                         ui,
                         ("provider-selected-key", self.selected_provider.as_str()),
                         selected_key,
-                        (model_width - fetch_width - 22.).clamp(64., 168.),
+                        (model_width - fetch_width - 12.).clamp(64., 168.),
                         |ui| {
                             for choice in &key_choices {
                                 ui.selectable_value(
@@ -1262,11 +1274,12 @@ impl Providers {
                     egui::Stroke::new(1_f32, ui.tokens().border),
                 );
                 ui.add_space(3.);
+                let label_width = if en { 104. } else { 88. };
                 let mut enabled=provider["enabled"]!=false;
                 let was_enabled = enabled;
                 ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 22.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 0.;
-                    native_field_label(ui, if en { "Enabled" } else { "启用" }, 88., 22.);
+                    native_field_label(ui, if en { "Enabled" } else { "启用" }, label_width, 22.);
                     crate::settings::switch(ui, &mut enabled);
                 });
                 ui.add_space(3.);
@@ -1285,7 +1298,6 @@ impl Providers {
                         )
                     });
                 }
-                let label_width = 88.;
                 ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.;
                         native_field_label(ui, if en { "Provider name" } else { "供应商名称" }, label_width, 26.);
@@ -4718,9 +4730,11 @@ fn native_picker_sized<R>(
         ui.spacing_mut().interact_size.y = height;
         ui.spacing_mut().button_padding = Vec2::new(8., ((height - 18.) * 0.5).max(1.));
         crate::style_picker(ui);
+        ui.spacing_mut().combo_width = width;
         egui::ComboBox::from_id_salt(id_salt)
             .selected_text(selected)
             .width(width)
+            .truncate()
             .icon(native_picker_icon)
             .show_ui(ui, add)
             .inner
