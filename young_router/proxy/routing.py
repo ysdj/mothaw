@@ -2450,7 +2450,7 @@ def _session_affinity_state_map(payload: Any) -> dict[str, dict[str, Any]]:
             # Keep refusals already learned by live sessions across the upgrade.
             if old := entry.pop("rejected_reasoning", None):
                 entry["rejected_by_deployment"] = {deployment: old}
-        elif not entry.get("rejected_by_deployment"):
+        elif not (entry.get("rejected_by_deployment") or entry.get("tool_replay")):
             continue
         entries[str(key)] = entry
     return entries
@@ -2531,6 +2531,7 @@ def _session_affinity_map_key(session_id: str, model_group: str) -> str:
 
 def _record_session_deployment_affinity(
     request_kwargs: Optional[dict], *, rejected_reasoning: tuple[str, ...] = (),
+    tool_sample: Optional[dict] = None,
 ) -> None:
     """Remember which deployment last served this session's model group.
 
@@ -2553,7 +2554,8 @@ def _record_session_deployment_affinity(
         entries: dict[str, dict[str, Any]],
         now: float,
     ) -> tuple[str, str]:
-        by_route = entries.get(key, {}).get("rejected_by_deployment", {})
+        previous = entries.get(key, {})
+        by_route = previous.get("rejected_by_deployment", {})
         entry = {
             "deployment_id": deployment_id,
             "route_key": route_key,
@@ -2565,6 +2567,11 @@ def _record_session_deployment_affinity(
             by_route[deployment_id] = list(dict.fromkeys((*prior, *rejected_reasoning)))[-512:]
         if by_route:
             entry["rejected_by_deployment"] = by_route
+        replay = previous.get("tool_replay", {})
+        if tool_sample is not None:
+            _responses_request_module._update_tool_replay(replay, deployment_id, tool_sample)
+        if replay:
+            entry["tool_replay"] = replay
         entries[key] = entry
         return key, deployment_id
 
@@ -2604,7 +2611,7 @@ def _clear_session_deployment_affinity(
         entry = entries.get(key)
         if not isinstance(entry, dict) or entry.get("deployment_id") != deployment_id:
             return False
-        if entry.get("rejected_by_deployment"):
+        if entry.get("rejected_by_deployment") or entry.get("tool_replay"):
             entry.pop("deployment_id")
             entry.pop("route_key", None)
         else:

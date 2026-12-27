@@ -199,6 +199,96 @@ class SessionAffinityRecordingTests(HookTestCase):
         self.assertEqual(set(pruned), {"fresh"})
 
 
+class ToolReplayCacheTests(HookTestCase):
+    def setUp(self):
+        super().setUp()
+        self.hooks, _ = load_hook_module()
+        self.replay = self.hooks._responses_request_module
+        home = tempfile.TemporaryDirectory()
+        self.addCleanup(home.cleanup)
+        self.path = Path(home.name) / "session-deployment-affinity.json"
+        self.set_env(self.hooks._SESSION_DEPLOYMENT_AFFINITY_FILE_ENV, str(self.path))
+        self.items = []
+        for i in range(125):
+            self.items.extend([
+                {"type": "function_call", "call_id": str(i), "name": "read", "arguments": "{}"},
+                {"type": "function_call_output", "call_id": str(i), "output": "private output"},
+            ])
+
+    def request(self, count, **kwargs):
+        return {
+            "model": "gpt-6", "model_info": {"id": "a"}, "call_type": "aresponses",
+            "api_base": "https://relay.example.test/v1", "prompt_cache_key": "thread",
+            "proxy_server_request": {"headers": {"session-id": "parent", "thread-id": "thread"}},
+            "client_metadata": {"x-codex-turn-metadata": "{}"}, "input": self.items[:count * 2], **kwargs,
+        }
+
+    def observe(self, count, cached=8192):
+        usage = {"input_tokens": 100000 + count, "input_tokens_details": {"cached_tokens": cached}}
+        self.replay._record_tool_cache_usage(self.request(count), {"usage": usage})
+
+    def test_only_a_stalled_growing_history_on_that_route_and_thread_is_rewritten(self):
+        for i in range(100, 103):
+            self.observe(i, 96000)
+        self.assertIsNone(self.replay._with_stable_tool_replay(self.request(103)))
+        for i in (103, 103, 103, 104):
+            self.observe(i)
+        self.assertIsNone(self.replay._with_stable_tool_replay(self.request(105)))
+        self.observe(105)
+        request = self.request(106)
+        result = self.replay._with_stable_tool_replay(request)["input"]
+        self.assertEqual(json.loads(result[0]["content"][0]["text"].splitlines()[-1]), self.items[:2])
+        self.assertEqual(result[80:], self.items[160:212])
+        self.assertEqual(len(request["input"]), 212)
+        self.assertNotIn("private output", json.dumps(runtime_store.read_document(self.path)))
+        for i in range(106, 121):
+            self.observe(i, 97000)
+        self.assertEqual(self.replay._with_stable_tool_replay(self.request(121))["input"][:len(result)], result)
+        for change in (
+            {"model_info": {"id": "b"}}, {"use_chat_completions_api": True},
+            {"api_base": "https://api.openai.com/v1"}, {"prompt_cache_key": None},
+            {"proxy_server_request": {"headers": {"session-id": "parent", "thread-id": "child"}}},
+            {"input": self.items[2:]},
+        ):
+            self.assertIsNone(self.replay._with_stable_tool_replay(self.request(125, **change)))
+
+    def test_only_adjacent_complete_plaintext_pairs_are_eligible(self):
+        self.items[1]["output"] = [{"type": "input_image", "image_url": "data:image/png;base64,AA=="}]
+        self.items[2]["status"] = "in_progress"
+        self.items[4]["encrypted_content"] = "opaque"
+        self.items[6]["call_id"] = "other"
+        self.items[8:10] = [
+            {"type": "custom_tool_call", "name": "exec", "namespace": "functions", "input": "raw", "call_id": "4"},
+            {"type": "custom_tool_call_output", "output": [{"type": "input_text", "text": "data"}], "call_id": "4"},
+        ]
+        self.items.insert(11, {"type": "reasoning", "encrypted_content": "signed"})
+        for i in (101, 102, 103):
+            self.observe(i)
+        result = self.replay._with_stable_tool_replay(self.request(104))["input"]
+        self.assertEqual(result[:8], self.items[:8])
+        self.assertEqual(json.loads(result[8]["content"][0]["text"].splitlines()[-1]), self.items[8:10])
+        self.assertEqual(result[9:12], self.items[10:13])
+
+    def test_changed_branch_and_duplicate_receipts_do_not_inherit_the_conversion(self):
+        for i in (100, 101, 102):
+            self.observe(i)
+        self.items[3]["call_id"] = "0"
+        self.assertIsNone(self.replay._with_stable_tool_replay(self.request(103)))
+        self.items[3]["call_id"] = "1"
+        self.items[203]["call_id"] = "different"
+        self.observe(103)
+        self.assertIsNone(self.replay._with_stable_tool_replay(self.request(104)))
+
+    def test_wire_fields_only_and_non_text_arguments_untouched(self):
+        call, output = self.items[:2]
+        call["id"] = "fc-id"
+        output["id"] = "result-id"
+        output["output"] = "quoted\ntext"
+        record = self.replay._historical_tool_pair({**call, "metadata": {"key": "hidden"}}, output)
+        self.assertEqual(json.loads(record["content"][0]["text"].splitlines()[-1]), [call, output])
+        self.assertIsNone(self.replay._historical_tool_pair({**call, "arguments": {}}, output))
+
+
 class SessionAffinityFilterTests(HookTestCase):
     def _request(self) -> dict:
         return {

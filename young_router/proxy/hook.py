@@ -585,6 +585,7 @@ class YoungRouterHook(CustomLogger):
             _responses_surfaces_module._with_responses_native_tool_output_images,
             _responses_request_module._with_responses_native_extra_body,
             _responses_request_module._without_rejected_reasoning,
+            _responses_request_module._with_stable_tool_replay,
             _responses_request_module._with_responses_headers,
             _responses_request_module._with_streaming_plaintext_headers,
             _responses_request_module._with_stream_request_timeout,
@@ -1099,6 +1100,7 @@ class YoungRouterHook(CustomLogger):
                 event_type = _streaming_module._stream_chunk_type(dumped)
                 if event_type == "response.completed" and isinstance(dumped.get("response"), dict):
                     _responses_request_module._record_reasoning_replay(request_data, dumped["response"])
+                    _responses_request_module._record_tool_cache_usage(request_data, dumped["response"])
                 if event_type in {
                     "response.created",
                     "response.in_progress",
