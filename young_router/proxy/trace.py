@@ -459,6 +459,23 @@ def _trace_responses_input_shape(request_kwargs: Optional[dict]) -> dict[str, An
                 }
                 if part_types:
                     sample["part_types"] = part_types
+                # A whole transcript can arrive as one Messages item. The
+                # preview scans only the last few parts and misses early marks.
+                if len(source) == 1 and isinstance(content, list) and len(content) > 20:
+                    marks = []
+                    lengths = []
+                    chars = 0
+                    for position, block in enumerate(content):
+                        value = block.get("text") if isinstance(block, dict) else None
+                        size = len(value) if isinstance(value, str) else 0
+                        chars += size
+                        lengths.append(size)
+                        if isinstance(block, dict) and block.get("cache_control") is not None and len(marks) < 4:
+                            marks.append({"index": position, "prefix_chars": chars})
+                    sample["part_count"] = len(content)
+                    sample["cache_breakpoints"] = marks
+                    sample["tail_text_lengths"] = lengths[-6:]
+                    sample["largest_text_index"] = lengths.index(max(lengths))
                 if isinstance(status, str):
                     sample["status"] = status
                 if tool_output_text_len:

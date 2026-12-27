@@ -4,6 +4,20 @@ from hook_test_utils import *
 
 
 class ProxyTraceEdgeTests(HookTestCase):
+    def test_long_single_message_reports_breakpoint_positions_without_content(self) -> None:
+        hooks, _ = load_hook_module()
+        blocks = [{"type": "text", "text": "private"} for _ in range(50)]
+        blocks[4]["text"] *= 2
+        blocks[5]["cache_control"] = {"type": "ephemeral"}
+        blocks[-1] = {"type": "image"}
+        shape = hooks._trace_responses_input_shape({"messages": [{"role": "user", "content": blocks}]})
+        sample = shape["sample_items"][0]
+        self.assertEqual(sample["part_count"], 50)
+        self.assertEqual(sample["cache_breakpoints"], [{"index": 5, "prefix_chars": 49}])
+        self.assertEqual(sample["tail_text_lengths"], [7, 7, 7, 7, 7, 0])
+        self.assertEqual(sample["largest_text_index"], 4)
+        self.assertNotIn("private", json.dumps(shape))
+
     def test_p95_text_length_uses_nearest_rank(self) -> None:
         hooks, _ = load_hook_module()
         histories = [
