@@ -709,7 +709,7 @@ _BUNDLED_VIDEO_GENERATION_NAME_RE = re.compile(
     r"|kk-muse-\d+s(?:[-_.:]|$)"
     r"|muse-(?:video|podcast)(?:[-_.:]|\d|$)"
     r"|musevideo(?:[-_.:]|\d|$)"
-    r"|minimax-h3(?:[-_.:(]|\d|$)"
+    r"|minimax[-_]?h3(?:[-_.:(]|\d|$)"
     r"|omni-(?:fast|v2v)(?:[-_.:]|$)"
     r"|seedance(?:[-_.:]|\d|$)"
     r"|kling(?:[-_.:]|\d|$)"

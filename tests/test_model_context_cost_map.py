@@ -21,6 +21,7 @@ import unittest
 from unittest import mock
 
 from young_router.core import model_contexts
+from young_router.core.domains.providers_models import ProvidersModelsDomain
 
 
 class CostMapSourceTests(unittest.TestCase):
@@ -202,12 +203,25 @@ class ModeFamilyTests(unittest.TestCase):
             "MF-MuseVideo2",
             "ME-MiniMax-H3-2K",
             "RB-MiniMax-H3-768P-15S",
+            "QD-B-MiniMaxH3",
+            "minimax_h3_v2",
             "minimax-h3(768p)",
         ):
             with self.subTest(name=name):
                 self.assertTrue(model_contexts._name_states_video_generation(name))
         self.assertFalse(
             model_contexts._name_states_video_generation("MF-MuseImage2")
+        )
+        self.assertFalse(model_contexts._name_states_video_generation("MiniMax-M3"))
+
+    def test_compact_minimax_h3_deployment_only_probes_videos(self) -> None:
+        model = {
+            "model_name": "minimax-h3(2k）(item)",
+            "litellm_model": "openai/QD-B-MiniMaxH3",
+        }
+        self.assertEqual(
+            ["openai/videos"],
+            ProvidersModelsDomain._probe_surfaces("https://relay.example/v1", model),
         )
 
     def test_camel_case_model_names_keep_their_declared_media_family(self) -> None:
