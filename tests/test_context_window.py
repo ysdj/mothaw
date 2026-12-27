@@ -789,6 +789,76 @@ class MessagesWireTests(unittest.TestCase):
         with mock.patch.object(cw, "_router", return_value=router):
             self.assertIsNone(cw.apply(data))
 
+    def test_growing_messages_reuses_its_fitted_prefix_between_batches(self) -> None:
+        router = _Router(40_000)
+        messages = [{"role": "user", "content": "start"}]
+        data = {"model": "m", "system": "instructions", "messages": messages}
+        previous = None
+        boundaries = []
+        for step in range(360):
+            call_id = f"read_{step}"
+            messages.extend(
+                [
+                    {
+                        "role": "assistant",
+                        "content": [
+                            {
+                                "type": "thinking",
+                                "thinking": "read file",
+                                "signature": f"sig_{step}",
+                            },
+                            {
+                                "type": "tool_use",
+                                "id": call_id,
+                                "name": "Read",
+                                "input": {"path": "a"},
+                            },
+                        ],
+                    },
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "tool_result",
+                                "tool_use_id": call_id,
+                                "content": "line of output\n" * 40,
+                            },
+                        ],
+                    },
+                    {"role": "system", "content": f"step {step} complete"},
+                ]
+            )
+            if step < 345:
+                continue
+            with mock.patch.object(cw, "_router", return_value=router):
+                fitted = cw.apply(data)
+            self.assertIsNotNone(fitted)
+            self.assertLessEqual(
+                cw.measure_tokens(fitted), int(router.window * cw._TARGET_FRACTION)
+            )
+            sent = fitted["messages"]
+            self.assertEqual(sent[-3:], messages[-3:])
+            self.assertEqual(sent[0], messages[0])
+            dropped = len(messages) - len(sent)
+            self.assertGreater(dropped, 0)
+            self.assertEqual(dropped % 2, 0)
+            first = dropped // 2
+            self.assertEqual(sent[1:first + 1], messages[3:3 * first + 1:3])
+            self.assertEqual(sent[first + 1::3], messages[3 * first + 1::3])
+            self.assertEqual(
+                [item["content"][0]["tool_use_id"] for item in sent[first + 2::3]],
+                [f"read_{i}" for i in range(first, step + 1)],
+            )
+            if previous is not None and first == boundaries[-1]:
+                # The formerly protected step may now be a marker. Everything
+                # before it must match the actual message sequence on the wire.
+                self.assertEqual(previous[:-3], sent[:len(previous) - 3])
+            boundaries.append(first)
+            previous = sent
+        self.assertEqual(boundaries, sorted(boundaries))
+        self.assertGreater(len(set(boundaries)), 1)
+        self.assertLess(len(set(boundaries)), len(boundaries) / 2)
+
     def test_a_size_refusal_shortens_a_messages_replay(self) -> None:
         data = {"model": "m", "messages": self._messages()}
         before = len(json.dumps(data))

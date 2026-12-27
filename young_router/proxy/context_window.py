@@ -76,6 +76,10 @@ _BASE64_OVERHEAD = 4 / 3
 #: would otherwise be one tool result away from the same refusal.
 _TARGET_FRACTION = 0.9
 
+# Round the space reclaimed from old Messages exchanges up to this share
+# of the target. Small additions then reuse the same previously sent prefix.
+_EXCHANGE_BATCH_FRACTION = 0.02
+
 #: Below this, an item is not worth rewriting: the marker costs as much as the
 #: text it replaces.
 _MIN_ELIDABLE_CHARS = 400
@@ -1012,8 +1016,8 @@ def _is_marker_item(item: Any) -> bool:
     return False
 
 
-def _droppable(items: List[Any]) -> List[int]:
-    """Indices that can go entirely, oldest first.
+def _droppable(items: List[Any]) -> List[Tuple[int, ...]]:
+    """Groups that can go entirely, oldest first.
 
     Only two shapes are safe to delete outright: messages this pass already
     reduced to a marker (no information left), and a tool call together with
@@ -1036,25 +1040,12 @@ def _droppable(items: List[Any]) -> List[int]:
             calls[call_id] = index
         elif kind == "function_call_output":
             outputs[call_id] = index
-    grouped: List[Tuple[int, List[int]]] = []
+    groups = _droppable_tool_exchanges(items, protected)
     for call_id, call_index in calls.items():
-        output_index = outputs.get(call_id)
-        if output_index is None:
-            continue
-        grouped.append((min(call_index, output_index), sorted((call_index, output_index))))
-    grouped.sort()
-    dropped: List[int] = []
-    dropped.extend(_droppable_tool_exchanges(items, protected))
-    for index, item in enumerate(items):
-        if index >= protected:
-            continue
-        if _is_marker_item(item):
-            dropped.append(index)
-    for _, pair in grouped:
-        dropped.extend(pair)
-    seen: set = set()
-    unique = [index for index in sorted(dropped) if not (index in seen or seen.add(index))]
-    return unique
+        if call_id in outputs:
+            groups.append(tuple(sorted((call_index, outputs[call_id]))))
+    groups.extend((i,) for i in range(protected) if _is_marker_item(items[i]))
+    return sorted(groups)
 
 
 def payload_items(data: Mapping[str, Any]) -> Tuple[Optional[str], Optional[List[Any]]]:
@@ -1071,62 +1062,7 @@ def payload_items(data: Mapping[str, Any]) -> Tuple[Optional[str], Optional[List
     return None, None
 
 
-def _exchange_partner(items: List[Any], index: int) -> Optional[int]:
-    """The other half of the tool exchange ``index`` belongs to, if any.
-
-    ``_droppable`` lists both halves of a pair, and the loop that consumes the
-    list must not stop between them: a call without its answer (or the other
-    way round) is a replay the wire refuses.  A turn that carries a call and
-    the next turn carrying its answer are the two shapes here.
-    """
-
-    if not (0 <= index < len(items)):
-        return None
-    item = items[index]
-    if not isinstance(item, Mapping):
-        return None
-    content = item.get("content")
-    if not isinstance(content, list):
-        return None
-    calls = {
-        block.get("id")
-        for block in content
-        if isinstance(block, Mapping) and block.get("type") == "tool_use"
-    }
-    answers = {
-        block.get("tool_use_id")
-        for block in content
-        if isinstance(block, Mapping) and block.get("type") == "tool_result"
-    }
-    if not calls and not answers:
-        return None
-    # The partner is the neighbouring turn, in whichever direction the pair
-    # was written.
-    for other in (index + 1, index - 1):
-        if not (0 <= other < len(items)):
-            continue
-        candidate = items[other]
-        if not isinstance(candidate, Mapping):
-            continue
-        other_content = candidate.get("content")
-        if not isinstance(other_content, list):
-            continue
-        other_calls = {
-            block.get("id")
-            for block in other_content
-            if isinstance(block, Mapping) and block.get("type") == "tool_use"
-        }
-        other_answers = {
-            block.get("tool_use_id")
-            for block in other_content
-            if isinstance(block, Mapping) and block.get("type") == "tool_result"
-        }
-        if (calls & other_answers) or (answers & other_calls):
-            return other
-    return None
-
-
-def _droppable_tool_exchanges(items: List[Any], protected: int) -> List[int]:
+def _droppable_tool_exchanges(items: List[Any], protected: int) -> List[Tuple[int, ...]]:
     """Oldest complete ``tool_use``/``tool_result`` exchanges, as units.
 
     A Messages replay cannot have half a pair removed: the next message must
@@ -1137,7 +1073,7 @@ def _droppable_tool_exchanges(items: List[Any], protected: int) -> List[int]:
     replaying).
     """
 
-    dropped: List[int] = []
+    dropped: List[Tuple[int, ...]] = []
     index = 0
     while index + 1 < protected:
         turn = items[index]
@@ -1168,7 +1104,7 @@ def _droppable_tool_exchanges(items: List[Any], protected: int) -> List[int]:
         if not wanted <= answered:
             index += 1
             continue
-        dropped.extend((index, index + 1))
+        dropped.append((index, index + 1))
         index += 2
     return dropped
 
@@ -1186,7 +1122,12 @@ def shorten(
     if key is None or items is None:
         return None
     budget = target if target is not None else int(window * _TARGET_FRACTION)
-    rewritten = _fitted_items(items, count=count, target=budget)
+    rewritten = _fitted_items(
+        items,
+        count=count,
+        target=budget,
+        messages_request=data if key == "messages" else None,
+    )
     if rewritten is None:
         return None
     result = dict(data)
@@ -1195,7 +1136,12 @@ def shorten(
 
 
 def _fitted_items(
-    items: List[Any], *, count: int, target: int, include_finished_outputs: bool = False
+    items: List[Any],
+    *,
+    count: int,
+    target: int,
+    include_finished_outputs: bool = False,
+    messages_request: Optional[Mapping[str, Any]] = None,
 ) -> Optional[List[Any]]:
     """Drop or elide old bodies until the estimate reaches ``target`` tokens."""
 
@@ -1231,32 +1177,41 @@ def _fitted_items(
         freed += int(replaced_chars / chars_per_token * _ELIDE_SAFETY)
         rewritten[index] = elided
         changed = True
-    # Phase two: the markers themselves and the wrapper items now cost more
-    # than the room that is left.  Dropping them is lossless -- the marker
-    # says so -- and a tool call only ever leaves together with its output.
-    if count - freed > target:
-        # A tool exchange leaves as a unit, and this loop is where that can
-        # stop being true: ``_droppable`` lists the call and its answer as two
-        # adjacent indices, so a break between them drops the call and keeps
-        # the answer -- the replay then goes out with ``unexpected
-        # `tool_use_id` found in `tool_result` blocks``, which no resend can
-        # satisfy.  Take the pair together: look ahead past the partner.
-        order = _droppable(rewritten)
-        position = 0
-        while position < len(order):
-            if count - freed <= target:
+    # Phase two: after all eligible bodies have become markers, remove
+    # complete old exchanges. For long Messages replays even the wrappers
+    # alone can exceed the window. Measure them with the system and tools
+    # included, independently of the original payload's character density.
+    remaining = count - freed
+    if remaining > target and messages_request is not None and changed:
+        measured = measure_tokens({**messages_request, "messages": rewritten})
+        if measured is not None:
+            remaining = measured
+    if remaining > target:
+        # Start batches at the oldest exchange, so appending a new tool result
+        # cannot shift the boundaries. A large exchange forms its own batch.
+        batch = int(target * _EXCHANGE_BATCH_FRACTION) if messages_request is not None else 0
+        used = 0
+        for group in _droppable(rewritten):
+            cost = 0
+            for index in group:
+                item = rewritten[index]
+                tokens = wire_tokens(item) if messages_request is not None else None
+                cost += (
+                    tokens
+                    if tokens is not None
+                    else int(len(_item_text(item)) / chars_per_token)
+                )
+            if used + cost > batch:
+                if remaining <= target:
+                    break
+                used = 0
+            for index in group:
+                rewritten[index] = None
+            changed = True
+            used += cost
+            remaining -= cost
+            if remaining <= target and used >= batch:
                 break
-            index = order[position]
-            partner = _exchange_partner(rewritten, index)
-            group = [index] if partner is None else [index, partner]
-            for member in group:
-                if rewritten[member] is not None:
-                    freed += int(len(_item_text(rewritten[member])) / chars_per_token)
-                    rewritten[member] = None
-                    changed = True
-            position += 1
-            while position < len(order) and order[position] in group:
-                position += 1
     if not changed:
         return None
     if any(item is None for item in rewritten):
@@ -1369,6 +1324,7 @@ def retry_for_refusal(
         count=measured,
         target=target,
         include_finished_outputs=payload_key == "input",
+        messages_request=data if payload_key == "messages" else None,
     )
     if rewritten is None:
         return False
