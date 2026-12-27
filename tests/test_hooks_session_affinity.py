@@ -87,10 +87,31 @@ class SessionAffinityRecordingTests(HookTestCase):
             hooks._record_session_deployment_affinity(attempt)
             self.assertEqual(kept, replay._without_rejected_reasoning(attempt)["input"])
             self.assertEqual([signed, *kept], request["input"])
-            self.assertEqual(["old"], next(iter(runtime_store.read_document(path).values()))["rejected_reasoning"])
+            entry = next(iter(runtime_store.read_document(path).values()))
+            self.assertEqual({"dep-a": ["old"]}, entry["rejected_by_deployment"])
             for change in ({"model": "other"}, {"model_info": {"id": "dep-b"}},
                            {"proxy_server_request": {"headers": {"session-id": "other"}}}):
                 self.assertIsNone(replay._without_rejected_reasoning({**request, **change}))
+
+    def test_refusals_survive_route_failure_and_return_without_leaking_to_peer(self):
+        hooks, _ = load_hook_module()
+        replay = hooks._responses_request_module
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "session-deployment-affinity.json"
+            self.set_env(hooks._SESSION_DEPLOYMENT_AFFINITY_FILE_ENV, str(path))
+            items = [{"type": "reasoning", "id": key, "encrypted_content": "opaque"}
+                     for key in ("one", "two", "new")]
+            first = {"model": "public", "session_id": "s", "model_info": {"id": "a"}, "input": items}
+            peer = {**first, "model_info": {"id": "b"}}
+            hooks._record_session_deployment_affinity(first, rejected_reasoning=("one",))
+            self.assertTrue(hooks._clear_session_deployment_affinity(first, "a"))
+            self.assertIsNone(hooks._session_affinity_entry(first, "public").get("deployment_id"))
+            self.assertIsNone(replay._without_rejected_reasoning(peer))
+            hooks._record_session_deployment_affinity(peer, rejected_reasoning=("two",))
+            self.assertEqual(items[1:], replay._without_rejected_reasoning(first)["input"])
+            hooks._record_session_deployment_affinity(first)
+            self.assertEqual([items[0], items[2]], replay._without_rejected_reasoning(peer)["input"])
+            self.assertEqual(items[1:], replay._without_rejected_reasoning(first)["input"])
 
     def test_record_and_lookup_via_shared_file(self) -> None:
         hooks, _ = load_hook_module()

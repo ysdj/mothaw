@@ -2283,9 +2283,9 @@ def _without_rejected_reasoning(request: dict) -> Optional[dict]:
     if not deployment or not _routing_module._session_deployment_affinity_enabled():
         return None
     entry = _routing_module._session_affinity_entry(request, _routing_module._request_public_model(request))
-    if entry.get("deployment_id") != deployment or not entry.get("rejected_reasoning"):
+    rejected = set(entry.get("rejected_by_deployment", {}).get(deployment, ()))
+    if not rejected:
         return None
-    rejected = set(entry["rejected_reasoning"])
     kept = [item for item in items if _signed_reasoning_id(item) not in rejected]
     if len(kept) == len(items):
         return None
@@ -2344,6 +2344,10 @@ def _with_codex_function_call_output_text(request_kwargs: dict) -> Optional[dict
         not _request_has_responses_shape(request_kwargs)
         or not _request_has_codex_client_evidence(request_kwargs)
     ):
+        return None
+    # The next signed item moves the boundary past this result. Native cached
+    # requests must send the same text blocks on first use and on replay.
+    if _request_has_prompt_cache_key(request_kwargs) and not request_kwargs.get("use_chat_completions_api"):
         return None
     input_items = request_kwargs.get("input")
     if not isinstance(input_items, list):

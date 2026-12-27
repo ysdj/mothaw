@@ -2441,11 +2441,19 @@ def _request_session_affinity_id(request_kwargs: Optional[dict]) -> Optional[str
 def _session_affinity_state_map(payload: Any) -> dict[str, dict[str, Any]]:
     if not isinstance(payload, dict):
         return {}
-    return {
-        str(key): entry
-        for key, entry in payload.items()
-        if isinstance(entry, dict) and isinstance(entry.get("deployment_id"), str)
-    }
+    entries = {}
+    for key, entry in payload.items():
+        if not isinstance(entry, dict):
+            continue
+        deployment = entry.get("deployment_id")
+        if isinstance(deployment, str):
+            # Keep refusals already learned by live sessions across the upgrade.
+            if old := entry.pop("rejected_reasoning", None):
+                entry["rejected_by_deployment"] = {deployment: old}
+        elif not entry.get("rejected_by_deployment"):
+            continue
+        entries[str(key)] = entry
+    return entries
 
 
 def _session_affinity_timestamp(entry: Mapping[str, Any]) -> Optional[float]:
@@ -2545,17 +2553,18 @@ def _record_session_deployment_affinity(
         entries: dict[str, dict[str, Any]],
         now: float,
     ) -> tuple[str, str]:
-        previous = entries.get(key, {})
+        by_route = entries.get(key, {}).get("rejected_by_deployment", {})
         entry = {
             "deployment_id": deployment_id,
             "route_key": route_key,
             "updated_at": now,
         }
-        # Completion and the success callback can arrive in either order.
-        # A removed item belongs to this route, even when the answer succeeded.
-        prior = previous.get("rejected_reasoning", ()) if previous.get("deployment_id") == deployment_id else ()
-        if prior or rejected_reasoning:
-            entry["rejected_reasoning"] = list(dict.fromkeys((*prior, *rejected_reasoning)))[-512:]
+        # Changing the preferred route does not make a rejected signature valid.
+        if rejected_reasoning:
+            prior = by_route.get(deployment_id, ())
+            by_route[deployment_id] = list(dict.fromkeys((*prior, *rejected_reasoning)))[-512:]
+        if by_route:
+            entry["rejected_by_deployment"] = by_route
         entries[key] = entry
         return key, deployment_id
 
@@ -2595,7 +2604,11 @@ def _clear_session_deployment_affinity(
         entry = entries.get(key)
         if not isinstance(entry, dict) or entry.get("deployment_id") != deployment_id:
             return False
-        entries.pop(key, None)
+        if entry.get("rejected_by_deployment"):
+            entry.pop("deployment_id")
+            entry.pop("route_key", None)
+        else:
+            entries.pop(key)
         return True
 
     result = _session_affinity_update_shared(clear)
@@ -2603,13 +2616,7 @@ def _clear_session_deployment_affinity(
         cleared = result
     else:
         with _SESSION_DEPLOYMENT_AFFINITY_LOCK:
-            entry = _SESSION_DEPLOYMENT_AFFINITY.get(key)
-            cleared = (
-                isinstance(entry, dict)
-                and entry.get("deployment_id") == deployment_id
-            )
-            if cleared:
-                _SESSION_DEPLOYMENT_AFFINITY.pop(key, None)
+            cleared = clear(_SESSION_DEPLOYMENT_AFFINITY, time.time())
     if cleared:
         _trace_module._route_trace(
             "session_affinity_cleared",

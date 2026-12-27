@@ -3931,6 +3931,26 @@ class HookResponsesRequestPrepTests(HookTestCase):
         )
         self.assertEqual(current_output["output"][0]["type"], "input_text")
 
+    async def test_cached_codex_tool_output_stays_identical_across_next_signature(self) -> None:
+        hooks, _ = load_hook_module()
+        hook = hooks.YoungRouterHook()
+        output = [{"type": "input_text", "text": text} for text in ("first", "second")]
+        items = [
+            {"type": "function_call", "call_id": "c", "name": "wait", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c", "output": output},
+        ]
+        request = {
+            "model": "default-chat", "call_type": "aresponses", "prompt_cache_key": "thread",
+            "client_metadata": {"x-codex-turn-metadata": '{"request_kind":"turn"}'},
+            "tools": [{"type": "function", "name": "wait"}], "input": items,
+        }
+        signed = {"type": "reasoning", "id": "r", "encrypted_content": "opaque"}
+        first = await hook.async_pre_call_deployment_hook(request, call_type="aresponses") or request
+        replay = {**request, "input": [*items, signed]}
+        second = await hook.async_pre_call_deployment_hook(replay, call_type="aresponses") or replay
+        self.assertEqual(first["input"][1]["output"], output)
+        self.assertEqual(second["input"], [*first["input"], signed])
+
     def test_codex_function_output_patch_preserves_non_text_parts(self) -> None:
         hooks, _ = load_hook_module()
         contract = hooks._codex_contract_module
