@@ -485,7 +485,7 @@ impl YoungApp {
             ui.vertical_centered(|ui| {
                 ui.add_space(((ui.available_height() - 210.) * 0.5).max(0.));
                 ui.heading(
-                    RichText::new(if en { "Young Router" } else { "漾路由" })
+                    RichText::new(if en { "Sign in" } else { "登录" })
                         .size(21.)
                         .color(ui.tokens().primary),
                 );
