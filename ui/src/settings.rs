@@ -64,6 +64,7 @@ pub(crate) struct Settings {
     webdav_sync_pending: Option<(u64, &'static str)>,
     webdav_compare_pending: Option<(u64, String)>,
     webdav_conflict_open: bool,
+    webdav_show_contents: bool,
     webdav_conflict_document: String,
     webdav_conflict_pair: Option<Value>,
     webdav_password: SecretField,
@@ -1476,6 +1477,7 @@ impl Settings {
             }
         }
         if !self.webdav_conflict_open {
+            self.webdav_show_contents = false;
             self.webdav_compare_pending = None;
             self.webdav_conflict_pair = None;
         }
@@ -1485,6 +1487,7 @@ impl Settings {
             return;
         }
         self.webdav_conflict_document.clone_from(&document);
+        self.webdav_show_contents = false;
         self.webdav_conflict_pair = None;
         self.webdav_error = None;
         self.webdav_compare_pending = Some((
@@ -1749,16 +1752,69 @@ impl Settings {
     fn webdav_conflict_window(&mut self, ui: &mut egui::Ui, api: &mut Api, dav: &Value) {
         let en = api.english();
         let files = webdav_conflict_files(dav);
-        if !files.iter().any(|(_, _, changed)| *changed) {
+        let offered: Vec<_> = files.iter().filter(|(_, _, changed)| *changed).collect();
+        if offered.is_empty() {
             self.webdav_conflict_open = false;
             return;
         }
-        if self.webdav_conflict_document.is_empty() {
-            self.webdav_conflict_document = files
+        let mut selected = offered
+            .iter()
+            .position(|file| file.0 == self.webdav_conflict_document)
+            .unwrap_or_default();
+        ui.horizontal(|ui| {
+            use shadcn_egui::components::button::{Button, ButtonSize, ButtonVariant};
+            use shadcn_egui::icons::lucide::{EYE, EYE_OFF};
+            let labels: Vec<_> = offered
                 .iter()
-                .find(|(_, _, changed)| *changed)
-                .map(|(document, _, _)| document.clone())
-                .unwrap_or_default();
+                .map(|file| match file.0.as_str() {
+                    "disabled_models" if en => "Disabled Models",
+                    "disabled_models" => "停用的模型",
+                    "relay_accounts" if en => "Relay Accounts",
+                    "relay_accounts" => "中转站账号",
+                    _ if en => "Configuration",
+                    _ => "配置",
+                })
+                .collect();
+            ui.allocate_ui(egui::vec2(ui.available_width() - 40., 32.), |ui| {
+                if labels.len() == 1 {
+                    ui.label(labels[0]);
+                } else {
+                    ui.add_enabled_ui(self.webdav_compare_pending.is_none(), |ui| {
+                        crate::section_tabs(ui, "webdav-conflict-files", &mut selected, &labels);
+                    });
+                }
+            });
+            let toggle = match (self.webdav_show_contents, en) {
+                (true, true) => "Hide contents",
+                (true, false) => "隐藏原文",
+                (false, true) => "Show contents (includes secrets)",
+                (false, false) => "显示原文（含密钥）",
+            };
+            let icon = if self.webdav_show_contents {
+                &EYE_OFF
+            } else {
+                &EYE
+            };
+            if ui
+                .add_enabled(
+                    self.webdav_conflict_pair.is_some(),
+                    Button::new(toggle)
+                        .icon(icon)
+                        .size(ButtonSize::Icon)
+                        .variant(ButtonVariant::Ghost),
+                )
+                .on_hover_text(toggle)
+                .clicked()
+            {
+                self.webdav_show_contents = !self.webdav_show_contents;
+            }
+        });
+        ui.add_space(6.);
+        if offered[selected].0 != self.webdav_conflict_document {
+            self.webdav_conflict_document
+                .clone_from(&offered[selected].0);
+            self.webdav_conflict_pair = None;
+            self.webdav_error = None;
         }
         let comparable = dav["conflict"]["comparable"] == true;
         if comparable
@@ -1768,41 +1824,6 @@ impl Settings {
         {
             let document = self.webdav_conflict_document.clone();
             self.request_webdav_conflict(api, document);
-        }
-        let offered: Vec<_> = files
-            .iter()
-            .filter(|(_, _, changed)| *changed)
-            .cloned()
-            .collect();
-        let offered = if offered.is_empty() {
-            files.clone()
-        } else {
-            offered
-        };
-        if offered.len() > 1 {
-            ui.horizontal_wrapped(|ui| {
-                for (document, label, _) in &offered {
-                    let selected = self.webdav_conflict_document == *document;
-                    let title = match document.as_str() {
-                        "disabled_models" if en => "Disabled Models",
-                        "disabled_models" => "停用的模型",
-                        "relay_accounts" if en => "Relay Accounts",
-                        "relay_accounts" => "中转站账号",
-                        _ if en => "Configuration",
-                        _ => "配置",
-                    };
-                    if ui.selectable_label(selected, title).clicked() && !selected {
-                        let document = document.clone();
-                        if comparable {
-                            self.request_webdav_conflict(api, document);
-                        } else {
-                            self.webdav_conflict_document = document;
-                        }
-                    }
-                    let _ = label;
-                }
-            });
-            ui.add_space(6.);
         }
         if self.webdav_compare_pending.is_some() {
             ui.horizontal(|ui| {
@@ -1824,6 +1845,7 @@ impl Settings {
                 language,
                 en,
                 &self.webdav_conflict_document,
+                self.webdav_show_contents,
             );
         } else {
             let message = self
@@ -1853,22 +1875,27 @@ impl Settings {
             self.webdav_conflict_pair.is_some(),
             dav["conflict"]["at"].as_str().unwrap_or(""),
         );
-        ui.horizontal(|ui| {
-            ui.add(egui::Label::new(RichText::new(footer).size(12.)).truncate());
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.;
+        ui.add(
+            egui::Label::new(
+                RichText::new(footer)
+                    .size(12.)
+                    .color(ui.tokens().muted_foreground),
+            )
+            .wrap(),
+        );
+        ui.allocate_ui_with_layout(
+            egui::vec2(ui.available_width(), 28.),
+            egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
+            |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(6., 6.);
                 let pending_action = self.webdav_sync_pending.as_ref().map(|(_, action)| *action);
-                let keep_local = if en {
-                    "Keep This Mac"
-                } else {
-                    "以本机为准"
-                };
+                let keep_local = if en { "Keep Local" } else { "以本机为准" };
                 if crate::providers::native_action_button(
                     ui,
                     keep_local,
                     egui::Vec2::new(
                         crate::providers::native_tight_button_width(ui, keep_local) + 16.,
-                        20.,
+                        28.,
                     ),
                     !busy,
                     pending_action == Some("resolve-local"),
@@ -1882,17 +1909,13 @@ impl Settings {
                         let _ = id;
                     }
                 }
-                let keep_remote = if en {
-                    "Keep the Remote"
-                } else {
-                    "以远端为准"
-                };
+                let keep_remote = if en { "Keep Remote" } else { "以远端为准" };
                 if crate::providers::native_action_button(
                     ui,
                     keep_remote,
                     egui::Vec2::new(
                         crate::providers::native_tight_button_width(ui, keep_remote) + 16.,
-                        20.,
+                        28.,
                     ),
                     !busy,
                     pending_action == Some("resolve-remote"),
@@ -1914,7 +1937,7 @@ impl Settings {
                 if crate::providers::native_action_button(
                     ui,
                     back,
-                    egui::Vec2::new(crate::providers::native_tight_button_width(ui, back), 20.),
+                    egui::Vec2::new(crate::providers::native_tight_button_width(ui, back), 28.),
                     !busy,
                     false,
                     crate::providers::NativeButtonKind::Secondary,
@@ -1923,8 +1946,8 @@ impl Settings {
                 {
                     self.webdav_conflict_open = false;
                 }
-            });
-        });
+            },
+        );
     }
 
     fn webdav_form(&mut self, ui: &mut egui::Ui, api: &mut Api) {
@@ -2128,7 +2151,7 @@ impl Settings {
                                             "两端改了同一处"
                                         },
                                         Some(if en {
-                                            "These two edits contradict each other, so they cannot be merged. Compare this Mac's files with the remote copy, then keep one side."
+                                            "These edits cannot be merged. Compare the local and remote copies, then keep one side."
                                         } else {
                                             "这两份改动互相冲突，无法自动合并。比较本机与远端，然后保留其中的一侧。"
                                         }),
@@ -4873,7 +4896,7 @@ fn webdav_conflict_footer(
         return webdav_conflict_unavailable(en).into();
     }
     let legend = if en {
-        "+ only on this Mac    − only on the remote"
+        "+ local only    − remote only"
     } else {
         "+ 只有本机有    − 只有远端有"
     };
@@ -5149,33 +5172,39 @@ fn webdav_conflict_editor(
     language: crate::assistant::EditorLanguage,
     en: bool,
     document: &str,
+    show_contents: bool,
 ) {
     let rows = webdav_conflict_rows(local, remote);
     let hunks = webdav_conflict_hunks(&rows);
+    if !show_contents {
+        webdav_conflict_summary(ui, &hunks, language, en, false);
+        return;
+    }
+    let show_editor = |ui: &mut egui::Ui, height| {
+        let mut text = local.to_owned();
+        let editor_id = ui.make_persistent_id(("webdav-conflict-local-editor", document));
+        let response =
+            crate::assistant::code_editor_ui(ui, &mut text, language, editor_id, height, true);
+        webdav_conflict_editor_menu(&response, editor_id, &text, en);
+    };
+    if ui.available_width() < 420. {
+        show_editor(ui, 200.);
+        webdav_conflict_summary(ui, &hunks, language, en, true);
+        return;
+    }
     ui.horizontal_top(|ui| {
         let width = ui.available_width();
-        // Match the original editor's responsive split. Keeping the sidebar
-        // bounded prevents its cards from forcing the footer outside the
-        // child window when a long conflict line is present.
         let summary_width = (width * 0.28).clamp(132., 184.);
-        let editor_width = (width - summary_width - 6.).max(240.);
+        let editor_width = width - summary_width - ui.spacing().item_spacing.x;
         ui.allocate_ui_with_layout(
-            egui::Vec2::new(editor_width.min(width), ui.available_height()),
+            egui::Vec2::new(editor_width, 390.),
             egui::Layout::top_down(egui::Align::Min),
-            |ui| {
-                let mut text = local.to_owned();
-                let editor_id = ui.make_persistent_id(("webdav-conflict-local-editor", document));
-                let response = crate::assistant::code_editor_ui(
-                    ui, &mut text, language, editor_id, 390., true,
-                );
-                webdav_conflict_editor_menu(&response, editor_id, &text, en);
-            },
+            |ui| show_editor(ui, 390.),
         );
-        ui.add_space(6.);
         ui.allocate_ui_with_layout(
-            egui::Vec2::new(summary_width, ui.available_height()),
+            egui::Vec2::new(summary_width, 390.),
             egui::Layout::top_down(egui::Align::Min),
-            |ui| webdav_conflict_summary(ui, &hunks, language, en),
+            |ui| webdav_conflict_summary(ui, &hunks, language, en, true),
         );
     });
 }
@@ -5231,6 +5260,7 @@ fn webdav_conflict_summary(
     hunks: &[ConflictDiffHunk],
     language: crate::assistant::EditorLanguage,
     en: bool,
+    show_contents: bool,
 ) {
     let added: usize = hunks.iter().map(|hunk| hunk.added).sum();
     let changed: usize = hunks.iter().map(|hunk| hunk.changed).sum();
@@ -5243,140 +5273,132 @@ fn webdav_conflict_summary(
         .join(" ");
     let tokens = ui.tokens();
     egui::Frame::NONE
-        .fill(tokens.muted)
+        .fill(tokens.background)
         .stroke(egui::Stroke::new(1_f32, tokens.input))
         .corner_radius(5.)
+        .inner_margin(8.)
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Δ").strong());
+                ui.label(RichText::new(if en { "Changes" } else { "变更" }).strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.add(egui::Label::new(RichText::new(total).size(11.)).truncate());
                 });
             });
-            egui::Frame::NONE
-                .stroke(egui::Stroke::new(0.5_f32, tokens.border))
-                .show(ui, |ui| {
-                    crate::scroll::PersistentVertical::new()
-                        .id_salt("webdav-conflict-summary")
-                        .max_height(390.)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 5.;
-                            for hunk in hunks.iter().take(24) {
-                                let (kind, accent, background) = match hunk.kind {
-                                    ConflictDiffHunkKind::Added => {
-                                        ("+", tokens.success(), tokens.success_surface())
-                                    }
-                                    ConflictDiffHunkKind::Changed => {
-                                        ("~", crate::theme::WARNING, tokens.warning_surface())
-                                    }
-                                    ConflictDiffHunkKind::Deleted => {
-                                        ("−", tokens.destructive, tokens.destructive_surface())
-                                    }
-                                };
-                                egui::Frame::NONE
-                                    .fill(tokens.background)
-                                    .stroke(egui::Stroke::new(1_f32, tokens.border))
-                                    .corner_radius(4.)
-                                    .show(ui, |ui| {
-                                        ui.set_min_width(ui.available_width());
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{kind} {}",
-                                                    if hunk.kind == ConflictDiffHunkKind::Added {
-                                                        hunk.added
-                                                    } else if hunk.kind
-                                                        == ConflictDiffHunkKind::Deleted
-                                                    {
-                                                        hunk.deleted
-                                                    } else {
-                                                        hunk.changed
-                                                    }
-                                                ))
-                                                .strong()
-                                                .color(accent)
-                                                .size(11.),
+            egui::Frame::NONE.show(ui, |ui| {
+                crate::scroll::PersistentVertical::new()
+                    .id_salt("webdav-conflict-summary")
+                    .max_height(if ui.available_width() < 200. {
+                        340.
+                    } else {
+                        180.
+                    })
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 5.;
+                        for hunk in hunks.iter().take(24) {
+                            let (kind, accent, background) = match hunk.kind {
+                                ConflictDiffHunkKind::Added => {
+                                    ("+", tokens.success(), tokens.success_surface())
+                                }
+                                ConflictDiffHunkKind::Changed => {
+                                    ("~", crate::theme::WARNING, tokens.warning_surface())
+                                }
+                                ConflictDiffHunkKind::Deleted => {
+                                    ("−", tokens.destructive, tokens.destructive_surface())
+                                }
+                            };
+                            egui::Frame::NONE.show(ui, |ui| {
+                                ui.separator();
+                                ui.set_min_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{kind} {}",
+                                            if hunk.kind == ConflictDiffHunkKind::Added {
+                                                hunk.added
+                                            } else if hunk.kind == ConflictDiffHunkKind::Deleted {
+                                                hunk.deleted
+                                            } else {
+                                                hunk.changed
+                                            }
+                                        ))
+                                        .strong()
+                                        .color(accent)
+                                        .size(11.),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&hunk.range)
+                                                        .size(10.)
+                                                        .color(tokens.muted_foreground),
+                                                )
+                                                .truncate(),
                                             );
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            RichText::new(&hunk.range)
-                                                                .size(10.)
-                                                                .color(tokens.muted_foreground),
-                                                        )
-                                                        .truncate(),
-                                                    );
-                                                },
-                                            );
+                                        },
+                                    );
+                                });
+                                if show_contents && !hunk.before.is_empty() {
+                                    egui::Frame::NONE
+                                        .fill(tokens.destructive_surface())
+                                        .inner_margin(egui::Margin::symmetric(5, 3))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            for line in hunk.before.iter().take(4) {
+                                                let mut job = crate::assistant::syntax_layout_job(
+                                                    &format!("− {line}"),
+                                                    language,
+                                                    ui.available_width(),
+                                                );
+                                                job.wrap.break_anywhere = true;
+                                                ui.add(
+                                                    egui::Label::new(job).wrap().selectable(true),
+                                                );
+                                            }
+                                            if hunk.before.len() > 4 {
+                                                ui.weak("…");
+                                            }
                                         });
-                                        if !hunk.before.is_empty() {
-                                            egui::Frame::NONE
-                                                .fill(tokens.destructive_surface())
-                                                .inner_margin(egui::Margin::symmetric(5, 3))
-                                                .show(ui, |ui| {
-                                                    ui.set_width(ui.available_width());
-                                                    for line in hunk.before.iter().take(4) {
-                                                        let mut job =
-                                                            crate::assistant::syntax_layout_job(
-                                                                &format!("− {line}"),
-                                                                language,
-                                                                ui.available_width(),
-                                                            );
-                                                        job.wrap.break_anywhere = true;
-                                                        ui.add(
-                                                            egui::Label::new(job)
-                                                                .wrap()
-                                                                .selectable(true),
-                                                        );
-                                                    }
-                                                    if hunk.before.len() > 4 {
-                                                        ui.weak("…");
-                                                    }
-                                                });
-                                        }
-                                        if !hunk.after.is_empty() {
-                                            egui::Frame::NONE
-                                                .fill(background)
-                                                .inner_margin(egui::Margin::symmetric(5, 3))
-                                                .show(ui, |ui| {
-                                                    ui.set_width(ui.available_width());
-                                                    for line in hunk.after.iter().take(4) {
-                                                        let mut job =
-                                                            crate::assistant::syntax_layout_job(
-                                                                &format!("+ {line}"),
-                                                                language,
-                                                                ui.available_width(),
-                                                            );
-                                                        job.wrap.break_anywhere = true;
-                                                        ui.add(
-                                                            egui::Label::new(job)
-                                                                .wrap()
-                                                                .selectable(true),
-                                                        );
-                                                    }
-                                                    if hunk.after.len() > 4 {
-                                                        ui.weak("…");
-                                                    }
-                                                });
-                                        }
-                                    });
-                            }
-                            if hunks.len() > 24 {
-                                ui.centered_and_justified(|ui| {
-                                    ui.weak("…");
-                                });
-                            }
-                            if hunks.is_empty() {
-                                ui.centered_and_justified(|ui| {
-                                    ui.weak(if en { "—" } else { "—" });
-                                });
-                            }
-                        });
-                });
+                                }
+                                if show_contents && !hunk.after.is_empty() {
+                                    egui::Frame::NONE
+                                        .fill(background)
+                                        .inner_margin(egui::Margin::symmetric(5, 3))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            for line in hunk.after.iter().take(4) {
+                                                let mut job = crate::assistant::syntax_layout_job(
+                                                    &format!("+ {line}"),
+                                                    language,
+                                                    ui.available_width(),
+                                                );
+                                                job.wrap.break_anywhere = true;
+                                                ui.add(
+                                                    egui::Label::new(job).wrap().selectable(true),
+                                                );
+                                            }
+                                            if hunk.after.len() > 4 {
+                                                ui.weak("…");
+                                            }
+                                        });
+                                }
+                            });
+                        }
+                        if hunks.len() > 24 {
+                            ui.centered_and_justified(|ui| {
+                                ui.weak("…");
+                            });
+                        }
+                        if hunks.is_empty() {
+                            ui.centered_and_justified(|ui| {
+                                ui.weak(if en { "—" } else { "—" });
+                            });
+                        }
+                    });
+            });
         });
 }
 
@@ -9250,7 +9272,7 @@ fn webdav_conflict_footer_reports_state_and_recorded_time() {
     );
     assert_eq!(
         webdav_conflict_footer(true, false, false, None, true, &now),
-        format!("+ only on this Mac    − only on the remote  ·  Compared at {time}")
+        format!("+ local only    − remote only  ·  Compared at {time}")
     );
     assert_eq!(
         webdav_conflict_footer(false, false, false, None, false, &now),

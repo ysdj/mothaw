@@ -39,7 +39,13 @@ impl Providers {
         let rate_label = rate.map(rate_text);
         let provider_enabled = provider["enabled"] != false;
         let controls_busy = api.busy || api.committing || api.loading;
-        let serves_generation = model["serves_images"] == true || model["serves_video"] == true;
+        let model_mode = text(&model["model_info_extra"]["mode"]);
+        let serves_generation = model["serves_images"] == true
+            || model["serves_video"] == true
+            || matches!(
+                model_mode,
+                "audio_generation" | "audio_speech" | "audio_transcription"
+            );
         let public_name = text(&model["model_name"]);
         let probe_key = probe::route_key(provider_id, id);
         let probe_fingerprint = probe::input_fingerprint(provider, model);
@@ -200,6 +206,87 @@ impl Providers {
                 ));
             }
         });
+        ui.add_space(4.);
+
+        let stored_mode = match model_mode {
+            "chat" | "completion" | "responses" => "chat",
+            "embedding" | "embeddings" => "embedding",
+            "image_generation" | "image_edit" => "image_generation",
+            "video_generation" => "video_generation",
+            "audio_generation" | "audio_speech" | "audio_transcription" => "audio_generation",
+            _ => "auto",
+        };
+        let mut selected_mode = stored_mode.to_owned();
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), 26.),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                native_field_label(
+                    ui,
+                    if english {
+                        "Model type"
+                    } else {
+                        "模型类型"
+                    },
+                    label_width,
+                    26.,
+                );
+                let label = |mode: &str| match (mode, english) {
+                    ("chat", true) => "Chat",
+                    ("chat", false) => "对话",
+                    ("image_generation", true) => "Image generation",
+                    ("image_generation", false) => "图片生成",
+                    ("video_generation", true) => "Video generation",
+                    ("video_generation", false) => "视频生成",
+                    ("audio_generation", true) => "Audio generation",
+                    ("audio_generation", false) => "音频生成",
+                    ("embedding", true) => "Embeddings",
+                    ("embedding", false) => "向量嵌入",
+                    (_, true) => "Automatic",
+                    (_, false) => "自动识别",
+                };
+                ui.add_enabled_ui(!controls_busy, |ui| {
+                    super::native_picker(
+                        ui,
+                        format!("route-model-type:{id}"),
+                        label(&selected_mode),
+                        ui.available_width(),
+                        |ui| {
+                            for mode in [
+                                "auto",
+                                "chat",
+                                "image_generation",
+                                "video_generation",
+                                "audio_generation",
+                                "embedding",
+                            ] {
+                                ui.selectable_value(
+                                    &mut selected_mode,
+                                    mode.to_owned(),
+                                    label(mode),
+                                );
+                            }
+                        },
+                    );
+                });
+            },
+        );
+        if selected_mode != stored_mode {
+            let mode = if selected_mode == "auto" {
+                Value::Null
+            } else {
+                json!(selected_mode)
+            };
+            self.pending.push(api.dispatch(
+                "providers_models",
+                "model.patch",
+                json!({
+                    "provider_id":provider_id,
+                    "model_id":id,
+                    "changes":{"model_info_extra":{"mode":mode}},
+                }),
+            ));
+        }
         ui.add_space(4.);
 
         if !public_name.is_empty() && !serves_generation {
@@ -974,6 +1061,7 @@ impl Providers {
         if let Some(error) = &self.route_edit.error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
+        self.route_edit.show_note(ui.ctx(), api);
     }
 }
 

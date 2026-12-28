@@ -1028,6 +1028,10 @@ fn media_kind(
     info: &Value,
     metadata: &mut crate::model_contexts::ListingMetadata,
 ) -> (bool, bool) {
+    if let Some(mode) = crate::config::ModelMode::parse(text(&info["mode"])) {
+        let (image, video, _) = mode.media_kind();
+        return (image, video);
+    }
     let lower = crate::config::normalized_model_name(model_name);
     let family = |names: &[&str]| {
         names.iter().any(|name| {
@@ -1038,6 +1042,10 @@ fn media_kind(
                 || lower.contains(&format!("/{name}"))
         })
     };
+    let (upstream_image, upstream_video, _) =
+        crate::model_contexts::generation_kind_by_name(model_name);
+    let (public_image, public_video, _) =
+        crate::model_contexts::generation_kind_by_name(public_name);
     let video = family(&[
         "seedance",
         "happywan",
@@ -1055,20 +1063,25 @@ fn media_kind(
         "gemini-omni",
         "omni-fast",
         "omni-v2v",
-    ]) || crate::model_contexts::minimax_h3_video(model_name)
+    ]) || upstream_video
+        || public_video
+        || crate::model_contexts::minimax_h3_video(model_name)
         || params["mode"] == "video_generation"
         || info["mode"] == "video_generation";
     let image = !video
-        && (family(&[
-            "seedream",
-            "nano-banana",
-            "gpt-image",
-            "dall-e",
-            "imagen",
-            "grok-imagine-image",
-            "flux-image",
-            "muse-image",
-        ]) || params["mode"] == "image_generation"
+        && (upstream_image
+            || public_image
+            || family(&[
+                "seedream",
+                "nano-banana",
+                "gpt-image",
+                "dall-e",
+                "imagen",
+                "grok-imagine-image",
+                "flux-image",
+                "muse-image",
+            ])
+            || params["mode"] == "image_generation"
             || info["mode"] == "image_generation");
     let remembered_image =
         metadata.image_generation(public_name) || metadata.image_generation(model_name);
@@ -2074,7 +2087,20 @@ fn update_model(row: &mut Value, p: &Value, provider: &Value) -> Result<()> {
             .context("invalid route metadata")?;
         for (key, value) in extra {
             if !OWNED_MODEL_INFO_KEYS.contains(&key.as_str()) {
-                target.insert(key.clone(), value.clone());
+                if key == "mode" && !value.is_null() {
+                    ensure!(
+                        value
+                            .as_str()
+                            .and_then(crate::config::ModelMode::parse)
+                            .is_some(),
+                        "Invalid model type"
+                    );
+                }
+                if value.is_null() {
+                    target.remove(key);
+                } else {
+                    target.insert(key.clone(), value.clone());
+                }
             }
         }
     }
@@ -6398,6 +6424,39 @@ mod route_identity_tests {
         assert_eq!(route["model_info"]["provider"], "demo");
         assert_eq!(route["model_info"]["supports_web_search"], true);
         assert_eq!(route["model_info"]["future_info"], "keep");
+    }
+
+    #[test]
+    fn model_type_patch_sets_and_clears_the_route_mode() {
+        let mut route = row("openai/qwen-image", "openai/chat", "fallback");
+        update_model(
+            &mut route,
+            &json!({"model_info_extra":{"mode":"image_generation"}}),
+            &provider(),
+        )
+        .unwrap();
+        assert_eq!(route["model_info"]["mode"], "image_generation");
+        assert_eq!(
+            model_info_extras(&route["model_info"])["mode"],
+            "image_generation"
+        );
+
+        assert!(
+            update_model(
+                &mut route,
+                &json!({"model_info_extra":{"mode":"not-a-model-type"}}),
+                &provider(),
+            )
+            .is_err()
+        );
+
+        update_model(
+            &mut route,
+            &json!({"model_info_extra":{"mode":null}}),
+            &provider(),
+        )
+        .unwrap();
+        assert!(route["model_info"].get("mode").is_none());
     }
 }
 

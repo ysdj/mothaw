@@ -2790,7 +2790,9 @@ pub(super) fn prepare_with_trace(
             json!({"removed_items": removed}),
         ));
     }
-    let codex = has_codex_evidence(body, headers);
+    // Compaction replays lifecycle history to summarize it, not to run tools.
+    let codex_turn =
+        has_codex_evidence(body, headers) && !super::audio::is_codex_compaction(headers, body);
     let cleanup_enabled = std::env::var(CLEANUP_ENV).map_or(true, |value| {
         !matches!(
             value.trim().to_ascii_lowercase().as_str(),
@@ -2798,9 +2800,9 @@ pub(super) fn prepare_with_trace(
         )
     });
     if cleanup_enabled {
-        with_descendant_cleanup_barrier(body, codex);
+        with_descendant_cleanup_barrier(body, codex_turn);
     }
-    if codex && !super::audio::is_codex_compaction(headers, body) {
+    if codex_turn {
         if let Some(removed) =
             super::responses_transcript::remove_replayed_control_transcripts(body)
         {
@@ -2813,18 +2815,18 @@ pub(super) fn prepare_with_trace(
     }
     // The protocol steps run descendant cleanup, the progress barrier, the
     // repeated-tool-loop contract and the handoff checkpoint in that order.
-    if codex {
-        progress_message_contract(body, codex);
+    if codex_turn {
+        progress_message_contract(body, codex_turn);
         if descendant_tool_loop_exhausted(body) {
             return Err(Failure {
                 message: "repeated descendant lifecycle tool calls without a changed result after the router's recovery checkpoint".into(),
             });
         }
     }
-    if let Some(trace) = repeated_tool_loop_contract(body, headers, codex) {
+    if let Some(trace) = repeated_tool_loop_contract(body, headers, codex_turn) {
         traces.push(trace);
     }
-    if codex {
+    if codex_turn {
         let trailing = super::codex_handoff::handoff_summary_tail_count(body);
         if super::codex_handoff::with_handoff_summary_contract(body, headers) {
             traces.push(route_trace(
@@ -2834,10 +2836,7 @@ pub(super) fn prepare_with_trace(
             ));
         }
     }
-    if codex
-        && !super::audio::is_codex_compaction(headers, body)
-        && let Some(adapted) = codex_workspace::with_tool_receipt(body)
-    {
+    if codex_turn && let Some(adapted) = codex_workspace::with_tool_receipt(body) {
         *body = adapted;
     }
     if let Some(updated) = crate::responses_request::with_responses_native_extra_body(body) {

@@ -75,6 +75,16 @@ pub(crate) fn web_dialog<T>(
             })
             .inner
         });
+    // The centered Area anchors using the previous pass's size.
+    if response
+        .response
+        .rect
+        .center()
+        .distance(ctx.content_rect().center())
+        > 1.
+    {
+        ctx.request_discard("recenter resized dialog");
+    }
     let closed = close || response.should_close();
     (response.inner, closed)
 }

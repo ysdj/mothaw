@@ -1284,6 +1284,12 @@ fn wan_video_family(name: &str) -> bool {
             continue;
         }
         let mut index = start + PREFIX.len();
+        let separated_version = name
+            .get(index)
+            .is_some_and(|byte| matches!(byte, b'-' | b'_'));
+        if separated_version {
+            index += 1;
+        }
         let integer = index;
         while name.get(index).is_some_and(u8::is_ascii_digit) {
             index += 1;
@@ -1305,7 +1311,9 @@ fn wan_video_family(name: &str) -> bool {
             continue;
         }
         index += SUFFIX.len();
-        if family_boundary(name.get(index).copied(), FamilyBoundary::Compact) {
+        if family_boundary(name.get(index).copied(), FamilyBoundary::Compact)
+            || separated_version && name.get(index) == Some(&b'(')
+        {
             return true;
         }
     }
@@ -1326,6 +1334,14 @@ pub(crate) fn minimax_h3_video(value: &str) -> bool {
         .any(|family| bounded_family(&name, family, FamilyBoundary::Extended))
 }
 
+pub(crate) fn generation_kind_by_name(value: &str) -> (bool, bool, bool) {
+    (
+        name_states_generation(value, GenerationModality::Image),
+        name_states_generation(value, GenerationModality::Video),
+        name_states_generation(value, GenerationModality::Audio),
+    )
+}
+
 fn name_states_generation(value: &str, modality: GenerationModality) -> bool {
     if matches!(modality, GenerationModality::Video) && minimax_h3_video(value) {
         return true;
@@ -1338,9 +1354,25 @@ fn name_states_generation(value: &str, modality: GenerationModality) -> bool {
         }
     }
     candidates.iter().any(|candidate| match modality {
-        GenerationModality::Image => ["museimage", "muse-image", "muse_image"]
-            .iter()
-            .any(|family| bounded_family(candidate, family, FamilyBoundary::Extended)),
+        GenerationModality::Image => [
+            "gpt-image",
+            "grok-imagine-image",
+            "nano-banana",
+            "museimage",
+            "muse-image",
+            "muse_image",
+            "qwen-image",
+            "flux",
+            "midjourney",
+            "dall-e",
+            "dalle",
+            "imagen",
+            "stable-diffusion",
+            "recraft",
+            "ideogram",
+        ]
+        .iter()
+        .any(|family| bounded_family(candidate, family, FamilyBoundary::Extended)),
         GenerationModality::Video => {
             [
                 ("magi", FamilyBoundary::Compact),
@@ -1358,6 +1390,7 @@ fn name_states_generation(value: &str, modality: GenerationModality) -> bool {
                 ("veo", FamilyBoundary::Compact),
                 ("hailuo", FamilyBoundary::Compact),
                 ("cogvideo", FamilyBoundary::Compact),
+                ("pixverse", FamilyBoundary::Extended),
             ]
             .iter()
             .any(|(family, boundary)| bounded_family(candidate, family, *boundary))
@@ -4244,6 +4277,7 @@ mod tests {
             "wan2.1-video",
             "wan2.6-video-fast",
             "wan12.34-video2",
+            "wan-3.0-video(1080p)",
         ] {
             assert!(wan_video_family(name), "{name} should match Wan video");
         }
@@ -4252,6 +4286,8 @@ mod tests {
             "wan2.1.3-video",
             "wan2.1-videofoo",
             "wan2.1-video(720p)",
+            "wan-3.0-videofoo",
+            "wan-video",
             "xwan2-video",
         ] {
             assert!(!wan_video_family(name), "{name} must not match Wan video");
@@ -4331,6 +4367,39 @@ mod tests {
             "seedream-5-5",
             GenerationModality::Image
         ));
+    }
+
+    #[test]
+    fn unlisted_media_names_cover_qwen_flux_midjourney_and_pixverse() {
+        for name in [
+            "qwen-image",
+            "openai/qwen-image",
+            "flux-3",
+            "flux-3-klein",
+            "midjourney-v8.2",
+        ] {
+            assert_eq!(
+                generation_kind_by_name(name),
+                (true, false, false),
+                "{name}"
+            );
+        }
+        for name in [
+            "pixverse-v7(720p)(4-60s)",
+            "openai/responses/pixverse-v7(1080p)",
+            "wan-3.0-video(1080p)(3-15s)",
+        ] {
+            assert_eq!(
+                generation_kind_by_name(name),
+                (false, true, false),
+                "{name}"
+            );
+        }
+        assert_eq!(generation_kind_by_name("qwen4-max"), (false, false, false));
+        assert_eq!(
+            generation_kind_by_name("mini-fluxion-chat"),
+            (false, false, false)
+        );
     }
 
     #[test]

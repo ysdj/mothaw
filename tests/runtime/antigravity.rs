@@ -391,15 +391,14 @@ async fn two_stalled_bridge_attempts_terminate_with_their_own_route_ids() {
         "{:?}",
         started.elapsed()
     );
-    assert_eq!(
-        calls
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(route, _)| route.as_str())
-            .collect::<Vec<_>>(),
-        ["role_silent", "role_silent2"]
-    );
+    let mut attempted_routes: Vec<_> = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(route, _)| route.clone())
+        .collect();
+    attempted_routes.sort_unstable();
+    assert_eq!(attempted_routes, ["role_silent", "role_silent2"]);
     let log = fs::read_to_string(server.dir.path().join("server.log")).unwrap_or_default();
     let traces: Vec<Value> = log
         .lines()

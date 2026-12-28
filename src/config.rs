@@ -243,6 +243,48 @@ fn forces_responses_wire(model: &str) -> bool {
 pub fn text(v: &Value) -> &str {
     v.as_str().unwrap_or_default().trim()
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ModelMode {
+    Chat,
+    Embedding,
+    Image,
+    Video,
+    Audio,
+}
+
+impl ModelMode {
+    pub(crate) fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "chat" | "completion" | "responses" => Some(Self::Chat),
+            "embedding" | "embeddings" => Some(Self::Embedding),
+            "image_generation" | "image_edit" => Some(Self::Image),
+            "video_generation" => Some(Self::Video),
+            "audio_generation" | "audio_speech" | "audio_transcription" => Some(Self::Audio),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn mode(self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Embedding => "embedding",
+            Self::Image => "image_generation",
+            Self::Video => "video_generation",
+            Self::Audio => "audio_generation",
+        }
+    }
+
+    pub(crate) fn media_kind(self) -> (bool, bool, bool) {
+        match self {
+            Self::Image => (true, false, false),
+            Self::Video => (true, true, false),
+            Self::Audio => (false, false, true),
+            Self::Chat | Self::Embedding => (false, false, false),
+        }
+    }
+}
+
 pub fn token() -> String {
     format!(
         "{}{}",
@@ -823,16 +865,26 @@ impl Config {
             let audio_family = ["seed-audio", "muse-audio"]
                 .iter()
                 .any(|family| contains_family(&lower, family));
-            let video = video_family
-                || params["mode"] == "video_generation"
-                || info["mode"] == "video_generation";
-            let image = image_family
-                || params["mode"] == "image_generation"
-                || info["mode"] == "image_generation"
-                || video;
-            let audio = audio_family
-                || params["mode"] == "audio_generation"
-                || info["mode"] == "audio_generation";
+            let (named_image, named_video, named_audio) =
+                crate::model_contexts::generation_kind_by_name(&upstream);
+            let (image, video, audio) = if let Some(mode) = ModelMode::parse(text(&info["mode"])) {
+                mode.media_kind()
+            } else {
+                let video = video_family
+                    || named_video
+                    || params["mode"] == "video_generation"
+                    || info["mode"] == "video_generation";
+                let image = image_family
+                    || named_image
+                    || params["mode"] == "image_generation"
+                    || info["mode"] == "image_generation"
+                    || video;
+                let audio = audio_family
+                    || named_audio
+                    || params["mode"] == "audio_generation"
+                    || info["mode"] == "audio_generation";
+                (image, video, audio)
+            };
             media_bases.insert(id.clone(), (image, video, audio));
             let inferred_surface = crate::providers::inferred_surface(model);
             let mut wire = match text(&info["upstream_url_surface"]) {
@@ -980,6 +1032,13 @@ impl Config {
                 route.video(),
                 route.audio,
             ));
+            if ModelMode::parse(text(&route.info["mode"])).is_some() {
+                route.media.store(
+                    u8::from(base_image) | (u8::from(base_video) << 1),
+                    Ordering::Relaxed,
+                );
+                continue;
+            }
             let remembered_image = metadata.image_generation(&route.name)
                 || metadata.image_generation(&route.stored_model);
             let remembered_video = metadata.video_generation(&route.name)
@@ -1130,6 +1189,26 @@ fn default_api_base_for_model(model: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_modes_parse_aliases_and_resolve_media_kinds() {
+        for (input, mode, media) in [
+            ("responses", "chat", (false, false, false)),
+            ("embeddings", "embedding", (false, false, false)),
+            ("image_edit", "image_generation", (true, false, false)),
+            ("video_generation", "video_generation", (true, true, false)),
+            (
+                "audio_transcription",
+                "audio_generation",
+                (false, false, true),
+            ),
+        ] {
+            let parsed = ModelMode::parse(input).unwrap();
+            assert_eq!(parsed.mode(), mode, "{input}");
+            assert_eq!(parsed.media_kind(), media, "{input}");
+        }
+        assert_eq!(ModelMode::parse("auto"), None);
+    }
 
     #[cfg(unix)]
     #[test]

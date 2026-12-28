@@ -230,6 +230,27 @@ async fn descendant_barrier_reaches_upstream_and_exhaustion_never_calls_it() {
         "{body}"
     );
     assert_eq!(calls.lock().unwrap().len(), 1);
+
+    // Compaction replays the same history without the live turn's tools.
+    request["input"].as_array_mut().unwrap().remove(0);
+    request.as_object_mut().unwrap().remove("tool_choice");
+    request["client_metadata"]["x-codex-turn-metadata"] = json!(r#"{"request_kind":"compaction"}"#);
+    let summary = server
+        .http
+        .post(format!("{}/v1/responses", server.base))
+        .bearer_auth("client")
+        .json(&request)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(calls[1].get("tool_choice").is_none(), "{}", calls[1]);
+    assert!(summary.contains("response.completed"), "{summary}");
+    assert!(!summary.contains("The task is unfinished."), "{summary}");
     task.abort();
 }
 

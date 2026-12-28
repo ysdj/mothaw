@@ -1206,7 +1206,10 @@ providers:
 model_list:
   - model_name: grok-4.7
     litellm_params: {model: openai/grok-4.7}
-    model_info: {provider: relay, api_key_name: primary}
+    model_info: {provider: relay, api_key_name: primary, x-young-router-note: "Prefer the fast deployment"}
+  - model_name: grok-4.7
+    litellm_params: {model: openai/grok-4.7-high}
+    model_info: {provider: relay, api_key_name: primary, x-young-router-note: "Prefer the resilient deployment"}
   - model_name: gemini-nano-banana-3
     litellm_params: {model: openai/gemini-nano-banana-3}
     model_info: {provider: relay, api_key_name: primary}
@@ -1219,6 +1222,9 @@ model_list:
   - model_name: gpt-image-2.6-sunburst
     litellm_params: {model: openai/gpt-image-2.6-sunburst}
     model_info: {provider: relay, api_key_name: primary}
+  - model_name: manual-chat
+    litellm_params: {model: openai/gpt-image-2.6-sunburst}
+    model_info: {provider: relay, api_key_name: primary, mode: chat}
 "#;
     let server = Server::start(raw);
     std::fs::write(
@@ -1283,6 +1289,27 @@ model_list:
         json!(["off", "minimal", "low", "medium", "high"])
     );
     assert_eq!(chat["default_reasoning_level"], "medium");
+    assert_eq!(
+        chat["remark"],
+        "Prefer the fast deployment\nPrefer the resilient deployment"
+    );
+    let anthropic = server
+        .http
+        .get(format!("{}/v1/models", server.base))
+        .header("anthropic-version", "2023-06-01")
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let anthropic_chat = anthropic["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "grok-4.7")
+        .unwrap();
+    assert!(anthropic_chat.get("remark").is_none());
 
     let image = row("gemini-nano-banana-3");
     assert_eq!(image["context_window"], 131072);
@@ -1303,6 +1330,10 @@ model_list:
     assert_eq!(generated["mode"], "image_generation");
     assert_eq!(generated["conversation"], false);
     assert!(generated.get("context_window").is_none());
+
+    let manual_chat = row("manual-chat");
+    assert_eq!(manual_chat["mode"], "chat");
+    assert_ne!(manual_chat["conversation"], false);
 }
 
 #[tokio::test]

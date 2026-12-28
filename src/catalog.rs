@@ -18,6 +18,11 @@ pub struct Model {
     image: bool,
     video: bool,
     audio: bool,
+    embedding: bool,
+    mode: Option<String>,
+    mode_initialized: bool,
+    mode_conflict: bool,
+    remarks: Vec<String>,
     persistent: bool,
     budget: Option<Value>,
     input_modalities: Option<Vec<String>>,
@@ -93,26 +98,8 @@ fn bare(s: &str) -> &str {
         .unwrap_or(s)
 }
 fn generation_only(name: &str) -> bool {
-    let lower = crate::config::normalized_model_name(name);
-    [
-        "gpt-image",
-        "grok-imagine-image",
-        "grok-imagine-video",
-        "nano-banana",
-        "seedream",
-        "seedance",
-        "gemini-omni",
-        "muse-image",
-        "muse-video",
-        "museimage",
-        "musevideo",
-        "happywan",
-        "kling-",
-        "seed-audio",
-    ]
-    .iter()
-    .any(|family| lower.contains(family))
-        || crate::model_contexts::minimax_h3_video(name)
+    let (image, video, audio) = crate::model_contexts::generation_kind_by_name(name);
+    image || video || audio
 }
 fn row_is_generation(row: &Value) -> bool {
     row["mode"].as_str().is_some_and(|mode| {
@@ -241,7 +228,13 @@ fn codex_default_window(name: &str, model: &Model) -> Option<u64> {
     if let Some(window) = model.window {
         return Some(window);
     }
-    if model.generator || model.image || model.video || model.audio || generation_only(name) {
+    if model.generator
+        || model.image
+        || model.video
+        || model.audio
+        || model.embedding
+        || generation_only(name) && model.mode.as_deref() != Some("chat")
+    {
         return None;
     }
     let lower = crate::config::normalized_model_name(name);
@@ -459,12 +452,25 @@ impl Config {
             });
             let entry = &mut models[position].1;
             let display_model = r.display_model();
+            let explicit_mode = crate::config::ModelMode::parse(text(&r.info["mode"]));
+            let route_mode = explicit_mode.map(|mode| mode.mode().to_owned());
+            if !entry.mode_initialized {
+                entry.mode = route_mode;
+                entry.mode_initialized = true;
+            } else if !entry.mode_conflict && entry.mode != route_mode {
+                entry.mode = None;
+                entry.mode_conflict = true;
+            }
             if !entry
                 .upstream_models
                 .iter()
                 .any(|model| model == display_model)
             {
                 entry.upstream_models.push(display_model.to_owned());
+            }
+            let remark = text(&r.info["x-young-router-note"]);
+            if !remark.is_empty() && !entry.remarks.iter().any(|value| value == remark) {
+                entry.remarks.push(remark.to_owned());
             }
             let relay_gpt = display_model
                 .rsplit('/')
@@ -475,18 +481,48 @@ impl Config {
                 && !r.base.to_ascii_lowercase().contains("api.openai.com");
             entry.relay_gpt = Some(entry.relay_gpt.unwrap_or(true) && relay_gpt);
             let (base_image, base_video, base_audio) = self.base_media_kind(&r.id);
-            let remembered_image = !base_image
-                && metadata.as_mut().is_some_and(|metadata| {
-                    metadata.image_generation(&r.name) || metadata.image_generation(&r.stored_model)
-                });
-            let remembered_video = !base_video
-                && metadata.as_mut().is_some_and(|metadata| {
-                    metadata.video_generation(&r.name) || metadata.video_generation(&r.stored_model)
-                });
-            let video = base_video || remembered_video;
-            let image = base_image || remembered_image || video;
-            let audio = base_audio;
-            if !image && !audio {
+            let (image, video, audio, embedding, route_chat) = if let Some(mode) = explicit_mode {
+                let (image, video, audio) = mode.media_kind();
+                (
+                    image,
+                    video,
+                    audio,
+                    mode == crate::config::ModelMode::Embedding,
+                    mode == crate::config::ModelMode::Chat,
+                )
+            } else {
+                let mut named_image = false;
+                let mut named_video = false;
+                let mut named_audio = false;
+                for name in [r.name.as_str(), display_model, r.stored_model.as_str()] {
+                    let (image, video, audio) =
+                        crate::model_contexts::generation_kind_by_name(name);
+                    named_image |= image;
+                    named_video |= video;
+                    named_audio |= audio;
+                }
+                let remembered_image = !base_image
+                    && metadata.as_mut().is_some_and(|metadata| {
+                        metadata.image_generation(&r.name)
+                            || metadata.image_generation(&r.stored_model)
+                    });
+                let remembered_video = !base_video
+                    && metadata.as_mut().is_some_and(|metadata| {
+                        metadata.video_generation(&r.name)
+                            || metadata.video_generation(&r.stored_model)
+                    });
+                let video = base_video || remembered_video || named_video;
+                let image = base_image || remembered_image || named_image || video;
+                let audio = base_audio || named_audio;
+                let chat = !image
+                    && !video
+                    && !audio
+                    && !generation_only(&r.name)
+                    && !generation_only(display_model)
+                    && !generation_only(&r.stored_model);
+                (image, video, audio, false, chat)
+            };
+            if !image && !audio && !embedding {
                 let info = &r.info;
                 let levels = info
                     .get("supported_reasoning_levels")
@@ -498,6 +534,22 @@ impl Config {
                     .map(|level| level.trim().to_ascii_lowercase())
                     .filter(|s| s != "persistent")
                     .collect::<Vec<_>>();
+                let native_persistent = r
+                    .display_model()
+                    .rsplit('/')
+                    .next()
+                    .and_then(|slug| {
+                        native
+                            .iter()
+                            .find(|profile| profile["slug"].as_str() == Some(slug))
+                    })
+                    .is_some_and(|profile| {
+                        profile["supported_reasoning_levels"]
+                            .as_array()
+                            .is_some_and(|levels| {
+                                levels.iter().any(|level| level["effort"] == "persistent")
+                            })
+                    });
                 let persistent = route_has_responses_surface(r)
                     && info["supported_upstream_url_surfaces"]
                         .as_array()
@@ -505,11 +557,12 @@ impl Config {
                     && info["supports_codex_persistent_mode"]
                         .as_bool()
                         .unwrap_or_else(|| {
-                            info["supported_reasoning_levels"]
-                                .as_array()
-                                .is_some_and(|a| {
-                                    a.iter().any(|level| level["effort"] == "persistent")
-                                })
+                            native_persistent
+                                || info["supported_reasoning_levels"]
+                                    .as_array()
+                                    .is_some_and(|a| {
+                                        a.iter().any(|level| level["effort"] == "persistent")
+                                    })
                         });
                 let declared = budget(info);
                 if let Some(input) = info["max_input_tokens"].as_u64().filter(|n| *n > 0) {
@@ -578,10 +631,11 @@ impl Config {
                     entry.output = Some(entry.output.map_or(output, |n| n.min(output)))
                 }
             }
-            entry.chat |= !image && !audio && !generation_only(&r.name);
+            entry.chat |= route_chat;
             entry.image |= image && !video;
             entry.video |= video;
             entry.audio |= audio;
+            entry.embedding |= embedding;
         }
         for (name, model) in &mut models {
             if model.window.is_none() {
@@ -687,7 +741,7 @@ impl Config {
                     || metadata.audio_generation(name);
                 let record = metadata.record(name);
                 if let Some((context, maximum, percent)) = record {
-                    if registry_generation {
+                    if registry_generation && model.mode.is_none() {
                         model.generator = true;
                     }
                     if context == 0 {
@@ -1543,31 +1597,40 @@ impl Config {
                 }
                 continue;
             }
-            let (exact_mode, cost_input, cost_output) =
+            let (cost_mode, cost_input, cost_output) =
                 crate::model_contexts::facts_for(&self.doc, name);
+            let exact_mode = m.mode.clone().or(cost_mode);
             let mut row = json!({
                 "id": name,
                 "object": "model",
                 "created": 1677610602,
                 "owned_by": "openai"
             });
+            if !anthropic && !m.remarks.is_empty() {
+                row["remark"] = json!(m.remarks.join("\n"));
+            }
             let lower_name = name.to_ascii_lowercase();
             let generation_only_name = generation_only(name);
-            let conversation = m.chat && !m.generator && !generation_only_name;
-            let fallback_mode = if m.audio {
-                Some("audio_generation")
-            } else if m.video {
-                Some("video_generation")
-            } else if m.image || lower_name.contains("gpt-image") {
-                Some("image_generation")
-            } else if m.chat
-                && !generation_only_name
-                && (lower_name.contains("claude") || lower_name.contains("deepseek"))
-            {
-                Some("chat")
-            } else {
-                None
-            };
+            let conversation = m.mode.as_deref() == Some("chat")
+                || m.chat && !m.generator && !generation_only_name;
+            let fallback_mode = m.mode.as_deref().or_else(|| {
+                if m.audio {
+                    Some("audio_generation")
+                } else if m.video {
+                    Some("video_generation")
+                } else if m.image || lower_name.contains("gpt-image") {
+                    Some("image_generation")
+                } else if m.embedding {
+                    Some("embedding")
+                } else if m.chat
+                    && !generation_only_name
+                    && (lower_name.contains("claude") || lower_name.contains("deepseek"))
+                {
+                    Some("chat")
+                } else {
+                    None
+                }
+            });
             if let Some(mode) = exact_mode.or_else(|| {
                 (!self.runtime_config.is_some() || !generation_only_name)
                     .then(|| fallback_mode.map(str::to_owned))
@@ -2173,6 +2236,170 @@ model_list:
             assert!(!has_persistent(slug), "{slug}");
         }
         assert!(has_persistent("responses-surface"));
+    }
+
+    #[test]
+    fn versioned_codex_listing_preserves_native_persistent_mode_per_deployment() {
+        let profile = json!({
+            "slug":"gpt-6.3-astra",
+            "supported_reasoning_levels":[
+                {"effort":"high"},
+                {"effort":"persistent","description":"Keep working"}
+            ],
+            "model_messages":{"persistent_turn_budget":{
+                "instructions":"Check your work.",
+                "deadline_template":"Finish by {{ deadline }}.",
+                "budget_seconds":3600
+            }}
+        });
+        let raw = r#"
+general_settings: {master_key: sk-router}
+providers:
+  relay:
+    api_base: https://relay.example/v1
+    api_keys: [{name: primary, value: sk-upstream}]
+model_list:
+  - model_name: gpt-6.3-astra
+    litellm_params: {model: openai/gpt-6.3-astra, order: 1}
+    model_info: {provider: relay, api_key_name: primary}
+"#;
+        let config = Config::parse(raw).unwrap();
+        let listing = config.listing_inner_with_native(
+            "/codex/models",
+            true,
+            false,
+            true,
+            false,
+            std::slice::from_ref(&profile),
+        );
+        let model = &listing["models"][0];
+        assert!(
+            model["supported_reasoning_levels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|level| level["effort"] == "persistent")
+        );
+        assert_eq!(
+            model["model_messages"]["persistent_turn_budget"]["budget_seconds"],
+            3600
+        );
+
+        let mixed = Config::parse(&format!(
+            "{raw}  - model_name: gpt-6.3-astra\n    litellm_params: {{model: openai/other-model, order: 2}}\n    model_info: {{provider: relay, api_key_name: primary}}\n"
+        ))
+        .unwrap();
+        let listing = mixed.listing_inner_with_native(
+            "/codex/models",
+            true,
+            false,
+            true,
+            false,
+            std::slice::from_ref(&profile),
+        );
+        assert!(
+            !listing["models"][0]["supported_reasoning_levels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|level| level["effort"] == "persistent")
+        );
+
+        let explicit_false = Config::parse(&raw.replace(
+            "model_info: {provider: relay, api_key_name: primary}",
+            "model_info: {provider: relay, api_key_name: primary, supports_codex_persistent_mode: false}",
+        ))
+        .unwrap();
+        let listing = explicit_false.listing_inner_with_native(
+            "/codex/models",
+            true,
+            false,
+            true,
+            false,
+            std::slice::from_ref(&profile),
+        );
+        assert!(
+            !listing["models"][0]["supported_reasoning_levels"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|level| level["effort"] == "persistent")
+        );
+    }
+
+    #[test]
+    fn media_models_are_hidden_from_codex_and_explicit_types_override_detection() {
+        let raw = r#"
+general_settings: {master_key: sk-router}
+providers:
+  relay:
+    api_base: https://relay.example/v1
+    api_keys: [{name: primary, value: sk-upstream}]
+model_list:
+  - model_name: qwen-image
+    litellm_params: {model: openai/qwen-image, order: 1}
+    model_info: {provider: relay, api_key_name: primary}
+  - model_name: flux-3
+    litellm_params: {model: openai/flux-3, order: 2}
+    model_info: {provider: relay, api_key_name: primary}
+  - model_name: flux-3-klein
+    litellm_params: {model: openai/flux-3-klein, order: 3}
+    model_info: {provider: relay, api_key_name: primary}
+  - model_name: midjourney-v8.2
+    litellm_params: {model: openai/midjourney-v8.2, order: 4}
+    model_info: {provider: relay, api_key_name: primary}
+  - model_name: pixverse-v7(720p)
+    litellm_params: {model: openai/pixverse-v7(720p), order: 5}
+    model_info: {provider: relay, api_key_name: primary}
+  - model_name: wan-3.0-video(1080p)
+    litellm_params: {model: openai/wan-3.0-video(1080p), order: 6}
+    model_info: {provider: relay, api_key_name: primary}
+  - model_name: qwen4-max
+    litellm_params: {model: openai/qwen4-max, order: 7}
+    model_info: {provider: relay, api_key_name: primary}
+  - model_name: manual-chat
+    litellm_params: {model: openai/qwen-image, order: 8}
+    model_info: {provider: relay, api_key_name: primary, mode: chat}
+  - model_name: manual-video
+    litellm_params: {model: openai/gpt-5, order: 9}
+    model_info: {provider: relay, api_key_name: primary, mode: video_generation}
+  - model_name: manual-embedding
+    litellm_params: {model: openai/gpt-5, order: 10}
+    model_info: {provider: relay, api_key_name: primary, mode: embedding}
+"#;
+        let config = Config::parse(raw).unwrap();
+        let native = [];
+        let codex =
+            config.listing_inner_with_native("/codex/models", true, false, true, false, &native);
+        let codex_names: Vec<_> = codex["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["slug"].as_str())
+            .collect();
+        assert_eq!(codex_names, vec!["qwen4-max", "manual-chat"]);
+
+        let openai =
+            config.listing_inner_with_native("/v1/models", false, false, false, true, &native);
+        let row = |name: &str| {
+            openai["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == name)
+                .unwrap()
+        };
+        assert_eq!(row("qwen-image")["conversation"], false);
+        assert_eq!(row("qwen-image")["mode"], "image_generation");
+        assert_eq!(row("pixverse-v7(720p)")["conversation"], false);
+        assert_eq!(row("pixverse-v7(720p)")["mode"], "video_generation");
+        assert_eq!(row("wan-3.0-video(1080p)")["mode"], "video_generation");
+        assert_eq!(row("manual-chat")["mode"], "chat");
+        assert_eq!(row("manual-chat").get("conversation"), None);
+        assert_eq!(row("manual-video")["mode"], "video_generation");
+        assert_eq!(row("manual-video")["conversation"], false);
+        assert_eq!(row("manual-embedding")["mode"], "embedding");
+        assert_eq!(row("manual-embedding")["conversation"], false);
     }
 
     #[test]

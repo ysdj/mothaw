@@ -227,7 +227,8 @@ fn page_rail<T: Clone + PartialEq>(
         egui::Layout::top_down(egui::Align::LEFT),
         |ui| {
             ui.spacing_mut().item_spacing.y = 0.;
-            ui.add_space(16.);
+            ui.add(shadcn_egui::components::separator::Separator::new());
+            ui.add_space(15.);
             for (page, label) in rows {
                 let active = page == selected;
                 let (rect, response) = ui.allocate_exact_size(

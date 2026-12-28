@@ -358,7 +358,7 @@ impl RouteEditState {
         }
     }
 
-    fn show_note(&mut self, ctx: &egui::Context, api: &mut Api) {
+    pub(super) fn show_note(&mut self, ctx: &egui::Context, api: &mut Api) {
         if !self.note_open {
             self.note_was_open = false;
             return;
@@ -415,9 +415,9 @@ impl RouteEditState {
                     "这条路由的备注。"
                 };
                 let hint = if english {
-                    "Stored with the route in config.yaml, so a backup or a sync carries it to your other machines. It is never sent upstream and never reaches the model catalog."
+                    "Stored with the route in config.yaml and synced with your backup. It appears as remark in /v1/models and is never sent upstream."
                 } else {
-                    "和路由一起保存在 config.yaml 里，会随备份与同步到其他机器；不发给上游，也不计入模型目录。"
+                    "和路由一起保存在 config.yaml 并随备份同步；会作为 remark 出现在 /v1/models，不发送给上游。"
                 };
                 ui.allocate_ui_with_layout(
                     Vec2::new(full_width, body_height),
@@ -1387,7 +1387,6 @@ impl Providers {
                 },
             );
         });
-        self.route_edit.show_note(ui.ctx(), api);
     }
 
     #[allow(clippy::too_many_arguments)]
