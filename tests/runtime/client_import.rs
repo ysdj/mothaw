@@ -126,6 +126,18 @@ async fn codex_catalog_switch_writes_catalog_and_moves_staged_document_carrier()
     let catalog: serde_json::Value =
         serde_json::from_slice(&fs::read(home.join("model-catalog.json")).unwrap()).unwrap();
     assert_eq!(catalog["models"][0]["slug"], "default-chat");
+    let public = server.catalog().await;
+    for field in [
+        "context_window",
+        "max_context_window",
+        "effective_context_window_percent",
+    ] {
+        assert!(public["data"][0][field].is_number(), "{field}");
+        assert_eq!(
+            catalog["models"][0][field], public["data"][0][field],
+            "{field}"
+        );
+    }
     let snapshot = server.ipc(&cookie, "snapshot", json!({})).await;
     assert_eq!(
         snapshot["result"]["snapshot"]["domains"]["codex"]["model_catalog"]["enabled"],
@@ -463,6 +475,10 @@ async fn codex_local_api_actions_stage_validated_documents_through_ipc() {
         toml::from_str::<toml::Table>(&fs::read_to_string(home.join("config.toml")).unwrap())
             .unwrap();
     let local_provider = local_doc["model_providers"]["direct"].as_table().unwrap();
+    assert_eq!(
+        local_provider["model_catalog_url"].as_str().unwrap(),
+        format!("{}/codex/models", server.proxy_base)
+    );
     assert!(
         local_provider["base_url"]
             .as_str()
@@ -497,6 +513,11 @@ async fn codex_local_api_actions_stage_validated_documents_through_ipc() {
         toml::from_str::<toml::Table>(&fs::read_to_string(home.join("config.toml")).unwrap())
             .unwrap();
     assert_eq!(restored["model_provider"].as_str(), Some("direct"));
+    assert!(
+        restored["model_providers"]["direct"]
+            .get("model_catalog_url")
+            .is_none()
+    );
     assert_eq!(
         restored["model_providers"]["direct"]["base_url"].as_str(),
         Some("https://direct.example/v1")
@@ -3001,6 +3022,107 @@ async fn local_api_controls_create_missing_codex_and_claude_documents() {
     .unwrap();
     assert_eq!(settings["env"]["ANTHROPIC_BASE_URL"], server.proxy_base);
     assert_eq!(settings["env"]["ANTHROPIC_AUTH_TOKEN"], "sk-young-router");
+}
+
+#[tokio::test]
+async fn claude_api_switch_applies_both_clients_immediately() {
+    let server = Server::start(include_str!("../../config.example.yaml"));
+    let home = server.dir.path();
+    let code = home.join(".claude/settings.json");
+    let library = home.join(".claude-desktop/configLibrary");
+    let desktop = library.join("profile.json");
+    fs::create_dir_all(code.parent().unwrap()).unwrap();
+    fs::create_dir_all(&library).unwrap();
+    fs::write(library.join("_meta.json"), r#"{"appliedId":"profile"}"#).unwrap();
+    fs::write(
+        &code,
+        r#"{"env":{"ANTHROPIC_BASE_URL":"https://code.example"}}"#,
+    )
+    .unwrap();
+    fs::write(
+        &desktop,
+        r#"{"inferenceProvider":"gateway","inferenceGatewayBaseUrl":"https://desktop.example"}"#,
+    )
+    .unwrap();
+    let cookie = server.login_cookie().await;
+    // A previous Code-only switch can leave Desktop on a different direct connection.
+    let initial = server.ipc(&cookie, "snapshot", json!({})).await;
+    let code_only = server
+        .ipc(
+            &cookie,
+            "dispatch",
+            json!({
+                "revision": initial["result"]["snapshot"]["revision"],
+                "action": {"domain":"claude", "type":"use_local_api", "payload":{"client":"claudeCode"}}
+            }),
+        )
+        .await;
+    assert_eq!(code_only["ok"], true, "{code_only}");
+    let applied = server
+        .ipc(
+            &cookie,
+            "apply",
+            json!({"domain":"claude", "revision":code_only["result"]["revision"]}),
+        )
+        .await;
+    assert_eq!(applied["ok"], true, "{applied}");
+    let mixed = server.ipc(&cookie, "snapshot", json!({})).await;
+    let clients = &mixed["result"]["snapshot"]["domains"]["claude"]["clients"];
+    assert_eq!(clients["claudeCode"]["uses_yrapi_api"], true);
+    assert_eq!(clients["claudeDesktop"]["uses_yrapi_api"], false);
+    for (action, enabled) in [
+        ("use_local_api", true),
+        ("leave_local_api", false),
+        ("use_local_api", true),
+        ("leave_local_api", false),
+    ] {
+        let before = server.ipc(&cookie, "snapshot", json!({})).await;
+        let result = server
+            .ipc(
+                &cookie,
+                "dispatch",
+                json!({
+                    "revision": before["result"]["snapshot"]["revision"],
+                    "action": {"domain":"claude", "type":action, "payload":{"client":"both"}}
+                }),
+            )
+            .await;
+        assert_eq!(result["ok"], true, "{result}");
+        let snapshot = server.ipc(&cookie, "snapshot", json!({})).await;
+        let view = &snapshot["result"]["snapshot"];
+        for client in ["claudeCode", "claudeDesktop"] {
+            assert_eq!(
+                view["domains"]["claude"]["clients"][client]["uses_yrapi_api"], enabled,
+                "{client} after {action}"
+            );
+        }
+        assert_eq!(view["drafts"]["claude"]["dirty"], false);
+        let settings: Value = serde_json::from_slice(&fs::read(&code).unwrap()).unwrap();
+        let profile: Value = serde_json::from_slice(&fs::read(&desktop).unwrap()).unwrap();
+        if enabled {
+            assert!(
+                settings["env"]["ANTHROPIC_BASE_URL"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&server.proxy_base)
+            );
+            assert!(
+                profile["inferenceGatewayBaseUrl"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(&server.proxy_base)
+            );
+        } else {
+            assert_eq!(
+                settings["env"]["ANTHROPIC_BASE_URL"],
+                "https://code.example"
+            );
+            assert_eq!(
+                profile["inferenceGatewayBaseUrl"],
+                "https://desktop.example"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -5842,6 +5964,10 @@ async fn codex_patch_select_model_reset_and_legacy_aliases_work() {
     assert_eq!(
         stored["model_providers"]["local"]["base_url"].as_str(),
         Some(format!("{}/v1", server.proxy_base).as_str())
+    );
+    assert_eq!(
+        stored["model_providers"]["local"]["model_catalog_url"].as_str(),
+        Some(format!("{}/codex/models", server.proxy_base).as_str())
     );
     assert_eq!(
         stored["model_providers"]["local"]["requires_openai_auth"].as_bool(),

@@ -62,6 +62,9 @@ fn utc_iso() -> String {
 }
 
 fn runtime_root() -> Option<PathBuf> {
+    if let Some(root) = crate::runtime_paths::configured_install_root() {
+        return Some(root);
+    }
     for name in [RUNTIME_ROOT_ENV, RUNTIME_ROOT_FALLBACK_ENV] {
         if let Some(value) = std::env::var_os(name).filter(|value| !value.is_empty()) {
             return Some(expand_user(Path::new(&value)));

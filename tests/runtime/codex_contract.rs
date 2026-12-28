@@ -1555,7 +1555,123 @@ async fn chat_repeated_tool_loop_checkpoint_reaches_upstream() {
 }
 
 #[tokio::test]
-async fn official_deepseek_forced_tool_choice_is_adapted_before_send() {
+async fn rejected_followup_keeps_the_first_deepseek_answer_final() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upstream = Router::new()
+        .fallback(
+            |State(seen): State<Arc<Mutex<Vec<Value>>>>, Json(body): Json<Value>| async move {
+                let choice = body["tool_choice"].clone();
+                seen.lock().unwrap().push(choice.clone());
+                if choice != "auto" {
+                    return (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        Json(json!({"error":{"message":"Forced tool_choice is not supported when thinking is enabled"}})),
+                    ).into_response();
+                }
+                ([("content-type", "text/event-stream")], printed_tool_search_sse("Verified.")).into_response()
+            },
+        )
+        .with_state(seen.clone());
+    let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let server = Server::start(&format!(
+        "general_settings: {{master_key: client}}\nmodel_list:\n  - model_name: deepseek-v4.1-flash\n    litellm_params: {{model: openai/deepseek-v4.1-flash-1214, api_key: fixture, api_base: http://{addr}/v1}}\n    model_info: {{id: a1b2c3d4, upstream_url_surface: openai/responses, upstream_protocol_mode: fixed}}\n"
+    ));
+    let mut request = root_request();
+    request["model"] = json!("deepseek-v4.1-flash");
+    request["reasoning"] = json!({"effort":"max","summary":"detailed"});
+    request["input"][0]["tools"][0]["tools"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":"function","name":"followup_task"}));
+    append_call(
+        &mut request,
+        "bad",
+        "followup_task",
+        r#"{"input":"test"}"#,
+        "failed to parse function arguments: unknown field 'input'",
+    );
+    let mut repeated = request.clone();
+    for _ in 0..2 {
+        repeated["input"].as_array_mut().unwrap().push(json!({
+            "type":"message","role":"assistant","phase":"commentary",
+            "content":[{"type":"output_text","text":"Checking."}]
+        }));
+    }
+    let mut pending = request.clone();
+    append_call(
+        &mut pending,
+        "spawn",
+        "spawn_agent",
+        "{}",
+        r#"{"task_name":"/root/audit"}"#,
+    );
+    for (request, expected) in [
+        (request, vec![json!("auto")]),
+        (repeated, vec![json!("auto")]),
+        (
+            pending,
+            vec![
+                json!({"type":"function","name":"list_agents"}),
+                json!("auto"),
+            ],
+        ),
+    ] {
+        let raw = server
+            .http
+            .post(format!("{}/v1/responses", server.base))
+            .bearer_auth("client")
+            .header("originator", "Codex Desktop")
+            .json(&request)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let events: Vec<Value> = raw
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|data| serde_json::from_str(data).ok())
+            .collect();
+        let completed = events.last().unwrap();
+        assert_eq!(completed["type"], "response.completed");
+        assert_ne!(completed["response"]["end_turn"], false);
+        let messages: Vec<_> = completed["response"]["output"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "message")
+            .collect();
+        assert_eq!(messages.len(), 1);
+        assert_ne!(messages[0]["phase"], "commentary");
+        assert_eq!(messages[0]["content"][0]["text"], "Verified.");
+        assert_eq!(
+            events
+                .iter()
+                .filter(
+                    |e| e["type"] == "response.output_item.done" && e["item"]["type"] == "message"
+                )
+                .count(),
+            1
+        );
+        let deltas: String = events
+            .iter()
+            .filter(|e| e["type"] == "response.output_text.delta")
+            .filter_map(|e| e["delta"].as_str())
+            .collect();
+        assert_eq!(deltas, "Verified.");
+        let choices = std::mem::take(&mut *seen.lock().unwrap());
+        assert_eq!(choices, expected);
+    }
+    task.abort();
+}
+
+#[tokio::test]
+async fn deepseek_model_on_compatible_host_keeps_forced_tool_choice() {
     let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1604,13 +1720,13 @@ async fn official_deepseek_forced_tool_choice_is_adapted_before_send() {
     let _ = response.text().await.unwrap();
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
-    assert_eq!(seen[0]["tool_choice"], "auto");
-    assert_eq!(
-        seen[0]["extra_body"]["thinking"],
-        json!({"type": "enabled"})
-    );
+    assert_eq!(seen[0]["tool_choice"], "required");
+    assert!(seen[0]["extra_body"].get("thinking").is_none());
     drop(seen);
     let log = fs::read_to_string(server.dir.path().join("server.log")).unwrap_or_default();
-    assert!(log.contains("deepseek_forced_tool_choice_adapted"), "{log}");
+    assert!(
+        !log.contains("deepseek_forced_tool_choice_adapted"),
+        "{log}"
+    );
     task.abort();
 }

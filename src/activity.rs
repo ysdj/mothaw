@@ -66,8 +66,8 @@ struct Queue {
 #[derive(Default, Clone)]
 struct Tab {
     revision: u64,
-    records: Vec<Value>,
     filter: String,
+    time_zone: Option<chrono_tz::Tz>,
     limit: usize,
     page_rows: usize,
     paused: bool,
@@ -76,7 +76,7 @@ struct Tab {
     cleared: bool,
     clear_cursor: Option<logs::SourceCursor>,
     source_signature: Option<Value>,
-    last_log: Option<Value>,
+    last_log: Option<Arc<Value>>,
     last_view_at: Option<std::time::Instant>,
 }
 #[derive(Default)]
@@ -96,11 +96,18 @@ struct OnlineState {
     until: Option<f64>,
     refreshed: bool,
     cleared: bool,
+    time_zone: Option<chrono_tz::Tz>,
+}
+// The data sources are shared, but each authenticated viewer owns their
+// filters, pagination, and the resulting snapshots.
+#[derive(Default)]
+pub(crate) struct LogSession {
+    tabs: Mutex<HashMap<&'static str, Tab>>,
+    online: Mutex<OnlineState>,
+    revision: AtomicU64,
 }
 pub struct Activity {
     pub scheduled: scheduled::Scheduled,
-    tabs: Mutex<HashMap<&'static str, Tab>>,
-    online: Mutex<OnlineState>,
     subscriptions: Mutex<HashMap<String, Subscription>>,
     published: Mutex<Option<u64>>,
     last_projection: Mutex<Option<Value>>,
@@ -114,15 +121,12 @@ pub struct Activity {
     runtime_settings: Mutex<logs::RuntimeSettingsCache>,
     request_tail: Mutex<Option<logs::RequestTail>>,
     trace_tail: Mutex<Option<logs::TraceTail>>,
-    revision: AtomicU64,
 }
 impl Activity {
     pub fn new(root: &Path) -> Self {
         let paths = logs::Paths::resolve(root);
         Self {
             scheduled: scheduled::Scheduled::open(&logs::install_root(root)),
-            tabs: Default::default(),
-            online: Default::default(),
             subscriptions: Default::default(),
             published: Mutex::new(None),
             last_projection: Mutex::new(None),
@@ -136,19 +140,19 @@ impl Activity {
             runtime_settings: Mutex::new(Default::default()),
             request_tail: Mutex::new(None),
             trace_tail: Mutex::new(None),
-            revision: AtomicU64::new(0),
         }
     }
     pub fn record(&self, tab: &'static str, record: Value) {
         self.record_builtin(tab, record);
     }
-    pub fn view(&self, p: &Value) -> Result<Value, Failure> {
+    pub fn view(&self, session: &LogSession, p: &Value) -> Result<Value, Failure> {
         let tab = p["tab"].as_str().unwrap_or("");
         if tab == "scheduled-tasks" {
             return Ok(self.scheduled.view(&p["revision"]));
         }
+        let time_zone = logs::filter_time_zone(p)?;
         if tab == "online-usage" {
-            return Ok(self.view_online(p));
+            return Ok(self.view_online(session, p, time_zone));
         }
         let tab: &'static str = match tab {
             "service" => "service",
@@ -158,12 +162,12 @@ impl Activity {
             "recovery" => "recovery",
             _ => return Err(("logs_unavailable", "Log tab is invalid")),
         };
-        self.view_builtin(tab, p)
+        self.view_builtin(session, tab, p, time_zone)
     }
-    pub fn set_online_sources(&self, config: &Path) {
+    pub fn set_online_sources(&self, session: &LogSession, config: &Path) {
         *self.config_path.lock().unwrap() = config.to_path_buf();
         let sources = crate::online_usage::sources(config);
-        let mut online = self.online.lock().unwrap();
+        let mut online = session.online.lock().unwrap();
         if online.sources != sources {
             online.sources = sources;
             online.revision += 1;
@@ -194,10 +198,16 @@ impl Activity {
         let mut records = if online.cleared {
             Vec::new()
         } else {
-            crate::online_usage::filter_records(&online.records, filter, online.since, online.until)
-                .into_iter()
-                .map(|record| logs::safe_public_value(&record))
-                .collect()
+            crate::online_usage::filter_records(
+                &online.records,
+                filter,
+                online.since,
+                online.until,
+                online.time_zone,
+            )
+            .into_iter()
+            .map(|record| logs::safe_public_value(&record))
+            .collect()
         };
         records.sort_by(|left, right| {
             left["timestamp"]
@@ -229,9 +239,14 @@ impl Activity {
             total.saturating_sub(page.saturating_mul(page_rows)),
         )
     }
-    fn view_online(&self, p: &Value) -> Value {
+    fn view_online(
+        &self,
+        session: &LogSession,
+        p: &Value,
+        time_zone: Option<chrono_tz::Tz>,
+    ) -> Value {
         let (filter, paused, limit) = {
-            let tabs = self.tabs.lock().unwrap();
+            let tabs = session.tabs.lock().unwrap();
             let tab = tabs.get("online-usage");
             (
                 tab.map(|tab| tab.filter.clone()).unwrap_or_default(),
@@ -245,7 +260,11 @@ impl Activity {
                 }),
             )
         };
-        let online = self.online.lock().unwrap();
+        let mut online = session.online.lock().unwrap();
+        if online.time_zone != time_zone {
+            online.time_zone = time_zone;
+            online.revision += 1;
+        }
         let changed = p["revision"] != online.revision;
         let log = if changed {
             let (records, total, page, page_count, remaining) =
@@ -280,19 +299,14 @@ impl Activity {
         };
         json!({"changed":changed,"revision":online.revision,"log":log})
     }
-    pub fn summary(&self) -> Value {
+    pub fn summary(&self, session: &LogSession) -> Value {
         let mut summary = serde_json::Map::new();
         for tab in ["service", "actions", "requests", "route-trace", "recovery"] {
-            summary.insert(tab.to_owned(), self.builtin_metadata(tab));
+            summary.insert(tab.to_owned(), self.builtin_metadata(session, tab));
         }
-        let scheduled = self.scheduled.view(&json!(null));
-        let mut scheduled_metadata = scheduled["log"].clone();
-        if let Some(object) = scheduled_metadata.as_object_mut() {
-            object.remove("records");
-        }
-        summary.insert("scheduled-tasks".into(), scheduled_metadata);
+        summary.insert("scheduled-tasks".into(), self.scheduled.metadata());
 
-        let tabs = self.tabs.lock().unwrap();
+        let tabs = session.tabs.lock().unwrap();
         let online_filter = tabs
             .get("online-usage")
             .map(|tab| tab.filter.clone())
@@ -306,7 +320,7 @@ impl Activity {
             }
         });
         drop(tabs);
-        let online = self.online.lock().unwrap();
+        let online = session.online.lock().unwrap();
         let (records, _, _, _, _) = self.online_metrics(&online, &online_filter);
         summary.insert(
             "online-usage".into(),
@@ -321,15 +335,15 @@ impl Activity {
         );
         Value::Object(summary)
     }
-    pub fn domain_snapshot(&self) -> Value {
-        let revision = self.revision.load(Ordering::Relaxed);
+    pub fn domain_snapshot(&self, session: &LogSession) -> Value {
+        let revision = session.revision.load(Ordering::Relaxed);
         json!({
             "domain": "logs",
             "revision": revision,
-            "tabs": self.summary(),
+            "tabs": self.summary(session),
         })
     }
-    pub fn dispatch(&self, action: &Value) -> Result<Value, Failure> {
+    pub fn dispatch(&self, session: &LogSession, action: &Value) -> Result<Value, Failure> {
         let action_type = action["type"]
             .as_str()
             .ok_or(("invalid_action", "Log action is unavailable"))?;
@@ -338,7 +352,7 @@ impl Activity {
         let payload = action.get("payload").unwrap_or(&Value::Null);
         let tab = payload["tab"].as_str().unwrap_or_default();
         if tab == "online-usage" {
-            return self.dispatch_online_controls(&operation, payload);
+            return self.dispatch_online_controls(session, &operation, payload);
         }
         let tab: &'static str = match tab {
             "service" => "service",
@@ -348,12 +362,17 @@ impl Activity {
             "recovery" => "recovery",
             _ => return Err(("logs_unavailable", "Log tab is invalid")),
         };
-        self.dispatch_builtin(&operation, payload, tab)
+        self.dispatch_builtin(session, &operation, payload, tab)
     }
-    fn dispatch_online_controls(&self, operation: &str, payload: &Value) -> Result<Value, Failure> {
+    fn dispatch_online_controls(
+        &self,
+        session: &LogSession,
+        operation: &str,
+        payload: &Value,
+    ) -> Result<Value, Failure> {
         let tab = "online-usage";
         let mut revision = {
-            let mut tabs = self.tabs.lock().unwrap();
+            let mut tabs = session.tabs.lock().unwrap();
             let t = tabs.entry(tab).or_default();
             if t.limit == 0 {
                 t.limit = DEFAULT_LOG_LIMIT;
@@ -410,21 +429,21 @@ impl Activity {
             operation,
             "set_filter" | "filter" | "pause" | "resume" | "clear"
         ) {
-            let mut online = self.online.lock().unwrap();
+            let mut online = session.online.lock().unwrap();
             match operation {
-                "set_filter" | "filter" => online.cleared = false,
+                "set_filter" | "filter" | "resume" => online.cleared = false,
                 "clear" => online.cleared = true,
-                "resume" => online.cleared = false,
                 _ => {}
             }
             online.revision += 1;
             revision = online.revision;
         }
-        self.revision.fetch_add(1, Ordering::Relaxed);
+        session.revision.fetch_add(1, Ordering::Relaxed);
         Ok(json!({"revision":revision}))
     }
     pub async fn dispatch_online(
         &self,
+        session: &LogSession,
         app: &crate::Shared,
         config: &Path,
         action: &Value,
@@ -457,7 +476,7 @@ impl Activity {
         }
         let configured_sources = crate::online_usage::sources(config);
         let request = {
-            let mut online = self.online.lock().unwrap();
+            let mut online = session.online.lock().unwrap();
             if online.sources != configured_sources {
                 online.sources = configured_sources;
                 online.revision += 1;
@@ -533,7 +552,7 @@ impl Activity {
                 online.complete = true;
                 online.refreshed = true;
                 online.cleared = false;
-                self.revision.fetch_add(1, Ordering::Relaxed);
+                session.revision.fetch_add(1, Ordering::Relaxed);
                 return Ok(json!({"revision":online.revision}));
             }
             (
@@ -568,9 +587,9 @@ impl Activity {
                 .await;
             }
         }
-        let mut online = self.online.lock().unwrap();
+        let mut online = session.online.lock().unwrap();
         if online.generation != request.0 {
-            self.revision.fetch_add(1, Ordering::Relaxed);
+            session.revision.fetch_add(1, Ordering::Relaxed);
             return Ok(json!({"revision":online.revision}));
         }
         let reason = result["reason"].as_str().unwrap_or_default().to_owned();
@@ -584,7 +603,7 @@ impl Activity {
             online.reason = reason;
             online.refreshed = true;
             online.revision += 1;
-            self.revision.fetch_add(1, Ordering::Relaxed);
+            session.revision.fetch_add(1, Ordering::Relaxed);
             return Ok(json!({"revision":online.revision}));
         }
         online.records = result["records"].as_array().cloned().unwrap_or_default();
@@ -602,7 +621,7 @@ impl Activity {
         online.refreshed = true;
         online.cleared = false;
         online.revision += 1;
-        self.revision.fetch_add(1, Ordering::Relaxed);
+        session.revision.fetch_add(1, Ordering::Relaxed);
         Ok(json!({"revision":online.revision}))
     }
     pub fn subscribe(&self, s: &str, p: &Value) -> Result<Value, Failure> {
@@ -1324,28 +1343,38 @@ mod tests {
         .unwrap();
     }
 
-    fn dispatch(activity: &Activity, operation: &str, payload: Value) -> Result<Value, Failure> {
-        activity.dispatch(&json!({"type": format!("logs.{operation}"), "payload": payload}))
+    fn dispatch(
+        activity: &Activity,
+        session: &LogSession,
+        operation: &str,
+        payload: Value,
+    ) -> Result<Value, Failure> {
+        activity.dispatch(
+            session,
+            &json!({"type": format!("logs.{operation}"), "payload": payload}),
+        )
     }
 
     #[test]
     fn publish_does_not_write_actions_and_menu_actions_are_validated_and_persisted() {
         let root = tempfile::tempdir().unwrap();
         let activity = Activity::new(root.path());
+        let session = LogSession::default();
         activity.publish(7, "runtime.settings");
         assert_eq!(
-            activity.view(&json!({"tab":"actions"})).unwrap()["log"]["line_count"],
+            activity.view(&session, &json!({"tab":"actions"})).unwrap()["log"]["line_count"],
             0
         );
-        assert_eq!(activity.summary()["actions"]["line_count"], 0);
+        assert_eq!(activity.summary(&session)["actions"]["line_count"], 0);
 
         dispatch(
             &activity,
+            &session,
             "record_menu_action",
             json!({"tab":"actions","menu_action":"open-logs"}),
         )
         .unwrap();
-        let view = activity.view(&json!({"tab":"actions"})).unwrap();
+        let view = activity.view(&session, &json!({"tab":"actions"})).unwrap();
         assert_eq!(view["log"]["line_count"], 1);
         let line = view["log"]["records"][0].as_str().unwrap();
         assert!(line.ends_with("[INFO] open-logs"), "{line}");
@@ -1355,6 +1384,7 @@ mod tests {
         for invalid in ["webdav-toggle", "not-a-menu-action"] {
             let error = dispatch(
                 &activity,
+                &session,
                 "record_menu_action",
                 json!({"tab":"actions","menu_action":invalid}),
             )
@@ -1388,7 +1418,7 @@ mod tests {
         ];
         fs::write(root.path().join("server.log"), lines.join("\n") + "\n").unwrap();
         let records = Activity::new(root.path())
-            .view(&json!({"tab":"service"}))
+            .view(&LogSession::default(), &json!({"tab":"service"}))
             .unwrap()["log"]["records"]
             .as_array()
             .unwrap()
@@ -1437,14 +1467,19 @@ mod tests {
         )
         .unwrap();
         let activity = Activity::new(root.path());
-        let tab = activity.view(&json!({"tab":"route-trace"})).unwrap();
+        let session = LogSession::default();
+        let tab = activity
+            .view(&LogSession::default(), &json!({"tab":"route-trace"}))
+            .unwrap();
         assert_eq!(tab["log"]["line_count"], 2);
         assert_eq!(tab["log"]["records"][0]["public_model"], "older-chat");
         assert_eq!(tab["log"]["records"][1]["public_model"], "newer-chat");
 
-        dispatch(&activity, "clear", json!({"tab":"route-trace"})).unwrap();
+        dispatch(&activity, &session, "clear", json!({"tab":"route-trace"})).unwrap();
         assert_eq!(
-            activity.view(&json!({"tab":"route-trace"})).unwrap()["log"]["line_count"],
+            activity
+                .view(&session, &json!({"tab":"route-trace"}))
+                .unwrap()["log"]["line_count"],
             0
         );
         let after = json!({"timestamp":"2026-08-01T04:10:13Z","event":"selected_deployment","model_group":"after-chat"});
@@ -1456,12 +1491,16 @@ mod tests {
         use std::io::Write as _;
         file.write_all(complete[..20].as_bytes()).unwrap();
         assert_eq!(
-            activity.view(&json!({"tab":"route-trace"})).unwrap()["log"]["line_count"],
+            activity
+                .view(&session, &json!({"tab":"route-trace"}))
+                .unwrap()["log"]["line_count"],
             0
         );
         file.write_all(complete[20..].as_bytes()).unwrap();
-        let records =
-            activity.view(&json!({"tab":"route-trace"})).unwrap()["log"]["records"].clone();
+        let records = activity
+            .view(&session, &json!({"tab":"route-trace"}))
+            .unwrap()["log"]["records"]
+            .clone();
         assert_eq!(records.as_array().unwrap().len(), 1);
         assert_eq!(records[0]["public_model"], "after-chat");
     }
@@ -1489,7 +1528,7 @@ mod tests {
         )
         .unwrap();
         let view = Activity::new(root.path())
-            .view(&json!({"tab":"route-trace"}))
+            .view(&LogSession::default(), &json!({"tab":"route-trace"}))
             .unwrap();
         let record = &view["log"]["records"][0];
         assert_eq!(record["public_model"], "public-chat");
@@ -1526,24 +1565,28 @@ mod tests {
             );
         }
         let activity = Activity::new(root.path());
-        let first = activity.view(&json!({"tab":"requests"})).unwrap();
+        let session = LogSession::default();
+        let first = activity
+            .view(&LogSession::default(), &json!({"tab":"requests"}))
+            .unwrap();
         assert_eq!(first["log"]["line_count"], 300);
         assert_eq!(first["log"]["page_rows"], 300);
         assert_eq!(first["log"]["has_older"], true);
         assert_eq!(first["log"]["records"][0]["request_id"], "row-900");
-        dispatch(&activity, "load_older", json!({"tab":"requests"})).unwrap();
-        let second = activity.view(&json!({"tab":"requests"})).unwrap();
+        dispatch(&activity, &session, "load_older", json!({"tab":"requests"})).unwrap();
+        let second = activity.view(&session, &json!({"tab":"requests"})).unwrap();
         assert_eq!(second["log"]["line_count"], 600);
         assert_eq!(second["log"]["page_rows"], 600);
         assert_eq!(second["log"]["records"][0]["request_id"], "row-600");
 
         dispatch(
             &activity,
+            &session,
             "set_filter",
             json!({"tab":"requests","filter":"流式"}),
         )
         .unwrap();
-        let streaming = activity.view(&json!({"tab":"requests"})).unwrap();
+        let streaming = activity.view(&session, &json!({"tab":"requests"})).unwrap();
         assert!(
             streaming["log"]["records"]
                 .as_array()
@@ -1553,24 +1596,67 @@ mod tests {
         );
         dispatch(
             &activity,
+            &session,
             "set_filter",
             json!({"tab":"requests","filter":""}),
         )
         .unwrap();
 
-        dispatch(&activity, "clear", json!({"tab":"requests"})).unwrap();
+        dispatch(&activity, &session, "clear", json!({"tab":"requests"})).unwrap();
         assert_eq!(
-            activity.view(&json!({"tab":"requests"})).unwrap()["log"]["line_count"],
+            activity.view(&session, &json!({"tab":"requests"})).unwrap()["log"]["line_count"],
             0
         );
         append_request(
             &path,
             json!({"ts":"2026-08-01T23:59:59Z","request_id":"newest","status":"success"}),
         );
-        let after = activity.view(&json!({"tab":"requests"})).unwrap();
+        let after = activity.view(&session, &json!({"tab":"requests"})).unwrap();
         assert_eq!(after["log"]["line_count"], 1);
         assert_eq!(after["log"]["records"][0]["request_id"], "newest");
         assert_eq!(after["log"]["page_rows"], 300);
+    }
+
+    #[test]
+    fn requests_filter_uses_the_supplied_time_zone() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("recent-requests.jsonl");
+        append_request(
+            &path,
+            json!({
+                "time": "2026-08-01T11:59:00Z",
+                "request_id": "row-719",
+                "status": "success"
+            }),
+        );
+        append_request(
+            &path,
+            json!({
+                "time": "2026-08-01T19:59:00Z",
+                "request_id": "row-1199",
+                "status": "success"
+            }),
+        );
+        let activity = Activity::new(root.path());
+        let session = LogSession::default();
+        dispatch(
+            &activity,
+            &session,
+            "set_filter",
+            json!({
+                "tab": "requests",
+                "filter": "19:59:00"
+            }),
+        )
+        .unwrap();
+        let view = activity
+            .view(
+                &session,
+                &json!({"tab":"requests", "time_zone":"Asia/Shanghai"}),
+            )
+            .unwrap();
+        assert_eq!(view["log"]["records"].as_array().unwrap().len(), 1);
+        assert_eq!(view["log"]["records"][0]["request_id"], "row-719");
     }
 
     #[test]
@@ -1592,7 +1678,7 @@ mod tests {
             append_request(&path, row);
         }
         let records = Activity::new(root.path())
-            .view(&json!({"tab":"requests"}))
+            .view(&LogSession::default(), &json!({"tab":"requests"}))
             .unwrap()["log"]["records"]
             .as_array()
             .unwrap()
@@ -1651,7 +1737,7 @@ model_list:
             }),
         );
         let record = &Activity::new(root.path())
-            .view(&json!({"tab":"requests"}))
+            .view(&LogSession::default(), &json!({"tab":"requests"}))
             .unwrap()["log"]["records"][0];
         assert_eq!(record["public_model"], "public-chat");
         assert_eq!(record["usage"]["input_tokens"], 20000);
@@ -1693,7 +1779,10 @@ model_list:
         )
         .unwrap();
         let activity = Activity::new(root.path());
-        let tab = activity.view(&json!({"tab":"recovery"})).unwrap();
+        let session = LogSession::default();
+        let tab = activity
+            .view(&LogSession::default(), &json!({"tab":"recovery"}))
+            .unwrap();
         assert_eq!(tab["log"]["line_count"], 2);
         let rendered = tab["log"]["records"].to_string();
         let cooldown = rendered
@@ -1708,12 +1797,13 @@ model_list:
 
         dispatch(
             &activity,
+            &session,
             "clear_recovery_and_cooldowns",
             json!({"tab":"recovery"}),
         )
         .unwrap();
         assert_eq!(
-            activity.view(&json!({"tab":"recovery"})).unwrap()["log"]["line_count"],
+            activity.view(&session, &json!({"tab":"recovery"})).unwrap()["log"]["line_count"],
             0
         );
         let recovery =
@@ -1739,35 +1829,39 @@ model_list:
         )
         .unwrap();
         let activity = Activity::new(root.path());
-        let first = activity.view(&json!({"tab":"actions"})).unwrap();
+        let session = LogSession::default();
+        let first = activity
+            .view(&LogSession::default(), &json!({"tab":"actions"}))
+            .unwrap();
         let revision = first["revision"].clone();
         let unchanged = activity
-            .view(&json!({"tab":"actions","revision":revision}))
+            .view(&session, &json!({"tab":"actions","revision":revision}))
             .unwrap();
         assert_eq!(unchanged["changed"], false);
         assert_eq!(unchanged["log"], Value::Null);
 
         dispatch(
             &activity,
+            &session,
             "set_filter",
             json!({"tab":"actions","filter":"second"}),
         )
         .unwrap();
         assert_eq!(
-            activity.view(&json!({"tab":"actions"})).unwrap()["log"]["line_count"],
+            activity.view(&session, &json!({"tab":"actions"})).unwrap()["log"]["line_count"],
             1
         );
-        dispatch(&activity, "pause", json!({"tab":"actions"})).unwrap();
-        let paused = activity.view(&json!({"tab":"actions"})).unwrap();
+        dispatch(&activity, &session, "pause", json!({"tab":"actions"})).unwrap();
+        let paused = activity.view(&session, &json!({"tab":"actions"})).unwrap();
         assert_eq!(paused["log"]["paused"], true);
-        dispatch(&activity, "clear", json!({"tab":"actions"})).unwrap();
+        dispatch(&activity, &session, "clear", json!({"tab":"actions"})).unwrap();
         assert_eq!(
-            activity.view(&json!({"tab":"actions"})).unwrap()["log"]["line_count"],
+            activity.view(&session, &json!({"tab":"actions"})).unwrap()["log"]["line_count"],
             0
         );
-        dispatch(&activity, "resume", json!({"tab":"actions"})).unwrap();
+        dispatch(&activity, &session, "resume", json!({"tab":"actions"})).unwrap();
         assert_eq!(
-            activity.view(&json!({"tab":"actions"})).unwrap()["log"]["line_count"],
+            activity.view(&session, &json!({"tab":"actions"})).unwrap()["log"]["line_count"],
             1
         );
     }
@@ -1787,7 +1881,10 @@ model_list:
         )
         .unwrap();
         let activity = Activity::new(root.path());
-        let view = activity.view(&json!({"tab":"actions"})).unwrap();
+        let session = LogSession::default();
+        let view = activity
+            .view(&LogSession::default(), &json!({"tab":"actions"}))
+            .unwrap();
         assert_eq!(view["log"]["limit"], 100);
         assert_eq!(view["log"]["line_count"], 100);
 
@@ -1800,6 +1897,7 @@ model_list:
         .unwrap();
         dispatch(
             &activity,
+            &session,
             "record_menu_action",
             json!({"tab":"actions","menu_action":"open-logs"}),
         )
@@ -1823,20 +1921,22 @@ model_list:
             json!({"ts":"2026-08-01T04:10:00Z","request_id":"first","status":"success"}),
         );
         let activity = Activity::new(root.path());
+        let session = LogSession::default();
         assert_eq!(
-            activity.view(&json!({"tab":"requests"})).unwrap()["log"]["records"][0]["request_id"],
+            activity.view(&session, &json!({"tab":"requests"})).unwrap()["log"]["records"][0]["request_id"],
             "first"
         );
-        dispatch(&activity, "clear", json!({"tab":"requests"})).unwrap();
+        dispatch(&activity, &session, "clear", json!({"tab":"requests"})).unwrap();
         assert_eq!(
-            activity.view(&json!({"tab":"requests"})).unwrap()["log"]["line_count"],
+            activity.view(&session, &json!({"tab":"requests"})).unwrap()["log"]["line_count"],
             0
         );
         append_request(
             &path,
             json!({"ts":"2026-08-01T04:10:05Z","request_id":"second","status":"success"}),
         );
-        let records = activity.view(&json!({"tab":"requests"})).unwrap()["log"]["records"].clone();
+        let records =
+            activity.view(&session, &json!({"tab":"requests"})).unwrap()["log"]["records"].clone();
         assert_eq!(records.as_array().unwrap().len(), 1);
         assert_eq!(records[0]["request_id"], "second");
         assert!(!root.path().join("activity-log.jsonl").exists());

@@ -59,7 +59,14 @@ async fn cloudflare_browser_signature_block_retries_with_browser_headers() {
         )
         .with_state(captured);
     let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let server = Server::start(&browser_config(addr));
+    // Exercise JSON negotiation even when non-streaming clients default to SSE upstream.
+    let server = Server::start_with_env(
+        &browser_config(addr),
+        &[(
+            "YOUNG_ROUTER_AUTO_STREAM_NON_STREAMING".into(),
+            "false".into(),
+        )],
+    );
     let response = server
         .http
         .post(format!("{}/v1/chat/completions", server.base))

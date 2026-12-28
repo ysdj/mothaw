@@ -5,6 +5,135 @@ fn context_map(snapshot: &Value) -> &Value {
 }
 
 #[tokio::test]
+async fn codex_discovery_uses_the_public_context_for_each_alias() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = json!({
+        "records": {
+            "openai/gpt-6.3-astra": {
+                "context_window": 272_000,
+                "max_context_window": 272_000,
+                "priority": 40
+            }
+        }
+    });
+    fs::write(dir.path().join("model-contexts.json"), cache.to_string()).unwrap();
+    fs::write(
+        dir.path().join("router.yaml"),
+        r#"
+general_settings: {master_key: client}
+model_list:
+  - model_name: gpt-6.3-astra
+    litellm_params: {model: openai/gpt-6.3-astra, api_base: https://relay.example/v1}
+  - model_name: gpt-6.3-astra(pro)
+    litellm_params: {model: openai/gpt-6.3-astra, api_base: https://relay.example/v1}
+    model_info: {max_input_tokens: 372000}
+  - model_name: claude-sonnet-4-5
+    litellm_params: {model: anthropic/claude-sonnet-4-5, api_base: https://relay.example/v1}
+"#,
+    )
+    .unwrap();
+    let server = Server::launch(dir);
+    let windows = [
+        ("gpt-6.3-astra", 500_000),
+        ("gpt-6.3-astra(pro)", 372_000),
+        ("claude-sonnet-4-5", 200_000),
+    ];
+    // Anthropic lists publish max_input_tokens. For a relay, the cost map's
+    // upstream cap can exceed the public window advertised to the picker.
+    let anthropic: Value = server
+        .http
+        .get(format!("{}/v1/models", server.base))
+        .header("anthropic-version", "2023-06-01")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let code: Value = server
+        .http
+        .get(format!("{}/v1/models", server.base))
+        .header("anthropic-version", "2023-06-01")
+        .header("user-agent", "claude-cli/2.1.0 (external, cli)")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let selector: Value = server
+        .http
+        .get(format!("{}/api/model_selector/cc", server.base))
+        .bearer_auth("client")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    for (name, expected) in windows {
+        let row = anthropic["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == name)
+            .unwrap();
+        assert_eq!(row["max_input_tokens"], expected, "Anthropic {name}");
+        let code_row = code["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["source_model"] == name)
+            .unwrap();
+        assert_eq!(code_row["max_input_tokens"], expected, "Claude Code {name}");
+        let option = selector["model_selector_config"][0]["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == name)
+            .unwrap();
+        assert_eq!(
+            option["runtime"]["max_input_tokens"], expected,
+            "selector {name}"
+        );
+    }
+    for path in [
+        "/v1/models?client_version=0.180.0",
+        "/models?client_version=0.153.0",
+        "/codex/models",
+    ] {
+        let listing: Value = server
+            .http
+            .get(format!("{}{path}", server.base))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        for (name, expected) in windows {
+            let row = listing["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["slug"] == name)
+                .unwrap();
+            assert_eq!(row["context_window"], expected, "{path} {name}");
+            assert_eq!(row["max_context_window"], expected, "{path} {name}");
+            assert_eq!(row["effective_context_window_percent"], 95, "{path} {name}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn provider_workspace_publishes_registry_contexts_and_recommendations() {
     let raw = r#"
 general_settings: {master_key: client}

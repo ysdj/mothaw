@@ -166,7 +166,7 @@ impl Draft {
         }
         if !matches!(
             name.as_str(),
-            "set" | "select" | "set_language" | "setlanguage"
+            "set" | "select" | "set_language" | "setlanguage" | "set_apply"
         ) {
             return Err(INVALID);
         }

@@ -138,15 +138,15 @@ impl Catalog {
 
     fn start_fetch(&mut self, api: &mut Api, start: StartContext) {
         let en = api.english();
-        let providers = api.snapshot["domains"]["providers_models"]["providers"]
+        let snapshot = api.snapshot.clone();
+        let providers = snapshot["domains"]["providers_models"]["providers"]
             .as_array()
-            .cloned()
+            .map(Vec::as_slice)
             .unwrap_or_default();
         let provider = providers
             .iter()
             .find(|provider| text(&provider["id"]) == start.provider_id)
-            .cloned()
-            .unwrap_or(Value::Null);
+            .unwrap_or(&Value::Null);
         let provider_name = {
             let display = text(&provider["display_name"]);
             if display.is_empty() {
@@ -186,10 +186,10 @@ impl Catalog {
             let all_accounts = projection::relay_accounts(&api.snapshot);
             let stations = projection::relay_stations(&api.snapshot, &all_accounts);
             let station_accounts =
-                projection::provider_accounts(&provider, &all_accounts, &stations);
-            let provided_rows = projection::provided_rows(&provider, &station_accounts, en);
+                projection::provider_accounts(provider, &all_accounts, &stations);
+            let provided_rows = projection::provided_rows(provider, &station_accounts, en);
             let choices =
-                projection::credential_choices(&provider, &provided_rows, &station_accounts, en);
+                projection::credential_choices(provider, &provided_rows, &station_accounts, en);
             let choice = choices
                 .iter()
                 .find(|choice| {

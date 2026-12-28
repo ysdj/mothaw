@@ -15,7 +15,7 @@ pub fn open(
     endpoint: Option<PathBuf>,
     control: Arc<AtomicU8>,
     restart_args: Vec<OsString>,
-    master_key: Arc<RwLock<Arc<Config>>>,
+    app: crate::Shared,
 ) -> Result<()> {
     let finished = Arc::new(young_router_ui::DesktopShutdown::default());
     let finish_signal = finished.clone();
@@ -26,9 +26,11 @@ pub fn open(
     });
     let result = young_router_ui::run_native(
         format!("http://{address}"),
-        session,
+        session.clone(),
         finished,
         control.clone(),
+        #[cfg(target_os = "macos")]
+        crate::relay::browser::desktop_host(app.clone(), session),
     )
     .map_err(|e| anyhow::anyhow!(e.to_string()));
     abort.abort();
@@ -38,7 +40,7 @@ pub fn open(
     }
     if control.load(std::sync::atomic::Ordering::Acquire) == 2 {
         let executable = std::env::current_exe()?;
-        let master_key = restart_master_key(&master_key);
+        let master_key = restart_master_key(&app.config);
         restart_command(executable, restart_args, &master_key).spawn()?;
     }
     result
@@ -50,6 +52,8 @@ fn restart_master_key(config: &RwLock<Arc<Config>>) -> String {
 
 fn restart_command(executable: PathBuf, args: Vec<OsString>, master_key: &str) -> Command {
     let mut command = Command::new(executable);
+    #[cfg(target_os = "macos")]
+    command.env_remove(crate::service::handoff::SOCKET_ENV);
     command.args(args);
     // The replacement desktop process is the managed proxy's replacement, and
     // the original hands its key to the child before config parsing so the

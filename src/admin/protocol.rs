@@ -142,11 +142,14 @@ pub(super) fn validate(method: &str, params: &Value) -> Result<(), Failure> {
                 && unique_domains(&params["domains"], true)
         }
         "logs" => {
-            object_only(params, &["tab", "revision"], &["tab"])
+            object_only(params, &["tab", "revision", "time_zone"], &["tab"])
                 && params["tab"]
                     .as_str()
                     .is_some_and(|tab| LOG_TABS.contains(&tab))
                 && params.get("revision").is_none_or(is_revision)
+                && params
+                    .get("time_zone")
+                    .is_none_or(|zone| is_string(zone, 1, 128))
         }
         "editor" => {
             if object_only(params, &["domain", "document"], &["domain", "document"]) {

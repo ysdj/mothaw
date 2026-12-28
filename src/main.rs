@@ -4,7 +4,9 @@ mod admin;
 mod affinity;
 mod agent_clients;
 mod anthropic_dsml;
+#[path = "clients/antigravity_bridge.rs"]
 mod antigravity_bridge;
+#[path = "clients/antigravity_runtime.rs"]
 mod antigravity_runtime;
 mod auto_update;
 mod catalog;
@@ -18,6 +20,7 @@ mod core;
 mod desktop;
 mod gateway;
 mod http_surface;
+#[path = "upstream/cam.rs"]
 mod image_context;
 mod import_current;
 mod import_external;
@@ -34,8 +37,10 @@ mod model_contexts;
 mod model_list_plugin;
 mod native_codex_catalog;
 mod online_usage;
+#[path = "upstream/our_free_model.rs"]
 mod our_free_model;
 mod package;
+#[path = "upstream/probe.rs"]
 mod probe;
 mod provider_auth;
 mod providers;
@@ -44,14 +49,17 @@ mod resources;
 mod responses_bridge;
 mod responses_request;
 mod runtime;
+mod runtime_paths;
 #[allow(dead_code)]
 mod runtime_store;
 mod search;
 mod service;
 mod thinking;
+mod upstream;
 mod webdav;
 mod wire;
 mod wire_response;
+#[path = "upstream/workbuddy.rs"]
 mod workbuddy;
 use anyhow::{Context, Result};
 use axum::{
@@ -150,8 +158,8 @@ struct App {
     web_assets: PathBuf,
     core: core::CoreLock,
     core_head: Arc<std::sync::atomic::AtomicU64>,
-    snapshot_view: RwLock<Option<core::CachedSnapshot>>,
-    web_url: std::sync::Mutex<Option<String>>,
+    snapshot_view: RwLock<Option<Arc<core::CachedSnapshot>>>,
+    web_url: std::sync::OnceLock<String>,
     workbuddy: tokio::sync::OnceCell<workbuddy::Runtime>,
     our_free_model: tokio::sync::OnceCell<our_free_model::Runtime>,
     provider_auth: provider_auth::Runtime,
@@ -283,16 +291,20 @@ impl App {
             .snapshot_view
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *view = Some(cached);
+        if view
+            .as_ref()
+            .is_some_and(|old| old.projected_revision > projected_revision)
+        {
+            return;
+        }
+        let previous = view.replace(Arc::new(cached));
+        drop(view);
+        drop(previous);
     }
 
     pub(crate) fn cached_snapshot(&self) -> Option<serde_json::Value> {
         let head = self.core_head.load(std::sync::atomic::Ordering::Acquire);
-        let view = self
-            .snapshot_view
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()?;
+        let view = self.snapshot_view.try_read().ok()?.clone()?;
         // A cached view may only stand in for a busy Core when it already
         // reflects every committed revision.  Returning an older projection
         // after a successful write makes read-after-write IPC observe stale
@@ -332,7 +344,6 @@ impl App {
     fn ensure_managed_workers(&self, requirements: ManagedWorkerRequirements) {
         if requirements.workbuddy {
             if let Ok(runtime) = self.workbuddy_runtime_sync() {
-                let _ = runtime.ensure_started();
                 crate::config::bind_runtime_environment(runtime.environment());
             }
         }
@@ -350,7 +361,7 @@ impl App {
         if !requirements.workbuddy
             && let Some(runtime) = self.workbuddy.get()
         {
-            runtime.stop();
+            runtime.clear_cache();
         }
         if !requirements.our_free_model
             && let Some(runtime) = self.our_free_model.get()
@@ -780,13 +791,14 @@ async fn main() -> Result<()> {
         !desktop || args.address.is_loopback(),
         "desktop requires loopback"
     );
-    let root = args
+    let install_root = args
         .runtime_root
         .or_else(|| env::var_os("YOUNG_ROUTER_HOME").map(PathBuf::from))
         .unwrap_or_else(|| {
             PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".young-router")
-        })
-        .join(".litellm-runtime");
+        });
+    runtime_paths::configure(install_root.clone());
+    let root = install_root.join(".litellm-runtime");
     search::pages::configure(&root);
     if args.command == Command::ImageContextMcp {
         let cache = image_context::replay_directory(&root);
@@ -794,10 +806,13 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     if args.command == Command::WebPassword {
-        let settings = runtime::Runtime::open(root.parent().expect("runtime parent"))
-            .map_err(|(_, msg)| anyhow::anyhow!(msg))?;
+        let settings =
+            runtime::Runtime::open(&install_root).map_err(|(_, msg)| anyhow::anyhow!(msg))?;
         let password = settings.web_password();
-        anyhow::ensure!(!password.is_empty(), "web password has not been initialized");
+        anyhow::ensure!(
+            !password.is_empty(),
+            "web password has not been initialized"
+        );
         println!("{password}");
         return Ok(());
     }
@@ -817,7 +832,8 @@ async fn main() -> Result<()> {
     if serve && !file.try_exists()? {
         let mut document = serde_json::json!({"providers":{},"model_list":[]});
         if config::host_key()?.is_none() {
-            document["general_settings"] = serde_json::json!({"master_key": format!("sk-{}", token())});
+            document["general_settings"] =
+                serde_json::json!({"master_key": format!("sk-{}", token())});
         }
         save(&file, &serde_yaml::to_string(&document)?)?;
     }
@@ -858,8 +874,8 @@ async fn main() -> Result<()> {
         }
         _ => (),
     }
-    let settings = runtime::Runtime::open(root.parent().expect("runtime parent"))
-        .map_err(|(_, msg)| anyhow::anyhow!(msg))?;
+    let settings =
+        runtime::Runtime::open(&install_root).map_err(|(_, msg)| anyhow::anyhow!(msg))?;
     if serve {
         settings
             .ensure_web_password()
@@ -895,8 +911,7 @@ async fn main() -> Result<()> {
         runtime: root.clone(),
         settings,
         language: std::sync::Mutex::new(
-            language::Language::open(root.parent().expect("runtime parent"))
-                .map_err(|(_, msg)| anyhow::anyhow!(msg))?,
+            language::Language::open(&install_root).map_err(|(_, msg)| anyhow::anyhow!(msg))?,
         ),
         client,
         search_client: search::browser_client()?,
@@ -927,7 +942,7 @@ async fn main() -> Result<()> {
         core: core::CoreLock::new(core),
         core_head,
         snapshot_view: RwLock::new(None),
-        web_url: std::sync::Mutex::new(None),
+        web_url: std::sync::OnceLock::new(),
         workbuddy: workbuddy_runtime,
         our_free_model: our_free_model_runtime,
         provider_auth,
@@ -992,7 +1007,7 @@ async fn main() -> Result<()> {
         }
     });
     let router = build_router(app.clone(), true);
-    let inherited = activated_listener()?;
+    let inherited = activated_listener(SocketAddr::new(args.address, args.port))?;
     let core_address = if args.address.is_loopback() {
         args.address
     } else {
@@ -1002,10 +1017,12 @@ async fn main() -> Result<()> {
     let address = listener.local_addr()?;
     app.service.initialize(&app, inherited);
     if address.ip().is_loopback() && !app.admin.launch_token.is_empty() {
-        *app.web_url.lock().unwrap() = Some(format!(
-            "http://{address}/ui/#launch={}",
-            app.admin.launch_token
-        ));
+        app.web_url
+            .set(format!(
+                "http://{address}/ui/#launch={}",
+                app.admin.launch_token
+            ))
+            .map_err(|_| anyhow::anyhow!("Web address already initialized"))?;
     }
 
     if let Some(path) = &args.endpoint_file {
@@ -1064,14 +1081,14 @@ async fn main() -> Result<()> {
             args.endpoint_file,
             desktop_control.expect("desktop control"),
             restart_args,
-            app.config.clone(),
+            app.clone(),
         );
         stop_parent_watchdog(parent_watchdog.take()).await;
         if let Some(supervisor) = service_supervisor.as_ref() {
             supervisor.abort();
         }
         service::clear_supervisor_plan(&app);
-        let _ = app.service.stop(&app);
+        app.service.shutdown(&app).await;
         return result;
     }
     service.await?;
@@ -1080,7 +1097,7 @@ async fn main() -> Result<()> {
         supervisor.abort();
     }
     service::clear_supervisor_plan(&app);
-    let _ = app.service.stop(&app);
+    app.service.shutdown(&app).await;
     background.shutdown().await;
     if let Some(path) = args.endpoint_file
         && path.exists()
@@ -1091,8 +1108,15 @@ async fn main() -> Result<()> {
 }
 
 #[cfg(unix)]
-fn activated_listener() -> Result<Option<std::net::TcpListener>> {
+fn activated_listener(_address: SocketAddr) -> Result<Option<std::net::TcpListener>> {
     use std::os::fd::FromRawFd;
+    #[cfg(target_os = "macos")]
+    if let Some(path) = env::var_os(service::handoff::SOCKET_ENV) {
+        return Ok(Some(service::handoff::receive(
+            &PathBuf::from(path),
+            _address,
+        )?));
+    }
     let Some(count) = env::var_os("LISTEN_FDS") else {
         return Ok(None);
     };
@@ -1110,7 +1134,7 @@ fn activated_listener() -> Result<Option<std::net::TcpListener>> {
     Ok(Some(listener))
 }
 #[cfg(not(unix))]
-fn activated_listener() -> Result<Option<std::net::TcpListener>> {
+fn activated_listener(_address: SocketAddr) -> Result<Option<std::net::TcpListener>> {
     Ok(None)
 }
 
@@ -1122,7 +1146,10 @@ async fn shutdown_signal(app: Shared) {
         {
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {},
-                _ = terminate.recv() => {},
+                _ = terminate.recv() => {
+                    #[cfg(target_os = "macos")]
+                    app.service.prepare_update(&app.runtime).await;
+                },
                 _ = app.shutdown.notified() => {},
             }
             return;

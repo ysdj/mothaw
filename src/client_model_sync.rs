@@ -150,6 +150,12 @@ fn refresh_native_antigravity_catalog(app: &crate::App) -> Result<bool, Failure>
         .lock()
         .map_err(|_| ("persistence_error", "Unable to read the local API endpoint"))?
         .clone();
+    crate::antigravity_runtime::refresh_endpoint(&app.home, &base).map_err(|_| {
+        (
+            "persistence_error",
+            "Unable to refresh Antigravity endpoint",
+        )
+    })?;
     let key = config.key.clone();
     let rows = crate::antigravity_bridge::project(&listing, &base, &key);
     let path = crate::antigravity_bridge::data_path(&app.home);

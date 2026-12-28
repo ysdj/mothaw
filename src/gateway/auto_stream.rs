@@ -1,5 +1,6 @@
 //! Read a streamed provider response before committing a non-streaming client request.
 use super::{Wire, chat_payload, raw_sse_is_done, sse_separator, with_deadline};
+use crate::wire_response::{event_type, merge_usage, response_error};
 use axum::{body::Bytes, http::StatusCode};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, time::Duration};
@@ -53,21 +54,21 @@ struct Messages {
 }
 
 impl Messages {
-    fn push(&mut self, event: &Value) -> Result<Option<Value>, Value> {
+    fn push(&mut self, ty: &str, event: &Value) -> Result<Option<Value>, Value> {
         let index = || {
             event["index"]
                 .as_u64()
                 .map(|i| i as usize)
                 .ok_or_else(invalid)
         };
-        match event["type"].as_str() {
-            Some("message_start") if self.message.is_null() => {
+        match ty {
+            "message_start" if self.message.is_null() => {
                 self.message = event["message"].clone();
                 if !self.message["content"].is_array() {
                     return Err(invalid());
                 }
             }
-            Some("content_block_start") if self.open.is_none() => {
+            "content_block_start" if self.open.is_none() => {
                 let blocks = self.message["content"].as_array_mut().ok_or_else(invalid)?;
                 if index()? != blocks.len() || !event["content_block"].is_object() {
                     return Err(invalid());
@@ -75,7 +76,7 @@ impl Messages {
                 self.open = Some(blocks.len());
                 blocks.push(event["content_block"].clone());
             }
-            Some("content_block_delta") if self.open == Some(index()?) => {
+            "content_block_delta" if self.open == Some(index()?) => {
                 let block = &mut self.message["content"][index()?];
                 let delta = &event["delta"];
                 match delta["type"].as_str() {
@@ -98,7 +99,7 @@ impl Messages {
                     _ => return Err(invalid()),
                 }
             }
-            Some("content_block_stop") if self.open == Some(index()?) => {
+            "content_block_stop" if self.open == Some(index()?) => {
                 if !self.input.is_empty() {
                     self.message["content"][index()?]["input"] =
                         serde_json::from_str(&self.input).map_err(|_| invalid())?;
@@ -106,18 +107,15 @@ impl Messages {
                 }
                 self.open = None;
             }
-            Some("message_delta") if self.open.is_none() && self.message.is_object() => {
+            "message_delta" if self.open.is_none() && self.message.is_object() => {
                 extend_fields(&mut self.message, &event["delta"])?;
                 if event["usage"].is_object() {
-                    extend_fields(&mut self.message["usage"], &event["usage"])?;
+                    merge_usage(&mut self.message["usage"], &event["usage"]);
                 }
             }
-            Some("message_stop")
-                if self.open.is_none() && self.message["stop_reason"].is_string() =>
-            {
+            "message_stop" if self.open.is_none() && self.message["stop_reason"].is_string() => {
                 return Ok(Some(self.message.take()));
             }
-            Some("ping") => (),
             _ => return Err(invalid()),
         }
         Ok(None)
@@ -151,7 +149,7 @@ fn merge_delta(target: &mut Value, delta: &Value) -> Result<(), Value> {
             }
             "function" | "function_call" | "custom" => merge_delta(&mut target[key], value)?,
             "content" | "refusal" | "reasoning" | "reasoning_content" | "arguments" | "name"
-            | "input"
+            | "input" | "id"
                 if value.is_string() =>
             {
                 append(&mut target[key], value)?
@@ -174,7 +172,9 @@ fn merge_delta(target: &mut Value, delta: &Value) -> Result<(), Value> {
 impl Chat {
     fn push(&mut self, frame: &Value) -> Result<(), Value> {
         for (key, value) in frame.as_object().ok_or_else(invalid)? {
-            if key != "choices" && !value.is_null() {
+            if key == "usage" && value.is_object() {
+                merge_usage(&mut self.metadata[key], value);
+            } else if key != "choices" && !value.is_null() {
                 self.metadata[key] = value.clone();
             }
         }
@@ -232,6 +232,7 @@ pub(super) async fn read(
     let mut pending = Vec::new();
     let mut messages = Messages::default();
     let mut chat = Chat::default();
+    let mut response_usage = Value::Null;
     loop {
         let chunk = with_deadline(deadline, response.chunk())
             .await
@@ -255,11 +256,15 @@ pub(super) async fn read(
             if !super::stream::has_data(frame) {
                 continue;
             }
-            let event = chat_payload(frame).ok_or_else(|| bad(invalid()))?;
-            if !event["error"].is_null() || event["type"] == "error" {
+            let mut event = chat_payload(frame).ok_or_else(|| bad(invalid()))?;
+            let ty = event_type(
+                &event,
+                std::str::from_utf8(frame).map_err(|_| bad(invalid()))?,
+            );
+            if !event["error"].is_null() || ty == "error" {
                 return Err(bad(event));
             }
-            if event["type"] == "ping" {
+            if ty == "ping" {
                 continue;
             }
             let progress = match wire {
@@ -268,26 +273,41 @@ pub(super) async fn read(
                     super::meaningful_chat_frame(frame)
                 }
                 Wire::Messages => {
-                    if let Some(message) = messages.push(&event).map_err(bad)? {
+                    if let Some(message) = messages.push(ty, &event).map_err(bad)? {
                         return Ok(as_bytes(message));
                     }
                     !super::hedge::messages_opening(frame)
                 }
-                Wire::Responses => match event["type"].as_str() {
-                    Some("response.failed" | "response.cancelled") => {
-                        return Err(bad(event["response"].clone()));
-                    }
-                    Some("response.completed" | "response.incomplete")
-                        if event["response"].is_object() =>
-                    {
-                        if !event["response"]["error"].is_null() {
-                            return Err(bad(event["response"].clone()));
+                Wire::Responses => {
+                    if let Some(error) = response_error(&event["response"], ty) {
+                        // A cancelled response is a terminal result, not a transport
+                        // failure. Let the usual JSON bridge map its error without
+                        // penalizing the deployment or retrying the cancelled turn.
+                        if ty == "response.cancelled" || event["response"]["status"] == "cancelled"
+                        {
+                            let mut answer = event["response"].take();
+                            if !answer.is_object() {
+                                return Err(bad(invalid()));
+                            }
+                            answer["status"] = json!("cancelled");
+                            answer["error"] = error;
+                            return Ok(as_bytes(answer));
                         }
-                        return Ok(as_bytes(event["response"].clone()));
+                        return Err(bad(json!({"error":error})));
                     }
-                    Some(tag) => tag.ends_with(".delta") || tag == "response.output_item.done",
-                    None => false,
-                },
+                    merge_usage(&mut response_usage, &event["response"]["usage"]);
+                    if matches!(ty, "response.completed" | "response.incomplete") {
+                        if !event["response"].is_object() {
+                            return Err(bad(invalid()));
+                        }
+                        let mut answer = event["response"].take();
+                        if !response_usage.is_null() {
+                            answer["usage"] = response_usage;
+                        }
+                        return Ok(as_bytes(answer));
+                    }
+                    ty.ends_with(".delta") || ty == "response.output_item.done"
+                }
                 _ => return Err(bad(invalid())),
             };
             if progress {

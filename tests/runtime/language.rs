@@ -1,6 +1,41 @@
 use super::*;
 
 #[tokio::test]
+async fn language_can_be_applied_by_one_dispatch() {
+    let server = Server::start(include_str!("../../config.example.yaml"));
+    let cookie = server.login_cookie().await;
+    let applied = server
+        .ipc(
+            &cookie,
+            "dispatch",
+            json!({
+                "revision":0,
+                "action":{
+                    "domain":"language",
+                    "type":"set_apply",
+                    "payload":{"language":"en"}
+                }
+            }),
+        )
+        .await;
+    assert_eq!(applied["ok"], true, "{applied}");
+    assert_eq!(applied["result"]["revision"], 1);
+    assert_eq!(
+        serde_json::from_str::<Value>(
+            &fs::read_to_string(server.dir.path().join("language.json")).unwrap()
+        )
+        .unwrap()["language"],
+        "en"
+    );
+    let snapshot = server.ipc(&cookie, "snapshot", json!({})).await;
+    assert_eq!(snapshot["result"]["snapshot"]["language"], "en");
+    assert_eq!(
+        snapshot["result"]["snapshot"]["drafts"]["language"]["dirty"],
+        false
+    );
+}
+
+#[tokio::test]
 async fn language_preference_stages_applies_reloads_and_detects_conflict() {
     let mut server = Server::start(include_str!("../../config.example.yaml"));
     let cookie = server.login_cookie().await;

@@ -1753,82 +1753,13 @@ async fn save_relay_provider_without_key_or_models_creates_only_the_station_bind
 }
 
 #[tokio::test]
-async fn first_wizard_service_provider_starts_worker_and_applies_models_from_empty_config() {
-    let fixture = tempfile::tempdir().unwrap();
-    let stage = fixture.path().join("stage");
-    fs::create_dir_all(stage.join("lib")).unwrap();
-    fs::write(stage.join("package.json"), "{}").unwrap();
-    fs::write(stage.join("lib/index.js"), "export {};\n").unwrap();
-    let worker = fixture.path().join("worker.mjs");
-    let call_log = fixture.path().join("worker-calls.log");
-    fs::write(
-        &worker,
-        r#"
-import http from "node:http";
-import fs from "node:fs";
-const callLog = __CALL_LOG__;
-const parent = process.ppid;
-setInterval(() => {
-  if (process.ppid !== parent) process.exit(0);
-}, 250).unref();
-const status = {
-  provider: "workbuddy",
-  state: "signed-in",
-  nickname: "Example User",
-  domain: "www.codebuddy.cn",
-  signInSource: "desktop",
-  appProfile: "default",
-  credits: {total: 42, unlimited: false}
-};
-const server = http.createServer((request, response) => {
-  fs.appendFileSync(callLog, request.url + "\n");
-  response.setHeader("content-type", "application/json");
-  if (request.url.startsWith("/control/status")) {
-    response.end(JSON.stringify({
-      ready: true,
-      providers: {
-        workbuddy: status,
-        "workbuddy-global": {...status, provider: "workbuddy-global", domain: "www.workbuddy.ai"}
-      }
-    }));
-  } else {
-    response.end(JSON.stringify({
-      provider: "workbuddy",
-      available: true,
-      source: "live",
-      fetchedAtMs: 1,
-      status,
-      models: [
-        {id:"wb-chat", name:"WorkBuddy Chat", contextWindow:128000, creditMultiplier:0.75}
-      ]
-    }));
-  }
-});
-server.listen(0, "127.0.0.1", () => {
-  console.log(JSON.stringify({ready:true,port:server.address().port}));
-});
-"#
-        .replace(
-            "__CALL_LOG__",
-            &serde_json::to_string(&call_log.to_string_lossy()).unwrap(),
-        ),
-    )
-    .unwrap();
-    let raw = "general_settings: {master_key: client}\nproviders: {}\nmodel_list: []\n";
-    let server = Server::start_with_env(
-        raw,
-        &[
-            (
-                "YOUNG_ROUTER_WORKBUDDY_WORKER".into(),
-                worker.to_string_lossy().into_owned(),
-            ),
-            (
-                "YOUNG_ROUTER_WORKBUDDY_DIR".into(),
-                stage.to_string_lossy().into_owned(),
-            ),
-            ("YOUNG_ROUTER_WORKBUDDY_NODE".into(), "node".into()),
-        ],
+async fn first_wizard_service_provider_applies_native_models_from_empty_config() {
+    let fixture = super::managed_accounts::WorkBuddyFixture::new(
+        "signed-in",
+        json!([{"id":"wb-chat","name":"WorkBuddy Chat","contextWindow":128000,"creditMultiplier":0.75}]),
     );
+    let server =
+        fixture.start("general_settings: {master_key: client}\nproviders: {}\nmodel_list: []\n");
     let cookie = server.login_cookie().await;
 
     let created = server
@@ -1871,7 +1802,7 @@ server.listen(0, "127.0.0.1", () => {
     assert_eq!(provider["auth_configured"], true, "{provider}");
     assert_eq!(provider["auth_observed"]["nickname"], "Example User");
     assert_eq!(provider["auth_observed"]["state"], "signed-in");
-    assert_eq!(provider["auth_observed"]["credits"]["total"], 42);
+    assert_eq!(provider["auth_observed"]["credits"]["total"], 42.0);
     assert!(provider["auth_observed_seconds_ago"].is_number());
     assert_eq!(
         provider["models"].as_array().unwrap().len(),
@@ -1883,17 +1814,17 @@ server.listen(0, "127.0.0.1", () => {
     assert_eq!(provider["models"][0]["upstream_protocol_mode"], "fixed");
     assert_eq!(provider["models"][0]["upstream_context_window"], 128000);
     assert_eq!(provider["models"][0]["api_key_name"], "workbuddy-local");
-    let calls_after_create = fs::read_to_string(&call_log).unwrap().lines().count();
-    assert_eq!(calls_after_create, 1);
+    let calls_after_create = fixture.calls().len();
+    assert_eq!(calls_after_create, 2);
     let repeated_snapshot = server.ipc(&cookie, "snapshot", json!({})).await;
     assert_eq!(
         repeated_snapshot["result"]["snapshot"]["providers_models"]["providers"][0]["auth_status"],
         "signed_in"
     );
     assert_eq!(
-        fs::read_to_string(&call_log).unwrap().lines().count(),
+        fixture.calls().len(),
         calls_after_create,
-        "a snapshot must never call the live worker"
+        "a snapshot must never request the live catalog"
     );
     let current = revision(&created);
     let applied = server

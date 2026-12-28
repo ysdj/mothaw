@@ -537,6 +537,34 @@ pub(super) fn declared_tool_names(body: &Value) -> HashSet<String> {
         .collect()
 }
 
+/// Match a standalone work commitment, including a second sentence listing steps.
+/// An introductory promise followed by the actual answer must still end the turn.
+pub(super) fn message_promises_tool_work(item: &Value) -> bool {
+    use regex::Regex;
+    use std::sync::LazyLock;
+
+    static CHINESE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"^(?:好的?[，,] *)?(?:我(?:会|将|先|来)|接下来(?:我会|我将|先))",
+            r"(?:先|再|继续|现在|把[^，。！？\n]+)?",
+            r"(?:检查|查看|读取|搜索|运行|执行|测试|验证|核对|调查|修复|修改|更新|构建|复现|打开|确认|同步|收尾)",
+            r"(?:[^了过。！？\n][^。！？\n]*)?(?:。(?:先|再|然后|接下来|最后)[^。！？\n]+)*。?$",
+        ))
+        .unwrap()
+    });
+    static ENGLISH: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(concat!(
+            r"(?i)^(?:(?:ok|okay|sure), +)?(?:i['’]ll|i will|i am going to|i['’]m going to|let me) +",
+            r"(?:check|inspect|read|search|run|test|verify|validate|investigate|review|fix|repair|edit|update|build|reproduce|confirm|open|look at|finish|complete)\b",
+            r"(?:[^.!?\n]|\.\w)*\.?$",
+        ))
+        .unwrap()
+    });
+    let text = message_text(item);
+    let text = text.trim();
+    CHINESE.is_match(text) || ENGLISH.is_match(text)
+}
+
 /// Whether this request declares the client's deferred tool search.
 ///
 /// Codex sends the hosted `{"type": "tool_search"}` declaration; a surface
@@ -658,19 +686,37 @@ fn has_codex_evidence(body: &Value, headers: &HeaderMap) -> bool {
     false
 }
 
-fn has_descendant_history(body: &Value) -> bool {
-    body["input"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|item| {
-            matches!(
-                item["type"].as_str(),
-                Some("function_call" | "custom_tool_call")
-            )
-        })
-        .filter_map(tool_name)
-        .any(|name| LIFECYCLE_LOOP_TOOLS.contains(&name))
+// A Codex argument parse error precedes execution. Pair it before replay so a
+// rejected call cannot invalidate a concurrent snapshot or change a wait.
+fn descendant_history(items: &[Value]) -> Option<HashSet<usize>> {
+    let mut rejected_ids = HashSet::new();
+    let mut rejected = HashSet::new();
+    let mut has_history = false;
+    for (position, item) in items.iter().enumerate().rev() {
+        match item["type"].as_str() {
+            Some("function_call_output" | "custom_tool_call_output") => {
+                if let Some(id) = loop_item_identifier(item) {
+                    let output = &item["output"];
+                    let first = output.as_str().or_else(|| output[0]["text"].as_str());
+                    if first.is_some_and(|text| {
+                        text.trim_start()
+                            .starts_with("failed to parse function arguments:")
+                    }) {
+                        rejected_ids.insert(id);
+                    }
+                }
+            }
+            Some("function_call" | "custom_tool_call") => {
+                if loop_item_identifier(item).is_some_and(|id| rejected_ids.remove(id)) {
+                    rejected.insert(position);
+                } else if tool_name(item).is_some_and(|name| LIFECYCLE_LOOP_TOOLS.contains(&name)) {
+                    has_history = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    has_history.then_some(rejected)
 }
 
 fn active_status(status: &Value) -> bool {
@@ -723,10 +769,11 @@ fn list_agents_descendants(
 /// The lifecycle state a root turn still owes. The names mirror the original
 /// response state machine so request and response contracts make one decision.
 fn descendant_state(body: &Value) -> Option<&'static str> {
-    if !request_is_root_agent(body) || !has_descendant_history(body) {
+    if !request_is_root_agent(body) {
         return None;
     }
     let items = body["input"].as_array()?;
+    let rejected = descendant_history(items)?;
     let final_authors = descendant_final_authors(body, items);
     let metadata_bridge = &body["litellm_metadata"]["agent_message_items_bridged"];
     let bridged_authors: HashMap<String, String> = metadata_bridge["descendant_final_authors"]
@@ -788,6 +835,9 @@ fn descendant_state(body: &Value) -> Option<&'static str> {
         }
         let item_type = item["type"].as_str().unwrap_or_default();
         if matches!(item_type, "function_call" | "custom_tool_call") {
+            if rejected.contains(&position) {
+                continue;
+            }
             if !batch_open {
                 batch += 1;
                 batch_open = true;
@@ -1429,7 +1479,7 @@ pub(super) fn request_targets_official_deepseek(request: &Value) -> bool {
         .map(str::to_owned)
         .unwrap_or_else(|| request_api_base(request));
     if !api_base.is_empty() {
-        return super::browser_compat::api_base_host(&api_base) == DEEPSEEK_API_HOST;
+        return targets_official_deepseek(&api_base);
     }
     let model = params
         .and_then(|value| value.get("model"))
@@ -1446,9 +1496,13 @@ pub(super) fn request_targets_official_deepseek(request: &Value) -> bool {
     }
     let configured_base = std::env::var("DEEPSEEK_API_BASE").unwrap_or_default();
     if !configured_base.is_empty() {
-        return super::browser_compat::api_base_host(&configured_base) == DEEPSEEK_API_HOST;
+        return targets_official_deepseek(&configured_base);
     }
     true
+}
+
+pub(super) fn targets_official_deepseek(api_base: &str) -> bool {
+    super::browser_compat::api_base_host(api_base) == DEEPSEEK_API_HOST
 }
 
 /// The upstream surface a request is currently aimed at (the original
@@ -2625,7 +2679,7 @@ fn textual_lifecycle_call(body: &Value) -> Option<(String, Value)> {
     None
 }
 
-pub(super) fn textual_lifecycle_recovery_choices(body: &Value) -> HashSet<String> {
+pub(super) fn textual_lifecycle_recovery_choices(body: &Value, choice: &str) -> HashSet<String> {
     let namespaces = declared_tool_namespaces(body);
     let declared = declared_tool_names(body);
     let declared_lifecycle: HashSet<String> = ["list_agents", "followup_task", "wait_agent"]
@@ -2634,12 +2688,12 @@ pub(super) fn textual_lifecycle_recovery_choices(body: &Value) -> HashSet<String
         .filter(|name| declared.contains(*name))
         .map(str::to_owned)
         .collect();
-    match required_tool_call_choice(body).as_deref() {
-        Some(name @ ("list_agents" | "followup_task" | "wait_agent")) => declared_lifecycle
+    match choice {
+        name @ ("list_agents" | "followup_task" | "wait_agent") => declared_lifecycle
             .contains(name)
             .then(|| HashSet::from([name.to_owned()]))
             .unwrap_or_default(),
-        Some("required") => declared_lifecycle,
+        "required" => declared_lifecycle,
         _ => HashSet::new(),
     }
 }
@@ -2677,26 +2731,32 @@ fn apply_forced_tool_choice(body: &mut Value, choice: &Value) {
     }
 }
 
-fn progress_message_contract(body: &mut Value, codex: bool) -> bool {
-    let enabled = std::env::var(PROGRESS_ENV).map_or(true, |value| {
+fn progress_enabled() -> bool {
+    std::env::var(PROGRESS_ENV).map_or(true, |value| {
         !matches!(
             value.trim().to_ascii_lowercase().as_str(),
             "0" | "false" | "off" | "no" | "disabled"
         )
-    });
-    if !enabled || !codex || declared_tool_names(body).is_empty() {
+    })
+}
+
+pub(super) fn has_automatic_function_tool(body: &Value) -> bool {
+    progress_enabled()
+        && !explicit_choice(body)
+        && declared_tools(body).iter().any(|tool| {
+            matches!(
+                tool["type"].as_str(),
+                Some("function" | "tool_search" | "custom")
+            )
+        })
+}
+
+fn progress_message_contract(body: &mut Value, codex: bool) -> bool {
+    if !progress_enabled() || !codex || declared_tool_names(body).is_empty() {
         return false;
     }
-    let trailing_progress = required_tool_call_trailing_progress(body);
-    if trailing_progress == 0
-        || ([body, &body["extra_body"], &body["litellm_params"]]
-            .into_iter()
-            .any(|container| {
-                !container["tool_choice"].is_null()
-                    && container["tool_choice"] != "auto"
-                    && injected_choice(body).is_none()
-            }))
-    {
+    let (trailing_progress, trailing_commentary) = progress_tail(body);
+    if trailing_progress == 0 || (explicit_choice(body) && injected_choice(body).is_none()) {
         return false;
     }
     let thinking = request_thinks(body);
@@ -2707,6 +2767,11 @@ fn progress_message_contract(body: &mut Value, codex: bool) -> bool {
     let textual_choice = textual_lifecycle_call(body).map(|(name, _)| name);
     if trailing_progress >= 2 && !progress_loop_checkpoint_present(body) {
         append_progress_loop_checkpoint(body);
+    }
+    // The checkpoint permits a final answer. Replayed commentary alone does
+    // not justify forcing an unrelated tool or demoting that answer again.
+    if trailing_commentary >= 2 && lifecycle_choice.is_none() && textual_choice.is_none() {
+        return true;
     }
     let effective_choice = match lifecycle_choice.as_deref() {
         None | Some("required") => textual_choice,
@@ -2887,40 +2952,17 @@ pub(super) fn required_tool_call_choice(body: &Value) -> Option<String> {
     }
 }
 
+/// Read the serialized attempt's choice. An adapter can remove or relax a
+/// requirement even while the original replay still records it.
 pub(super) fn required_tool_call_choice_on_wire(body: &Value) -> Option<String> {
-    for container in [body, &body["extra_body"], &body["litellm_params"]] {
-        let choice = &container["tool_choice"];
-        if choice.is_null() {
-            continue;
-        }
-        if let Some(value) = choice.as_str() {
-            let kind = value.trim().to_ascii_lowercase();
-            if matches!(kind.as_str(), "" | "auto" | "none") {
-                return injected_choice(body);
-            }
-            if matches!(kind.as_str(), "required" | "any") {
-                return Some("required".into());
-            }
-            return Some(value.trim().to_owned());
-        }
-        if choice.is_object() {
-            let kind = choice["type"]
-                .as_str()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if matches!(kind.as_str(), "auto" | "none") {
-                return injected_choice(body);
-            }
-            if matches!(kind.as_str(), "required" | "any") {
-                return Some("required".into());
-            }
-            if let Some(name) = tool_choice_name(choice) {
-                return Some(name);
-            }
-        }
-        return injected_choice(body);
+    let choice = &body["tool_choice"];
+    let kind = choice.as_str().or_else(|| choice["type"].as_str())?.trim();
+    match kind.to_ascii_lowercase().as_str() {
+        "" | "auto" | "none" => None,
+        "required" | "any" => Some("required".into()),
+        _ if choice.is_string() => Some(kind.to_owned()),
+        _ => tool_choice_name(choice),
     }
-    injected_choice(body)
 }
 
 /// How many tool-free assistant messages form the tail of the current turn.
@@ -2929,10 +2971,15 @@ pub(super) fn required_tool_call_choice_on_wire(body: &Value) -> Option<String> 
 /// response after the router already continued the step is a loop. The limit
 /// keeps that loop bounded while one ordinary continuation stays untouched.
 pub(super) fn required_tool_call_trailing_progress(body: &Value) -> usize {
+    progress_tail(body).0
+}
+
+fn progress_tail(body: &Value) -> (usize, usize) {
     let Some(items) = body["input"].as_array() else {
-        return 0;
+        return (0, 0);
     };
     let mut trailing = 0usize;
+    let mut commentary = 0usize;
     for item in items {
         let item_type = item["type"].as_str();
         if matches!(
@@ -2947,6 +2994,7 @@ pub(super) fn required_tool_call_trailing_progress(body: &Value) -> usize {
             )
         ) {
             trailing = 0;
+            commentary = 0;
             continue;
         }
         let role = item["role"].as_str().unwrap_or_default();
@@ -2960,6 +3008,7 @@ pub(super) fn required_tool_call_trailing_progress(body: &Value) -> usize {
         }
         if !role.is_empty() && !role.eq_ignore_ascii_case("assistant") {
             trailing = 0;
+            commentary = 0;
             continue;
         }
         if !role.eq_ignore_ascii_case("assistant") {
@@ -2967,9 +3016,14 @@ pub(super) fn required_tool_call_trailing_progress(body: &Value) -> usize {
         }
         if !message_text(item).trim().is_empty() {
             trailing += 1;
+            if item["phase"] == "commentary" {
+                commentary += 1;
+            } else {
+                commentary = 0;
+            }
         }
     }
-    trailing
+    (trailing, commentary)
 }
 
 pub(super) fn required_call_unanswered_message(model: &str, choice: &str) -> String {
@@ -3140,6 +3194,65 @@ mod tests {
             "role":"assistant","content":"progress after child"
         }));
         assert_eq!(required_tool_call_trailing_progress(&request), 1);
+    }
+
+    #[test]
+    fn rejected_agent_arguments_do_not_create_or_mutate_descendant_state() {
+        let error = "failed to parse function arguments: unknown field 'input'";
+        for name in LIFECYCLE_LOOP_TOOLS {
+            let mut request = as_root(root_request());
+            append_call(&mut request, "bad", name, r#"{"input":"test"}"#, error);
+            assert_eq!(descendant_state(&request), None, "{name}");
+            prepare(&mut request, &HeaderMap::new()).unwrap();
+            assert_eq!(request["tool_choice"], "auto");
+            assert_eq!(required_tool_call_choice(&request), None);
+        }
+
+        let mut request = as_root(root_request());
+        append_call(
+            &mut request,
+            "spawn",
+            "spawn_agent",
+            "{}",
+            r#"{"task_name":"/root/audit"}"#,
+        );
+        append_call(&mut request, "bad", "followup_task", "{}", error);
+        assert_eq!(descendant_state(&request), Some("snapshot_invalidated"));
+        append_call(
+            &mut request,
+            "list",
+            "list_agents",
+            "{}",
+            &snapshot(&["/root/audit"], &[]),
+        );
+        for name in ["interrupt_agent", "followup_task", "wait_agent"] {
+            append_call(
+                &mut request,
+                name,
+                name,
+                r#"{"target":"/root/audit","input":"test"}"#,
+                error,
+            );
+            assert_eq!(descendant_state(&request), Some("active_descendants"));
+        }
+    }
+
+    #[test]
+    fn adapted_wire_choice_overrides_injected_descendant_choice() {
+        let mut request = as_root(root_request());
+        append_call(&mut request, "spawn", "spawn_agent", "{}", "{}");
+        prepare(&mut request, &HeaderMap::new()).unwrap();
+        assert_eq!(
+            required_tool_call_choice(&request).as_deref(),
+            Some("list_agents")
+        );
+        let (adapted, forced) = deepseek_pre_send_adaptation(&request, "openai/responses", true);
+        assert!(forced);
+        assert_eq!(required_tool_call_choice_on_wire(&adapted), None);
+        assert_eq!(
+            required_tool_call_choice_on_wire(&request).as_deref(),
+            Some("list_agents")
+        );
     }
 
     #[test]
@@ -3724,6 +3837,21 @@ mod tests {
     }
 
     #[test]
+    fn commentary_checkpoint_allows_a_final_answer_without_forcing_unrelated_work() {
+        let mut request = as_root(root_request());
+        request["reasoning"] = json!({"effort":"max"});
+        for _ in 0..2 {
+            request["input"].as_array_mut().unwrap().push(json!({
+                "role":"assistant", "phase":"commentary", "content":"Checking."
+            }));
+        }
+        prepare(&mut request, &HeaderMap::new()).unwrap();
+        assert!(progress_loop_checkpoint_present(&request));
+        assert_eq!(request["tool_choice"], "auto");
+        assert_eq!(required_tool_call_choice(&request), None);
+    }
+
+    #[test]
     fn one_progress_message_waits_for_thinking_but_holds_a_non_thinking_turn() {
         let mut thinking = as_root(root_request());
         thinking["reasoning"] = json!({"effort":"max","summary":"auto"});
@@ -3737,6 +3865,51 @@ mod tests {
         thinking["reasoning"] = json!({"effort":"none"});
         prepare(&mut thinking, &HeaderMap::new()).unwrap();
         assert_eq!(thinking["tool_choice"], "required");
+    }
+
+    #[test]
+    fn one_deepseek_progress_message_stays_automatic_when_thinking() {
+        let mut request = as_root(root_request());
+        request["model"] = "deepseek-v4.1-flash".into();
+        request["reasoning"] = json!({"effort":"max","summary":"auto"});
+        request["input"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"role":"assistant","content":[{"type":"output_text","text":"progress"}]}));
+        prepare(&mut request, &HeaderMap::new()).unwrap();
+        assert_eq!(request["tool_choice"], "auto");
+        assert_eq!(required_tool_call_choice(&request), None);
+    }
+
+    #[test]
+    fn only_actionable_first_person_commitments_count_as_tool_work() {
+        for text in [
+            "我会先检查日志，再运行测试。",
+            "我会把这次修复收尾。先确认测试环境，再检查日志并同步到本地。",
+            "我将查看真实的运行情况。",
+            "我来读取这个文件。",
+            "I'll check the logs and run the test.",
+            "I will inspect the running process.",
+            "I'm going to fix the routing and verify the result.",
+            "Let me read the configuration.",
+        ] {
+            assert!(message_promises_tool_work(&json!({"content":text})));
+        }
+        for text in [
+            "我先解释原因，结论如下。",
+            "我会介绍这种情况。",
+            "我先检查了日志，错误来自上游。",
+            "我会先检查日志。结果是配置缺失。",
+            "我将说明如何运行测试。",
+            "I'll check the logs. The service is healthy.",
+            "I will run the tests.\nAll checks passed.",
+            "I'll checkmate next move.",
+            "The answer is 42.",
+            "I will explain how this works.",
+            "This is a recommendation to inspect the logs.",
+        ] {
+            assert!(!message_promises_tool_work(&json!({"content":text})));
+        }
     }
 
     #[test]
@@ -3764,7 +3937,7 @@ mod tests {
         request["tool_choice"] = json!("required");
         remember_progress_choice(&mut request, "required");
         assert_eq!(
-            textual_lifecycle_recovery_choices(&request),
+            textual_lifecycle_recovery_choices(&request, "required"),
             HashSet::from(["list_agents".to_owned(), "followup_task".to_owned()])
         );
     }
@@ -4166,6 +4339,17 @@ mod tests {
         assert!(!request_targets_official_deepseek(
             &json!({"model": "gpt-4"})
         ));
+        for api_base in [
+            "https://hanbao.party/v1",
+            "https://api.deepseek.com.proxy.invalid/v1",
+            "http://127.0.0.1:12390/v1",
+        ] {
+            assert!(
+                !targets_official_deepseek(api_base),
+                "{api_base} is a compatible route, not official DeepSeek"
+            );
+        }
+        assert!(targets_official_deepseek("https://api.deepseek.com/v1"));
     }
 
     #[test]

@@ -1,6 +1,9 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
+if [ -z "${YOUNG_ROUTER_UPSTREAMS_CHECKED:-}" ]; then
+  python3 scripts/check_upstream_versions.py
+fi
 
 "${CARGO:-cargo}" build --manifest-path ui/Cargo.toml --locked --release --target wasm32-unknown-unknown
 mkdir -p ui/dist

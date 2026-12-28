@@ -1,4 +1,4 @@
-//! Temporary Chromium profile used for relay sign-in capture.
+//! Shared relay sign-in verification and temporary Chromium profiles for page hosts.
 use crate::Shared;
 use axum::{
     Json,
@@ -148,26 +148,28 @@ fn parse_start(body: &Value, config: &std::path::Path) -> Result<StartRequest, (
         return Err(());
     }
     let pending = body["pending_account"] == true;
-    let stored = if pending {
-        None
-    } else {
-        crate::relay::browser_account_prefill(config, &account_id, &kind, &origin)
-    };
-    if !pending && stored.is_none() {
+    if !matches!(kind.as_str(), "newapi" | "sub2api") {
         return Err(());
     }
-    let requested_username = body["username"].as_str().unwrap_or_default().to_owned();
-    let (username, password) = match stored {
-        Some((stored_username, stored_password, _remember)) => (
-            if stored_username.is_empty() {
-                requested_username
-            } else {
-                stored_username
-            },
-            stored_password,
-        ),
-        None => (requested_username, String::new()),
-    };
+    let mut username = body["username"].as_str().unwrap_or_default().to_owned();
+    let mut password = String::new();
+    if !pending {
+        let account = super::browser_account(config, &account_id, &kind, &origin).ok_or(())?;
+        let stored = crate::config::text(&account["username"]);
+        if !stored.is_empty() {
+            username = stored.to_owned();
+        }
+        if account["remember_password"] == true {
+            password = crate::config::text(&account["password"]).to_owned();
+        }
+    }
+    if username.len() > 320
+        || password.len() > 4096
+        || username.contains(char::is_control)
+        || password.contains(char::is_control)
+    {
+        return Err(());
+    }
     let optional = |key: &str| {
         body.get(key)
             .and_then(Value::as_str)
@@ -213,7 +215,6 @@ pub struct Capture {
     captured: Arc<StdMutex<CapturedSecrets>>,
     capture_stop: Arc<AtomicBool>,
     capture_task: Option<JoinHandle<()>>,
-    last_jar_signature: Option<String>,
     jar_retry_at: Option<Instant>,
     frame_seq: u64,
     frame_jpeg: Vec<u8>,
@@ -252,16 +253,6 @@ impl Capture {
         let origin =
             reqwest::Url::parse(&request.origin).map_err(|_| BrowserError::InvalidOrigin)?;
         if !matches!(origin.scheme(), "http" | "https") || origin.host_str().is_none() {
-            return Err(BrowserError::InvalidOrigin);
-        }
-        if !matches!(request.kind.as_str(), "newapi" | "sub2api") {
-            return Err(BrowserError::InvalidOrigin);
-        }
-        if request.username.len() > 320
-            || request.password.len() > 4096
-            || request.username.contains(char::is_control)
-            || request.password.contains(char::is_control)
-        {
             return Err(BrowserError::InvalidOrigin);
         }
         let mut sign_in = origin.clone();
@@ -315,7 +306,6 @@ impl Capture {
             captured: Arc::new(StdMutex::new(CapturedSecrets::default())),
             capture_stop: Arc::new(AtomicBool::new(false)),
             capture_task: None,
-            last_jar_signature: None,
             jar_retry_at: None,
             frame_seq: 0,
             frame_jpeg: Vec::new(),
@@ -512,143 +502,21 @@ impl Capture {
             self.origin.host_str().ok_or(BrowserError::InvalidOrigin)?,
         ))
     }
-    pub async fn verified_session(&mut self) -> Result<Option<Value>, BrowserError> {
+    async fn verified_session(&mut self, app: &Shared) -> Result<Option<Value>, BrowserError> {
         let cookie = self.cookie_header().await?;
         let storage = self.page_storage().await?;
-        let captured = self.captured_access_token();
-        let access = if !captured.is_empty() {
-            captured
-        } else {
-            ["access_token", "token", "accessToken", "auth_token"]
-                .iter()
-                .find_map(|key| storage.get(*key))
-                .cloned()
-                .unwrap_or_default()
-        };
-        let refresh = if self.kind == "sub2api" {
-            storage.get("refresh_token").cloned().unwrap_or_default()
-        } else {
-            String::new()
-        };
-        if cookie.is_empty() && access.is_empty() {
-            return Ok(None);
-        }
-        let user_id = storage_user_id(&storage).unwrap_or_default();
-        let signature = format!("{cookie}\0{access}\0{user_id}\0{refresh}");
-        if self.last_jar_signature.as_deref() == Some(signature.as_str())
+        let session =
+            browser_credentials(&self.kind, &cookie, &storage, &self.captured_access_token());
+        if session.is_null()
             || self
                 .jar_retry_at
                 .is_some_and(|until| Instant::now() < until)
         {
             return Ok(None);
         }
-        let path = if self.kind == "newapi" {
-            "/api/user/self"
-        } else {
-            "/api/v1/auth/me"
-        };
-        let profile_url = reqwest::Url::parse(&format!(
-            "{}{path}",
-            self.origin.as_str().trim_end_matches('/')
-        ))
-        .map_err(|_| BrowserError::InvalidOrigin)?;
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .timeout(Duration::from_secs(8))
-            .build()
-            .map_err(|_| BrowserError::Protocol)?;
-        let mut request = client.get(profile_url);
-        if !cookie.is_empty() {
-            request = request.header("cookie", &cookie);
-        }
-        if !access.is_empty() {
-            request = request.header("authorization", format!("Bearer {access}"));
-        }
-        if self.kind == "newapi"
-            && let Some(id) = (!user_id.is_empty())
-                .then_some(user_id.as_str())
-                .or_else(|| {
-                    cookie
-                        .split(';')
-                        .find_map(|part| part.trim().strip_prefix("new-api-user="))
-                })
-        {
-            request = request.header("new-api-user", id);
-        }
-        let response = match request.send().await {
-            Ok(response) => response,
-            Err(_) => {
-                self.jar_retry_at = Some(Instant::now() + Duration::from_secs(3));
-                return Err(BrowserError::Protocol);
-            }
-        };
-        if !response.status().is_success() {
-            self.last_jar_signature = Some(signature);
-            self.jar_retry_at = None;
-            return Ok(None);
-        }
-        let answer: Value = match response.json().await {
-            Ok(answer) => answer,
-            Err(_) => {
-                self.jar_retry_at = Some(Instant::now() + Duration::from_secs(3));
-                return Err(BrowserError::Protocol);
-            }
-        };
-        let user = answer
-            .get("user")
-            .filter(|v| v.is_object())
-            .unwrap_or(&answer);
-        let username = [
-            user["username"].as_str(),
-            user["email"].as_str(),
-            user["display_name"].as_str(),
-        ]
-        .into_iter()
-        .flatten()
-        .find(|v| !v.trim().is_empty())
-        .unwrap_or_default();
-        let user_id = user["id"]
-            .as_str()
-            .map(str::to_owned)
-            .or_else(|| user["id"].as_u64().map(|n| n.to_string()))
-            .unwrap_or_default();
-        if username.is_empty() {
-            self.jar_retry_at = Some(Instant::now() + Duration::from_secs(3));
-            return Ok(None);
-        }
-        self.last_jar_signature = Some(signature);
-        self.jar_retry_at = None;
-        let refresh = refresh.as_str();
-        let user_id = if user_id.is_empty() {
-            answer
-                .get("user")
-                .filter(|value| value.is_object())
-                .map(|value| &value["id"])
-                .unwrap_or(&answer["id"])
-                .as_str()
-                .map(str::to_owned)
-                .or_else(|| {
-                    answer
-                        .get("user")
-                        .filter(|value| value.is_object())
-                        .map(|value| &value["id"])
-                        .unwrap_or(&answer["id"])
-                        .as_u64()
-                        .map(|id| id.to_string())
-                })
-                .unwrap_or_else(|| {
-                    user["id"]
-                        .as_str()
-                        .map(str::to_owned)
-                        .or_else(|| user["id"].as_u64().map(|id| id.to_string()))
-                        .unwrap_or_default()
-                })
-        } else {
-            user_id
-        };
-        Ok(Some(
-            json!({"cookie":cookie,"access_token":access,"refresh_token":refresh,"username":username,"user_id":user_id}),
-        ))
+        let result = verify_browser_session(app, self.origin.as_str(), &self.kind, session).await;
+        self.jar_retry_at = Some(Instant::now() + Duration::from_secs(3));
+        result
     }
     async fn page_storage(
         &self,
@@ -1221,6 +1089,7 @@ async fn accept_browser_session(
     session: &Value,
     captured_password: &str,
 ) -> Value {
+    let _guard = app.relay_edits.lock().await;
     match finish_browser_login(app, headers, identity, session, captured_password).await {
         Ok(result) => result,
         Err((code, _)) => json!({
@@ -1282,7 +1151,6 @@ async fn finish_browser_login(
             payload[key] = value.clone().into();
         }
     }
-    let _guard = app.relay_edits.lock().await;
     let (result, account_id) =
         super::remote::login::accept_browser_login(app, headers, &payload).await?;
     if let Err(_) =
@@ -1354,7 +1222,7 @@ async fn poll_capture(
         return json!({"protocol_version":1,"status":"expired"});
     }
     let closed = guard.child.try_wait().ok().flatten().is_some();
-    let outcome = guard.verified_session().await;
+    let outcome = guard.verified_session(app).await;
     match outcome {
         Ok(Some(session)) => {
             guard.claimed = true;
@@ -1388,6 +1256,81 @@ fn spawn_browser_poll(
     });
     receiver
 }
+fn browser_credentials(
+    kind: &str,
+    cookie: &str,
+    storage: &std::collections::HashMap<String, String>,
+    captured: &str,
+) -> Value {
+    let record = storage
+        .get("user")
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+    let user_token = record
+        .as_ref()
+        .and_then(|user| user["token"].as_str())
+        .unwrap_or_default();
+    let value = |key: &str| storage.get(key).map_or("", String::as_str);
+    let access = [
+        captured,
+        if kind == "newapi" { user_token } else { "" },
+        value("auth_token"),
+        value("access_token"),
+        user_token,
+        value("token"),
+        value("accessToken"),
+    ]
+    .into_iter()
+    .find(|v| !v.trim().is_empty())
+    .unwrap_or_default();
+    if cookie.is_empty() && access.is_empty() {
+        return Value::Null;
+    }
+    let user_id = storage_user_id(storage).or_else(|| {
+        cookie
+            .split(';')
+            .find_map(|part| part.trim().strip_prefix("new-api-user=").map(str::to_owned))
+    });
+    json!({"cookie":cookie,"access_token":access,"user_id":user_id,
+        "refresh_token":if kind == "sub2api" { storage.get("refresh_token").map_or("", String::as_str) } else { "" }})
+}
+
+async fn verify_browser_session(
+    app: &Shared,
+    origin: &str,
+    kind: &str,
+    session: Value,
+) -> Result<Option<Value>, BrowserError> {
+    let profile = super::remote::browser_profile(app, origin.trim_end_matches('/'), kind, &session)
+        .await
+        .map_err(|_| BrowserError::Protocol)?;
+    Ok(identified_session(session, &profile))
+}
+
+fn identified_session(mut session: Value, profile: &Value) -> Option<Value> {
+    let user = profile
+        .get("user")
+        .filter(|user| user.is_object())
+        .unwrap_or(profile);
+    let username = ["username", "email", "display_name"]
+        .into_iter()
+        .filter_map(|field| user[field].as_str())
+        .find(|value| !value.trim().is_empty())?;
+    session["username"] = username.into();
+    if let Some(id) = user["id"]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| user["id"].as_u64().map(|n| n.to_string()))
+    {
+        session["user_id"] = id.into();
+    }
+    Some(session)
+}
+
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+mod native;
+#[cfg(all(feature = "desktop", target_os = "macos"))]
+pub(crate) use native::desktop_host;
+
 fn page_is_local(headers: &HeaderMap) -> bool {
     if headers.contains_key("x-young-router-page-host") {
         return false;
@@ -1453,6 +1396,7 @@ pub async fn handle(
                 Ok(capture) => {
                     let id = uuid::Uuid::new_v4().to_string();
                     let browser = capture.browser_name.clone();
+                    let mirror = capture.embedded.then(|| json!({"width":MIRROR_WIDTH,"height":MIRROR_HEIGHT}));
                     let capture =
                         std::sync::Arc::new(tokio::sync::Mutex::new(capture));
                     app.browser_captures
@@ -1464,7 +1408,7 @@ pub async fn handle(
                         "login_id":id,
                         "browser":browser,
                         "status":"waiting",
-                        "mirror":{"width":MIRROR_WIDTH,"height":MIRROR_HEIGHT}
+                        "mirror":mirror
                     }))
                     .into_response()
                 }
@@ -2181,9 +2125,13 @@ fn storage_user_id(storage: &std::collections::HashMap<String, String>) -> Optio
             return Some(value.to_owned());
         }
     }
-    storage
-        .get("user")
-        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+    ["user", "auth_user"]
+        .into_iter()
+        .find_map(|key| {
+            storage
+                .get(key)
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        })
         .and_then(|user| {
             ["id", "user_id", "userId"].iter().find_map(|key| {
                 user.get(*key).and_then(|value| {
@@ -2211,6 +2159,7 @@ mod tests {
             "host=ok2; session=ok"
         );
     }
+
     #[test]
     fn storage_user_id_accepts_flat_and_nested_profile_shapes() {
         let storage = [("user".to_owned(), r#"{"id":42}"#.to_owned())]

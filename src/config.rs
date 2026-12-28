@@ -23,6 +23,7 @@ pub struct Config {
     pub model_cost: serde_json::Map<String, Value>,
     pub runtime_config: Option<PathBuf>,
     media_bases: std::collections::HashMap<String, (bool, bool, bool)>,
+    media_cache_version: std::sync::atomic::AtomicU64,
 }
 pub struct Route {
     pub id: String,
@@ -650,8 +651,12 @@ impl Config {
     }
     pub fn parse(raw: &str) -> Result<Self> {
         ensure!(raw.len() <= 8 * 1024 * 1024, "configuration too large");
-        let mut doc: Value = serde_yaml::from_str(raw)
+        let doc: Value = serde_yaml::from_str(raw)
             .map_err(|e| anyhow::anyhow!("invalid YAML at {:?}", e.location()))?;
+        Self::parse_document(doc)
+    }
+
+    fn parse_document(mut doc: Value) -> Result<Self> {
         let provider_metadata_normalized = normalize_provider_document(&mut doc)?;
         let key = match host_key()? {
             Some(k) => k,
@@ -1000,11 +1005,13 @@ impl Config {
             cursors: Default::default(),
             runtime_config: None,
             media_bases,
+            media_cache_version: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
     pub fn set_runtime_config(&mut self, path: &Path) {
         self.runtime_config = Some(path.to_path_buf());
+        self.media_cache_version.store(0, Ordering::Relaxed);
         self.refresh_media_kinds();
         let state_directory = crate::concurrency::state_directory(path);
         let cooldown_path = crate::runtime_store::state::deployment_cooldown_path()
@@ -1025,7 +1032,13 @@ impl Config {
         let Some(path) = self.runtime_config.as_deref() else {
             return;
         };
-        let mut metadata = crate::model_contexts::ListingMetadata::new(&self.doc, Some(path));
+        // A newly published Config starts cold. Only changes in the shared model
+        // registry can alter media flags for this fixed set of deployments.
+        let generation = crate::model_contexts::media_cache_generation(path);
+        if generation != 0 && self.media_cache_version.load(Ordering::Acquire) == generation {
+            return;
+        }
+        let metadata = crate::model_contexts::ListingMetadata::new(&self.doc, Some(path));
         for route in &self.routes {
             let (base_image, base_video, _) = self.media_bases.get(&route.id).copied().unwrap_or((
                 route.image(),
@@ -1039,10 +1052,8 @@ impl Config {
                 );
                 continue;
             }
-            let remembered_image = metadata.image_generation(&route.name)
-                || metadata.image_generation(&route.stored_model);
-            let remembered_video = metadata.video_generation(&route.name)
-                || metadata.video_generation(&route.stored_model);
+            let (remembered_image, remembered_video, _) =
+                metadata.media_generation(&route.name, &route.stored_model);
             let video = base_video || remembered_video;
             // A video route is still a generation route for routing and
             // model-list filtering; video retains precedence in the displayed
@@ -1052,6 +1063,8 @@ impl Config {
                 .media
                 .store(u8::from(image) | (u8::from(video) << 1), Ordering::Relaxed);
         }
+        self.media_cache_version
+            .store(generation, Ordering::Release);
     }
 
     pub(crate) fn base_media_kind(&self, id: &str) -> (bool, bool, bool) {
@@ -1073,6 +1086,7 @@ impl Config {
     /// model routes can be staged against an otherwise complete document.
     pub fn parse_draft(raw: &str) -> Result<Self> {
         const PLACEHOLDER: &str = "young-router-preflight-placeholder";
+        ensure!(raw.len() <= 8 * 1024 * 1024, "configuration too large");
         let mut original: Value = serde_yaml::from_str(raw)
             .map_err(|e| anyhow::anyhow!("invalid YAML at {:?}", e.location()))?;
         let provider_metadata_normalized = normalize_provider_document(&mut original)?;
@@ -1127,9 +1141,7 @@ impl Config {
                 }
             }
         }
-        let mut config = Self::parse(
-            &serde_yaml::to_string(&candidate).context("invalid draft configuration")?,
-        )?;
+        let mut config = Self::parse_document(candidate)?;
         config.doc = original;
         config.provider_metadata_normalized = provider_metadata_normalized;
         Ok(config)

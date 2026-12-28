@@ -1452,6 +1452,32 @@ async fn responses_output_limit_compatibility_and_legacy_terminal_run_over_http(
                 "data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp-low\",\"status\":\"incomplete\",\"incomplete_details\":{\"reason\":\"max_output_tokens\"},\"output\":[{\"id\":\"msg-low\",\"type\":\"message\",\"status\":\"incomplete\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Plan, part one. \",\"annotations\":[]}]}],\"usage\":{\"output_tokens\":1770}}}\n\n"
             )
             .to_owned(),
+            "limit-progress" | "limit-progress-state" => {
+                let progress = json!({
+                    "id":"msg-progress","type":"message","status":"completed",
+                    "role":"assistant","phase":"commentary",
+                    "content":[{"type":"output_text","text":"Checking.","annotations":[]}]
+                });
+                let output = if marker == "limit-progress" {
+                    json!([{"type":"reasoning","id":"rs-1","summary":[]},progress])
+                } else {
+                    json!([])
+                };
+                [
+                    json!({"type":"response.created","response":{"id":"resp-progress"}}),
+                    json!({"type":"response.output_item.added","output_index":1,"item":{"id":"msg-progress","type":"message","role":"assistant","phase":"commentary","status":"in_progress","content":[]}}),
+                    json!({"type":"response.output_text.delta","output_index":1,"item_id":"msg-progress","delta":"Checking."}),
+                    json!({"type":"response.output_item.done","output_index":1,"item":progress}),
+                    json!({"type":"response.incomplete","response":{
+                        "id":"resp-progress","status":"incomplete","output":output,
+                        "usage":{"input_tokens":153329,"output_tokens":675,"total_tokens":154004},
+                        "incomplete_details":{"reason":"max_output_tokens"}
+                    }}),
+                ]
+                .iter()
+                .map(|event| format!("data: {event}\n\n"))
+                .collect()
+            }
             "legacy" => concat!(
                 "event: response\n",
                 "data: {\"type\":\"response\",\"response\":{\"id\":\"resp-legacy\",\"status\":\"completed\",\"usage\":{\"input_tokens\":13,\"output_tokens\":8,\"total_tokens\":21},\"output\":[{\"id\":\"msg-legacy\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"legacy answer\"}]}]}}\n\n"
@@ -1521,6 +1547,40 @@ async fn responses_output_limit_compatibility_and_legacy_terminal_run_over_http(
     let terminal = frames.last().unwrap();
     assert_eq!(terminal["type"], "response.completed", "{text}");
     assert_eq!(terminal["response"]["output"][0]["call_id"], "call_exec");
+
+    for marker in ["limit-progress", "limit-progress-state"] {
+        let text = send(
+            &server,
+            json!({
+                "model":"Probe", "input":marker,
+                "tools":[{"type":"function","name":"note","parameters":{"type":"object"}}],
+                "metadata":{"x-codex-turn-metadata":"{\"request_kind\":\"turn\"}"}
+            }),
+        )
+        .await
+        .text()
+        .await
+        .unwrap();
+        let frames = events(&text);
+        let terminal = frames.last().unwrap();
+        assert_eq!(terminal["type"], "response.completed", "{marker}");
+        let response = &terminal["response"];
+        assert_eq!(response["id"], frames[0]["response"]["id"]);
+        assert_eq!(response["end_turn"], false, "{marker}");
+        assert_eq!(response["usage"]["output_tokens"], 675);
+        assert!(response.get("incomplete_details").is_none());
+        let items = response["output"].as_array().unwrap();
+        assert_eq!(items.last().unwrap()["phase"], "commentary");
+        assert_eq!(items.iter().filter(|i| i["type"] == "message").count(), 1);
+        assert_eq!(
+            frames
+                .iter()
+                .filter(|e| e["type"] == "response.output_item.done"
+                    && e["item"]["id"] == "msg-progress")
+                .count(),
+            1
+        );
+    }
 
     let text = send(
         &server,

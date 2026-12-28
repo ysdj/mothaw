@@ -15,7 +15,10 @@ use std::{
     path::{Path, PathBuf},
     time::Instant,
 };
-use std::{fs, sync::Mutex};
+use std::{
+    fs,
+    sync::{Arc, Mutex},
+};
 use subtle::ConstantTimeEq;
 pub mod desktop;
 pub(crate) mod message;
@@ -54,6 +57,7 @@ fn load_web_sessions(path: &Path) -> HashMap<String, i64> {
 }
 #[derive(Default)]
 struct Sessions {
+    logs: HashMap<String, Arc<crate::activity::LogSession>>,
     secrets: HashMap<String, secrets::Lease>,
     secret_reads: HashMap<String, secrets::ReadLease>,
     web: HashMap<String, i64>,
@@ -99,6 +103,25 @@ pub struct Admin {
     core_state: PathBuf,
 }
 impl Admin {
+    pub(crate) fn log_session(&self, session: &str) -> Arc<crate::activity::LogSession> {
+        let digest = key(session);
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(logs) = sessions.logs.get(&digest) {
+            return logs.clone();
+        }
+        let current = now();
+        let Sessions {
+            logs, native, web, ..
+        } = &mut *sessions;
+        logs.retain(|owner, _| {
+            native
+                .get(owner)
+                .or_else(|| web.get(owner))
+                .is_some_and(|expiry| *expiry > current)
+        });
+        logs.entry(digest).or_default().clone()
+    }
+
     #[cfg(feature = "desktop")]
     pub fn desktop_session(&self) -> String {
         // The embedded host and this in-memory session share the process lifetime.
@@ -547,26 +570,16 @@ pub async fn events(
     if app.admin.auth(&h).is_none() {
         return ipc_unauthorized();
     }
-    let mut core = app.core.lock().unwrap();
     let mut v = Value::Null;
     if let Some(event) = event {
         v = match event.kind {
-            "snapshot" | "state" | "patch" => {
-                let Ok(snapshot) = core.run(&app, s, "snapshot", &json!({})) else {
-                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-                };
-                let force_resync = event.kind == "state"
-                    && event
-                        .topics
-                        .as_ref()
-                        .is_some_and(|topics| !topics.iter().any(|topic| topic == "patch"));
-                app.activity
-                    .transition(
-                        snapshot["snapshot"].clone(),
-                        event.kind == "snapshot",
-                        force_resync,
-                    )
-                    .unwrap_or(Value::Null)
+            "state" | "resync"
+                if event
+                    .topics
+                    .as_ref()
+                    .is_some_and(|topics| !topics.iter().any(|topic| topic == "patch")) =>
+            {
+                json!({"protocol_version":1, "event":"resync", "revision":event.revision})
             }
             "job" => {
                 let mut job = json!({
@@ -582,11 +595,16 @@ pub async fn events(
                 job
             }
             _ => {
-                let Ok(snapshot) = core.run(&app, s, "snapshot", &json!({})) else {
+                let Ok(mut snapshot) = read_snapshot(app.clone(), s.to_owned(), json!({})).await
+                else {
                     return StatusCode::INTERNAL_SERVER_ERROR.into_response();
                 };
                 app.activity
-                    .transition(snapshot["snapshot"].clone(), false, true)
+                    .transition(
+                        snapshot["snapshot"].take(),
+                        event.kind == "snapshot",
+                        event.kind == "resync",
+                    )
                     .unwrap_or(Value::Null)
             }
         };
@@ -854,6 +872,7 @@ pub async fn logout(State(app): State<Shared>, headers: HeaderMap) -> Response {
         let owner = key(&s);
         let mut sessions = app.admin.sessions.lock().unwrap();
         sessions.native.remove(&owner);
+        sessions.logs.remove(&owner);
         sessions.secrets.retain(|_, lease| lease.owner != owner);
         sessions
             .secret_reads
@@ -1335,6 +1354,10 @@ fn ofm_catalog_row(document: &Value, entry: &Value, name: String) -> Value {
         .and_then(Value::as_str)
         .or_else(|| entry["wire"].as_str());
     match wire {
+        Some("messages") => {
+            row["upstream_url_surface"] = json!("anthropic");
+            row["upstream_protocol_mode"] = json!("fixed");
+        }
         Some("responses") => {
             row["upstream_url_surface"] = json!("openai/responses");
             row["upstream_protocol_mode"] = json!("fixed");
@@ -1777,6 +1800,57 @@ async fn ipc_uncompressed(
     if let Err((code, message)) = protocol::validate(method, &prepared_params) {
         return ipc_failure(&id, code, &message, false);
     }
+    // These reads need the authenticated session, but no configuration lock.
+    if method == "subscribe" {
+        return match app.activity.subscribe(session, &prepared_params) {
+            Ok(result) => ipc_result(&id, method, result),
+            Err((code, message)) => ipc_failure(&id, code, message, false),
+        };
+    }
+    if method == "web_launch_url" {
+        return match app.web_url.get() {
+            Some(url) => ipc_result(&id, method, json!({"url":url})),
+            None => ipc_failure(
+                &id,
+                "web_unavailable",
+                "The browser page is not being served",
+                false,
+            ),
+        };
+    }
+    // These views only read independent stores. Keep navigation responsive
+    // while a configuration snapshot or provider operation owns Core.
+    if method == "files" {
+        let home = app.home.clone();
+        let Ok(files) =
+            tokio::task::spawn_blocking(move || crate::activity::visible_files(&home)).await
+        else {
+            return ipc_failure(&id, "core_error", "Core operation failed", true);
+        };
+        return ipc_result(
+            &id,
+            method,
+            json!({
+                "revision": app.core_head.load(std::sync::atomic::Ordering::Acquire),
+                "files": files,
+            }),
+        );
+    }
+    if method == "logs" {
+        let logs = app.admin.log_session(session);
+        return match tokio::task::spawn_blocking(move || {
+            if prepared_params["tab"] == "online-usage" {
+                app.activity.set_online_sources(&logs, &app.file);
+            }
+            app.activity.view(&logs, &prepared_params)
+        })
+        .await
+        {
+            Ok(Ok(result)) => ipc_result(&id, method, result),
+            Ok(Err((code, message))) => ipc_failure(&id, code, message, false),
+            Err(_) => ipc_failure(&id, "core_error", "Core operation failed", true),
+        };
+    }
     let journal_id = id.clone();
     let journal_owner = if matches!(method, "dispatch" | "apply" | "editor" | "reload") {
         match app.admin.claim_journal(&journal_id).await {
@@ -1905,7 +1979,7 @@ async fn ipc_uncompressed(
                 false,
             );
         };
-        if operation == "workbuddy_status" && payload["refresh"] != true {
+        if operation == "workbuddy_status" && payload["refresh"] != true && !crate::config::gateway_profile() {
             let provider = payload["provider"]
                 .as_str()
                 .unwrap_or(workbuddy::CN)
@@ -1961,7 +2035,7 @@ async fn ipc_uncompressed(
                     }
                     crate::account_credits::record_workbuddy_models(&app.file, provider, &summary);
                     remember_catalog_windows(&app, provider, &summary);
-                } else if operation == "our_free_model_models" {
+                } else if operation == "our_free_model_models" && summary["available"] == true {
                     let provider = summary["provider"]
                         .as_str()
                         .unwrap_or(our_free_model::OPEN_CODE);
@@ -2661,7 +2735,7 @@ async fn ipc_uncompressed(
         let app_shared = app.clone();
         return match app
             .activity
-            .dispatch_online(&app_shared, &app.file, &params["action"])
+            .dispatch_online(&app.admin.log_session(session), &app_shared, &app.file, &params["action"])
             .await
         {
             Ok(result) => ipc_result(&id, "dispatch", result),
@@ -2673,7 +2747,11 @@ async fn ipc_uncompressed(
             .as_str()
             .is_some_and(|action| crate::core::normalize_action_name(action) == "model_list_plugin")
     {
-        let _plugin_guard = app.model_list_plugin_edits.lock().await;
+        let _plugin_guard = if params["action"]["payload"]["operation"] == "status" {
+            None
+        } else {
+            Some(app.model_list_plugin_edits.lock().await)
+        };
         let (host, operation) = match app.core.lock() {
             Ok(core) => match core.prepare_model_list_plugin(params) {
                 Ok(target) => target,
@@ -2724,22 +2802,20 @@ async fn ipc_uncompressed(
         || (method == "reload"
             && (params["domain"] == "relay_accounts"
                 || params["domains"] == json!(["relay_accounts"])));
+    let providers_requested = params["domain"] == "providers_models"
+        || relay_domains.is_some_and(|domains| domains.iter().any(|name| name == "providers_models"));
     let provider_edit = (method == "dispatch" && params["action"]["domain"] == "providers_models")
-        || matches!(method, "apply" | "reload" | "import" | "editor");
+        || method == "import"
+        || (matches!(method, "apply" | "reload") && providers_requested);
     let _guard = if relay_edit || provider_edit {
         Some(app.relay_edits.lock().await)
     } else {
         None
     };
-    let explicit_provider_apply = method == "apply"
-        && (params["domain"] == "providers_models"
-            || params["domains"]
-                .as_array()
-                .is_some_and(|domains| domains.iter().any(|name| name == "providers_models")));
-    if method == "apply"
+    if method == "apply" && (providers_requested || relay_apply_domains)
         && let Err((code, message)) = crate::relay::remote::prepare_provider_relay_credentials(
             &app,
-            explicit_provider_apply,
+            providers_requested,
         )
         .await
     {
@@ -2755,29 +2831,10 @@ async fn ipc_uncompressed(
         };
     }
     if method == "snapshot" {
-        match try_run_core_operation(
-            app.clone(),
-            session.to_owned(),
-            method.to_owned(),
-            params.clone(),
-        )
-        .await
-        {
-            Ok(CoreOperation::Completed(result)) => {
-                return match result {
-                    Ok(result) => ipc_result(&id, method, result),
-                    Err((code, message)) => ipc_failure(&id, code, message, false),
-                };
-            }
-            Ok(CoreOperation::Busy) => {
-                if let Some(result) = app.cached_snapshot() {
-                    return ipc_result(&id, method, result);
-                }
-            }
-            Err(()) => {
-                return ipc_failure(&id, "core_error", "Core unavailable", true);
-            }
-        }
+        return match read_snapshot(app.clone(), session.to_owned(), params.clone()).await {
+            Ok(result) => ipc_result(&id, method, result),
+            Err((code, message)) => ipc_failure(&id, code, message, false),
+        };
     }
     match run_core_operation(
         app.clone(),
@@ -2840,30 +2897,14 @@ async fn run_core_operation(
     .map_err(|_| ())?
 }
 
-enum CoreOperation {
-    Completed(Result<Value, crate::core::Failure>),
-    Busy,
-}
-
-async fn try_run_core_operation(
+async fn read_snapshot(
     app: Shared,
     session: String,
-    method: String,
     params: Value,
-) -> Result<CoreOperation, ()> {
-    tokio::task::spawn_blocking(move || {
-        let mut core = match app.core.try_lock() {
-            Ok(core) => core,
-            Err(std::sync::TryLockError::WouldBlock) => {
-                return Ok(CoreOperation::Busy);
-            }
-            Err(std::sync::TryLockError::Poisoned(_)) => return Err(()),
-        };
-        let result = core.run(&app, &session, &method, &params);
-        Ok(CoreOperation::Completed(result))
-    })
-    .await
-    .map_err(|_| ())?
+) -> Result<Value, crate::core::Failure> {
+    tokio::task::spawn_blocking(move || crate::core::Core::snapshot(&app, &session, &params))
+        .await
+        .map_err(|_| ("core_error", "Core unavailable"))?
 }
 
 fn normalized_probe_action(operation: &str) -> bool {

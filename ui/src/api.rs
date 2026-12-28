@@ -14,6 +14,9 @@ type Reply = Result<Value, String>;
 #[derive(Clone, Copy, PartialEq)]
 enum Purpose {
     Call,
+    #[cfg(not(target_arch = "wasm32"))]
+    OpenWebPage,
+    Language,
     Snapshot,
     Dispatch,
     Login,
@@ -32,8 +35,13 @@ struct Completion {
     result: Reply,
 }
 
+struct LanguageChange {
+    sent: String,
+    selected: String,
+}
+
 pub(crate) struct Api {
-    pub snapshot: Value,
+    pub snapshot: Arc<Value>,
     pub message: Option<(bool, String)>,
     pub login: bool,
     pub epoch: u64,
@@ -48,23 +56,27 @@ pub(crate) struct Api {
     since: u64,
     snapshot_id: u64,
     event_subscription: bool,
-    event_refresh_pending: bool,
+    refresh_pending: bool,
+    pending_event_revision: Option<u64>,
     event_generation: Arc<AtomicU64>,
     event_retry_at: Option<web_time::Instant>,
     event_retry_delay: Duration,
     auto_apply_request: Option<(u64, String)>,
-    auto_apply_pending: Option<String>,
+    language_pending: Option<LanguageChange>,
     system_english: bool,
     tx: mpsc::Sender<Completion>,
     rx: mpsc::Receiver<Completion>,
     replies: HashMap<u64, Reply>,
+    discarded_reads: std::collections::HashSet<u64>,
+    #[cfg(target_os = "macos")]
+    pub(crate) relay_host: Option<crate::RelayHost>,
 }
 impl Api {
     pub fn context(&self) -> &egui::Context {
         &self.ctx
     }
     pub fn english(&self) -> bool {
-        match self.snapshot["language"].as_str() {
+        match self.language_choice() {
             Some("en") => true,
             Some("zh-Hans") => false,
             _ => self.system_english,
@@ -72,6 +84,9 @@ impl Api {
     }
     pub fn is_web(&self) -> bool {
         self.token.is_none()
+    }
+    pub fn initial_loading(&self) -> bool {
+        self.loading && self.snapshot.is_null()
     }
     pub fn new(
         ctx: egui::Context,
@@ -97,7 +112,7 @@ impl Api {
                 .as_nanos()
         );
         let mut api = Self {
-            snapshot: Value::Null,
+            snapshot: Arc::new(Value::Null),
             message: None,
             login: false,
             epoch: 0,
@@ -112,16 +127,20 @@ impl Api {
             since: 0,
             snapshot_id: 0,
             event_subscription: false,
-            event_refresh_pending: false,
+            refresh_pending: false,
+            pending_event_revision: None,
             event_generation: Arc::new(AtomicU64::new(0)),
             event_retry_at: None,
             event_retry_delay: Duration::from_secs(1),
             auto_apply_request: None,
-            auto_apply_pending: None,
+            language_pending: None,
             system_english: system_prefers_english(),
             tx,
             rx,
             replies: HashMap::new(),
+            discarded_reads: Default::default(),
+            #[cfg(target_os = "macos")]
+            relay_host: None,
         };
         if let Some(launch) = launch {
             api.busy = true;
@@ -143,11 +162,20 @@ impl Api {
     pub fn take(&mut self, id: u64) -> Option<Reply> {
         self.replies.remove(&id)
     }
+    pub(crate) fn discard_read(&mut self, id: u64) {
+        if self.replies.remove(&id).is_none() && id > self.since {
+            self.discarded_reads.insert(id);
+        }
+    }
     #[cfg(test)]
     pub(crate) fn insert_test_reply(&mut self, id: u64, result: Result<Value, String>) {
         self.replies.insert(id, result);
     }
     pub fn refresh(&mut self) {
+        if self.loading && self.snapshot_id != 0 {
+            self.refresh_pending = true;
+            return;
+        }
         if self.events_enabled() && !self.event_subscription {
             self.subscribe_events();
             return;
@@ -164,10 +192,45 @@ impl Api {
         }
         self.event_retry_at = None;
         self.event_subscription = true;
-        self.rpc("subscribe", json!({}), Purpose::Subscribe);
+        self.rpc(
+            "subscribe",
+            json!({"topics":["snapshot", "resync"]}),
+            Purpose::Subscribe,
+        );
+    }
+    #[cfg(target_os = "macos")]
+    pub(crate) fn desktop_relay(&mut self, request: crate::RelayRequest) -> u64 {
+        let host = self.relay_host.as_ref().expect("desktop relay host");
+        self.seq += 1;
+        let id = self.seq;
+        let tx = self.tx.clone();
+        let ctx = self.ctx.clone();
+        host(
+            request,
+            Box::new(move |result| {
+                let _ = tx.send(Completion {
+                    id,
+                    purpose: Purpose::Call,
+                    result,
+                    unauthorized: false,
+                    subscription_expired: false,
+                    event_generation: None,
+                });
+                ctx.request_repaint();
+            }),
+        );
+        id
     }
     pub fn host(&mut self, path: &str, body: Value) -> u64 {
         self.send(path, body, Purpose::Call)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn web_address(&self) -> String {
+        format!("{}/ui/", self.origin)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_web_page(&mut self) {
+        self.rpc("web_launch_url", json!({}), Purpose::OpenWebPage);
     }
     pub fn ipc(&mut self, method: &str, params: Value) -> u64 {
         self.rpc(method, params, Purpose::Call)
@@ -188,6 +251,31 @@ impl Api {
         let id = self.dispatch(domain, kind, payload);
         self.auto_apply_request = Some((id, domain.to_owned()));
         id
+    }
+    pub fn language_choice(&self) -> Option<&str> {
+        self.language_pending
+            .as_ref()
+            .map(|change| change.selected.as_str())
+            .or_else(|| self.snapshot["language"].as_str())
+    }
+    pub fn set_language(&mut self, choice: &str) {
+        if let Some(change) = &mut self.language_pending {
+            change.selected = choice.to_owned();
+        } else {
+            self.rpc(
+                "dispatch",
+                json!({
+                    "revision":self.snapshot["revision"],
+                    "action":{"domain":"language","type":"set_apply","payload":{"language":choice}}
+                }),
+                Purpose::Language,
+            );
+            self.language_pending = Some(LanguageChange {
+                sent: choice.to_owned(),
+                selected: choice.to_owned(),
+            });
+        }
+        self.ctx.request_repaint();
     }
     /// Service commands are not a configuration domain: the original sends the
     /// action without one, and the Core contract only accepts the ten domains.
@@ -258,12 +346,16 @@ impl Api {
             let token = self.token.clone();
             std::thread::spawn(move || {
                 let result = (|| {
-                    let client = reqwest::blocking::Client::builder()
-                        .no_proxy()
-                        .redirect(reqwest::redirect::Policy::none())
-                        .connect_timeout(std::time::Duration::from_secs(10))
-                        .build()
-                        .map_err(|e| format!("无法连接服务：{e}"))?;
+                    static CLIENT: std::sync::LazyLock<Result<reqwest::blocking::Client, String>> =
+                        std::sync::LazyLock::new(|| {
+                            reqwest::blocking::Client::builder()
+                                .no_proxy()
+                                .redirect(reqwest::redirect::Policy::none())
+                                .connect_timeout(Duration::from_secs(10))
+                                .build()
+                                .map_err(|e| format!("无法连接服务：{e}"))
+                        });
+                    let client = CLIENT.as_ref().map_err(Clone::clone)?;
                     let mut request = client.post(url).json(&body);
                     if let Some(token) = token {
                         request = request.bearer_auth(token);
@@ -292,22 +384,25 @@ impl Api {
         id
     }
     fn signed_out(&mut self) {
-        self.snapshot = Value::Null;
+        self.snapshot = Arc::new(Value::Null);
         self.message = None;
         self.since = self.seq;
+        self.snapshot_id = 0;
         self.replies.clear();
+        self.discarded_reads.clear();
         self.login = true;
         self.busy = false;
         self.committing = false;
         self.loading = false;
         self.epoch += 1;
         self.event_subscription = false;
-        self.event_refresh_pending = false;
+        self.refresh_pending = false;
+        self.pending_event_revision = None;
         self.event_generation.fetch_add(1, Ordering::AcqRel);
         self.event_retry_at = None;
         self.event_retry_delay = Duration::from_secs(1);
         self.auto_apply_request = None;
-        self.auto_apply_pending = None;
+        self.language_pending = None;
         #[cfg(target_arch = "wasm32")]
         if let Some(window) = web_sys::window() {
             let _ = window.location().reload();
@@ -328,7 +423,10 @@ impl Api {
             {
                 continue;
             }
-            if id <= self.since || (purpose == Purpose::Snapshot && id != self.snapshot_id) {
+            if self.discarded_reads.remove(&id)
+                || id <= self.since
+                || (purpose == Purpose::Snapshot && id != self.snapshot_id)
+            {
                 continue;
             }
             if unauthorized
@@ -345,6 +443,13 @@ impl Api {
                 continue;
             }
             match purpose {
+                #[cfg(not(target_arch = "wasm32"))]
+                Purpose::OpenWebPage => match result {
+                    Ok(value) => self.ctx.open_url(egui::OpenUrl::new_tab(
+                        value["url"].as_str().expect("validated web launch URL"),
+                    )),
+                    Err(error) => self.error(error),
+                },
                 Purpose::Subscribe => match result {
                     Ok(value) => {
                         if let Some(subscription_id) = value["subscription_id"].as_str() {
@@ -377,13 +482,15 @@ impl Api {
                         self.schedule_event_retry();
                     } else {
                         self.event_retry_delay = Duration::from_secs(1);
-                        if !result.as_ref().is_ok_and(should_refresh_for_event) {
-                            continue;
-                        }
-                        if self.loading {
-                            self.event_refresh_pending = true;
-                        } else {
-                            self.refresh();
+                        if let Ok(event) = result
+                            && should_refresh_for_event(&event)
+                        {
+                            if let Some(revision) = event["revision"].as_u64() {
+                                self.pending_event_revision =
+                                    self.pending_event_revision.max(Some(revision));
+                            } else {
+                                self.refresh();
+                            }
                         }
                     }
                 }
@@ -406,22 +513,23 @@ impl Api {
                 }
                 Purpose::Snapshot => {
                     self.loading = false;
+                    self.snapshot_id = 0;
                     match result {
                         Ok(mut v) if v["snapshot"]["revision"].is_u64() => {
-                            self.snapshot = v["snapshot"].take();
-                            self.login = false;
-                            if self.event_refresh_pending {
-                                self.event_refresh_pending = false;
-                                self.refresh();
-                            }
-                            if let Some(domain) = self.auto_apply_pending.take()
-                                && self.snapshot["drafts"][domain.as_str()]["dirty"] == true
+                            let next = v["snapshot"].take();
+                            // An older read can arrive after a successful language change.
+                            if next["core_instance_id"] != self.snapshot["core_instance_id"]
+                                || next["revision"].as_u64() >= self.snapshot["revision"].as_u64()
                             {
-                                self.commit(&domain, true);
+                                self.snapshot = Arc::new(next);
                             }
+                            self.login = false;
                         }
                         Ok(_) => self.error("服务没有返回有效的配置快照。"),
                         Err(e) => self.error(e),
+                    }
+                    if std::mem::take(&mut self.refresh_pending) {
+                        self.refresh();
                     }
                 }
                 Purpose::Commit | Purpose::Reload => {
@@ -446,8 +554,7 @@ impl Api {
                 Purpose::Dispatch | Purpose::Call => {
                     if purpose == Purpose::Dispatch {
                         match &result {
-                            Ok(_) => {
-                                self.refresh();
+                            Ok(value) => {
                                 let auto_apply = self
                                     .auto_apply_request
                                     .as_ref()
@@ -455,8 +562,14 @@ impl Api {
                                 if auto_apply {
                                     let (_, domain) =
                                         self.auto_apply_request.take().expect("auto apply request");
-                                    self.auto_apply_pending = Some(domain);
+                                    self.committing = true;
+                                    self.rpc(
+                                        "apply",
+                                        json!({"domain":domain,"revision":value["revision"]}),
+                                        Purpose::Commit,
+                                    );
                                 } else {
+                                    self.refresh();
                                     self.notice(if self.english() {
                                         "Changes staged. Apply them to take effect."
                                     } else {
@@ -478,7 +591,51 @@ impl Api {
                     }
                     self.replies.insert(id, result);
                 }
+                Purpose::Language => {
+                    let Some(change) = self.language_pending.take() else {
+                        continue;
+                    };
+                    match result {
+                        Ok(value) => {
+                            let revision = value["revision"].as_u64();
+                            let current = self.snapshot["revision"].as_u64();
+                            if revision > current {
+                                // Other domains may have advanced between the selection and the reply.
+                                if revision != current.and_then(|value| value.checked_add(1)) {
+                                    self.refresh();
+                                }
+                                let snapshot = Arc::make_mut(&mut self.snapshot);
+                                snapshot["language"] = change.sent.clone().into();
+                                snapshot["revision"] = value["revision"].clone();
+                                snapshot["projected_revision"] = value["revision"].clone();
+                                snapshot["domains"]["language"]["choice"] =
+                                    change.sent.clone().into();
+                                snapshot["domains"]["language"]["revision"] =
+                                    value["revision"].clone();
+                            }
+                            if change.selected != change.sent {
+                                self.set_language(&change.selected);
+                            }
+                        }
+                        Err(error) => {
+                            self.error(error);
+                            self.refresh();
+                        }
+                    }
+                }
             }
+        }
+        // The response to a language change may arrive just after its event.
+        // Compare once the write and any in-flight read have both settled.
+        if !self.loading
+            && self.language_pending.is_none()
+            && let Some(revision) = self.pending_event_revision.take()
+            && Some(revision)
+                >= self.snapshot["projected_revision"]
+                    .as_u64()
+                    .or_else(|| self.snapshot["revision"].as_u64())
+        {
+            self.refresh();
         }
         if self
             .event_retry_at
@@ -654,6 +811,116 @@ mod event_tests {
         assert!(!should_refresh_for_event(&json!({"event":"job"})));
         assert!(!should_refresh_for_event(&json!(null)));
         assert!(!should_refresh_for_event(&json!({"event":1})));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn test_api() -> super::Api {
+        let mut api = super::Api::new(
+            eframe::egui::Context::default(),
+            "http://127.0.0.1:9".into(),
+            None,
+            None,
+        );
+        // Keep the constructor's network reply out of the simulated event stream.
+        (api.tx, api.rx) = std::sync::mpsc::channel();
+        api.snapshot = json!({"revision":7,"language":"system","core_instance_id":"test"}).into();
+        api.loading = false;
+        api.snapshot_id = 0;
+        api
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn complete(api: &super::Api, purpose: super::Purpose, id: u64, value: serde_json::Value) {
+        api.tx
+            .send(super::Completion {
+                id,
+                purpose,
+                unauthorized: false,
+                subscription_expired: false,
+                event_generation: (purpose == super::Purpose::Event).then_some(0),
+                result: Ok(value),
+            })
+            .unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn closed_fields_discard_both_queued_and_late_reads() {
+        let mut api = test_api();
+        api.discard_read(10);
+        for id in 10..13 {
+            complete(&api, super::Purpose::Call, id, json!({}));
+        }
+        api.poll();
+        api.discard_read(11);
+        assert!(api.take(10).is_none());
+        assert!(api.take(11).is_none());
+        assert!(api.take(12).is_some());
+        assert!(api.discarded_reads.is_empty());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn language_changes_stay_interactive_and_ignore_late_reads() {
+        use super::Purpose;
+        let mut api = test_api();
+        api.loading = true;
+        api.snapshot_id = 2;
+        api.language_pending = Some(super::LanguageChange {
+            sent: "en".into(),
+            selected: "en".into(),
+        });
+        api.set_language("zh-Hans");
+        assert!(!api.english());
+        api.set_language("en");
+        assert!(api.english());
+        assert!(!api.busy && !api.committing);
+        let requests = api.seq;
+        complete(
+            &api,
+            Purpose::Event,
+            1,
+            json!({"event":"resync", "revision":8}),
+        );
+        complete(&api, Purpose::Language, 3, json!({"revision":8}));
+        complete(
+            &api,
+            Purpose::Snapshot,
+            2,
+            json!({"snapshot":{"revision":7,"core_instance_id":"test","language":"system"}}),
+        );
+        api.poll();
+        assert_eq!(api.language_choice(), Some("en"));
+        assert_eq!(api.snapshot["revision"], 8);
+        assert_eq!(api.seq, requests + 1);
+        assert!(api.loading && api.language_pending.is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn refresh_coalesces_events_and_rechecks_same_revision_changes() {
+        use super::Purpose;
+        let mut api = test_api();
+        api.loading = true;
+        api.snapshot_id = 2;
+        let requests = api.seq;
+        for revision in [7, 8, 9, 8] {
+            complete(
+                &api,
+                Purpose::Event,
+                1,
+                json!({"event":"resync", "revision":revision}),
+            );
+        }
+        complete(
+            &api,
+            Purpose::Snapshot,
+            2,
+            json!({"snapshot":{"revision":8,"core_instance_id":"test"}}),
+        );
+        api.poll();
+        assert_eq!(api.seq, requests + 1);
+        assert!(api.loading);
     }
 }
 

@@ -591,9 +591,7 @@ fn function_response(part: &Value) -> Option<Value> {
     let mut media = Vec::new();
     if let Some(Value::Array(parts)) = response.get("parts") {
         for part in parts {
-            if let Some(part) = part.as_object()
-                && let Some(converted) = genai_media_part(part)
-            {
+            if let Some(converted) = message_part(part) {
                 media.push(converted);
             }
         }
@@ -1385,6 +1383,16 @@ mod tests {
             Some("path-model")
         );
         assert_eq!(model_for_request(&json!({"model":"body-model"}), ""), None);
+    }
+
+    #[test]
+    fn gemini_replay_tool_preserves_attachment_placeholder() {
+        let response =
+            json!({"functionResponse":{"name":"fetch","response":{},"parts":[{"text":"VID-001"}]}});
+        assert_eq!(
+            function_response(&response).unwrap()["content"][1]["text"],
+            "VID-001"
+        );
     }
 
     #[test]

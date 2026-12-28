@@ -35,10 +35,11 @@ impl Providers {
         let stations = projection::relay_stations(&api.snapshot, &all_accounts);
         let station_accounts = projection::provider_accounts(provider, &all_accounts, &stations);
         let provided_rows = projection::provided_rows(provider, &station_accounts, english);
-        let rate = model_rate(model, provider, &provided_rows, integration);
+        let slots = projection::key_slots(provider);
+        let rate = model_rate(model, &slots, &provided_rows, integration);
         let rate_label = rate.map(rate_text);
         let provider_enabled = provider["enabled"] != false;
-        let controls_busy = api.busy || api.committing || api.loading;
+        let controls_busy = api.busy || api.committing || api.initial_loading();
         let model_mode = text(&model["model_info_extra"]["mode"]);
         let serves_generation = model["serves_images"] == true
             || model["serves_video"] == true

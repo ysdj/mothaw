@@ -26,6 +26,7 @@ mod browser_compat;
 mod capability_state;
 mod codex_contract;
 pub(crate) use codex_contract::route_trace_from_context as anthropic_dsml_trace;
+mod antigravity_native;
 mod codex_edit_replay;
 mod codex_fast_tier;
 mod codex_handoff;
@@ -248,6 +249,18 @@ async fn read_response_bytes(
 }
 
 async fn upstream_key(app: &Shared, route: &Route) -> Option<(String, Option<String>)> {
+    if let Some(provider) = route
+        .managed_provider
+        .as_deref()
+        .filter(|p| crate::workbuddy::PROVIDERS.contains(p))
+    {
+        let key = app
+            .workbuddy
+            .get()?
+            .credential(provider, &route.base)
+            .await?;
+        return Some((key, None));
+    }
     if let Some(account) = route.key.strip_prefix(crate::provider_auth::MARKER) {
         if !crate::provider_auth::trusted_endpoint(&route.base) {
             return None;
@@ -836,6 +849,9 @@ async fn serve_inner(
     let websocket_bridge_turn = request.extensions().get::<WebsocketBridgeTurn>().is_some();
     let method = request.method().clone();
     let route_path = request.uri().path().to_string();
+    if route_path.starts_with("/antigravity/") {
+        return antigravity_native::handle(app, peer, request, body_parsed).await;
+    }
     if let Some(endpoint) = gemini_adapter::parse_path(&route_path) {
         return serve_gemini_endpoint(app.clone(), peer, request, endpoint, body_parsed).await;
     }
@@ -1538,6 +1554,7 @@ async fn serve_inner(
         && !direct
         && !media
         && !native_operation
+        && !audio_compaction
         && !client_body["input"].as_array().is_some_and(|items| {
             items
                 .iter()
@@ -2270,6 +2287,11 @@ async fn serve_inner(
                             learned =
                                 protocol_fallback_cached_wire(&app.settings, route, client_wire);
                         }
+                        let buddy = route.managed_provider.as_deref().filter(|p| crate::workbuddy::PROVIDERS.contains(p));
+                        let free_model = route.managed_provider.as_deref().and_then(|provider| {
+                            crate::our_free_model::Runtime::wire(provider, route.probe_model())
+                                .and_then(|wire| app.our_free_model.get().map(|runtime| (provider, wire, runtime)))
+                        });
                         let first = if count_tokens {
                             Wire::Messages
                         } else if compact {
@@ -2278,6 +2300,8 @@ async fn serve_inner(
                             Wire::Chat
                         } else if route_image_only || media {
                             Wire::Images
+                        } else if let Some((_, wire, _)) = free_model {
+                            wire
                         } else if route.fixed {
                             if route.forces_responses_wire()
                                 && route.info["upstream_url_surface"].as_str()
@@ -2543,6 +2567,12 @@ async fn serve_inner(
                                 .as_ref()
                                 .map(|request| request.target().url().to_owned())
                                 .unwrap_or_else(|| {
+                                    if let Some((provider, _, runtime)) = free_model && !image_bridge && !media && !direct && !native_operation {
+                                        return runtime.endpoint(provider, wire);
+                                    }
+                                    if buddy.is_some() && wire == Wire::Chat && !image_bridge && !media && !direct && !native_operation {
+                                        return format!("{}/chat/completions", route.base.trim_end_matches('/'));
+                                    }
                                     if !image_bridge && (media || direct || native_operation) {
                                         wire::endpoint_for(&route.base, operation)
                                     } else {
@@ -3023,15 +3053,13 @@ async fn serve_inner(
                                 } else {
                                     Vec::new()
                                 };
-                            let official_deepseek = upstream_model
-                                .to_ascii_lowercase()
-                                .contains("deepseek")
-                                || reqwest::Url::parse(&endpoint)
-                                    .is_ok_and(|url| url.host_str() == Some("api.deepseek.com"));
+                            let official_deepseek = codex_contract::targets_official_deepseek(&endpoint);
+                            let deepseek_replay = official_deepseek
+                                || upstream_model.to_ascii_lowercase().contains("deepseek");
                             let thinking_route = wire == Wire::Messages
                                 && !native_operation
                                 && !image_bridge
-                                && official_deepseek;
+                                && deepseek_replay;
                             let session = if thinking_route {
                                 Some(
                                     thinking_session
@@ -3082,7 +3110,7 @@ async fn serve_inner(
                                     .is_some_and(|key| reasoning_replay::required(&app, key))
                                 && let Some(repaired) = reasoning_replay::with_reasoning_text_replay(
                                     &translated,
-                                    official_deepseek,
+                                    deepseek_replay,
                                 )
                             {
                                 translated = repaired;
@@ -3215,6 +3243,11 @@ async fn serve_inner(
                             if collect_stream {
                                 auto_stream::prepare(&mut translated, wire);
                             }
+                            if let Some((provider, _, runtime)) = free_model && !image_bridge && !media && !direct && !native_operation {
+                                if let Err(status) = runtime.prepare(provider, upstream_model, wire, &mut translated).await {
+                                    return (status,Json(json!({"error":{"message":"Our Free Model catalog does not provide this model"}}))).into_response();
+                                }
+                            }
                             if wire == Wire::Responses {
                                 let fake_stream = reasoning_capability::should_fake_stream(
                                     &cfg.model_cost,
@@ -3286,13 +3319,16 @@ async fn serve_inner(
                                     .iter()
                                     .map(|(name, _)| name.to_ascii_lowercase())
                                     .collect();
-                            let request_url = if native_gemini.is_some() {
+                            let request_url = if native_gemini.is_some() || query.is_empty() {
                                 endpoint.clone()
+                            } else if endpoint.contains('?') {
+                                format!("{endpoint}&{}", query.trim_start_matches('?'))
                             } else {
                                 format!("{endpoint}{query}")
                             };
                             let mut builder = app.client.request(method.clone(), request_url);
                             let mut upstream_stream = is_stream;
+                            let mut wire_tool_choice = None;
                             builder = if let Some(native) = native_gemini.as_ref() {
                                 builder.json(native.body())
                             } else if json_attempt
@@ -3334,6 +3370,9 @@ async fn serve_inner(
                                 let body = crate::responses_request::lift_extra_body_passthrough(&base)
                                     .unwrap_or(base);
                                 upstream_stream = body["stream"] == true;
+                                if is_stream && client_wire == Wire::Responses {
+                                    wire_tool_choice = codex_contract::required_tool_call_choice_on_wire(&body);
+                                }
                                 builder.json(&body)
                             };
                             if let Some(native) = native_gemini.as_ref() {
@@ -3444,7 +3483,16 @@ async fn serve_inner(
                                     &fingerprint_body_marks,
                                     wire == Wire::Messages,
                                 );
-                                if !route_key.is_empty() {
+                                if let Some((provider, _, _)) = free_model && !image_bridge && !media && !direct && !native_operation {
+                                    if provider == crate::our_free_model::KILO {
+                                        builder = builder.header("http-referer", "https://kilo.ai/").header("x-title", "Our Free Model");
+                                    } else {
+                                        builder = builder.bearer_auth("public");
+                                        if wire == Wire::Messages && !headers.contains_key("anthropic-version") {
+                                            builder = builder.header("anthropic-version", "2023-06-01");
+                                        }
+                                    }
+                                } else if !route_key.is_empty() {
                                     if wire == Wire::Messages {
                                         builder = builder.header("x-api-key", &route_key);
                                         if !headers.contains_key("anthropic-version") {
@@ -4576,7 +4624,7 @@ async fn serve_inner(
                                     && let Some(repaired) =
                                         reasoning_replay::with_reasoning_text_replay(
                                             &translated,
-                                            official_deepseek,
+                                            deepseek_replay,
                                         )
                                 {
                                     reasoning_replay_retried = true;
@@ -6300,10 +6348,18 @@ async fn serve_inner(
                                             codex_contract::required_tool_call_choice(&client_body)
                                         })
                                         .flatten()
-                                        .and_then(|_| {
-                                            codex_contract::required_tool_call_choice_on_wire(
-                                                &client_body,
-                                            )
+                                        .and_then(|choice| {
+                                            if wire_tool_choice.is_none() {
+                                                app.activity.record(
+                                                    "route-trace",
+                                                    codex_contract::route_trace(
+                                                        &client_body,
+                                                        "codex_required_call_unenforced",
+                                                        json!({"choice": choice, "reason": "tool_choice_not_on_wire", "deployment_id": route.id}),
+                                                    ),
+                                                );
+                                            }
+                                            wire_tool_choice
                                         });
                                     let trailing_progress = (client_wire == Wire::Responses)
                                         .then(|| {
@@ -6316,10 +6372,11 @@ async fn serve_inner(
                                         && codex_contract::progress_loop_checkpoint_present(
                                             &client_body,
                                         );
-                                    let lifecycle_choices = (client_wire == Wire::Responses)
-                                        .then(|| {
+                                    let lifecycle_choices = required_call_choice.as_deref()
+                                        .map(|choice| {
                                             codex_contract::textual_lifecycle_recovery_choices(
                                                 &client_body,
+                                                choice,
                                             )
                                         })
                                         .unwrap_or_default();
@@ -10012,15 +10069,14 @@ fn listing(
                     "max_tokens": row["max_tokens"]
                 }));
             } else {
-                let raw_window = cfg.raw_input_window(&public);
-                let id = claude_code_listed_id(&public, raw_window);
+                let id = claude_code_listed_id(&public, window);
                 shaped.push(json!({
                     "type": "model",
                     "id": id,
                     "source_model": public,
                     "display_name": row["display_name"].as_str().unwrap_or(&public),
                     "created_at": row["created_at"],
-                    "max_input_tokens": raw_window.unwrap_or(unknown_window),
+                    "max_input_tokens": window.unwrap_or(unknown_window),
                     "max_tokens": row["max_tokens"]
                 }));
             }

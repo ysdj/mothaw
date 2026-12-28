@@ -23,7 +23,10 @@ fn route_public_model_row_key(name: &str) -> String {
 /// The selectable order of the route NativeTable: every public-model group
 /// row is also selectable, and the keyboard range runs across group rows and
 /// route rows alike.
-fn route_table_row_keys(groups: &[(String, Vec<usize>)], routes: &[(Value, Value)]) -> Vec<String> {
+fn route_table_row_keys(
+    groups: &[(String, Vec<usize>)],
+    routes: &[(&Value, &Value)],
+) -> Vec<String> {
     let mut keys = Vec::new();
     for (name, indices) in groups {
         keys.push(route_public_model_row_key(name));
@@ -42,10 +45,11 @@ mod route_row_style_tests {
 
     #[test]
     fn route_table_row_order_includes_group_headers_before_their_routes() {
-        let routes = vec![
+        let rows = [
             (serde_json::json!({}), serde_json::json!({"id": "route-1"})),
             (serde_json::json!({}), serde_json::json!({"id": "route-2"})),
         ];
+        let routes = rows.each_ref().map(|(provider, model)| (provider, model));
         let groups = vec![
             ("public-a".to_owned(), vec![0]),
             ("public-b".to_owned(), vec![1]),
@@ -67,10 +71,11 @@ mod route_row_style_tests {
             ("public-a".to_owned(), vec![0]),
             ("public-b".to_owned(), vec![1]),
         ];
-        let routes = vec![
+        let rows = [
             (serde_json::json!({}), serde_json::json!({"id": "route-1"})),
             (serde_json::json!({}), serde_json::json!({"id": "route-2"})),
         ];
+        let routes = rows.each_ref().map(|(provider, model)| (provider, model));
         let order = route_table_row_keys(&groups, &routes);
         let mut selection = super::table::Selection::default();
         selection.sync(&route_public_model_row_key("public-a"));
@@ -643,7 +648,7 @@ impl Providers {
     fn select_route_table_key(
         &mut self,
         key: &str,
-        routes: &[(Value, Value)],
+        routes: &[(&Value, &Value)],
         groups: &[(String, Vec<usize>)],
     ) {
         if key.is_empty() {
@@ -752,14 +757,14 @@ impl Providers {
         providers: &[Value],
     ) {
         let english = api.english();
-        let mut routes: Vec<(Value, Value)> = providers
+        let mut routes: Vec<(&Value, &Value)> = providers
             .iter()
             .flat_map(|provider| {
                 provider["models"]
                     .as_array()
                     .into_iter()
                     .flatten()
-                    .map(move |model| (provider.clone(), model.clone()))
+                    .map(move |model| (provider, model))
             })
             .collect();
         let context = ui.ctx().clone();
@@ -828,21 +833,22 @@ impl Providers {
         }
 
         let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
-        for (index, (_provider, model)) in routes.iter().enumerate() {
-            let public_name = text(&model["model_name"]).to_owned();
+        let mut positions = std::collections::HashMap::new();
+        for (index, (_, model)) in routes.iter().enumerate() {
+            let public_name = text(&model["model_name"]);
             if public_name.is_empty() {
                 continue;
             }
-            if let Some((_, indices)) = groups.iter_mut().find(|(name, _)| name == &public_name) {
-                indices.push(index);
-            } else {
-                groups.push((public_name, vec![index]));
-            }
+            let position = *positions.entry(public_name).or_insert_with(|| {
+                groups.push((public_name.to_owned(), Vec::new()));
+                groups.len() - 1
+            });
+            groups[position].1.push(index);
         }
         groups.retain(|(name, indices)| {
             self.matches(&[name])
                 || indices.iter().any(|index| {
-                    let (provider, model) = &routes[*index];
+                    let (provider, model) = routes[*index];
                     self.matches(&[
                         text(&model["upstream_model"]),
                         text(&model["model_name"]),
@@ -974,7 +980,7 @@ impl Providers {
                                                 &name, count, english,
                                             ));
                                         } else if let Some(index) = selected_route_index {
-                                            let (provider, model) = &routes[index];
+                                            let (provider, model) = routes[index];
                                             self.confirm = Some(delete_route_confirm(
                                                 provider, model, english,
                                             ));
@@ -1043,7 +1049,7 @@ impl Providers {
                                             })
                                             .and_then(|index| {
                                                 route_model_key_state(
-                                                    &routes[index].1,
+                                                    routes[index].1,
                                                     target_provider,
                                                 )
                                             })
@@ -1210,6 +1216,7 @@ impl Providers {
                                         });
                                     });
                                 }
+                                let mut credentials = std::collections::HashMap::new();
                                 for (public_name, indices) in &groups {
                                     let group_key = route_public_model_row_key(public_name);
                                     let group_selected = self.route_rows.selected.contains(&group_key);
@@ -1243,30 +1250,31 @@ impl Providers {
                                         self.select_route_table_key(&next, &routes, &groups);
                                     }
                                     for index in indices {
-                                        let (provider, model) = &routes[*index];
+                                        let (provider, model) = routes[*index];
                                         let id = text(&model["id"]);
-                                        let upstream = text(&model["upstream_model"]);
-                                        let provider_name = text(&provider["display_name"]);
-                                        let provider_accounts = projection::provider_accounts(
-                                            provider,
-                                            &all_relay_accounts,
-                                            &relay_stations_snapshot,
-                                        );
-                                        let provided_rows = projection::provided_rows(
-                                            provider,
-                                            &provider_accounts,
-                                            english,
-                                        );
-                                        let credential = projection::model_key_label(
-                                            model,
-                                            provider,
-                                            &provided_rows,
-                                            &provider_accounts,
-                                            english,
-                                        );
                                         let (rect, response) = ui.allocate_exact_size(
                                             Vec2::new(ui.available_width(), 22.),
                                             egui::Sense::click(),
+                                        );
+                                        if !ui.is_rect_visible(rect) {
+                                            self.route_rows.row(ui, &response, id, "route-table");
+                                            continue;
+                                        }
+                                        let upstream = text(&model["upstream_model"]);
+                                        let provider_name = text(&provider["display_name"]);
+                                        let (accounts, rows, slots) = credentials
+                                            .entry(text(&provider["id"]))
+                                            .or_insert_with(|| {
+                                                let accounts = projection::provider_accounts(
+                                                    provider,
+                                                    &all_relay_accounts,
+                                                    &relay_stations_snapshot,
+                                                );
+                                                let rows = projection::provided_rows(provider, &accounts, english);
+                                                (accounts, rows, projection::key_slots(provider))
+                                            });
+                                        let credential = projection::model_key_label(
+                                            model, slots, rows, accounts, english,
                                         );
                                         let selected = self.route_rows.selected.contains(id);
                                         let order = display(&model["order"]);
@@ -1375,7 +1383,7 @@ impl Providers {
                             english,
                         );
                     } else if let Some(index) = selected_route_index {
-                        let (provider, model) = &routes[index];
+                        let (provider, model) = routes[index];
                         self.route_inspector(ui, api, providers, provider, model, english, true);
                     } else {
                         ui.label(if english {
@@ -1396,7 +1404,7 @@ impl Providers {
         api: &mut Api,
         public_name: &str,
         indices: &[usize],
-        routes: &[(Value, Value)],
+        routes: &[(&Value, &Value)],
         all_relay_accounts: &[projection::RelayAccount],
         relay_stations: &[projection::RelayStation],
         english: bool,
@@ -1413,7 +1421,7 @@ impl Providers {
             .unwrap_or(public_name);
         let custom_context = indices
             .iter()
-            .filter_map(|index| public_context_tokens(&routes[*index].1, "max_input_tokens"))
+            .filter_map(|index| public_context_tokens(routes[*index].1, "max_input_tokens"))
             .filter(|value| *value > 0)
             .min();
         self.public_edit.sync(public_name, custom_context);
@@ -1450,7 +1458,7 @@ impl Providers {
             }
         );
 
-        let controls_busy = api.busy || api.committing || api.loading;
+        let controls_busy = api.busy || api.committing;
         let back_route = routes
             .iter()
             .find(|(_, model)| text(&model["id"]) == self.public_return_model);
@@ -1656,7 +1664,7 @@ impl Providers {
 
         let mut probing_rows = Vec::with_capacity(indices.len());
         for index in indices {
-            let (provider, model) = &routes[*index];
+            let (provider, model) = routes[*index];
             let key = probe::route_key(text(&provider["id"]), text(&model["id"]));
             let fingerprint = probe::input_fingerprint(provider, model);
             let model_id = text(&model["id"]);
@@ -1732,7 +1740,7 @@ impl Providers {
                         ui.spacing_mut().item_spacing.y = 0.;
                         ui.set_width(ui.available_width());
                         for (position, index) in indices.iter().enumerate() {
-                            let (provider, model) = &routes[*index];
+                            let (provider, model) = routes[*index];
                             let provider_id = text(&provider["id"]);
                             let model_id = text(&model["id"]);
                             let accounts = projection::provider_accounts(
@@ -2014,7 +2022,7 @@ impl Providers {
         api: &mut Api,
         public_name: &str,
         indices: &[usize],
-        routes: &[(Value, Value)],
+        routes: &[(&Value, &Value)],
     ) {
         self.speed_pending.clear();
         self.speed_queue.clear();
@@ -2026,7 +2034,7 @@ impl Providers {
         self.speed_done = 0;
         self.speed_total = indices.len();
         for index in indices {
-            let (provider, model) = &routes[*index];
+            let (provider, model) = routes[*index];
             self.speed_queue.push((
                 text(&provider["id"]).to_owned(),
                 text(&model["id"]).to_owned(),
@@ -2217,7 +2225,7 @@ fn upstream_model_label(model: &Value) -> String {
 }
 
 fn reorder_route_ids(
-    routes: &[(Value, Value)],
+    routes: &[(&Value, &Value)],
     indices: &[usize],
     from: usize,
     to: usize,
@@ -2264,7 +2272,8 @@ fn public_route_row(
         }
     };
     let provided = projection::provided_rows(provider, accounts, english);
-    let credential = projection::model_key_label(model, provider, &provided, accounts, english);
+    let slots = projection::key_slots(provider);
+    let credential = projection::model_key_label(model, &slots, &provided, accounts, english);
     let detail = public_route_detail(&upstream_model_label(model), &credential, public_name);
     let speed = public_speed_text(model, english, probing, live);
     PublicRouteRow {
@@ -2767,12 +2776,13 @@ mod tests {
 
     #[test]
     fn route_reorder_moves_one_id_and_preserves_other_rows() {
-        let routes = vec![
+        let rows = [
             (json!({}), json!({"id":"a"})),
             (json!({}), json!({"id":"b"})),
             (json!({}), json!({"id":"c"})),
             (json!({}), json!({"id":"d"})),
         ];
+        let routes = rows.each_ref().map(|(provider, model)| (provider, model));
         assert_eq!(
             reorder_route_ids(&routes, &[0, 1, 2, 3], 3, 1),
             Some((

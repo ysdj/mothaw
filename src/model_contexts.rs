@@ -1,7 +1,7 @@
 use crate::{config::text, runtime::Runtime};
 use serde_json::{Value, json};
 use std::{
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     io::Read as _,
@@ -35,7 +35,6 @@ pub(crate) const REASONING_LEVELS: [&str; 8] = [
 const PI_REASONING_LEVELS: [&str; 7] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 static CACHE_WRITE_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
-static CONTEXT_REFRESH_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
 
 type Fetcher = Box<dyn FnMut(&str) -> Result<Value, String> + Send + 'static>;
 type Clock = Box<dyn Fn() -> f64 + Send + 'static>;
@@ -244,11 +243,12 @@ pub(crate) fn claude_prompt_caching(model: &str, info: &Value) -> bool {
 pub struct ListingMetadata {
     registry: Option<Arc<Mutex<Registry>>>,
     committed: Value,
+    route_models: HashMap<String, Vec<String>>,
 }
 
 pub fn unknown_context_window_for(config: Option<&Path>) -> u64 {
     config
-        .and_then(|path| Runtime::open(runtime_root(path)).ok())
+        .and_then(|path| Runtime::open(&runtime_root(path)).ok())
         .map_or(UNKNOWN_CONTEXT_WINDOW, |settings| {
             runtime_context_window(&settings)
         })
@@ -260,15 +260,28 @@ impl ListingMetadata {
             return Self {
                 registry: None,
                 committed: doc.clone(),
+                route_models: HashMap::new(),
             };
         };
         let committed: Value = fs::read_to_string(config)
             .ok()
             .and_then(|raw| serde_yaml::from_str(&raw).ok())
             .unwrap_or_else(|| doc.clone());
+        let mut route_models = HashMap::<String, Vec<String>>::new();
+        for row in committed["model_list"].as_array().into_iter().flatten() {
+            let public_name = text(&row["model_name"]).trim();
+            let model = route_model_id(row);
+            if !public_name.is_empty() && !model.is_empty() {
+                route_models
+                    .entry(public_name.to_owned())
+                    .or_default()
+                    .push(model);
+            }
+        }
         Self {
             registry: Some(shared_listing_registry(config)),
             committed,
+            route_models,
         }
     }
 
@@ -310,14 +323,10 @@ impl ListingMetadata {
     }
 
     fn route_model_ids(&self, public_name: &str) -> Vec<String> {
-        self.committed["model_list"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|row| text(&row["model_name"]).trim() == public_name)
-            .map(route_model_id)
-            .filter(|id| !id.is_empty())
-            .collect()
+        self.route_models
+            .get(public_name)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Managed provider integrations configured for a public route group.
@@ -379,6 +388,37 @@ impl ListingMetadata {
         self.registry
             .as_ref()
             .is_some_and(|registry| registry.lock().unwrap().states_audio_generation(&names))
+    }
+
+    // Each alias has its own ordered deployments. The first cost-map mode
+    // is significant, so resolve each group before combining the results.
+    pub fn media_generation(&self, public_name: &str, model_id: &str) -> (bool, bool, bool) {
+        let Some(registry) = &self.registry else {
+            return (false, false, false);
+        };
+        let mut registry = registry.lock().unwrap();
+        registry.sync_cache();
+        let resolve = |name: &str| {
+            let names: Vec<&str> = match self.route_models.get(name) {
+                Some(ids) if !ids.is_empty() => ids.iter().map(String::as_str).collect(),
+                _ => vec![name],
+            };
+            (
+                registry.image_generation_loaded(&names),
+                registry.video_generation_loaded(&names),
+                registry.audio_generation_loaded(&names),
+            )
+        };
+        let public = resolve(public_name);
+        if public_name == model_id {
+            return public;
+        }
+        let upstream = resolve(model_id);
+        (
+            public.0 || upstream.0,
+            public.1 || upstream.1,
+            public.2 || upstream.2,
+        )
     }
 
     /// Public routes the original ``_image_generation_models`` helper names:
@@ -840,6 +880,13 @@ pub fn facts_for(doc: &Value, public_name: &str) -> (Option<String>, Option<u64>
     COST_MAP.exact_facts(&models)
 }
 
+/// LiteLLM's `get_model_info(model).max_input_tokens` equivalent.
+/// Keep this separate from the listing registry, which describes the
+/// user-facing model context and can intentionally expose a different tier.
+pub(crate) fn litellm_input_context_window(model: &str) -> Option<u64> {
+    COST_MAP.exact_facts(&[model]).1
+}
+
 #[derive(Clone, Debug)]
 struct Record {
     context: u64,
@@ -900,13 +947,6 @@ fn positive_nested(value: &Value, path: &[&str]) -> Option<u64> {
         current = current.get(*key)?;
     }
     positive(current)
-}
-
-fn matches_candidate(name: &str, candidate: &str) -> bool {
-    name == candidate
-        || (name.len() > candidate.len()
-            && name.ends_with(candidate)
-            && name.as_bytes()[name.len() - candidate.len() - 1] == b'/')
 }
 
 fn input_modalities(value: &Value) -> Vec<Value> {
@@ -1521,16 +1561,8 @@ fn bundled_records() -> Vec<(String, Record)> {
     .collect()
 }
 
-fn runtime_root(config: &Path) -> &Path {
-    let parent = config.parent().unwrap_or_else(|| Path::new("."));
-    if parent
-        .file_name()
-        .is_some_and(|name| name == ".litellm-runtime")
-    {
-        parent.parent().unwrap_or(parent)
-    } else {
-        parent
-    }
+fn runtime_root(config: &Path) -> PathBuf {
+    crate::runtime_paths::install_root(config)
 }
 
 fn legacy_cache_paths() -> Vec<PathBuf> {
@@ -1549,7 +1581,10 @@ fn legacy_cache_paths() -> Vec<PathBuf> {
 }
 
 fn cache_file_identity(path: &Path) -> Option<(u64, u128, u64)> {
-    let details = fs::metadata(path).ok()?;
+    cache_identity(&fs::metadata(path).ok()?)
+}
+
+fn cache_identity(details: &fs::Metadata) -> Option<(u64, u128, u64)> {
     let mtime = details
         .modified()
         .ok()?
@@ -1564,6 +1599,22 @@ fn cache_file_identity(path: &Path) -> Option<(u64, u128, u64)> {
     #[cfg(not(unix))]
     let inode = 0;
     Some((inode, mtime, details.len()))
+}
+
+pub(crate) fn media_cache_generation(config: &Path) -> u64 {
+    let cache = runtime_root(config).join(CACHE_FILE);
+    // Use the same cache generation as the listing registry. A missing file
+    // is a stable state until the first catalog or probe publishes results.
+    match fs::metadata(cache) {
+        Ok(meta) => cache_identity(&meta).map_or(0, |identity| {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut generation = DefaultHasher::new();
+            identity.hash(&mut generation);
+            generation.finish()
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => u64::MAX,
+        Err(_) => 0,
+    }
 }
 
 fn cache_file_mtime_ns(path: &Path) -> Option<u128> {
@@ -1598,13 +1649,13 @@ fn shared_listing_registry(config: &Path) -> Arc<Mutex<Registry>> {
         cache.clone(),
         cache_file_mtime_ns(&cache),
     );
-    let mut registries = LISTING_REGISTRIES.lock().unwrap();
-    if let Some(registry) = registries.get(&key) {
-        return Arc::clone(registry);
+    if let Some(registry) = LISTING_REGISTRIES.lock().unwrap().get(&key).cloned() {
+        return registry;
     }
+    // Cache parsing can be expensive. Only publish the completed registry under the map lock.
     let registry = Arc::new(Mutex::new(Registry::load(config)));
-    registries.insert(key, Arc::clone(&registry));
-    registry
+    let mut registries = LISTING_REGISTRIES.lock().unwrap();
+    registries.entry(key).or_insert(registry).clone()
 }
 
 fn read_json_object(path: &Path) -> Option<Value> {
@@ -1728,14 +1779,20 @@ fn merge_record(target: &mut Record, incoming: &Record) {
 }
 
 fn merge_records(target: &mut Vec<(String, Record)>, incoming: Vec<(String, Record)>) {
+    let mut positions: HashMap<_, _> = target
+        .iter()
+        .enumerate()
+        .map(|(index, (key, _))| (key.clone(), index))
+        .collect();
     for (raw_id, record) in incoming {
         let model_id = raw_id.trim().to_ascii_lowercase();
         if model_id.is_empty() {
             continue;
         }
-        if let Some((_, current)) = target.iter_mut().find(|(key, _)| *key == model_id) {
-            merge_record(current, &record);
+        if let Some(&index) = positions.get(&model_id) {
+            merge_record(&mut target[index].1, &record);
         } else {
+            positions.insert(model_id.clone(), target.len());
             target.push((model_id, record));
         }
     }
@@ -1865,6 +1922,7 @@ impl Default for RegistryOptions {
 
 struct Registry {
     records: Vec<(String, Record)>,
+    by_suffix: OnceCell<HashMap<String, Vec<usize>>>,
     stated: HashMap<String, u64>,
     stated_reasoning: HashMap<String, Value>,
     stated_reasoning_by_provider: HashMap<String, HashMap<String, Value>>,
@@ -1891,6 +1949,7 @@ impl Default for Registry {
     fn default() -> Self {
         Self {
             records: bundled_records(),
+            by_suffix: OnceCell::new(),
             stated: HashMap::new(),
             stated_reasoning: HashMap::new(),
             stated_reasoning_by_provider: HashMap::new(),
@@ -1919,6 +1978,7 @@ impl Registry {
     fn with_options(options: RegistryOptions) -> Self {
         Self {
             records: bundled_records(),
+            by_suffix: OnceCell::new(),
             stated: HashMap::new(),
             stated_reasoning: HashMap::new(),
             stated_reasoning_by_provider: HashMap::new(),
@@ -2004,6 +2064,7 @@ impl Registry {
         self.cache_loaded = true;
         self.cache_identity = self.cache_path.as_deref().and_then(cache_file_identity);
         self.records = bundled_records();
+        self.by_suffix.take();
         self.stated.clear();
         self.stated_reasoning.clear();
         self.stated_reasoning_by_provider.clear();
@@ -2302,67 +2363,116 @@ impl Registry {
         }
     }
 
-    fn refresh_if_due(&mut self, force: bool, sync_cache: bool) -> bool {
+    fn begin_refresh(&mut self, force: bool, sync_cache: bool) -> Option<(f64, Option<Fetcher>)> {
         if sync_cache {
             self.sync_cache();
         } else {
             self.load_cache();
         }
         if !self.refresh_enabled {
-            return false;
+            return None;
         }
         let (_, refresh_hours) = self.runtime_values();
         if refresh_hours == 0 {
-            return false;
+            return None;
         }
         let refresh_seconds = refresh_hours as f64 * 3600.0;
-        let mut now = (self.clock)();
+        let now = (self.clock)();
         if !force
             && self
                 .fetched_at
                 .is_some_and(|fetched| now - fetched < refresh_seconds)
         {
-            return false;
+            return None;
         }
         if !force
             && self
                 .last_refresh_attempt
                 .is_some_and(|attempted| now - attempted < REFRESH_THROTTLE_SECONDS)
         {
-            return false;
-        }
-        let _guard = CONTEXT_REFRESH_LOCK.lock().unwrap();
-        now = (self.clock)();
-        if !force
-            && self
-                .fetched_at
-                .is_some_and(|fetched| now - fetched < refresh_seconds)
-        {
-            return false;
+            return None;
         }
         self.last_refresh_attempt = Some(now);
+        Some((now, self.fetcher.take()))
+    }
+
+    fn fetch_records(mut fetcher: Option<Fetcher>) -> (Vec<(String, Record)>, Option<Fetcher>) {
         let mut incoming_all = Vec::new();
-        for (source, priority) in MODEL_CONTEXT_SOURCES.into_iter().zip(SOURCE_PRIORITIES) {
-            let payload = match self.fetcher.as_mut() {
-                Some(fetcher) => fetcher(source),
-                None => Self::fetch_json_inner(source),
-            };
-            let Ok(payload) = payload else {
-                continue;
-            };
-            let incoming = source_records(&payload, source, priority);
-            merge_records(&mut incoming_all, incoming);
+        if let Some(fetcher) = &mut fetcher {
+            for (source, priority) in MODEL_CONTEXT_SOURCES.into_iter().zip(SOURCE_PRIORITIES) {
+                if let Ok(payload) = fetcher(source) {
+                    merge_records(
+                        &mut incoming_all,
+                        source_records(&payload, source, priority),
+                    );
+                }
+            }
+        } else {
+            let fetched = std::thread::scope(|scope| {
+                MODEL_CONTEXT_SOURCES
+                    .map(|source| scope.spawn(move || Self::fetch_json_inner(source)))
+                    .map(|task| task.join().expect("model metadata fetch thread"))
+            });
+            for ((source, priority), result) in MODEL_CONTEXT_SOURCES
+                .into_iter()
+                .zip(SOURCE_PRIORITIES)
+                .zip(fetched)
+            {
+                if let Ok(payload) = result {
+                    merge_records(
+                        &mut incoming_all,
+                        source_records(&payload, source, priority),
+                    );
+                }
+            }
         }
-        if incoming_all.is_empty() {
+        (incoming_all, fetcher)
+    }
+
+    fn finish_refresh(
+        &mut self,
+        now: f64,
+        incoming: Vec<(String, Record)>,
+        fetcher: Option<Fetcher>,
+    ) -> bool {
+        self.fetcher = fetcher;
+        if incoming.is_empty() {
             return false;
         }
         let mut merged = self.records.clone();
-        merge_records(&mut merged, incoming_all);
+        merge_records(&mut merged, incoming);
         self.records = merged;
+        self.by_suffix.take();
         self.lookup_cache.borrow_mut().clear();
         self.fetched_at = Some(now);
         self.write_cache();
         true
+    }
+
+    #[cfg(test)]
+    fn refresh_if_due(&mut self, force: bool, sync_cache: bool) -> bool {
+        let Some((now, fetcher)) = self.begin_refresh(force, sync_cache) else {
+            return false;
+        };
+        let (incoming, fetcher) = Self::fetch_records(fetcher);
+        self.finish_refresh(now, incoming, fetcher)
+    }
+
+    fn refresh_shared(registry: Arc<Mutex<Self>>) -> Result<bool, String> {
+        let started = {
+            let mut current = registry
+                .lock()
+                .map_err(|_| "Model context refresh is unavailable".to_owned())?;
+            current.begin_refresh(false, false)
+        };
+        let Some((now, fetcher)) = started else {
+            return Ok(false);
+        };
+        let (incoming, fetcher) = Self::fetch_records(fetcher);
+        let mut current = registry
+            .lock()
+            .map_err(|_| "Model context refresh is unavailable".to_owned())?;
+        Ok(current.finish_refresh(now, incoming, fetcher))
     }
 
     fn fetch_json_inner(url: &str) -> Result<Value, String> {
@@ -2396,9 +2506,44 @@ impl Registry {
         serde_json::from_slice(&bytes).map_err(|error| error.to_string())
     }
 
-    fn exact(&self, candidate: &str) -> Option<&Record> {
-        self.records
+    // Index only whole slash-delimited suffixes. A record can match several
+    // candidates, so restore document order and visit each match once.
+    fn suffixes(&self, candidate: &str) -> &[usize] {
+        let index = self.by_suffix.get_or_init(|| {
+            let mut index = HashMap::<String, Vec<usize>>::new();
+            for (position, (name, _)) in self.records.iter().enumerate() {
+                let mut suffix = name.as_str();
+                loop {
+                    index.entry(suffix.to_owned()).or_default().push(position);
+                    let Some((_, tail)) = suffix.split_once('/') else {
+                        break;
+                    };
+                    suffix = tail;
+                }
+            }
+            index
+        });
+        index.get(candidate).map(Vec::as_slice).unwrap_or_default()
+    }
+
+    fn matching<'a>(
+        &'a self,
+        candidates: &[String],
+    ) -> impl Iterator<Item = &'a (String, Record)> + use<'a> {
+        let mut indices: Vec<_> = candidates
             .iter()
+            .flat_map(|id| self.suffixes(id))
+            .copied()
+            .collect();
+        indices.sort_unstable();
+        indices.dedup();
+        indices.into_iter().map(|i| &self.records[i])
+    }
+
+    fn exact(&self, candidate: &str) -> Option<&Record> {
+        self.suffixes(candidate)
+            .iter()
+            .map(|&i| &self.records[i])
             .find(|(name, _)| name == candidate)
             .map(|(_, record)| record)
     }
@@ -2458,7 +2603,7 @@ impl Registry {
         let mut suffix_priority: Option<u32> = None;
         let mut suffix_context = 0;
         let mut suffix_max = 0;
-        for (name, record) in &self.records {
+        for (name, record) in self.matching(&candidates) {
             if let Some(index) = candidates.iter().position(|candidate| name == candidate) {
                 let key = (record.priority, std::cmp::Reverse(index));
                 if direct.is_none_or(|(priority, position, _)| {
@@ -2467,27 +2612,22 @@ impl Registry {
                     direct = Some((record.priority, std::cmp::Reverse(index), record));
                 }
             }
-            if candidates
-                .iter()
-                .any(|candidate| matches_candidate(name, candidate))
-            {
-                match suffix_priority {
-                    None => {
-                        suffix_priority = Some(record.priority);
-                        suffix_context = record.context;
-                        suffix_max = record.max;
-                    }
-                    Some(priority) if record.priority > priority => {
-                        suffix_priority = Some(record.priority);
-                        suffix_context = record.context;
-                        suffix_max = record.max;
-                    }
-                    Some(priority) if record.priority == priority => {
-                        suffix_context = suffix_context.min(record.context);
-                        suffix_max = suffix_max.min(record.max);
-                    }
-                    _ => {}
+            match suffix_priority {
+                None => {
+                    suffix_priority = Some(record.priority);
+                    suffix_context = record.context;
+                    suffix_max = record.max;
                 }
+                Some(priority) if record.priority > priority => {
+                    suffix_priority = Some(record.priority);
+                    suffix_context = record.context;
+                    suffix_max = record.max;
+                }
+                Some(priority) if record.priority == priority => {
+                    suffix_context = suffix_context.min(record.context);
+                    suffix_max = suffix_max.min(record.max);
+                }
+                _ => {}
             }
         }
         if let Some(top_priority) = suffix_priority {
@@ -2549,12 +2689,8 @@ impl Registry {
             return false;
         }
         let candidates = Self::candidates(model);
-        self.records.iter().any(|(name, record)| {
-            candidates
-                .iter()
-                .any(|candidate| matches_candidate(name, candidate))
-                && record.context != resolved.context
-                && Self::same_window(record.context, stated)
+        self.matching(&candidates).any(|(_, record)| {
+            record.context != resolved.context && Self::same_window(record.context, stated)
         })
     }
 
@@ -2594,26 +2730,13 @@ impl Registry {
         if candidates.is_empty() {
             return None;
         }
-        let mut best: Option<(u32, usize, Value)> = None;
-        for (index, (record_id, record)) in self.records.iter().enumerate() {
-            let Some(metadata) = record.data.get("image_model_metadata") else {
-                continue;
-            };
-            if !metadata.is_object()
-                || !candidates
-                    .iter()
-                    .any(|candidate| matches_candidate(record_id, candidate))
-            {
-                continue;
-            }
-            let rank = (record.priority, index);
-            if best.as_ref().is_none_or(|(priority, best_index, _)| {
-                rank.0 > *priority || (rank.0 == *priority && rank.1 < *best_index)
-            }) {
-                best = Some((rank.0, rank.1, metadata.clone()));
-            }
-        }
-        best.map(|(_, _, metadata)| metadata)
+        self.matching(&candidates)
+            .filter_map(|(_, record)| {
+                let metadata = record.data.get("image_model_metadata")?.as_object()?;
+                Some((record.priority, metadata))
+            })
+            .min_by_key(|(priority, _)| std::cmp::Reverse(*priority))
+            .map(|(_, metadata)| Value::Object(metadata.clone()))
     }
 
     fn image_metadata_for_model_ids(&mut self, model_ids: &[String]) -> BTreeMap<String, Value> {
@@ -2651,6 +2774,10 @@ impl Registry {
 
     fn states_image_generation(&mut self, names: &[&str]) -> bool {
         self.sync_cache();
+        self.image_generation_loaded(names)
+    }
+
+    fn image_generation_loaded(&self, names: &[&str]) -> bool {
         if names
             .iter()
             .any(|name| self.image_metadata_for_model_id_inner(name).is_some())
@@ -2666,6 +2793,10 @@ impl Registry {
 
     fn states_video_generation(&mut self, names: &[&str]) -> bool {
         self.sync_cache();
+        self.video_generation_loaded(names)
+    }
+
+    fn video_generation_loaded(&self, names: &[&str]) -> bool {
         if COST_MAP.mode(names).as_deref() == Some("video_generation") {
             return true;
         }
@@ -2679,12 +2810,10 @@ impl Registry {
             .iter()
             .flat_map(|name| Self::candidates(name))
             .collect();
-        if self.records.iter().any(|(name, record)| {
-            record.data.get("generates_video") == Some(&Value::Bool(true))
-                && candidates
-                    .iter()
-                    .any(|candidate| matches_candidate(name, candidate))
-        }) {
+        if self
+            .matching(&candidates)
+            .any(|(_, record)| record.data.get("generates_video") == Some(&Value::Bool(true)))
+        {
             return true;
         }
         Self::remembered_generator(&self.video_generators, names)
@@ -2692,6 +2821,10 @@ impl Registry {
 
     fn states_audio_generation(&mut self, names: &[&str]) -> bool {
         self.sync_cache();
+        self.audio_generation_loaded(names)
+    }
+
+    fn audio_generation_loaded(&self, names: &[&str]) -> bool {
         COST_MAP.mode(names).as_deref() == Some("audio_generation")
             || names
                 .iter()
@@ -2963,12 +3096,7 @@ impl Registry {
             .unwrap_or(model_id)
             .trim()
             .to_ascii_lowercase();
-        if let Some(record) = self
-            .records
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(&normalized))
-            .map(|(_, record)| record)
-        {
+        if let Some(record) = self.exact(&normalized) {
             let fields = self.reasoning_record_fields(record, &normalized);
             let capability = reasoning_from_fields(&fields);
             if capability.is_some() || !normalized.contains('/') {
@@ -3000,11 +3128,7 @@ impl Registry {
             && normalized.contains('/')
             && !states_reasoning_levels(&record.data)
             && let Some(bare) = normalized.rsplit('/').next()
-            && let Some(declared) = self
-                .records
-                .iter()
-                .find(|(name, _)| name.eq_ignore_ascii_case(bare))
-                .map(|(_, record)| record)
+            && let Some(declared) = self.exact(bare)
             && declared.source == CODEX_SOURCE
             && states_reasoning_levels(&declared.data)
         {
@@ -3040,12 +3164,7 @@ impl Registry {
             .unwrap_or(model_id)
             .trim()
             .to_ascii_lowercase();
-        if let Some(record) = self
-            .records
-            .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(&normalized))
-            .map(|(_, record)| record)
-        {
+        if let Some(record) = self.exact(&normalized) {
             let fields = self.reasoning_record_fields(record, &normalized);
             return reasoning_from_fields(&fields);
         }
@@ -3072,21 +3191,14 @@ impl Registry {
     fn reasoning_for_unqualified(&self, model_id: &str) -> Option<Option<ReasoningCapability>> {
         let candidates = Self::candidates(model_id);
         if let Some(record) = self
-            .records
-            .iter()
+            .matching(&candidates)
             .find(|(name, _)| candidates.iter().any(|candidate| name == candidate))
             .map(|(_, record)| record)
         {
             return Some(reasoning_from_fields(&record.data));
         }
         let matches: Vec<&Record> = self
-            .records
-            .iter()
-            .filter(|(name, _)| {
-                candidates
-                    .iter()
-                    .any(|candidate| matches_candidate(name, candidate))
-            })
+            .matching(&candidates)
             .map(|(_, record)| record)
             .collect();
         if matches.is_empty() {
@@ -3363,13 +3475,15 @@ fn resolve_public(
     base
 }
 
-pub fn projection(doc: &Value, config: &Path, settings: &Runtime) -> Value {
+pub(crate) fn projection(
+    doc: &Value,
+    metadata: &ListingMetadata,
+    config: &Path,
+    settings: &Runtime,
+) -> Value {
     let registry = Registry::load(config);
     let unknown = runtime_context_window(settings);
-    let committed: Value = fs::read_to_string(config)
-        .ok()
-        .and_then(|raw| serde_yaml::from_str(&raw).ok())
-        .unwrap_or_else(|| json!({}));
+    let committed = &metadata.committed;
     // The pane's names come from the staged draft, while route declarations
     // and upstream profiles come from the committed document the registry
     // reads. That keeps a staged rename or context edit from relabelling the
@@ -3382,33 +3496,33 @@ pub fn projection(doc: &Value, config: &Path, settings: &Runtime) -> Value {
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let mut names = Vec::new();
-    for row in draft_rows {
-        let name = text(&row["model_name"]).trim();
-        if !name.is_empty() && !names.iter().any(|seen: &String| seen == name) {
-            names.push(name.to_owned());
-        }
+    let mut by_name: HashMap<&str, Vec<&Value>> = HashMap::new();
+    for row in rows {
+        by_name
+            .entry(text(&row["model_name"]).trim())
+            .or_default()
+            .push(row);
     }
     let mut output = serde_json::Map::new();
-    for name in names {
-        let matching: Vec<_> = rows
-            .iter()
-            .filter(|row| text(&row["model_name"]).trim() == name)
-            .collect();
-        let (recommended, _) =
-            resolve_public(&registry, &committed, &matching, &name, unknown, false);
+    for row in draft_rows {
+        let name = text(&row["model_name"]).trim();
+        if name.is_empty() || output.contains_key(name) {
+            continue;
+        }
+        let matching = by_name.get(name).map(Vec::as_slice).unwrap_or_default();
+        let (recommended, _) = resolve_public(&registry, committed, matching, name, unknown, false);
         let declared: Vec<_> = matching
             .iter()
             .filter_map(|row| positive(&row["model_info"]["max_input_tokens"]))
             .collect();
         let (context, max) = if declared.is_empty() {
-            resolve_public(&registry, &committed, &matching, &name, unknown, true)
+            resolve_public(&registry, committed, matching, name, unknown, true)
         } else {
             let context = *declared.iter().min().unwrap_or(&unknown);
             (context, context)
         };
         output.insert(
-            name,
+            name.to_owned(),
             json!({
                 "context_window": context,
                 "max_context_window": max,
@@ -3480,14 +3594,10 @@ pub(crate) async fn scheduler(config: PathBuf) {
     }
     loop {
         let refresh_config = config.clone();
-        let refreshed = tokio::task::spawn_blocking(move || {
-            let registry = shared_listing_registry(&refresh_config);
-            if let Ok(mut registry) = registry.lock() {
-                registry.refresh_if_due(false, false);
-            }
-        })
-        .await;
-        if refreshed.is_err() {
+        let registry = shared_listing_registry(&refresh_config);
+        let refreshed =
+            tokio::task::spawn_blocking(move || Registry::refresh_shared(registry)).await;
+        if !matches!(refreshed, Ok(Ok(_))) {
             break;
         }
         tokio::time::sleep(Duration::from_secs(300)).await;
@@ -3508,14 +3618,9 @@ pub(crate) async fn refresh_model_contexts_if_due(config: PathBuf) -> Result<boo
 
 async fn refresh_model_contexts(config: PathBuf) -> Result<bool, String> {
     let registry = shared_listing_registry(&config);
-    tokio::task::spawn_blocking(move || {
-        registry
-            .lock()
-            .map_err(|_| "Model context refresh is unavailable".to_owned())
-            .map(|mut registry| registry.refresh_if_due(false, false))
-    })
-    .await
-    .map_err(|_| "Model context refresh could not be completed".to_owned())?
+    tokio::task::spawn_blocking(move || Registry::refresh_shared(registry))
+        .await
+        .map_err(|_| "Model context refresh could not be completed".to_owned())?
 }
 
 #[cfg(test)]
@@ -3525,6 +3630,19 @@ mod tests {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+
+    #[test]
+    fn litellm_input_windows_are_separate_from_listing_contexts() {
+        assert_eq!(
+            litellm_input_context_window("openai/gpt-6.3-astra"),
+            Some(922_000)
+        );
+        assert_eq!(
+            litellm_input_context_window("anthropic/claude-fable-5-2"),
+            Some(1_000_000)
+        );
+        assert_eq!(litellm_input_context_window("unknown-model"), None);
+    }
 
     fn registry_with(
         cache: Option<&Path>,
@@ -3582,6 +3700,7 @@ mod tests {
             .stated
             .insert("minimax-m3.1-flash".into(), 1_000_000);
         assert!(registry.contradicted("minimax-m3.1-flash", 1_000_000));
+        registry.by_suffix.take();
         registry.records.push((
             "deepseek-v4.1-flash".into(),
             Record::new(1_000_000, 1_000_000, 25, true, "bundled"),
@@ -4028,6 +4147,8 @@ mod tests {
         // An atomic replacement arrives as a new inode even when the mtime
         // and size match the previous copy exactly.
         let temporary = directory.path().join("replacement.json");
+        let config = directory.path().join("router.yaml");
+        let generation = media_cache_generation(&config);
         fs::write(&temporary, &third).unwrap();
         fs::File::options()
             .write(true)
@@ -4036,11 +4157,14 @@ mod tests {
             .set_times(fs::FileTimes::new().set_modified(rewritten))
             .unwrap();
         fs::rename(&temporary, &cache).unwrap();
+        #[cfg(unix)]
+        assert_ne!(generation, media_cache_generation(&config));
         assert_eq!(reader.record_for("boundary-model").context_window, 333_000);
 
         // The cache disappearing is not evidence the resolved record became
         // unknown: the copy in hand stays.
         fs::remove_file(&cache).unwrap();
+        assert_eq!(media_cache_generation(&config), u64::MAX);
         assert_eq!(reader.record_for("boundary-model").context_window, 333_000);
     }
 
@@ -4207,6 +4331,92 @@ mod tests {
             metadata.image_generation_models(),
             vec!["gpt-image-1", "gemini-nano-banana-3"]
         );
+    }
+
+    #[test]
+    fn one_media_lookup_matches_the_separate_route_and_upstream_queries() {
+        let document = json!({"model_list":[
+            {"model_name":"public-image-route","litellm_params":{"model":"vendor/catalog-image"}},
+            {"model_name":"public-video-route","litellm_params":{"model":"vendor/catalog-video"}}
+        ]});
+        let mut registry = Registry::default();
+        registry.remember_image_generator(&["vendor/catalog-image"], true);
+        registry.remember_video_generator(&["vendor/catalog-video"], true);
+        let registry = Arc::new(Mutex::new(registry));
+        let mut separate = ListingMetadata {
+            registry: Some(Arc::clone(&registry)),
+            committed: document.clone(),
+            route_models: HashMap::from([
+                (
+                    "public-image-route".into(),
+                    vec!["vendor/catalog-image".into()],
+                ),
+                (
+                    "public-video-route".into(),
+                    vec!["vendor/catalog-video".into()],
+                ),
+            ]),
+        };
+        let batched = ListingMetadata {
+            registry: Some(registry),
+            committed: document,
+            route_models: HashMap::from([
+                (
+                    "public-image-route".into(),
+                    vec!["vendor/catalog-image".into()],
+                ),
+                (
+                    "public-video-route".into(),
+                    vec!["vendor/catalog-video".into()],
+                ),
+            ]),
+        };
+        for (public, upstream) in [
+            ("public-image-route", "vendor/catalog-image"),
+            ("public-video-route", "vendor/catalog-video"),
+            ("plain-chat", "openai/gpt-audio"),
+        ] {
+            let expected = (
+                separate.image_generation(public) || separate.image_generation(upstream),
+                separate.video_generation(public) || separate.video_generation(upstream),
+                separate.audio_generation(public) || separate.audio_generation(upstream),
+            );
+            assert_eq!(batched.media_generation(public, upstream), expected);
+        }
+    }
+
+    #[test]
+    fn refresh_network_work_does_not_hold_the_shared_registry() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let fetcher = json_fetcher(move |_| {
+            if first.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                started_tx.send(()).unwrap();
+            }
+            release_rx.recv().unwrap();
+            Ok(json!({}))
+        });
+        let registry = Arc::new(Mutex::new(Registry::with_options(RegistryOptions {
+            refresh_enabled: true,
+            fetcher,
+            ..RegistryOptions::default()
+        })));
+        let refresh_registry = Arc::clone(&registry);
+        let refresh = std::thread::spawn(move || Registry::refresh_shared(refresh_registry));
+        started_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("the metadata request should start");
+
+        let read_result = registry
+            .try_lock()
+            .map(|current| current.records.len())
+            .map_err(|_| "download held the shared registry lock");
+        for _ in MODEL_CONTEXT_SOURCES {
+            release_tx.send(()).unwrap();
+        }
+        assert_eq!(read_result.unwrap(), bundled_records().len());
+        assert!(!refresh.join().unwrap().unwrap());
     }
 
     #[test]

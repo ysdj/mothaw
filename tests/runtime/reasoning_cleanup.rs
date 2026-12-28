@@ -357,6 +357,81 @@ async fn codex_drops_synthetic_whitespace_commentary_and_keeps_indices_aligned()
 }
 
 #[tokio::test]
+async fn codex_deepseek_progress_without_a_call_keeps_the_turn_open() {
+    let progress = "我会把这次修复收尾。先检查日志，再运行测试，最后核对实际结果。";
+    let reasoning = json!({"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"Checking."}]});
+    let message = json!({
+        "id":"msg_1","type":"message","role":"assistant","status":"completed",
+        "content":[{"type":"output_text","text":progress,"annotations":[]}]
+    });
+    let body = sse([
+        json!({"type":"response.created","response":{"id":"resp_1"}}),
+        json!({"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning","id":"rs_1","summary":[]}}),
+        json!({"type":"response.output_item.done","output_index":0,"item":reasoning}),
+        json!({"type":"response.output_item.added","output_index":1,"item":{
+            "id":"msg_1","type":"message","role":"assistant","status":"in_progress","content":[]
+        }}),
+        json!({"type":"response.output_text.delta","item_id":"msg_1","output_index":1,"content_index":0,"delta":progress}),
+        json!({"type":"response.output_item.done","output_index":1,"item":message}),
+        json!({"type":"response.completed","response":{
+            "id":"resp_1","status":"completed","output":[reasoning,message],"usage":{"input_tokens":200,"output_tokens":40,"total_tokens":240}
+        }}),
+    ]);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let upstream = Router::new().fallback(move || {
+        let body = body.clone();
+        async move { ([("content-type", "text/event-stream")], body).into_response() }
+    });
+    let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let model = "deepseek-v4.1-flash";
+    let server = Server::start(&model_config(address).replace("Probe", model));
+    let raw = server
+        .http
+        .post(format!("{}/v1/responses", server.base))
+        .bearer_auth("client")
+        .header("originator", "Codex Desktop")
+        .json(&json!({
+            "model":model,"stream":true,"tool_choice":"auto","reasoning":{"effort":"max","summary":"auto"},
+            "input":[
+                {"type":"additional_tools","role":"developer","tools":[{"type":"namespace","name":"functions","tools":[{"type":"function","name":"read_file","parameters":{"type":"object","properties":{}}}]}]},
+                {"role":"user","content":"Finish the fix."}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let frames = events(&raw);
+    let terminal = frames.last().unwrap();
+    assert_eq!(terminal["type"], "response.completed");
+    assert_eq!(terminal["response"]["end_turn"], false);
+    assert_eq!(terminal["response"]["usage"]["output_tokens"], 40);
+    let output = terminal["response"]["output"].as_array().unwrap();
+    assert_eq!(output.len(), 2);
+    assert_eq!(output[1]["phase"], "commentary");
+    let done = frames
+        .iter()
+        .find(|frame| {
+            frame["type"] == "response.output_item.done" && frame["item"]["id"] == "msg_1"
+        })
+        .unwrap();
+    assert_eq!(done["item"], output[1]);
+    assert_eq!(
+        frames
+            .iter()
+            .filter(|f| f["type"] == "response.output_text.delta")
+            .count(),
+        1
+    );
+    task.abort();
+}
+
+#[tokio::test]
 async fn codex_desktop_marks_tool_prefacing_text_as_commentary_until_close() {
     let answer = json!({
         "id":"msg_progress",

@@ -361,9 +361,41 @@ impl Termination {
         }
     }
 }
+pub(crate) fn event_type<'a>(event: &'a Value, frame: &'a str) -> &'a str {
+    // A JSON type takes precedence over the SSE envelope.
+    event["type"]
+        .as_str()
+        .filter(|ty| !ty.is_empty())
+        .or_else(|| {
+            frame
+                .lines()
+                .rev()
+                .find_map(|line| line.strip_prefix("event:").map(str::trim))
+        })
+        .unwrap_or_default()
+}
+
+// Usage events are cumulative snapshots. A detail can arrive in a later
+// frame, and null fields do not invalidate an earlier measurement.
+pub(crate) fn merge_usage(target: &mut Value, update: &Value) {
+    let Some(fields) = update.as_object() else {
+        return;
+    };
+    if !target.is_object() {
+        *target = json!({});
+    }
+    for (key, value) in fields {
+        if value.is_object() {
+            merge_usage(&mut target[key], value);
+        } else if !value.is_null() {
+            target[key] = value.clone();
+        }
+    }
+}
+
 // Cancellation and failure have no successful Chat finish reason. Preserve
 // an upstream error when present, without exposing the entire response object.
-fn response_error(response: &Value, event: &str) -> Option<Value> {
+pub(crate) fn response_error(response: &Value, event: &str) -> Option<Value> {
     if !response["error"].is_null() {
         return Some(response["error"].clone());
     }
@@ -1020,18 +1052,7 @@ impl Bridge {
         let Ok(v) = serde_json::from_str::<Value>(&data) else {
             return self.error(json!({"type":"api_error","message":"Invalid upstream event"}));
         };
-        // Some upstreams only name the event in the SSE envelope. A JSON
-        // type remains authoritative when both representations are present.
-        let ty = v["type"]
-            .as_str()
-            .filter(|ty| !ty.is_empty())
-            .or_else(|| {
-                frame
-                    .lines()
-                    .rev()
-                    .find_map(|line| line.strip_prefix("event:").map(str::trim))
-            })
-            .unwrap_or_default();
+        let ty = event_type(&v, frame);
         if !v["error"].is_null() {
             return self.error(v["error"].clone());
         }
@@ -1053,26 +1074,7 @@ impl Bridge {
         {
             self.id = id.into()
         }
-        if let Some(fields) = source["usage"].as_object() {
-            // Usage events are cumulative snapshots, not increments. A later
-            // details object can supply only the fields missing at startup.
-            for (key, value) in fields {
-                if value.is_null() {
-                    continue;
-                }
-                if let (Some(previous), Some(update)) =
-                    (self.tokens[key].as_object_mut(), value.as_object())
-                {
-                    for (name, count) in update {
-                        if !count.is_null() {
-                            previous.insert(name.clone(), count.clone());
-                        }
-                    }
-                } else {
-                    self.tokens[key] = value.clone();
-                }
-            }
-        }
+        merge_usage(&mut self.tokens, &source["usage"]);
         self.start(&mut out);
         let null = &Value::Null;
         match self.from {

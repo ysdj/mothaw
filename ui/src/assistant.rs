@@ -19,10 +19,13 @@ pub(crate) struct Assistant {
     client: String,
     files: Option<Vec<Value>>,
     files_pending: Option<u64>,
+    files_error: Option<String>,
     selected: Option<String>,
     document: Document,
     saved: HashMap<String, (Option<String>, Document)>,
     action_pending: Option<u64>,
+    claude_request: Option<(u64, bool)>,
+    claude_refresh: Option<bool>,
     action_domains: Vec<String>,
     apply_pending: Option<u64>,
     error: Option<String>,
@@ -32,6 +35,7 @@ pub(crate) struct Assistant {
     plugin: PluginState,
     files_generation: u64,
     pending_action: Option<&'static str>,
+    pending_feature: Option<(String, bool)>,
     open_direct_after_refresh: Option<String>,
     apply_open_direct: Option<String>,
     leave_after_plugin_disable: bool,
@@ -79,7 +83,6 @@ struct DirectApi {
     baseline_auth_mode: String,
     key_edited: bool,
     key_reset: bool,
-    snapshot_pending: Option<u64>,
     last_snapshot_poll: Option<f64>,
     baseline_fingerprint: Value,
     fitted_height: f32,
@@ -93,6 +96,9 @@ struct PluginState {
     error: Option<String>,
     seen: Option<(u64, u64)>,
     status_keep_error: Option<String>,
+    offer: bool,
+    offer_requested: bool,
+    install_confirm: bool,
 }
 
 static DIRECT_API_GENERATION: AtomicU64 = AtomicU64::new(0);
@@ -103,7 +109,7 @@ const DIRECT_API_MIN_HEIGHT: f32 = 300.;
 const DIRECT_API_MAX_HEIGHT: f32 = 760.;
 const DIRECT_API_CHROME_HEIGHT: f32 = 46.;
 const DIRECT_API_OUTER_VERTICAL: f32 = 18.;
-const DIRECT_API_POLL_SECONDS: f64 = 2.;
+const DIRECT_API_POLL_SECONDS: f64 = 10.;
 
 type ToggleRow = (String, bool, String, String, String, String);
 
@@ -122,18 +128,6 @@ fn new_direct_api_target(client: &str) -> String {
         .unwrap_or_default();
     let sequence = DIRECT_API_GENERATION.fetch_add(1, Ordering::Relaxed);
     format!("direct-api-{client}-{nanos}-{sequence}")
-}
-
-fn client_title(client: &str) -> &'static str {
-    match client {
-        "codex" => "Codex",
-        "claude" => "Claude",
-        "antigravity" => "Antigravity",
-        "pi" => "Pi",
-        "dsh" => "DSH",
-        "opencode" => "OpenCode",
-        _ => "External client",
-    }
 }
 
 fn client_hint(client: &str, en: bool) -> &'static str {
@@ -1326,7 +1320,7 @@ fn claude_plugin_signature(snapshot: &Value, files_generation: u64) -> (u64, u64
 
 impl DirectApi {
     fn adopt_snapshot(&mut self, connection: &Value) -> bool {
-        if self.pending.is_some() || self.saving || self.key_edited {
+        if self.pending.is_some() || self.saving || self.key_edited || self.key.busy() {
             return false;
         }
         let fingerprint = direct_api_connection_fingerprint(connection);
@@ -1379,23 +1373,22 @@ impl Assistant {
         self.open_direct_api(api, client);
     }
 
-    pub(crate) fn domain(&self) -> Option<&str> {
-        (!self.document.domain.is_empty()).then_some(self.document.domain.as_str())
-    }
-
     pub(crate) fn changed(&self) -> bool {
         self.document.text != self.document.original
     }
 
-    pub(crate) fn reset(&mut self) {
-        self.document.text.clone_from(&self.document.original);
-    }
-
     fn busy(&self, api: &Api) -> bool {
         self.action_pending.is_some()
+            || self.pending_feature.is_some()
+            || self.claude_request.is_some()
             || self.apply_pending.is_some()
             || self.direct.values().any(|direct| direct.pending.is_some())
-            || self.plugin.pending.is_some()
+            || self
+                .plugin
+                .pending
+                .as_ref()
+                .is_some_and(|(_, operation)| operation != "status")
+            || self.plugin.install_confirm
             || api.committing
     }
 
@@ -1500,7 +1493,6 @@ impl Assistant {
             save_dirty: false,
             key_edited: false,
             key_reset: false,
-            snapshot_pending: None,
             last_snapshot_poll: None,
             baseline_fingerprint,
             fitted_height: 0.,
@@ -1524,17 +1516,89 @@ impl Assistant {
         self.plugin.pending = Some((id, operation.to_owned()));
     }
 
-    fn leave_claude_local_api(&mut self, api: &mut Api) {
-        let settings = if self.document.name == "settings" && !self.document.text.trim().is_empty()
-        {
-            self.document.text.as_str()
+    fn switch_claude_api(&mut self, api: &mut Api, enabled: bool) {
+        if !enabled {
+            self.plugin.offer = false;
+            self.plugin.offer_requested = false;
+            self.plugin.install_confirm = false;
+        }
+        let kind = if enabled {
+            "use_local_api"
         } else {
-            "{}"
+            "leave_local_api"
         };
-        let payload = json!({"client":"claudeCode","settings_text":settings});
-        self.action_domains = vec!["claude".into(), "clients".into()];
-        self.pending_action = Some("leave_local_api");
-        self.action_pending = Some(api.dispatch("claude", "leave_local_api", payload));
+        let id = api.operation("claude", kind, json!({"client":"both"}));
+        self.claude_request = Some((id, enabled));
+    }
+
+    fn offer_claude_plugin_ownership(&mut self) {
+        self.plugin.offer = true;
+        self.plugin.offer_requested = false;
+        self.plugin.install_confirm = false;
+    }
+
+    fn answer_plugin_install(&mut self, api: &mut Api, result: DecisionResult) {
+        match result {
+            DecisionResult::Confirm => {
+                self.plugin.install_confirm = false;
+                self.request_plugin(api, "install");
+            }
+            DecisionResult::Cancel => {
+                self.plugin.install_confirm = false;
+                self.plugin.offer = false;
+            }
+            DecisionResult::Open => {}
+        }
+    }
+
+    fn refresh_client_files(&mut self, api: &mut Api) {
+        // The editor token is stale after a write. Keep the rows until their replacement arrives.
+        self.document = Document::default();
+        self.files_pending = Some(api.ipc("files", json!({})));
+        self.files_error = None;
+        self.files_generation = self.files_generation.wrapping_add(1);
+        self.error = None;
+    }
+
+    pub(crate) fn poll_claude_api(&mut self, api: &mut Api) {
+        if !api.loading {
+            self.claude_refresh = None;
+        }
+        // Plugin actions carry the snapshot revision. Wait for the refresh that
+        // follows an API switch before asking the plugin to take ownership, so
+        // the request is checked against the revision the switch produced.
+        if self.plugin.offer
+            && !self.plugin.offer_requested
+            && self.claude_request.is_none()
+            && !api.loading
+        {
+            self.plugin.offer_requested = true;
+            self.request_plugin(api, "status");
+        }
+        let Some((id, enabled)) = self.claude_request else {
+            return;
+        };
+        let Some(reply) = api.take(id) else { return };
+        self.claude_request = None;
+        match reply {
+            Ok(_) => {
+                self.saved.remove("claude");
+                if self.client == "claude" {
+                    self.refresh_client_files(api);
+                }
+                self.claude_refresh = Some(enabled);
+                api.notice(if api.english() {
+                    "Client settings updated."
+                } else {
+                    "客户端设置已更新。"
+                });
+                api.refresh();
+                if enabled {
+                    self.offer_claude_plugin_ownership();
+                }
+            }
+            Err(message) => api.error(message),
+        }
     }
 
     fn handle_completions(&mut self, api: &mut Api) {
@@ -1549,12 +1613,11 @@ impl Assistant {
                             .as_array()
                             .into_iter()
                             .flatten()
-                            .filter(|file| file["client"] == self.client.as_str())
                             .cloned()
                             .collect(),
                     );
                 }
-                Err(message) => self.error = Some(message),
+                Err(message) => self.files_error = Some(message),
             }
         }
         if let Some(id) = self.action_pending
@@ -1591,6 +1654,7 @@ impl Assistant {
                     });
                 }
                 Err(message) => {
+                    self.pending_feature = None;
                     self.antigravity_apply_pending = false;
                     self.apply_open_direct = None;
                     self.error = Some(message);
@@ -1606,9 +1670,7 @@ impl Assistant {
                     let open_direct = self.apply_open_direct.take();
                     let antigravity = std::mem::take(&mut self.antigravity_apply_pending);
                     let editor = std::mem::take(&mut self.editor_close_after_apply);
-                    self.document = Document::default();
-                    self.files = None;
-                    self.files_generation = self.files_generation.wrapping_add(1);
+                    self.refresh_client_files(api);
                     if editor {
                         self.editor_open = false;
                         self.editor_footer_status = None;
@@ -1634,6 +1696,7 @@ impl Assistant {
                     api.refresh();
                 }
                 Err(message) => {
+                    self.pending_feature = None;
                     self.apply_open_direct = None;
                     self.antigravity_apply_pending = false;
                     if std::mem::take(&mut self.editor_close_after_apply) {
@@ -1643,6 +1706,9 @@ impl Assistant {
                     }
                 }
             }
+        }
+        if self.action_pending.is_none() && self.apply_pending.is_none() && !api.loading {
+            self.pending_feature = None;
         }
         if let Some((id, operation)) = self.plugin.pending.clone()
             && let Some(result) = api.take(id)
@@ -1656,15 +1722,40 @@ impl Assistant {
                         self.plugin.state = Some(state.clone());
                     }
                     self.plugin.error = kept_error;
+                    let offered = self.plugin.offer;
                     let auto_takeover = operation == "install"
                         && state["installed"] == true
-                        && self.api_enabled(api, "claude");
-                    if auto_takeover {
+                        && (self.api_enabled(api, "claude") || offered);
+                    if operation == "status" && offered {
+                        if state["available"] == false {
+                            self.plugin.offer = false;
+                            self.plugin.offer_requested = false;
+                            self.plugin.install_confirm = false;
+                            api.notice(if api.english() {
+                                "Claude Code CLI not found"
+                            } else {
+                                "找不到 Claude Code 命令行"
+                            });
+                        } else if state["installed"] != true {
+                            self.plugin.install_confirm = true;
+                        } else {
+                            self.request_plugin(api, "takeover");
+                        }
+                    } else if auto_takeover {
                         self.request_plugin(api, "takeover");
+                    } else if operation == "takeover" && offered {
+                        self.plugin.offer = false;
+                        self.plugin.offer_requested = false;
+                        self.plugin.install_confirm = false;
                     } else if operation == "disable" && self.leave_after_plugin_disable {
                         self.leave_after_plugin_disable = false;
-                        self.leave_claude_local_api(api);
+                        self.switch_claude_api(api, false);
                     } else if operation != "status" {
+                        if operation == "install" && offered {
+                            self.plugin.offer = false;
+                            self.plugin.offer_requested = false;
+                            self.plugin.install_confirm = false;
+                        }
                         api.notice(if api.english() { "Saved" } else { "已保存" });
                     }
                 }
@@ -1672,6 +1763,9 @@ impl Assistant {
                     let error = kept_error.unwrap_or_else(|| message.clone());
                     self.plugin.error = Some(error);
                     self.leave_after_plugin_disable = false;
+                    self.plugin.offer = false;
+                    self.plugin.offer_requested = false;
+                    self.plugin.install_confirm = false;
                     if operation != "status" {
                         api.error(message);
                         self.plugin.status_keep_error = self.plugin.error.clone();
@@ -1739,9 +1833,8 @@ impl Assistant {
         }
     }
 
-    /// The pane's fixed title band: the client's name over its one-line hint.
-    /// The original draws this above the scroll view so it stays put while
-    /// the body scrolls.
+    /// The pane's fixed band above the scroll view: the client's one-line
+    /// hint. The tab names the client, so the band does not repeat it.
     pub(crate) fn header(&self, ui: &mut Ui, api: &Api, client: &str) {
         let en = api.english();
         egui::Frame::NONE
@@ -1754,15 +1847,6 @@ impl Assistant {
             })
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.spacing_mut().item_spacing.y = 2.;
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(client_title(client))
-                            .size(crate::UI_FONT_SIZE)
-                            .semibold(),
-                    )
-                    .truncate(),
-                );
                 ui.add(
                     egui::Label::new(
                         RichText::new(client_hint(client, en))
@@ -1785,17 +1869,23 @@ impl Assistant {
             }
             self.client = client.to_owned();
             (self.selected, self.document) = self.saved.remove(client).unwrap_or_default();
-            self.files = None;
-            self.files_pending = None;
-            self.files_generation = 0;
+            self.files_error = None;
+            // Recheck external changes while keeping all previously loaded rows available.
+            if self.files.is_some() && self.files_pending.is_none() {
+                self.files_pending = Some(api.ipc("files", json!({})));
+            }
             self.action_pending = None;
             self.action_domains.clear();
             self.apply_pending = None;
             self.error = None;
             self.editor_open = false;
             self.pending_edit = None;
-            self.plugin = PluginState::default();
+            // A status query belongs to Claude even when another client becomes visible.
+            if self.plugin.pending.is_none() {
+                self.plugin.seen = None;
+            }
             self.pending_action = None;
+            self.pending_feature = None;
             self.open_direct_after_refresh = None;
             self.apply_open_direct = None;
             self.leave_after_plugin_disable = false;
@@ -1811,10 +1901,14 @@ impl Assistant {
             self.open_direct_api(api, &client);
         }
 
-        if self.files.is_none() && self.files_pending.is_none() && !api.loading {
+        if self.files.is_none() && self.files_pending.is_none() && self.files_error.is_none() {
             self.files_pending = Some(api.ipc("files", json!({})));
         }
-        if client == "claude" && self.plugin.pending.is_none() && !api.loading {
+        if client == "claude"
+            && self.plugin.pending.is_none()
+            && !self.plugin.install_confirm
+            && !api.loading
+        {
             let signature = claude_plugin_signature(&api.snapshot, self.files_generation);
             if self.plugin.seen != Some(signature) {
                 self.request_plugin(api, "status");
@@ -1826,6 +1920,16 @@ impl Assistant {
             ui.add_space(4.);
         }
 
+        if let Some(error) = &self.files_error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+            if ui.button(if en { "Retry" } else { "重试" }).clicked() {
+                self.files_error = None;
+                self.files_pending = Some(api.ipc("files", json!({})));
+            }
+        }
+        if self.files.is_none() && self.files_error.is_some() {
+            return;
+        }
         if self.files.is_none() {
             ui.add(egui::Label::new(
                 RichText::new(if en {
@@ -1845,7 +1949,11 @@ impl Assistant {
         let Some(files) = self.files.as_ref() else {
             return;
         };
-        let available: Vec<Value> = files.clone();
+        let available: Vec<Value> = files
+            .iter()
+            .filter(|file| file["client"] == client)
+            .cloned()
+            .collect();
         if self
             .selected
             .as_ref()
@@ -1878,26 +1986,14 @@ impl Assistant {
         if self.document.name != file["document"].as_str().unwrap_or_default()
             || self.document.domain != file["domain"].as_str().unwrap_or_default()
         {
-            self.document = Document::default();
-        }
-        if file["exists"] != false
-            && self.document.token.is_empty()
-            && self.document.pending.is_none()
-            && !self.document.failed
-            && !api.loading
-            && !api.committing
-        {
-            self.document.pending = Some((
-                api.ipc(
-                    "editor",
-                    json!({"domain":file["domain"],"document":file["document"]}),
-                ),
-                PendingKind::Read,
-            ));
+            self.document = Document {
+                name: file["document"].as_str().unwrap_or_default().to_owned(),
+                domain: file["domain"].as_str().unwrap_or_default().to_owned(),
+                ..Document::default()
+            };
         }
 
         let supports_api = matches!(client, "codex" | "claude" | "antigravity");
-        let document_ready = self.document.pending.is_none() && !self.document.token.is_empty();
         let busy = self.busy(api);
         if supports_api {
             let claude_document_ok = client != "claude"
@@ -1914,12 +2010,23 @@ impl Assistant {
             let antigravity_can_toggle = antigravity_mode_known
                 && (antigravity_configured || antigravity["client_available"] == true);
             let controls_ready = !busy
+                && (client != "claude" || self.plugin.pending.is_none())
+                && self.claude_refresh.is_none()
                 && !self.changed()
                 && self.document.pending.is_none()
                 && claude_document_ok
                 && (client == "antigravity" && antigravity_can_toggle
-                    || client != "antigravity" && (document_ready || file["exists"] == false));
-            let mut enabled = self.api_enabled(api, client);
+                    || client != "antigravity" && api.snapshot["domains"][client].is_object());
+            let mut enabled = if client == "claude" && self.leave_after_plugin_disable {
+                false
+            } else if client == "claude" {
+                self.claude_request
+                    .map(|(_, enabled)| enabled)
+                    .or(self.claude_refresh)
+                    .unwrap_or_else(|| self.api_enabled(api, client))
+            } else {
+                self.api_enabled(api, client)
+            };
             settings_field_row(
                 ui,
                 if en {
@@ -1930,44 +2037,31 @@ impl Assistant {
                 |ui| {
                     ui.add_enabled_ui(controls_ready, |ui| {
                         if switch(ui, &mut enabled).changed() {
-                            let action = if client == "antigravity" {
-                                "antigravity_api_set"
-                            } else if enabled {
-                                "use_local_api"
-                            } else {
-                                "leave_local_api"
-                            };
-                            let payload = if client == "claude" {
-                                let settings = if self.document.text.trim().is_empty() {
-                                    "{}"
+                            if client == "claude" {
+                                if !enabled
+                                    && self
+                                        .plugin
+                                        .state
+                                        .as_ref()
+                                        .is_some_and(|state| state["enabled"] == true)
+                                {
+                                    self.leave_after_plugin_disable = true;
+                                    self.request_plugin(api, "disable");
                                 } else {
-                                    self.document.text.as_str()
-                                };
-                                json!({"client":"claudeCode","settings_text":settings})
-                            } else if client == "antigravity" {
-                                json!({"enabled":enabled})
-                            } else {
-                                json!({})
-                            };
-                            self.action_domains = if client == "claude" {
-                                vec!["claude".into(), "clients".into()]
-                            } else {
-                                vec![client.to_owned()]
-                            };
-                            let plugin_enabled = client == "claude"
-                                && enabled == false
-                                && self
-                                    .plugin
-                                    .state
-                                    .as_ref()
-                                    .is_some_and(|state| state["enabled"] == true);
-                            if plugin_enabled {
-                                self.leave_after_plugin_disable = true;
-                                self.request_plugin(api, "disable");
-                            } else {
-                                self.pending_action = Some(action);
-                                self.action_pending = Some(api.dispatch(client, action, payload));
+                                    self.switch_claude_api(api, enabled);
+                                }
+                                return;
                             }
+                            let (action, payload) = if client == "antigravity" {
+                                ("antigravity_api_set", json!({"enabled":enabled}))
+                            } else if enabled {
+                                ("use_local_api", json!({}))
+                            } else {
+                                ("leave_local_api", json!({}))
+                            };
+                            self.action_domains = vec![client.to_owned()];
+                            self.pending_action = Some(action);
+                            self.action_pending = Some(api.dispatch(client, action, payload));
                         }
                     });
                 },
@@ -2076,7 +2170,7 @@ impl Assistant {
                         ui,
                         label,
                         Vec2::new(native_tight_button_width(ui, label).max(72.), 20.),
-                        !busy,
+                        !api.committing,
                         false,
                         NativeButtonKind::Secondary,
                     )
@@ -2125,6 +2219,7 @@ impl Assistant {
             }
         }
 
+        self.plugin_install_window(ui, api, en);
         self.confirm_window(ui, en);
         self.editor_window(ui, api, client, en, &file);
     }
@@ -2297,6 +2392,44 @@ impl Assistant {
             DecisionResult::Cancel => self.pending_edit = None,
             DecisionResult::Open => {}
         }
+    }
+
+    fn plugin_install_window(&mut self, ui: &mut Ui, api: &mut Api, en: bool) {
+        if !self.plugin.install_confirm {
+            return;
+        }
+        let title = if en {
+            "Install model list plugin"
+        } else {
+            "安装模型列表插件"
+        };
+        let message = if en {
+            "Install model-list-plugin to write the gateway's /v1/models entries and context windows into ~/.claude/settings.json?"
+        } else {
+            "安装 model-list-plugin，把网关 /v1/models 的模型与上下文窗口写入 ~/.claude/settings.json？"
+        };
+        let result = show_decision_viewport(
+            ui.ctx(),
+            "assistant-plugin-install-confirm",
+            egui::Id::new("assistant-plugin-install-confirm"),
+            title,
+            egui::Vec2::new(420., if en { 152. } else { 148. }),
+            |ui, native| {
+                if native {
+                    ui.add(egui::Label::new(RichText::new(title).size(13.).semibold()).truncate());
+                    ui.add_space(11.);
+                }
+                ui.add(egui::Label::new(RichText::new(message).size(13.)).wrap());
+                ui.add_space(11.);
+                decision_buttons(
+                    ui,
+                    if en { "Cancel" } else { "取消" },
+                    if en { "Install" } else { "安装" },
+                    true,
+                )
+            },
+        );
+        self.answer_plugin_install(api, result);
     }
 
     fn plugin_section(&mut self, ui: &mut Ui, api: &mut Api, en: bool) {
@@ -2502,7 +2635,11 @@ impl Assistant {
         busy: bool,
     ) {
         for (feature, enabled, title_en, title_zh, help_en, help_zh) in toggles {
-            let mut next = enabled;
+            let mut next = self
+                .pending_feature
+                .as_ref()
+                .filter(|(key, _)| *key == feature)
+                .map_or(enabled, |(_, value)| *value);
             let proxy_only = feature != "standalone_search" || self.api_enabled(api, "codex");
             let ready = !busy && !self.changed() && self.document.pending.is_none() && proxy_only;
             settings_field_row(ui, if en { &title_en } else { &title_zh }, |ui| {
@@ -2514,6 +2651,7 @@ impl Assistant {
                             "client_feature_set",
                             json!({"feature":feature,"enabled":next}),
                         ));
+                        self.pending_feature = Some((feature.clone(), next));
                     }
                 });
             });
@@ -2561,26 +2699,9 @@ impl Assistant {
 
     fn handle_direct_completions(&mut self, api: &mut Api) {
         let clients: Vec<String> = self.direct.keys().cloned().collect();
-        for client in &clients {
-            let Some(id) = self
-                .direct
-                .get(client)
-                .and_then(|direct| direct.snapshot_pending)
-            else {
-                continue;
-            };
-            let Some(result) = api.take(id) else {
-                continue;
-            };
-            let Some(direct) = self.direct.get_mut(client) else {
-                continue;
-            };
-            direct.snapshot_pending = None;
-            if direct.pending.is_some() || direct.saving {
-                continue;
-            }
-            if let Ok(value) = result {
-                let connection = &value["snapshot"]["domains"][client.as_str()]["direct_api"];
+        for (client, direct) in &mut self.direct {
+            let connection = &api.snapshot["domains"][client.as_str()]["direct_api"];
+            if connection.is_object() {
                 direct.adopt_snapshot(connection);
             }
         }
@@ -2665,23 +2786,16 @@ impl Assistant {
         }
         let now = ctx.input(|input| input.time);
         let last_poll = *direct.last_snapshot_poll.get_or_insert(now);
-        let poll_blocked = direct.pending.is_some() || direct.saving || direct.key_edited;
-        if !poll_blocked
-            && direct.snapshot_pending.is_none()
-            && now - last_poll >= DIRECT_API_POLL_SECONDS
-        {
+        if now - last_poll >= DIRECT_API_POLL_SECONDS {
             direct.last_snapshot_poll = Some(now);
-            direct.snapshot_pending = Some(api.ipc("snapshot", json!({})));
+            if !api.loading && !direct.saving && direct.pending.is_none() {
+                api.refresh();
+            }
         }
-        if direct.snapshot_pending.is_none() {
-            let elapsed = direct
-                .last_snapshot_poll
-                .map(|last| now - last)
-                .unwrap_or_default();
-            ctx.request_repaint_after(Duration::from_secs_f64(
-                (DIRECT_API_POLL_SECONDS - elapsed).max(0.01),
-            ));
-        }
+        let elapsed = now - direct.last_snapshot_poll.unwrap_or(now);
+        ctx.request_repaint_after(Duration::from_secs_f64(
+            (DIRECT_API_POLL_SECONDS - elapsed).max(0.01),
+        ));
         let key_ready = direct.key.loaded() && !direct.key.busy();
         let busy = direct.pending.is_some() || direct.saving || direct.key.busy();
         let locked = direct.pending.is_some() || direct.saving;
@@ -2746,7 +2860,7 @@ impl Assistant {
                                                 && direct_api_url_key(&direct.base_url)
                                                     != direct_api_url_key(&direct.baseline_base_url)
                                             {
-                                                direct.key.discard_prefilled();
+                                                direct.key.discard_prefilled(api);
                                                 direct.key_reset = true;
                                             }
                                         },
@@ -2795,7 +2909,7 @@ impl Assistant {
                                                     && !direct.key_edited
                                                     && !direct.key_reset
                                                 {
-                                                    direct.key.discard_prefilled();
+                                                    direct.key.discard_prefilled(api);
                                                     direct.key_reset = true;
                                                 }
                                             },
@@ -2808,7 +2922,7 @@ impl Assistant {
                                         |ui| {
                                             let width = ui.available_width().max(120.);
                                             let enabled = !locked && key_ready;
-                                            let response = crate::settings::native_password_field(
+                                            let response = crate::settings::native_text_field(
                                                 ui,
                                                 ("direct-api-key", client),
                                                 &mut direct.key.value,
@@ -2927,7 +3041,7 @@ impl Assistant {
                                 ui,
                                 close_label,
                                 Vec2::new(native_tight_button_width(ui, close_label).max(72.), 20.),
-                                !busy,
+                                !locked,
                                 false,
                                 NativeButtonKind::Secondary,
                             )
@@ -2995,7 +3109,7 @@ impl Assistant {
         }
         if close_requested && direct.pending.is_none() && !direct.saving {
             direct.open = false;
-            direct.key = SecretField::default();
+            direct.key.discard_prefilled(api);
             true
         } else {
             false
@@ -3171,7 +3285,6 @@ impl Assistant {
                 });
                 if self.document.token.is_empty()
                     && self.document.pending.is_none()
-                    && !api.loading
                     && !api.committing
                     && file["exists"] != false
                 {
@@ -3411,11 +3524,344 @@ mod tests {
     use super::*;
 
     #[test]
+    fn feature_apply_refreshes_files_without_clearing_the_pane() {
+        let mut api = Api::new(
+            egui::Context::default(),
+            "http://127.0.0.1:9".into(),
+            None,
+            None,
+        );
+        let mut assistant = Assistant {
+            client: "claude".into(),
+            files: Some(vec![json!({"id":"settings"})]),
+            apply_pending: Some(42),
+            pending_feature: Some(("auto_memory".into(), true)),
+            ..Assistant::default()
+        };
+        api.insert_test_reply(42, Ok(json!({"revision":2})));
+        assistant.handle_completions(&mut api);
+        assert!(assistant.files.is_some());
+        assert!(assistant.files_pending.is_some());
+        assert!(assistant.pending_feature.is_some());
+        api.loading = false;
+        assistant.handle_completions(&mut api);
+        assert!(assistant.pending_feature.is_none());
+    }
+
+    #[test]
+    fn external_file_failure_stops_automatic_retries() {
+        let ctx = egui::Context::default();
+        crate::install_style(&ctx);
+        let mut api = Api::new(ctx.clone(), "http://127.0.0.1:9".into(), None, None);
+        api.snapshot = json!({"revision":1,"domains":{"codex":{}}}).into();
+        let mut assistant = Assistant {
+            client: "codex".into(),
+            files_pending: Some(712),
+            ..Assistant::default()
+        };
+        api.insert_test_reply(712, Err("read failed".into()));
+        for _ in 0..3 {
+            let _ = ctx.run_ui(Default::default(), |ui| {
+                assistant.show(ui, &mut api, "codex")
+            });
+            assert_eq!(assistant.files_error.as_deref(), Some("read failed"));
+            assert!(assistant.files_pending.is_none());
+        }
+    }
+
+    #[test]
+    fn client_navigation_reuses_rows_during_file_and_plugin_reads() {
+        let ctx = egui::Context::default();
+        crate::install_style(&ctx);
+        let mut api = Api::new(ctx.clone(), "http://127.0.0.1:9".into(), None, None);
+        api.snapshot = json!({"revision":1,"domains":{"claude":{},"codex":{}}}).into();
+        let mut assistant = Assistant {
+            client: "codex".into(),
+            files: Some(vec![
+                json!({"client":"claude","id":"settings","domain":"claude","document":"settings","name":"settings.json","exists":true}),
+            ]),
+            files_pending: Some(713),
+            ..Assistant::default()
+        };
+        assistant.plugin.pending = Some((714, "status".into()));
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            assistant.show(ui, &mut api, "claude")
+        });
+        assert_eq!(assistant.selected.as_deref(), Some("settings"));
+        assert_eq!(assistant.files_pending, Some(713));
+        assert_eq!(assistant.plugin.pending.as_ref().map(|p| p.0), Some(714));
+        assert!(assistant.document.pending.is_none());
+        assert!(!assistant.busy(&api));
+    }
+
+    #[test]
+    fn claude_api_switch_keeps_client_files_visible_during_snapshot_refresh() {
+        let ctx = egui::Context::default();
+        crate::install_style(&ctx);
+        let mut api = Api::new(ctx.clone(), "http://127.0.0.1:9".into(), None, None);
+        api.snapshot = json!({"language":"en","revision":1,"domains":{}}).into();
+        api.loading = false;
+
+        let files = vec![json!({
+            "client":"claude",
+            "id":"settings",
+            "domain":"claude",
+            "document":"settings",
+            "name":"settings.json",
+            "exists":false,
+            "path":"/tmp/settings.json",
+            "display_path":"/tmp/settings.json"
+        })];
+        let mut assistant = Assistant {
+            client: "claude".into(),
+            files: Some(files.clone()),
+            ..Assistant::default()
+        };
+        assistant.switch_claude_api(&mut api, true);
+        let (request, _) = assistant.claude_request.unwrap();
+        api.insert_test_reply(request, Ok(json!({"applied":true,"staged":false})));
+
+        assistant.poll_claude_api(&mut api);
+
+        let frame = ctx.run_ui(Default::default(), |ui| {
+            assistant.show(ui, &mut api, "claude");
+        });
+        let visible = |label: &str| {
+            frame.shapes.iter().any(|item| {
+                matches!(&item.shape, egui::Shape::Text(text) if text.galley.text() == label)
+            })
+        };
+        assert!(visible("Use Young Router API"));
+        assert!(visible("settings.json"));
+        assert!(!visible("Loading client files…"));
+        assert!(api.loading);
+        assert_eq!(assistant.claude_refresh, Some(true));
+
+        let refresh = assistant
+            .files_pending
+            .expect("background file list request");
+        let mut updated = files[0].clone();
+        updated["exists"] = true.into();
+        api.insert_test_reply(refresh, Ok(json!({"files":[updated]})));
+        assistant.handle_completions(&mut api);
+        assert_eq!(assistant.files, Some(vec![updated]));
+    }
+
+    fn claude_api_fixture(ctx: &egui::Context) -> (Assistant, Api) {
+        let mut api = Api::new(ctx.clone(), "http://127.0.0.1:9".into(), None, None);
+        api.snapshot = json!({"language":"en","revision":1,"domains":{}}).into();
+        api.loading = false;
+        let assistant = Assistant {
+            client: "claude".into(),
+            ..Assistant::default()
+        };
+        (assistant, api)
+    }
+
+    fn enable_claude_api(assistant: &mut Assistant, api: &mut Api) {
+        assistant.switch_claude_api(api, true);
+        let (request, _) = assistant.claude_request.unwrap();
+        api.insert_test_reply(request, Ok(json!({"applied":true,"staged":false})));
+        assistant.poll_claude_api(api);
+        assert!(api.loading);
+        assert!(assistant.plugin.pending.is_none());
+        api.loading = false;
+        assistant.poll_claude_api(api);
+    }
+
+    #[test]
+    fn claude_api_offer_waits_for_snapshot_refresh_before_plugin_status() {
+        let ctx = egui::Context::default();
+        crate::install_style(&ctx);
+        let (mut assistant, mut api) = claude_api_fixture(&ctx);
+        assistant.switch_claude_api(&mut api, true);
+        let (request, _) = assistant.claude_request.unwrap();
+        api.insert_test_reply(
+            request,
+            Ok(json!({"revision":2,"applied":true,"staged":false})),
+        );
+        assistant.poll_claude_api(&mut api);
+        assert!(assistant.plugin.offer);
+        assert!(assistant.plugin.pending.is_none());
+        assert!(api.loading);
+        assistant.poll_claude_api(&mut api);
+        assert!(assistant.plugin.pending.is_none());
+
+        api.loading = false;
+        assistant.poll_claude_api(&mut api);
+        assert_eq!(
+            assistant.plugin.pending.as_ref().map(|(_, op)| op.as_str()),
+            Some("status")
+        );
+    }
+
+    #[test]
+    fn claude_api_enable_hands_an_installed_plugin_to_takeover() {
+        let ctx = egui::Context::default();
+        crate::install_style(&ctx);
+        let (mut assistant, mut api) = claude_api_fixture(&ctx);
+        enable_claude_api(&mut assistant, &mut api);
+
+        let (status, operation) = assistant
+            .plugin
+            .pending
+            .clone()
+            .expect("plugin status request");
+        assert_eq!(operation, "status");
+        assert!(assistant.plugin.offer);
+        api.insert_test_reply(
+            status,
+            Ok(json!({"action_summary":{"installed":true,"available":true,"enabled":false}})),
+        );
+        assistant.handle_completions(&mut api);
+
+        let (takeover, operation) = assistant.plugin.pending.clone().expect("takeover request");
+        assert_eq!(operation, "takeover");
+        api.insert_test_reply(
+            takeover,
+            Ok(json!({"action_summary":{"installed":true,"available":true,"enabled":true}})),
+        );
+        assistant.handle_completions(&mut api);
+
+        assert!(!assistant.plugin.offer);
+        assert!(assistant.plugin.pending.is_none());
+        assert_eq!(
+            assistant.plugin.state.as_ref().unwrap()["enabled"],
+            json!(true)
+        );
+    }
+
+    #[test]
+    fn claude_api_enable_prompts_for_missing_plugin_then_takes_over_after_install() {
+        let ctx = egui::Context::default();
+        crate::install_style(&ctx);
+        let (mut assistant, mut api) = claude_api_fixture(&ctx);
+        enable_claude_api(&mut assistant, &mut api);
+
+        let (status, _) = assistant
+            .plugin
+            .pending
+            .clone()
+            .expect("plugin status request");
+        api.insert_test_reply(
+            status,
+            Ok(json!({"action_summary":{"installed":false,"available":true,"enabled":false}})),
+        );
+        assistant.handle_completions(&mut api);
+
+        assert!(assistant.plugin.install_confirm);
+        assert!(assistant.plugin.pending.is_none());
+        assistant.answer_plugin_install(&mut api, DecisionResult::Confirm);
+        let (install, operation) = assistant.plugin.pending.clone().expect("install request");
+        assert_eq!(operation, "install");
+        assert!(!assistant.plugin.install_confirm);
+        api.insert_test_reply(
+            install,
+            Ok(json!({"action_summary":{"installed":true,"available":true,"enabled":false}})),
+        );
+        assistant.handle_completions(&mut api);
+
+        let (takeover, operation) = assistant
+            .plugin
+            .pending
+            .clone()
+            .expect("takeover after install");
+        assert_eq!(operation, "takeover");
+        api.insert_test_reply(
+            takeover,
+            Ok(json!({"action_summary":{"installed":true,"available":true,"enabled":true}})),
+        );
+        assistant.handle_completions(&mut api);
+
+        assert!(!assistant.plugin.offer);
+        assert!(assistant.plugin.pending.is_none());
+        assert_eq!(
+            assistant.plugin.state.as_ref().unwrap()["enabled"],
+            json!(true)
+        );
+    }
+
+    #[test]
+    fn claude_api_enable_stops_when_the_plugin_cli_is_unavailable() {
+        let ctx = egui::Context::default();
+        crate::install_style(&ctx);
+        let (mut assistant, mut api) = claude_api_fixture(&ctx);
+        enable_claude_api(&mut assistant, &mut api);
+
+        let (status, _) = assistant
+            .plugin
+            .pending
+            .clone()
+            .expect("plugin status request");
+        api.insert_test_reply(
+            status,
+            Ok(json!({"action_summary":{"installed":false,"available":false,"enabled":false}})),
+        );
+        assistant.handle_completions(&mut api);
+
+        assert!(!assistant.plugin.offer);
+        assert!(!assistant.plugin.install_confirm);
+        assert!(assistant.plugin.pending.is_none());
+        assert_eq!(
+            api.message,
+            Some((false, "Claude Code CLI not found".to_owned()))
+        );
+    }
+
+    #[test]
+    fn claude_plugin_install_prompt_can_be_cancelled() {
+        let ctx = egui::Context::default();
+        crate::install_style(&ctx);
+        let (mut assistant, mut api) = claude_api_fixture(&ctx);
+        enable_claude_api(&mut assistant, &mut api);
+
+        let (status, _) = assistant
+            .plugin
+            .pending
+            .clone()
+            .expect("plugin status request");
+        api.insert_test_reply(
+            status,
+            Ok(json!({"action_summary":{"installed":false,"available":true,"enabled":false}})),
+        );
+        assistant.handle_completions(&mut api);
+        assert!(assistant.plugin.install_confirm);
+
+        assistant.answer_plugin_install(&mut api, DecisionResult::Cancel);
+        assert!(!assistant.plugin.offer);
+        assert!(!assistant.plugin.install_confirm);
+        assert!(assistant.plugin.pending.is_none());
+    }
+
+    #[test]
+    fn claude_plugin_status_refresh_does_not_take_over_without_an_api_offer() {
+        let ctx = egui::Context::default();
+        crate::install_style(&ctx);
+        let (mut assistant, mut api) = claude_api_fixture(&ctx);
+        assistant.request_plugin(&mut api, "status");
+
+        let (status, _) = assistant
+            .plugin
+            .pending
+            .clone()
+            .expect("plugin status request");
+        api.insert_test_reply(
+            status,
+            Ok(json!({"action_summary":{"installed":true,"available":true,"enabled":false}})),
+        );
+        assistant.handle_completions(&mut api);
+
+        assert!(assistant.plugin.pending.is_none());
+        assert!(!assistant.plugin.offer);
+        assert!(!assistant.plugin.install_confirm);
+    }
+
+    #[test]
     fn embedded_editor_keeps_discard_prompt_until_cancelled() {
         let ctx = egui::Context::default();
         crate::install_style(&ctx);
         let mut api = Api::new(ctx.clone(), "http://127.0.0.1:9".into(), None, None);
-        api.snapshot = json!({"language":"en","revision":1,"domains":{}});
+        api.snapshot = json!({"language":"en","revision":1,"domains":{}}).into();
         let file = json!({"name":"test.toml", "exists":true});
         let mut editor = Assistant::default();
         editor.begin_edit(file.clone());

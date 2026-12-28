@@ -2,7 +2,16 @@ use super::*;
 
 #[tokio::test]
 async fn managed_service_reads_use_provider_dispatch_summary_without_staging() {
-    let server = Server::start(include_str!("../../config.example.yaml"));
+    let server = Server::start_with_env(
+        include_str!("../../config.example.yaml"),
+        &[
+            ("OUR_FREE_MODEL_BASE".into(), "http://127.0.0.1:1".into()),
+            (
+                "OUR_FREE_MODEL_KILO_BASE".into(),
+                "http://127.0.0.1:2/api/v1".into(),
+            ),
+        ],
+    );
     let cookie = server.login_cookie().await;
     for operation in [
         "workbuddy_status",
@@ -30,6 +39,24 @@ async fn managed_service_reads_use_provider_dispatch_summary_without_staging() {
             response["result"]["action_summary"]["operation"], operation,
             "{operation}: {response}"
         );
+        if operation == "our_free_model_status" {
+            let versions: Value =
+                serde_json::from_str(include_str!("../../src/upstream/versions.json")).unwrap();
+            let providers = response["result"]["action_summary"]["providers"]
+                .as_object()
+                .unwrap();
+            assert_eq!(providers.len(), 2);
+            for status in providers.values() {
+                assert_eq!(status["version"], versions["dsh-our-free-model"]);
+            }
+        }
+        if operation == "our_free_model_models" {
+            assert_eq!(response["result"]["action_summary"]["available"], false);
+            assert_eq!(
+                response["result"]["action_summary"]["detail"],
+                "upstream_unavailable"
+            );
+        }
         let snapshot = server.ipc(&cookie, "snapshot", json!({})).await;
         assert_eq!(snapshot["result"]["snapshot"]["revision"], 0);
     }

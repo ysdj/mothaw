@@ -19,15 +19,7 @@ const SECRET: Failure = (
     "The requested secret field is unavailable",
 );
 pub(crate) fn data_path(config: &Path, name: &str) -> PathBuf {
-    let parent = config.parent().unwrap_or_else(|| Path::new(""));
-    if parent
-        .file_name()
-        .is_some_and(|part| part == ".litellm-runtime")
-    {
-        parent.join(name)
-    } else {
-        parent.join(".litellm-runtime").join(name)
-    }
+    crate::runtime_paths::runtime_directory(config).join(name)
 }
 #[derive(Clone, Default)]
 pub struct Relay {
@@ -960,28 +952,25 @@ fn site_key(value: &str) -> Option<(String, String, Option<u16>)> {
     }
     Some((scheme, host, parsed.port()))
 }
-pub(crate) fn browser_account_prefill(
+fn browser_account(
     config: &Path,
     account_id: &str,
     kind: &str,
     stated_origin: &str,
-) -> Option<(String, String, bool)> {
+) -> Option<Value> {
     let raw = read(config).ok()?;
     let doc = parse(raw.as_deref()).ok()?;
-    let expected = station_origin_key(&json!(stated_origin)).ok()?;
+    let expected = origin(&json!(stated_origin)).ok()?;
     let account = rows(&doc, "accounts")
         .iter()
         .find(|account| account["id"] == account_id && account["type"] == kind)?;
+    // Provider matching can fold www aliases. Passwords and cookies must stay on the exact station.
     rows(&doc, "stations").iter().find(|station| {
         station["id"] == account["station_id"]
             && station["type"] == kind
-            && station_origin_key(&station["origin"]).ok().as_ref() == Some(&expected)
+            && origin(&station["origin"]).ok().as_ref() == Some(&expected)
     })?;
-    Some((
-        text(&account["username"]).to_owned(),
-        text(&account["password"]).to_owned(),
-        account["remember_password"] == true,
-    ))
+    Some(account.clone())
 }
 #[cfg(test)]
 pub(crate) fn browser_account_matches(
@@ -990,7 +979,7 @@ pub(crate) fn browser_account_matches(
     kind: &str,
     stated_origin: &str,
 ) -> bool {
-    browser_account_prefill(config, account_id, kind, stated_origin).is_some()
+    browser_account(config, account_id, kind, stated_origin).is_some()
 }
 fn rows<'a>(v: &'a Value, key: &str) -> &'a [Value] {
     v[key].as_array().unwrap()
@@ -3453,6 +3442,12 @@ mod browser_account_tests {
             "account-a",
             "newapi",
             "https://other.example"
+        ));
+        assert!(!browser_account_matches(
+            &config,
+            "account-a",
+            "newapi",
+            "https://www.relay.example"
         ));
         assert!(!browser_account_matches(
             &config,

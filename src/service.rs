@@ -8,6 +8,9 @@ use std::{
 };
 use tokio::runtime::{Handle, RuntimeFlavor};
 
+#[cfg(target_os = "macos")]
+pub(crate) mod handoff;
+
 const PORT_OCCUPIED: Failure = (
     "port_occupied",
     "The local port is occupied by another process",
@@ -114,7 +117,7 @@ impl Drop for TrackedStream {
 }
 
 struct TrackedListener {
-    inner: tokio::net::TcpListener,
+    inner: std::sync::Arc<tokio::net::TcpListener>,
     connections: std::sync::Arc<GatewayConnections>,
 }
 
@@ -147,15 +150,29 @@ impl axum::serve::Listener for TrackedListener {
 }
 
 struct GatewayListener {
-    abort: tokio::task::AbortHandle,
+    task: tokio::task::JoinHandle<()>,
+    drain: tokio::sync::oneshot::Sender<()>,
+    #[cfg(target_os = "macos")]
+    socket: std::sync::Arc<tokio::net::TcpListener>,
     done: mpsc::Receiver<()>,
     waitable: bool,
     connections: std::sync::Arc<GatewayConnections>,
 }
 
 impl GatewayListener {
+    async fn finish(mut self) {
+        let _ = self.drain.send(());
+        if tokio::time::timeout(Duration::from_secs(300), &mut self.task)
+            .await
+            .is_err()
+        {
+            self.task.abort();
+            self.connections.shutdown_all();
+        }
+    }
+
     fn stop(self) {
-        self.abort.abort();
+        self.task.abort();
         self.connections.shutdown_all();
         if !self.waitable {
             return;
@@ -176,7 +193,7 @@ impl GatewayListener {
     }
 
     fn is_alive(&self) -> bool {
-        !self.abort.is_finished()
+        !self.task.is_finished()
     }
 }
 
@@ -465,26 +482,56 @@ impl Runtime {
         }
     }
 
+    fn take_listener(&self) -> Option<GatewayListener> {
+        let mut state = self.state.lock().unwrap();
+        state.prepared.take();
+        state.port_conflict = None;
+        state.listener.take()
+    }
+
     pub(crate) fn stop_internal(&self, app: &Shared) -> Result<(), Failure> {
-        let listener = {
-            let mut state = self.state.lock().unwrap();
-            state.prepared.take();
-            state.listener.take()
-        };
-        if let Some(listener) = listener {
+        if let Some(listener) = self.take_listener() {
             listener.stop();
         }
         set_running(app, false);
         set_failure(app, None);
-        let mut state = self.state.lock().unwrap();
-        state.port_conflict = None;
         Ok(())
     }
 
-    pub(crate) fn stop(&self, app: &Shared) -> Result<(), Failure> {
-        self.stop_internal(app)?;
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn prepare_update(&self, runtime: &std::path::Path) {
+        let path = runtime.join(format!("dev-loop-{}.sock", std::process::id()));
+        if !path.exists() {
+            return;
+        }
+        let socket = {
+            let state = self.state.lock().unwrap();
+            let Some(listener) = &state.listener else {
+                return;
+            };
+            listener.socket.clone()
+        };
+        let offer = tokio::task::spawn_blocking(move || handoff::offer(&path, &socket));
+        if let Err(err) = offer.await.expect("listener handoff task panicked") {
+            eprintln!("Could not pass the gateway listener to dev-loop: {err}");
+            return;
+        }
+        // dev-loop owns the listening socket now. Disconnect accepted streams
+        // so clients can reconnect to the replacement immediately.
+        if let Some(listener) = self.take_listener() {
+            listener.stop();
+        }
+    }
+
+    pub(crate) async fn shutdown(&self, app: &Shared) {
+        // On process exit the supervisor has stopped. Finish accepted HTTP
+        // response bodies, including requests still waiting for a first frame.
+        if let Some(listener) = self.take_listener() {
+            listener.finish().await;
+        }
+        set_running(app, false);
+        set_failure(app, None);
         crate::core::Core::persist_shutdown_metadata(app, "app_exit");
-        Ok(())
     }
 
     pub(crate) fn restart(&self, app: &Shared) -> Result<(), Failure> {
@@ -701,23 +748,31 @@ fn spawn_listener(app: &Shared, listener: tokio::net::TcpListener) -> io::Result
     let (done_tx, done) = mpsc::channel();
     let router = crate::gateway_router(app.clone());
     let connections = std::sync::Arc::new(GatewayConnections::default());
+    let listener = std::sync::Arc::new(listener);
     let tracked = TrackedListener {
-        inner: listener,
+        inner: listener.clone(),
         connections: connections.clone(),
     };
     // `ConnectInfo<SocketAddr>` is implemented for the `TapIo` listener
     // wrapper, not for an arbitrary `Listener`.
     let tracked = axum::serve::ListenerExt::tap_io(tracked, |_| {});
+    let (drain, shutdown) = tokio::sync::oneshot::channel();
     let task = handle.spawn(async move {
         let _done = done_tx;
         let _ = axum::serve(
             tracked,
             router.into_make_service_with_connect_info::<SocketAddr>(),
         )
+        .with_graceful_shutdown(async move {
+            let _ = shutdown.await;
+        })
         .await;
     });
     Ok(GatewayListener {
-        abort: task.abort_handle(),
+        task,
+        drain,
+        #[cfg(target_os = "macos")]
+        socket: listener,
         done,
         waitable,
         connections,

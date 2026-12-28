@@ -13,7 +13,9 @@ pub(crate) struct Settings {
     pending: Option<(u64, bool)>,
     tab: usize,
     filter: String,
-    log: Option<Value>,
+    log: Option<std::sync::Arc<Value>>,
+    log_revision: Option<u64>,
+    cached_logs: HashMap<&'static str, (u64, std::sync::Arc<Value>)>,
     logs_id: Option<u64>,
     logs_request_tab: Option<&'static str>,
     logs_control_pending: Option<(u64, &'static str)>,
@@ -27,6 +29,9 @@ pub(crate) struct Settings {
     log_filter_changed_at: Option<f64>,
     log_filter_queued: bool,
     log_last_poll: Option<f64>,
+    /// When an older page of requests may be asked for again after a load
+    /// that failed.
+    logs_older_retry_at: Option<f64>,
     online_usage_source: String,
     online_usage_pending_source: Option<String>,
     online_usage_pending_action: Option<&'static str>,
@@ -42,6 +47,8 @@ pub(crate) struct Settings {
     /// A user-resized column keeps its width across polls, as the original
     /// AppKit table's user-resized columns do.
     log_column_widths: HashMap<(&'static str, &'static str), f32>,
+    log_layout_signature: Option<(&'static str, bool, u32)>,
+    log_layout_columns: Vec<(&'static str, f32, &'static str)>,
     service_preference_pending: Option<(u64, &'static str)>,
     hide_window_requested: bool,
     service_action_pending: Option<(u64, &'static str)>,
@@ -59,7 +66,6 @@ pub(crate) struct Settings {
     general_port_dirty: bool,
     general_port_pending: Option<u64>,
     general_port_error: Option<String>,
-    general_web_url_request: Option<u64>,
     webdav_open: bool,
     webdav_sync_pending: Option<(u64, &'static str)>,
     webdav_compare_pending: Option<(u64, String)>,
@@ -71,14 +77,22 @@ pub(crate) struct Settings {
     webdav_secret_staged: bool,
     webdav_error: Option<String>,
     webdav_status: Option<String>,
+    webdav_refresh_at: f64,
 }
 
 const ROUTE_TRACE_SCROLL_IDLE_SECONDS: f64 = 0.15;
+/// How close to the end of the request list, in points, older rows start
+/// loading: four rows.
+const LOGS_LOAD_OLDER_MARGIN: f32 = 88.;
+/// How long an automatic load of older requests waits after one failed.
+const LOGS_LOAD_OLDER_RETRY_SECONDS: f64 = 5.;
 
 #[derive(Default)]
 struct RouteTraceScrollState {
-    visible: Vec<RouteTraceRequest>,
-    pending: Option<Vec<RouteTraceRequest>>,
+    visible: std::sync::Arc<Vec<RouteTraceRequest>>,
+    grouped: Option<(bool, std::sync::Arc<Vec<RouteTraceRequest>>)>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pending: Option<(bool, std::sync::mpsc::Receiver<Vec<RouteTraceRequest>>)>,
     scrolling: bool,
     idle_at: Option<f64>,
     sidebar_offset: egui::Vec2,
@@ -90,26 +104,69 @@ impl RouteTraceScrollState {
         *self = Self::default();
     }
 
-    /// Keep the list that was on screen while either route-trace scroller is moving.  The
-    /// original `RouteTraceWorkspace` keeps `visibleRequests` untouched until
-    /// 150 ms after the last scroll event, then takes the latest prop value.
+    fn grouped_requests(
+        &mut self,
+        log: &std::sync::Arc<Value>,
+        en: bool,
+        ctx: &egui::Context,
+    ) -> Result<Option<std::sync::Arc<Vec<RouteTraceRequest>>>, &'static str> {
+        if let Some((english, requests)) = &self.grouped
+            && *english == en
+        {
+            return Ok(Some(requests.clone()));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let requests = {
+            if self
+                .pending
+                .as_ref()
+                .is_none_or(|(english, _)| *english != en)
+            {
+                let (tx, rx) = std::sync::mpsc::channel();
+                self.pending = Some((en, rx));
+                let log = log.clone();
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    if tx.send(route_trace_requests(&log, en)).is_ok() {
+                        ctx.request_repaint();
+                    }
+                });
+                return Ok(None);
+            }
+            let (_, rx) = self.pending.as_ref().expect("pending trace grouping");
+            match rx.try_recv() {
+                Ok(rows) => {
+                    self.pending = None;
+                    std::sync::Arc::new(rows)
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => return Ok(None),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    return Err(if en {
+                        "Route trace grouping failed"
+                    } else {
+                        "路由跟踪分组失败"
+                    });
+                }
+            }
+        };
+        #[cfg(target_arch = "wasm32")]
+        let requests = std::sync::Arc::new(route_trace_requests(log, en));
+        self.grouped = Some((en, requests.clone()));
+        Ok(Some(requests))
+    }
+
+    // Keep the visible requests fixed until both scrollers have settled.
     fn requests_for_frame(
         &mut self,
-        requests: Vec<RouteTraceRequest>,
+        requests: std::sync::Arc<Vec<RouteTraceRequest>>,
         now: f64,
-    ) -> Vec<RouteTraceRequest> {
+    ) -> std::sync::Arc<Vec<RouteTraceRequest>> {
         if self.idle_at.is_some_and(|deadline| now >= deadline) {
             self.scrolling = false;
             self.idle_at = None;
-            if let Some(pending) = self.pending.take() {
-                self.visible = pending;
-            }
         }
-        if self.scrolling {
-            self.pending = Some(requests);
-        } else {
+        if !self.scrolling {
             self.visible = requests;
-            self.pending = None;
         }
         self.visible.clone()
     }
@@ -346,7 +403,11 @@ impl SecretField {
         self.error = None;
     }
 
-    pub(crate) fn discard_prefilled(&mut self) {
+    pub(crate) fn discard_prefilled(&mut self, api: &mut Api) {
+        if let Some((id, SecretStep::ReadCapability | SecretStep::ReadValue)) = self.pending {
+            api.discard_read(id);
+            self.pending = None;
+        }
         self.value.clear();
         self.baseline.clear();
         self.present = false;
@@ -462,6 +523,7 @@ impl Settings {
             _ => 0,
         };
         self.log = None;
+        self.log_revision = None;
         self.log_error = None;
         self.filter.clear();
         self.log_filter_queued = false;
@@ -479,12 +541,7 @@ impl Settings {
         self.webdav_open = true;
     }
 
-    pub fn general(
-        &mut self,
-        ui: &mut egui::Ui,
-        api: &mut Api,
-        language: &mut crate::language::Language,
-    ) {
+    pub fn general(&mut self, ui: &mut egui::Ui, api: &mut Api) {
         let en = api.english();
         if let Some(outcome) = self.general_master_key.poll(api) {
             match outcome {
@@ -547,19 +604,6 @@ impl Settings {
                 }
             }
         }
-        if let Some(id) = self.general_web_url_request
-            && let Some(result) = api.take(id)
-        {
-            self.general_web_url_request = None;
-            match result {
-                Ok(value) => {
-                    if let Some(url) = value["url"].as_str() {
-                        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
-                    }
-                }
-                Err(error) => api.error(error),
-            }
-        }
         if let Some(id) = self.general_port_pending
             && let Some(result) = api.take(id)
         {
@@ -613,7 +657,7 @@ impl Settings {
         ui.add_space(4.);
         ui.vertical(|ui| {
             settings_field_row(ui, if en { "Language" } else { "语言" }, |ui| {
-                language.show(ui, api, en);
+                crate::language::show(ui, api, en);
             });
         });
 
@@ -709,7 +753,7 @@ impl Settings {
                             let service_busy = self.service_action_pending.is_some();
                             let enabled = crate::providers::busy_action_enabled(
                                 service_busy,
-                                api.busy || api.committing || api.loading,
+                                api.busy || api.committing,
                             );
                             let kind = if restart {
                                 crate::providers::NativeButtonKind::Secondary
@@ -827,49 +871,33 @@ impl Settings {
                     ui.colored_label(ui.tokens().destructive, error);
                 });
             }
-            ui.horizontal(|ui| {
-                ui.add_space(142.);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(if en {
-                            if !conflict_port.is_empty() {
-                                format!(
-                                    "Port {conflict_port} is occupied: a start stays on this port instead of moving to another one."
-                                )
-                            } else if host_stated {
-                                "This host states the port its reverse proxy and health probe name; change the port where that service is configured."
-                                    .into()
-                            } else {
-                                format!(
-                                    "Default: {port_default} · An occupied port stops the service from starting; end the process holding it from the service row above."
-                                )
-                            }
-                        } else {
-                            if !conflict_port.is_empty() {
-                                format!(
-                                    "端口 {conflict_port} 已被占用：启动会停在这个端口上，不会换到别的端口。"
-                                )
-                            } else if host_stated {
-                                "端口由这台主机的服务自己声明（反向代理和健康检查都指向它）；要换端口，改的是那个服务的配置。"
-                                    .into()
-                            } else {
-                                format!(
-                                    "默认值: {port_default} · 端口被占用时服务不会启动，需要在上面「服务」一行结束占用它的进程。"
-                                )
-                            }
-                        })
-                        .size(12.)
-                        .color(ui.tokens().muted_foreground),
-                    )
-                    .wrap(),
-                );
-            });
+            let port_notice = if !conflict_port.is_empty() {
+                Some(if en {
+                    format!("Port {conflict_port} is occupied.")
+                } else {
+                    format!("端口 {conflict_port} 已被占用。")
+                })
+            } else if host_stated {
+                Some(if en {
+                    "Change the port in the host service configuration.".to_owned()
+                } else {
+                    "请在主机服务配置中修改端口。".to_owned()
+                })
+            } else {
+                None
+            };
+            if let Some(notice) = port_notice {
+                ui.horizontal(|ui| {
+                    ui.add_space(142.);
+                    ui.add(egui::Label::new(RichText::new(notice).size(12.).color(ui.tokens().muted_foreground)).wrap());
+                });
+            }
             ui.add_space(6.);
             settings_field_row(ui, if en { "API key" } else { "API 密钥" }, |ui| {
                 let enabled = self.general_master_key.loaded()
                     && !self.general_master_key.busy()
                     && !api.committing;
-                let response = native_password_field(
+                let response = native_text_field(
                     ui,
                     "general-master-key",
                     &mut self.general_master_key.value,
@@ -916,77 +944,67 @@ impl Settings {
         ));
         ui.add_space(6.);
         ui.vertical(|ui| {
-            settings_field_row(ui, if en { "Web admin key" } else { "网页管理密钥" }, |ui| {
-                let enabled = self.general_web_key.loaded()
-                    && !self.general_web_key.busy()
-                    && !api.committing;
-                let response = native_password_field(
-                    ui,
-                    "general-web-key",
-                    &mut self.general_web_key.value,
-                    ui.available_width().min(420.),
-                    enabled,
-                    if en { "Enter a web key" } else { "输入网页管理密钥" },
-                );
-                if self.general_web_key.changed()
-                    && (response.lost_focus()
-                        || response.has_focus()
-                            && ui.input(|input| input.key_pressed(egui::Key::Enter)))
-                {
-                    if self.general_web_key.value.trim().is_empty() {
-                        api.error(if en {
-                            "Fill in the required fields to continue."
+            settings_field_row(
+                ui,
+                if en {
+                    "Web admin key"
+                } else {
+                    "网页管理密钥"
+                },
+                |ui| {
+                    let enabled = self.general_web_key.loaded()
+                        && !self.general_web_key.busy()
+                        && !api.committing;
+                    let response = native_text_field(
+                        ui,
+                        "general-web-key",
+                        &mut self.general_web_key.value,
+                        ui.available_width().min(420.),
+                        enabled,
+                        if en {
+                            "Enter a web key"
                         } else {
-                            "请填写必填项后继续。"
-                        });
-                    } else {
-                        self.general_web_key.stage(
-                            api,
-                            "runtime",
-                            "setting",
-                            "YOUNG_ROUTER_WEB_PASSWORD",
-                            false,
-                        );
+                            "输入网页管理密钥"
+                        },
+                    );
+                    if self.general_web_key.changed()
+                        && (response.lost_focus()
+                            || response.has_focus()
+                                && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+                    {
+                        if self.general_web_key.value.trim().is_empty() {
+                            api.error(if en {
+                                "Fill in the required fields to continue."
+                            } else {
+                                "请填写必填项后继续。"
+                            });
+                        } else {
+                            self.general_web_key.stage(
+                                api,
+                                "runtime",
+                                "setting",
+                                "YOUNG_ROUTER_WEB_PASSWORD",
+                                false,
+                            );
+                        }
                     }
-                }
-                if let Some(error) = &self.general_web_key.error {
-                    ui.colored_label(ui.tokens().destructive, error);
-                }
-            });
+                    if let Some(error) = &self.general_web_key.error {
+                        ui.colored_label(ui.tokens().destructive, error);
+                    }
+                },
+            );
             ui.add_space(6.);
             settings_field_row(ui, if en { "Address" } else { "地址" }, |ui| {
                 #[cfg(target_arch = "wasm32")]
-                if let Some(location) = web_sys::window().map(|window| window.location()) {
-                    if let (Ok(origin), Ok(path)) = (location.origin(), location.pathname()) {
-                        ui.hyperlink(format!("{origin}{path}"));
-                    }
+                if let Some(location) = web_sys::window().map(|window| window.location())
+                    && let (Ok(origin), Ok(path)) = (location.origin(), location.pathname())
+                {
+                    ui.hyperlink(format!("{origin}{path}"));
                 }
                 #[cfg(not(target_arch = "wasm32"))]
-                {
-                let address = format!("http://127.0.0.1:{port}/ui");
-                if general_web_address_link(ui, &address).clicked()
-                    && self.general_web_url_request.is_none()
-                {
-                    self.general_web_url_request =
-                        Some(api.ipc("web_launch_url", json!({})));
+                if general_web_address_link(ui, &api.web_address()).clicked() {
+                    api.open_web_page();
                 }
-                }
-            });
-            #[cfg(not(target_arch = "wasm32"))]
-            ui.horizontal(|ui| {
-                ui.add_space(142.);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(if en {
-                            "Open this address in a browser on this machine and sign in with the key. The page needs no separate install."
-                        } else {
-                            "在本机浏览器打开下面的地址，用这个密钥登录。无需单独安装。"
-                        })
-                        .size(12.)
-                        .color(ui.tokens().muted_foreground),
-                    )
-                    .wrap(),
-                );
             });
         });
         if self.service_reclaim_confirm {
@@ -1081,7 +1099,7 @@ impl Settings {
             ),
         ];
         ui.add_enabled_ui(
-            self.service_preference_pending.is_none() && !api.loading,
+            self.service_preference_pending.is_none(),
             |ui| {
                 for (kind, current, label) in rows {
                     let mut next = current;
@@ -1150,21 +1168,6 @@ impl Settings {
                             }
                         },
                     );
-                    ui.horizontal(|ui| {
-                        ui.add_space(142.);
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(if en {
-                                    "Release builds install stable updates in the background and restart the app."
-                                } else {
-                                    "正式版会在后台安装稳定更新，并自动重启应用。"
-                                })
-                                .size(12.)
-                                .color(ui.tokens().muted_foreground),
-                            )
-                            .wrap(),
-                        );
-                    });
                 }
             },
         );
@@ -1180,12 +1183,6 @@ impl Settings {
     }
     pub fn runtime_changed(&self) -> bool {
         self.runtime_values != self.runtime_original
-    }
-    pub fn log_line_count(&self) -> Option<u64> {
-        let log = self.log.as_ref()?;
-        log["line_count"]
-            .as_u64()
-            .or_else(|| log["records"].as_array().map(|rows| rows.len() as u64))
     }
     pub fn reset(&mut self) {
         self.original = Value::Null;
@@ -1283,29 +1280,11 @@ impl Settings {
                 .map(|(id, _)| id.clone())
                 .unwrap_or_default();
         }
-        let category_label = categories
-            .iter()
-            .find(|(id, _)| id == &self.runtime_category)
-            .map(|(_, label)| label.clone())
-            .unwrap_or_default();
         let mut edit: Option<(String, String)> = None;
         let selected_category = self.runtime_category.clone();
         ui.scope(|ui| {
-            let compact = cfg!(target_arch = "wasm32") && ui.max_rect().width() < 760.;
             let selected_category =
                 crate::settings_shell(ui, &categories, selected_category, |ui| {
-                    if !compact {
-                        ui.add_space(16.);
-                        egui::Frame::NONE
-                            .inner_margin(egui::Margin::symmetric(24, 0))
-                            .show(ui, |ui| {
-                                ui.set_min_width(ui.available_width());
-                                ui.add(egui::Label::new(
-                                    egui::RichText::new(&category_label).semibold(),
-                                ));
-                            });
-                        ui.add_space(6.);
-                    }
                     crate::scroll::PersistentVertical::new()
                         .id_salt(("runtime-category", self.runtime_category.as_str()))
                         .auto_shrink([false, false])
@@ -1314,7 +1293,7 @@ impl Settings {
                                 .inner_margin(egui::Margin {
                                     left: 24,
                                     right: 24,
-                                    top: 0,
+                                    top: 16,
                                     bottom: 24,
                                 })
                                 .show(ui, |ui| {
@@ -1323,6 +1302,14 @@ impl Settings {
                                     for item in &items {
                                         if txt(item, "category") != self.runtime_category {
                                             continue;
+                                        }
+                                        if shown {
+                                            ui.add_space(16.);
+                                            ui.add(
+                                                shadcn_egui::components::separator::Separator::new(
+                                                ),
+                                            );
+                                            ui.add_space(16.);
                                         }
                                         shown = true;
                                         let key = txt(item, "key").to_owned();
@@ -1511,14 +1498,30 @@ impl Settings {
     }
     pub fn webdav(&mut self, ui: &mut egui::Ui, api: &mut Api) {
         self.webdav_poll(api);
+        let now = ui.input(|input| input.time);
+        if now >= self.webdav_refresh_at
+            && !api.loading
+            && !api.busy
+            && !api.committing
+            && !self.webdav_open
+            && self.pending.is_none()
+            && self.webdav_sync_pending.is_none()
+            && self.webdav_compare_pending.is_none()
+        {
+            self.webdav_refresh_at = now + 30.0;
+            api.refresh();
+        }
+        let refresh_in = self.webdav_refresh_at - now;
+        if refresh_in > 0.0 {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(refresh_in));
+        }
         let en = api.english();
         let tokens = ui.tokens();
         let dav = api.snapshot["domains"]["webdav"].clone();
         let enabled = dav["enabled"] == true;
         let host = webdav_host(dav["url"].as_str().unwrap_or_default());
-        webdav_detail_header(ui, if en { "Sync" } else { "同步" });
-        // The band above names the pane and stays put; only the body scrolls,
-        // as it does in the original.
+        // The tab names the pane; only its body scrolls.
         crate::scroll::PersistentVertical::new()
             .id_salt("webdav-body")
             .auto_shrink([false, false])
@@ -1528,7 +1531,7 @@ impl Settings {
                     .inner_margin(egui::Margin {
                         left: 24,
                         right: 24,
-                        top: 2,
+                        top: 16,
                         bottom: 24,
                     })
                     .show(ui, |ui| {
@@ -2050,7 +2053,7 @@ impl Settings {
         let mut enabled = self.draft["enabled"] == true;
         let saving = self.pending.as_ref().is_some_and(|(_, probe)| !*probe) || api.committing;
         let syncing = self.webdav_sync_pending.is_some();
-        let field_locked = saving || api.loading;
+        let field_locked = saving;
         let compact = ui.available_width() < 468.;
         let status = if self.pending.as_ref().is_some_and(|(_, probe)| *probe) {
             Some(
@@ -2225,7 +2228,7 @@ impl Settings {
                                         || self.webdav_secret_staged;
                                     let password_enabled =
                                         !field_locked && !self.webdav_password.busy();
-                                    let response = native_password_field(
+                                    let response = native_text_field(
                                         ui,
                                         "webdav-password",
                                         &mut self.webdav_password.value,
@@ -2481,12 +2484,37 @@ impl Settings {
             "scheduled-tasks" => "scheduled-tasks",
             _ => "requests",
         });
-        self.logs_id = Some(api.ipc("logs", json!({"tab": tab})));
+        let mut params = json!({"tab": tab});
+        // A browser can be in a different time zone from the gateway and can
+        // change zones while the same session and filter are still active.
+        #[cfg(target_arch = "wasm32")]
+        if tab != "scheduled-tasks" {
+            let Ok(zone) = iana_time_zone::get_timezone() else {
+                self.log_error = Some(if api.english() {
+                    "Cannot determine the browser time zone.".into()
+                } else {
+                    "无法获取浏览器时区。".into()
+                });
+                return;
+            };
+            params["time_zone"] = zone.into();
+        }
+        if let Some(log) = &self.log
+            && log["tab"] == tab
+            && let Some(revision) = self.log_revision
+        {
+            params["revision"] = revision.into();
+        }
+        self.logs_id = Some(api.ipc("logs", params));
     }
 
     fn control_logs(&mut self, api: &mut Api, tab: &str, action: &'static str, payload: Value) {
-        if self.logs_control_pending.is_some() || self.logs_id.is_some() {
+        if self.logs_control_pending.is_some() {
             return;
+        }
+        if let Some(id) = self.logs_id.take() {
+            api.discard_read(id);
+            self.logs_request_tab = None;
         }
         self.log_error = None;
         if tab == "online-usage" {
@@ -2509,7 +2537,34 @@ impl Settings {
             ("online-usage", "Online Usage", "在线用量"),
             ("scheduled-tasks", "Scheduled Tasks", "定时任务"),
         ];
+        let labels = TABS.map(|(_, english, chinese)| if en { english } else { chinese });
+        let previous = self.tab;
+        crate::section_tabs(ui, "activity-tabs", &mut self.tab, &labels);
         let current_tab = TABS[self.tab].0;
+        if self.tab != previous {
+            let previous_tab = TABS[previous].0;
+            if let Some(id) = self.logs_id.take() {
+                api.discard_read(id);
+                self.logs_request_tab = None;
+            }
+            if matches!(
+                previous_tab,
+                "requests" | "route-trace" | "service" | "actions"
+            ) && let (Some(revision), Some(log)) = (self.log_revision, self.log.take())
+                && log["tab"] == previous_tab
+            {
+                self.cached_logs.insert(previous_tab, (revision, log));
+            }
+            self.open_logs_tab(current_tab);
+            self.log_layout_signature = None;
+            self.logs_older_retry_at = None;
+            if let Some((revision, log)) = self.cached_logs.remove(current_tab) {
+                self.log_revision = Some(revision);
+                self.filter = log["filter"].as_str().unwrap_or_default().to_owned();
+                self.log = Some(log);
+            }
+            self.request_logs(api, current_tab);
+        }
         let now = ui.ctx().input(|input| input.time);
         let poll_interval = match current_tab {
             "requests" | "recovery" => 1.0,
@@ -2563,12 +2618,19 @@ impl Settings {
                                     self.online_usage_page_loaded = page;
                                 }
                             }
-                            self.log = Some(v["log"].take());
+                            self.log_revision = v["revision"].as_u64();
+                            self.route_trace_scroll.grouped = None;
+                            #[cfg(not(target_arch = "wasm32"))]
+                            {
+                                self.route_trace_scroll.pending = None;
+                            }
+                            self.log_layout_signature = None;
+                            self.log = Some(std::sync::Arc::new(v["log"].take()));
                         } else {
                             if requested_source {
                                 self.log = None;
                             } else if self.log.is_none() {
-                                self.log = Some(Value::Null);
+                                self.log = Some(std::sync::Arc::new(Value::Null));
                             }
                         }
                     }
@@ -2593,6 +2655,11 @@ impl Settings {
             && let Some(reply) = api.take(id)
         {
             self.logs_control_pending = None;
+            if action == "logs.load_older" {
+                self.logs_older_retry_at = reply
+                    .is_err()
+                    .then_some(now + LOGS_LOAD_OLDER_RETRY_SECONDS);
+            }
             let online_action =
                 action == "logs.refresh_online_usage" || current_tab == "online-usage";
             match reply {
@@ -2653,12 +2720,11 @@ impl Settings {
                 .is_some_and(|changed| now - changed >= 0.25)
         {
             self.log_filter_queued = false;
-            let filter = self.filter.clone();
             self.control_logs(
                 api,
                 current_tab,
                 "logs.set_filter",
-                json!({"filter":filter}),
+                json!({"filter": self.filter}),
             );
         }
         if self.logs_id.is_none()
@@ -2670,7 +2736,11 @@ impl Settings {
             self.log_last_poll = Some(now);
             self.request_logs(api, current_tab);
         }
-        if self.log.is_none() && self.logs_id.is_none() && self.logs_control_pending.is_none() {
+        if self.log.is_none()
+            && self.log_error.is_none()
+            && self.logs_id.is_none()
+            && self.logs_control_pending.is_none()
+        {
             self.log_last_poll = Some(now);
             self.request_logs(api, current_tab);
         }
@@ -2696,26 +2766,7 @@ impl Settings {
                 }),
             })
             .collect();
-        let mut switch_tab = false;
-        let controls_enabled = self.logs_id.is_none() && self.logs_control_pending.is_none();
-        let labels = TABS.map(|(_, english, chinese)| if en { english } else { chinese });
-        let previous = self.tab;
-        crate::section_tabs(ui, "activity-tabs", &mut self.tab, &labels);
-        if self.tab != previous {
-            self.log = None;
-            self.log_error = None;
-            self.filter.clear();
-            self.log_filter_queued = false;
-            self.log_filter_changed_at = None;
-            self.log_selected = None;
-            self.route_trace_scroll.reset();
-            self.log_run_selected = None;
-            self.log_detail = None;
-            self.online_usage_pending_source = None;
-            self.online_usage_pending_action = None;
-            self.log_last_poll = Some(now);
-            switch_tab = true;
-        }
+        let controls_enabled = self.logs_control_pending.is_none();
         ui.add_space(shadcn_egui::components::tabs::Tabs::content_gap(ui));
         if current_tab != "scheduled-tasks" {
             ui.horizontal(|ui| {
@@ -2723,7 +2774,6 @@ impl Settings {
                 ui.spacing_mut().item_spacing.x = 6.;
                 ui.label(if en { "Filter" } else { "筛选" });
                 let action_reserve = match current_tab {
-                    "requests" if has_older => 94.,
                     "recovery" => 102.,
                     "online-usage" => 308.,
                     _ => 0.,
@@ -2823,21 +2873,6 @@ impl Settings {
                                 }
                             })
                     });
-                }
-                if current_tab == "requests" && has_older {
-                    let older_pending =
-                        matches!(self.logs_control_pending, Some((_, "logs.load_older")));
-                    let clicked = logs_busy_button(
-                        ui,
-                        if en { "Load older" } else { "加载更早" },
-                        egui::vec2(88., 22.),
-                        older_pending,
-                        controls_enabled && !older_pending,
-                        true,
-                    );
-                    if clicked {
-                        self.control_logs(api, current_tab, "logs.load_older", json!({}));
-                    }
                 }
                 if current_tab == "recovery" {
                     let clear_pending = matches!(
@@ -2987,10 +3022,6 @@ impl Settings {
                 );
             }
             ui.add_space(4.);
-        }
-        if switch_tab {
-            self.log_last_poll = Some(now);
-            self.request_logs(api, TABS[self.tab].0);
         }
         if self.log_clear_confirm {
             let title = if en {
@@ -3177,14 +3208,29 @@ impl Settings {
             return;
         }
         if current_tab == "scheduled-tasks" {
-            self.scheduled_tasks_log(ui, log, en);
+            self.scheduled_tasks_log(ui, &log, en);
             self.log_detail_window(ui.ctx(), en);
             return;
         }
         if current_tab == "route-trace" {
-            let requests = route_trace_requests(&log, &self.filter, en);
+            let requests = match self.route_trace_scroll.grouped_requests(&log, en, ui.ctx()) {
+                Ok(rows) => rows,
+                Err(error) => {
+                    log_empty_surface(ui, error, false);
+                    return;
+                }
+            };
+            let Some(requests) = requests else {
+                let visible = self.route_trace_scroll.visible.clone();
+                if visible.is_empty() {
+                    log_empty_surface(ui, if en { "Loading…" } else { "正在加载…" }, true);
+                } else {
+                    self.route_trace_log(ui, &visible, en);
+                }
+                return;
+            };
             let requests = self.route_trace_scroll.requests_for_frame(requests, now);
-            self.route_trace_log(ui, requests, en);
+            self.route_trace_log(ui, &requests, en);
             self.log_detail_window(ui.ctx(), en);
             return;
         }
@@ -3246,17 +3292,7 @@ impl Settings {
             self.log_detail_window(ui.ctx(), en);
             return;
         }
-        let rows: Vec<&Value> = log["records"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|row| {
-                if needle.is_empty() {
-                    return true;
-                }
-                row.to_string().to_lowercase().contains(&needle)
-            })
-            .collect();
+        let rows = newest_log_rows(&log);
         if rows.is_empty() {
             log_empty_surface(
                 ui,
@@ -3277,7 +3313,13 @@ impl Settings {
             return;
         }
         let tab_key = TABS[self.tab].0;
-        let mut columns = fit_log_columns(ui, log_columns(tab_key, en, &rows), &rows, en);
+        let signature = (tab_key, en, ui.available_width().to_bits());
+        if self.log_layout_signature != Some(signature) {
+            self.log_layout_columns =
+                fit_log_columns(ui, log_columns(tab_key, en, &rows), &rows, en);
+            self.log_layout_signature = Some(signature);
+        }
+        let mut columns = self.log_layout_columns.clone();
         for (_, width, field) in &mut columns {
             if let Some(stored) = self.log_column_widths.get(&(tab_key, *field)) {
                 *width = *stored;
@@ -3362,6 +3404,7 @@ impl Settings {
                             let field = columns[index].2;
                             self.log_column_widths.insert((tab_key, field), new_width);
                             columns[index].1 = new_width;
+                            self.log_layout_columns = columns.clone();
                             total_width = columns.iter().map(|column| column.1).sum();
                             ui.ctx().request_repaint();
                         }
@@ -3370,7 +3413,7 @@ impl Settings {
                             header_rect.bottom(),
                             egui::Stroke::new(1.0_f32, tokens.border),
                         );
-                        crate::scroll::PersistentVertical::new()
+                        let table = crate::scroll::PersistentVertical::new()
                             .scroll_bar_visibility(
                                 egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
                             )
@@ -3385,6 +3428,9 @@ impl Settings {
                                         egui::vec2(total_width, 22.),
                                         egui::Sense::click(),
                                     );
+                                    if !ui.is_rect_visible(rect) {
+                                        continue;
+                                    }
                                     response.widget_info(|| {
                                         egui::WidgetInfo::selected(
                                             egui::WidgetType::SelectableLabel,
@@ -3453,13 +3499,12 @@ impl Settings {
                                         {
                                             tip = Some((column_index, text));
                                         }
-                                        let declared =
-                                            log_cell_tooltip(row, current_tab, field, en);
-                                        if !declared.is_empty()
-                                            && let Some(pos) = pointer
-                                            && cell.contains(pos)
-                                        {
-                                            tip = Some((column_index, declared));
+                                        if pointer.is_some_and(|pos| cell.contains(pos)) {
+                                            let declared =
+                                                log_cell_tooltip(row, current_tab, field, en);
+                                            if !declared.is_empty() {
+                                                tip = Some((column_index, declared));
+                                            }
                                         }
                                         x += width;
                                     }
@@ -3509,6 +3554,23 @@ impl Settings {
                                     });
                                 }
                             });
+                        // Older requests load by themselves once the end of
+                        // the list is in view. Rows are newest first, so a
+                        // page loaded here is appended below the rows in
+                        // view and the list stays where it is.
+                        if current_tab == "requests"
+                            && has_older
+                            && controls_enabled
+                            && self.logs_older_retry_at.is_none_or(|at| now >= at)
+                        {
+                            let page_rows = log["page_rows"].as_u64().unwrap_or(0);
+                            let limit = log["limit"].as_u64().unwrap_or(u64::MAX);
+                            let at_end = table.state.offset.y + table.inner_rect.height()
+                                >= table.content_size.y - LOGS_LOAD_OLDER_MARGIN;
+                            if at_end && page_rows < limit {
+                                self.control_logs(api, current_tab, "logs.load_older", json!({}));
+                            }
+                        }
                     });
             });
         self.log_detail_window(ui.ctx(), en);
@@ -3528,7 +3590,10 @@ impl Settings {
             6 => "scheduled-tasks",
             _ => "requests",
         };
-        let log = self.log.clone().unwrap_or(Value::Null);
+        let log = self
+            .log
+            .as_ref()
+            .map_or_else(|| std::sync::Arc::new(Value::Null), std::sync::Arc::clone);
         let active = !log.is_null();
         let line_count = log["line_count"]
             .as_u64()
@@ -3557,7 +3622,11 @@ impl Settings {
                 format!("{count} 类任务")
             }
         } else if tab == "route-trace" {
-            route_trace_totals(&log, &self.filter, en)
+            if let Ok(Some(rows)) = self.route_trace_scroll.grouped_requests(&log, en, ui.ctx()) {
+                route_trace_totals(&log, en, rows.len())
+            } else {
+                String::new()
+            }
         } else if line_count >= limit {
             if en {
                 format!("Latest {line_count} lines (view limit)")
@@ -3725,7 +3794,7 @@ impl Settings {
         });
     }
 
-    fn route_trace_log(&mut self, ui: &mut egui::Ui, requests: Vec<RouteTraceRequest>, en: bool) {
+    fn route_trace_log(&mut self, ui: &mut egui::Ui, requests: &[RouteTraceRequest], en: bool) {
         if requests.is_empty() {
             ui.add_space(28.);
             ui.vertical_centered(|ui| {
@@ -3777,9 +3846,12 @@ impl Settings {
                                     for (index, request) in requests.iter().enumerate() {
                                         let selected = index == selected_index;
                                         let (rect, response) = ui.allocate_exact_size(
-                                            egui::vec2(ui.available_width(), 70.),
+                                            egui::vec2(ui.available_width(), 72.),
                                             egui::Sense::click(),
                                         );
+                                        if !ui.is_rect_visible(rect) {
+                                            continue;
+                                        }
                                         if selected {
                                             ui.painter().rect_filled(
                                                 rect,
@@ -3794,64 +3866,101 @@ impl Settings {
                                             rect.bottom(),
                                             egui::Stroke::new(1.0_f32, tokens.border),
                                         );
-                                        let label_color = if selected {
-                                            crate::providers::table_selected_ink(ui, true)
+                                        response.widget_info(|| {
+                                            egui::WidgetInfo::selected(
+                                                egui::WidgetType::SelectableLabel,
+                                                true,
+                                                selected,
+                                                if en { "Route trace" } else { "路由跟踪" },
+                                            )
+                                        });
+                                        let model = if request.model.is_empty() {
+                                            if en { "N/A" } else { "不适用" }
                                         } else {
-                                            tokens.foreground
+                                            request.model.as_str()
                                         };
-                                        let meta = if request.time.is_empty() {
+                                        let time = if request.time.is_empty() {
                                             if en { "N/A" } else { "不适用" }
                                         } else {
                                             request.time.as_str()
                                         };
-                                        ui.painter().text(
-                                            rect.left_top() + egui::vec2(9., 8.),
+                                        let summary = if request.route_summary.is_empty() {
+                                            if en {
+                                                "No upstream route"
+                                            } else {
+                                                "未选择上游路由"
+                                            }
+                                        } else {
+                                            request.route_summary.as_str()
+                                        };
+                                        let ink = if selected {
+                                            crate::providers::table_selected_ink(ui, true)
+                                        } else {
+                                            tokens.foreground
+                                        };
+                                        let muted = if selected {
+                                            crate::providers::table_selected_ink(ui, true)
+                                        } else {
+                                            tokens.muted_foreground
+                                        };
+                                        let inset = rect.shrink2(egui::vec2(12., 0.));
+                                        let clip = ui.painter().with_clip_rect(inset);
+                                        // Model and time share the first line;
+                                        // the route and the outcome follow, each
+                                        // on one line that ends in an ellipsis
+                                        // where it does not fit.
+                                        clip.text(
+                                            rect.left_top() + egui::vec2(12., 9.),
                                             egui::Align2::LEFT_TOP,
-                                            if request.model.is_empty() {
-                                                if en { "N/A" } else { "不适用" }
-                                            } else {
-                                                request.model.as_str()
-                                            },
-                                            egui::FontId::proportional(13.),
-                                            label_color,
+                                            model,
+                                            crate::medium_font(13.),
+                                            ink,
                                         );
-                                        ui.painter().text(
-                                            rect.right_top() + egui::vec2(-9., 9.),
+                                        clip.text(
+                                            rect.right_top() + egui::vec2(-12., 10.),
                                             egui::Align2::RIGHT_TOP,
-                                            meta,
+                                            time,
                                             egui::FontId::proportional(11.),
-                                            label_color,
+                                            muted,
                                         );
-                                        ui.painter()
-                                            .with_clip_rect(rect.shrink2(egui::vec2(9., 0.)))
-                                            .text(
-                                                rect.left_top() + egui::vec2(9., 30.),
-                                                egui::Align2::LEFT_TOP,
-                                                if request.route_summary.is_empty() {
-                                                    if en {
-                                                        "No upstream route"
-                                                    } else {
-                                                        "未选择上游路由"
-                                                    }
-                                                } else {
-                                                    request.route_summary.as_str()
-                                                },
-                                                egui::FontId::proportional(12.),
-                                                label_color,
-                                            );
+                                        let route = single_line_galley(
+                                            ui,
+                                            summary,
+                                            12.,
+                                            muted,
+                                            inset.width(),
+                                        );
+                                        clip.galley(
+                                            rect.left_top() + egui::vec2(12., 31.),
+                                            route,
+                                            muted,
+                                        );
                                         let outcome = trace_outcome_label(&request.outcome, en);
-                                        ui.painter().text(
-                                            rect.left_bottom() + egui::vec2(9., -8.),
-                                            egui::Align2::LEFT_BOTTOM,
+                                        let outcome_ink = if selected {
+                                            muted
+                                        } else {
+                                            trace_state_color(tokens, &request.outcome)
+                                        };
+                                        let outcome_galley = single_line_galley(
+                                            ui,
                                             outcome,
-                                            egui::FontId::proportional(11.),
-                                            if selected {
-                                                crate::providers::table_selected_ink(ui, true)
-                                            } else if request.outcome == "failed" {
-                                                tokens.destructive
-                                            } else {
-                                                tokens.muted_foreground
-                                            },
+                                            11.,
+                                            outcome_ink,
+                                            inset.width() - 14.,
+                                        );
+                                        let outcome_pos = rect.left_bottom() + egui::vec2(26., -9.);
+                                        clip.galley(
+                                            egui::pos2(
+                                                outcome_pos.x,
+                                                outcome_pos.y - outcome_galley.size().y,
+                                            ),
+                                            outcome_galley,
+                                            outcome_ink,
+                                        );
+                                        ui.painter().circle_filled(
+                                            egui::pos2(rect.left() + 16., rect.bottom() - 14.),
+                                            3.,
+                                            outcome_ink,
                                         );
                                         if response.clicked() {
                                             self.log_selected = Some(index);
@@ -3883,30 +3992,74 @@ impl Settings {
                         .show(ui, |ui| {
                             ui.set_min_size(egui::vec2(detail_width, height));
                             ui.set_max_width(detail_width);
+                            use shadcn_egui::components::label::{Label, description};
+                            let model = if request.model.is_empty() {
+                                if en { "N/A" } else { "不适用" }
+                            } else {
+                                request.model.as_str()
+                            };
+                            let time = if request.time.is_empty() {
+                                if en { "N/A" } else { "不适用" }
+                            } else {
+                                request.time.as_str()
+                            };
+                            // The request names itself, says when it ran and
+                            // how it ended, and offers its original record.
                             egui::Frame::NONE
-                                .fill(tokens.muted)
-                                .inner_margin(egui::Margin::symmetric(24, 8))
+                                .inner_margin(egui::Margin {
+                                    left: 20,
+                                    right: 20,
+                                    top: 16,
+                                    bottom: 14,
+                                })
                                 .show(ui, |ui| {
-                                    ui.set_min_height(34.);
                                     ui.horizontal(|ui| {
                                         ui.vertical(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 2.;
                                             ui.label(
-                                                RichText::new(if request.model.is_empty() {
-                                                    if en { "N/A" } else { "不适用" }
-                                                } else {
-                                                    request.model.as_str()
-                                                })
-                                                .semibold(),
+                                                RichText::new(model).size(15.).semibold(),
                                             );
-                                            ui.small(format!(
-                                                "{} · {}",
-                                                if request.time.is_empty() {
-                                                    if en { "N/A" } else { "不适用" }
-                                                } else {
-                                                    request.time.as_str()
-                                                },
-                                                trace_outcome_label(&request.outcome, en)
-                                            ));
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.;
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(time)
+                                                            .size(12.)
+                                                            .color(tokens.muted_foreground),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new("·")
+                                                            .size(12.)
+                                                            .color(tokens.muted_foreground),
+                                                    ),
+                                                );
+                                                let (dot, _) = ui.allocate_exact_size(
+                                                    egui::vec2(8., 12.),
+                                                    egui::Sense::hover(),
+                                                );
+                                                ui.painter().circle_filled(
+                                                    dot.center(),
+                                                    3.,
+                                                    trace_state_color(
+                                                        tokens,
+                                                        &request.outcome,
+                                                    ),
+                                                );
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(trace_outcome_label(
+                                                            &request.outcome,
+                                                            en,
+                                                        ))
+                                                        .size(12.)
+                                                        .color(tokens.muted_foreground),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            });
                                         });
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
@@ -3916,24 +4069,22 @@ impl Settings {
                                                 } else {
                                                     "日志原文"
                                                 };
-                                                let width =
-                                                    crate::providers::native_navigation_link_width(
-                                                        ui,
-                                                        original_label,
-                                                    );
-                                                let (link_rect, _) = ui.allocate_exact_size(
-                                                    egui::vec2(width.max(1.), 22.),
-                                                    egui::Sense::hover(),
-                                                );
-                                                if crate::providers::native_navigation_link(
-                                                    ui,
-                                                    link_rect,
-                                                    "log-original-record",
-                                                    original_label,
-                                                    original_label,
-                                                    true,
-                                                )
-                                                .clicked()
+                                                if ui
+                                                    .add(
+                                                        shadcn_egui::components::button::Button::new(
+                                                            original_label,
+                                                        )
+                                                        .icon(
+                                                            &shadcn_egui::icons::lucide::FILE_TEXT,
+                                                        )
+                                                        .variant(
+                                                            shadcn_egui::components::button::ButtonVariant::Outline,
+                                                        )
+                                                        .size(
+                                                            shadcn_egui::components::button::ButtonSize::Sm,
+                                                        ),
+                                                    )
+                                                    .clicked()
                                                 {
                                                     self.log_detail =
                                                         Some(Value::Array(request.rows.clone()));
@@ -3944,82 +4095,93 @@ impl Settings {
                                         );
                                     });
                                 });
-                            ui.separator();
-                            ui.add_space(4.);
-                            ui.horizontal(|ui| {
-                                ui.add_space(14.);
-                                ui.label(
-                                    RichText::new(if en {
-                                        "Routes involved"
-                                    } else {
-                                        "参与线路"
-                                    })
-                                    .semibold(),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.add_space(14.);
-                                        ui.small(if en {
-                                            format!("Routes: {}", request.attempts.len())
+                            ui.add(shadcn_egui::components::separator::Separator::new());
+                            // The routes the request went through.
+                            egui::Frame::NONE
+                                .inner_margin(egui::Margin {
+                                    left: 20,
+                                    right: 20,
+                                    top: 14,
+                                    bottom: 14,
+                                })
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.add(Label::new(if en {
+                                            "Routes involved"
                                         } else {
-                                            format!("共 {} 条线路", request.attempts.len())
-                                        });
-                                    },
-                                );
-                            });
-                            ui.horizontal_wrapped(|ui| {
-                                ui.add_space(14.);
-                                ui.label(if request.route_summary.is_empty() {
-                                    if en {
-                                        "No upstream route"
-                                    } else {
-                                        "未选择上游路由"
-                                    }
-                                } else {
-                                    request.route_summary.as_str()
+                                            "参与线路"
+                                        }));
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(if en {
+                                                            format!("{} routes", request.attempts.len())
+                                                        } else {
+                                                            format!("共 {} 条线路", request.attempts.len())
+                                                        })
+                                                        .size(12.)
+                                                        .color(tokens.muted_foreground),
+                                                    )
+                                                    .truncate(),
+                                                );
+                                            },
+                                        );
+                                    });
+                                    description(
+                                        ui,
+                                        if request.route_summary.is_empty() {
+                                            if en {
+                                                "No upstream route"
+                                            } else {
+                                                "未选择上游路由"
+                                            }
+                                        } else {
+                                            request.route_summary.as_str()
+                                        },
+                                    );
                                 });
-                            });
-                            ui.add_space(10.);
-                            ui.separator();
-                            // The original timeline is a PersistentScrollView:
-                            // its vertical scroller is the app's persistent
-                            // capsule and its horizontal indicator is the
-                            // explicit track drawn by PersistentVertical::both.
-                            let timeline_needs_horizontal_scroll = ui.available_width() < 400.;
-                            let timeline = crate::scroll::PersistentVertical::both()
+                            ui.add(shadcn_egui::components::separator::Separator::new());
+                            // The timeline: one step per route attempt, in a
+                            // scroller of its own that never scrolls sideways.
+                            let timeline = crate::scroll::PersistentVertical::new()
                                 .id_salt("route-trace-timeline")
-                                .max_height((height - 155.).max(150.))
+                                .max_height(ui.available_height().max(120.))
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
-                                    ui.set_min_width(400.);
                                     egui::Frame::NONE
-                                        .inner_margin(egui::Margin::symmetric(14, 14))
+                                        .inner_margin(egui::Margin {
+                                            left: 20,
+                                            right: 20,
+                                            top: 16,
+                                            bottom: 16,
+                                        })
                                         .show(ui, |ui| {
-                                            timeline_card(
+                                            let empty = if en {
+                                                "No details recorded."
+                                            } else {
+                                                "未记录详情。"
+                                            };
+                                            let mut nodes = vec![timeline_step(
                                                 ui,
                                                 "0",
                                                 "start",
                                                 if en { "Start" } else { "起点" },
+                                                None,
                                                 if en {
                                                     "Requested model"
                                                 } else {
                                                     "请求模型"
                                                 },
-                                                if request.model.is_empty() {
-                                                    if en { "N/A" } else { "不适用" }
-                                                } else {
-                                                    request.model.as_str()
-                                                },
+                                                model,
                                                 "",
-                                                en,
-                                                request.attempts.len() > 0,
-                                            );
+                                                empty,
+                                            )];
                                             for (index, attempt) in
                                                 request.attempts.iter().enumerate()
                                             {
-                                                let state = trace_attempt_label(&attempt.state, en);
-                                                timeline_card(
+                                                nodes.push(timeline_step(
                                                     ui,
                                                     &(index + 1).to_string(),
                                                     &attempt.state,
@@ -4036,17 +4198,25 @@ impl Settings {
                                                             request.attempts.len()
                                                         )
                                                     },
-                                                    state,
+                                                    Some(trace_attempt_label(&attempt.state, en)),
+                                                    "",
                                                     &attempt.label,
                                                     &attempt.detail,
-                                                    en,
-                                                    index + 1 < request.attempts.len(),
+                                                    empty,
+                                                ));
+                                            }
+                                            // The rail joins each node to the next,
+                                            // whatever the height of the cards.
+                                            for pair in nodes.windows(2) {
+                                                ui.painter().line_segment(
+                                                    [
+                                                        egui::pos2(pair[0].x, pair[0].y + 10.),
+                                                        egui::pos2(pair[1].x, pair[1].y - 10.),
+                                                    ],
+                                                    egui::Stroke::new(1.0_f32, tokens.border),
                                                 );
                                             }
                                         });
-                                    if timeline_needs_horizontal_scroll {
-                                        ui.add_space(12.);
-                                    }
                                 });
                             if self.route_trace_scroll.observe_timeline_scroll(
                                 timeline.state.offset,
@@ -4063,13 +4233,11 @@ impl Settings {
         });
     }
 
-    fn scheduled_tasks_log(&mut self, ui: &mut egui::Ui, log: Value, en: bool) {
-        let records: Vec<Value> = log["records"]
+    fn scheduled_tasks_log(&mut self, ui: &mut egui::Ui, log: &Value, en: bool) {
+        let records = log["records"]
             .as_array()
-            .into_iter()
-            .flatten()
-            .cloned()
-            .collect();
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         if records.is_empty() {
             ui.vertical_centered(|ui| {
                 ui.add_space(24.);
@@ -4100,7 +4268,7 @@ impl Settings {
         let selected_record = &records[selected_index];
         let history = selected_record["history"]
             .as_array()
-            .cloned()
+            .map(Vec::as_slice)
             .unwrap_or_default();
         if self
             .log_run_selected
@@ -4721,32 +4889,19 @@ impl Settings {
     }
 }
 
-/// The General pane's web address: a System `linkColor` value with the plain
-/// `SETTINGS_FIELD_VALUE_TEXT` weight.  The original Pressable carries no
-/// decoration or cursor style (`generalWebAddressText: { color:
-/// systemColors.link }`), so the text keeps the link ink alone.
 #[cfg(not(target_arch = "wasm32"))]
 fn general_web_address_link(ui: &mut egui::Ui, address: &str) -> egui::Response {
+    let ink = if ui.visuals().dark_mode {
+        egui::Color32::from_rgb(100, 180, 255)
+    } else {
+        egui::Color32::from_rgb(0, 102, 204)
+    };
     ui.add(
-        egui::Label::new(RichText::new(address).size(13.).color(ui.tokens().primary))
+        egui::Label::new(RichText::new(address).size(13.).color(ink).underline())
             .sense(egui::Sense::click())
             .selectable(false),
     )
-}
-
-fn webdav_detail_header(ui: &mut egui::Ui, title: &str) {
-    egui::Frame::NONE
-        .fill(ui.tokens().background)
-        .inner_margin(egui::Margin {
-            left: 24,
-            right: 24,
-            top: 16,
-            bottom: 8,
-        })
-        .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.add(egui::Label::new(RichText::new(title).size(13.).semibold()).truncate());
-        });
+    .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn webdav_field(
@@ -5551,30 +5706,25 @@ fn route_protocol_label(value: &str, en: bool) -> String {
     }
 }
 
-fn route_trace_requests(log: &Value, filter: &str, en: bool) -> Vec<RouteTraceRequest> {
-    let needle = filter.trim().to_ascii_lowercase();
-    let rows: Vec<&Value> = log["records"]
+fn newest_log_rows(log: &Value) -> Vec<&Value> {
+    // Core returns the filtered history in chronological order, prepending older pages.
+    log["records"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|row| needle.is_empty() || row.to_string().to_lowercase().contains(&needle))
-        .collect();
+        .rev()
+        .collect()
+}
+
+fn route_trace_requests(log: &Value, en: bool) -> Vec<RouteTraceRequest> {
+    let rows = log["records"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
     let mut order: Vec<String> = Vec::new();
     let mut groups: HashMap<String, (String, String, Vec<Value>)> = HashMap::new();
     for (index, row) in rows.iter().enumerate() {
-        let time = format_log_time(&first_log_value(
-            row,
-            &[
-                "ts",
-                "timestamp",
-                "time",
-                "created_at",
-                "updated_at",
-                "checked_at",
-                "heartbeat_at",
-                "started_at",
-            ],
-        ));
+        let time = format_log_time(&log_timestamp_raw(row));
         let mut model =
             first_log_value(row, &["public_model", "model_group", "model", "model_name"]);
         if model.is_empty() {
@@ -5872,20 +6022,12 @@ fn route_trace_requests(log: &Value, filter: &str, en: bool) -> Vec<RouteTraceRe
             outcome: outcome.into(),
         });
     }
+    output.reverse();
     output
 }
 
-fn route_trace_totals(log: &Value, filter: &str, en: bool) -> String {
-    let needle = filter.trim().to_ascii_lowercase();
-    let events = log["records"]
-        .as_array()
-        .map(|rows| {
-            rows.iter()
-                .filter(|row| needle.is_empty() || row.to_string().to_lowercase().contains(&needle))
-                .count()
-        })
-        .unwrap_or_else(|| log["line_count"].as_u64().unwrap_or(0) as usize);
-    let requests = route_trace_requests(log, filter, en).len();
+fn route_trace_totals(log: &Value, en: bool, requests: usize) -> String {
+    let events = log["records"].as_array().map_or(0, Vec::len);
     if en {
         format!("Requests: {requests} · Trace events: {events}")
     } else {
@@ -5893,102 +6035,181 @@ fn route_trace_totals(log: &Value, filter: &str, en: bool) -> String {
     }
 }
 
-fn timeline_card(
+/// One line of text that ends in an ellipsis where it does not fit `width`.
+fn single_line_galley(
+    ui: &egui::Ui,
+    text: &str,
+    size: f32,
+    color: egui::Color32,
+    width: f32,
+) -> std::sync::Arc<egui::text::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        text.to_owned(),
+        egui::FontId::proportional(size),
+        color,
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: width.max(0.),
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    ui.painter().layout_job(job)
+}
+
+/// The colour a trace state is marked with: the node of a timeline step and
+/// the outcome of a request.
+fn trace_state_color(tokens: crate::theme::Tokens, state: &str) -> egui::Color32 {
+    match state {
+        "selected" => tokens.primary,
+        "succeeded" => tokens.success(),
+        "failed" => tokens.destructive,
+        _ => tokens.muted_foreground,
+    }
+}
+
+/// One step of a route trace: a numbered node on a rail, and a card that
+/// names the step, states how it ended and gives what is known about it.
+/// The card takes the width the pane has and wraps its text.
+#[allow(clippy::too_many_arguments)]
+fn timeline_step(
     ui: &mut egui::Ui,
     node: &str,
     state: &str,
-    number: impl AsRef<str>,
-    label: impl Into<String>,
-    title: impl Into<String>,
+    title: impl AsRef<str>,
+    status: Option<&str>,
+    caption: &str,
+    label: &str,
     detail: &str,
-    en: bool,
-    draw_line: bool,
-) {
-    let _ = en;
-    let label = label.into();
-    let title = title.into();
+    empty: &str,
+) -> egui::Pos2 {
+    use shadcn_egui::components::icon::paint_icon;
+    use shadcn_egui::icons::lucide;
+    let title = title.as_ref();
     let tokens = ui.tokens();
-    ui.horizontal_top(|ui| {
-        let rail = ui
-            .allocate_exact_size(egui::vec2(22., 68.), egui::Sense::hover())
-            .0;
-        let center = egui::pos2(rail.center().x, rail.top() + 16.);
-        if draw_line {
-            ui.painter().line_segment(
-                [
-                    egui::pos2(center.x, center.y + 9.),
-                    egui::pos2(center.x, rail.bottom() + 4.),
-                ],
-                egui::Stroke::new(2.0_f32, tokens.border),
-            );
-        }
-        let (node_color, text_color) = match state {
-            "start" => (tokens.muted_foreground, tokens.background),
-            "selected" => (tokens.primary, tokens.primary_foreground),
-            "succeeded" => (tokens.success(), tokens.primary_foreground),
-            "failed" => (tokens.destructive, tokens.destructive_foreground),
-            _ => (tokens.muted, tokens.muted_foreground),
-        };
-        ui.painter().circle_filled(center, 9., node_color);
-        if matches!(state, "attempted" | "interrupted" | "not_used") {
-            ui.painter().circle_stroke(
-                center,
-                9.,
-                egui::Stroke::new(1.0_f32, tokens.muted_foreground),
-            );
-        }
-        ui.painter().text(
-            center,
-            egui::Align2::CENTER_CENTER,
-            node,
-            egui::FontId::proportional(10.),
-            text_color,
-        );
-        ui.add_space(10.);
-        let border = match state {
-            "selected" => tokens.primary,
-            "succeeded" => tokens.success(),
-            "failed" => tokens.destructive,
-            _ => tokens.border,
-        };
-        egui::Frame::NONE
-            .fill(tokens.background)
-            .stroke(egui::Stroke::new(
-                if matches!(state, "selected" | "succeeded" | "failed") {
-                    2.0_f32
-                } else {
-                    1.0_f32
-                },
-                border,
-            ))
-            .corner_radius(6.)
-            .inner_margin(egui::Margin::symmetric(11, 9))
-            .show(ui, |ui| {
-                ui.set_min_width((ui.available_width() - 12.).max(180.));
-                ui.horizontal(|ui| {
-                    ui.small(number.as_ref());
-                    if state == "start" {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.small(label);
-                        });
+    let (node_fill, node_ink) = match state {
+        "start" => (tokens.muted, tokens.muted_foreground),
+        "selected" => (tokens.primary, tokens.primary_foreground),
+        "succeeded" => (tokens.success(), tokens.primary_foreground),
+        "failed" => (tokens.destructive, tokens.destructive_foreground),
+        _ => (tokens.muted, tokens.muted_foreground),
+    };
+    let row = ui
+        .horizontal_top(|ui| {
+            let (rail, _) = ui.allocate_exact_size(egui::vec2(24., 24.), egui::Sense::hover());
+            let center = rail.center();
+            ui.add_space(12.);
+            egui::Frame::NONE
+                .fill(tokens.background)
+                .stroke(egui::Stroke::new(
+                    1.0_f32,
+                    if state == "selected" {
+                        tokens.primary
                     } else {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let icon = match state {
-                                "failed" => "×",
-                                "succeeded" => "✓",
-                                _ => "•",
-                            };
-                            ui.label(RichText::new(format!("{icon} {label}")).semibold());
+                        tokens.border
+                    },
+                ))
+                .corner_radius(8.)
+                .inner_margin(egui::Margin::symmetric(14, 12))
+                .show(ui, |ui| {
+                    // A frame keeps the layout of the row it sits in; the
+                    // card stacks its own lines.
+                    ui.vertical(|ui| {
+                        ui.set_min_width((ui.available_width() - 2.).max(160.));
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::Label::new(RichText::new(title).size(13.).semibold())
+                                    .truncate(),
+                            );
+                            if let Some(status) = status {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        // Right to left: the label takes the
+                                        // end of the row, the icon the place
+                                        // before it.
+                                        let icon = match state {
+                                            "failed" => &lucide::X,
+                                            "succeeded" => &lucide::CHECK,
+                                            "selected" => &lucide::CIRCLE_CHECK,
+                                            _ => &lucide::MINUS,
+                                        };
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            egui::vec2(14., 16.),
+                                            egui::Sense::hover(),
+                                        );
+                                        paint_icon(
+                                            ui.painter(),
+                                            egui::Rect::from_center_size(
+                                                rect.center(),
+                                                egui::vec2(14., 14.),
+                                            ),
+                                            icon,
+                                            trace_state_color(tokens, state),
+                                            1.8,
+                                        );
+                                        ui.add_space(6.);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(status)
+                                                    .size(12.)
+                                                    .color(tokens.foreground),
+                                            )
+                                            .truncate(),
+                                        );
+                                    },
+                                );
+                            }
                         });
-                    }
+                        if !caption.is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(caption)
+                                        .size(12.)
+                                        .color(tokens.muted_foreground),
+                                )
+                                .wrap(),
+                            );
+                        }
+                        if !label.is_empty() {
+                            ui.add(egui::Label::new(RichText::new(label).size(13.)).wrap());
+                        }
+                        if !detail.is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(detail)
+                                        .size(12.)
+                                        .color(tokens.muted_foreground),
+                                )
+                                .wrap(),
+                            );
+                        }
+                        if caption.is_empty() && label.is_empty() && detail.is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(empty)
+                                        .size(12.)
+                                        .color(tokens.muted_foreground),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    });
                 });
-                ui.label(RichText::new(title).semibold());
-                if !detail.is_empty() {
-                    ui.add(egui::Label::new(RichText::new(detail).size(11.)).wrap());
-                }
-            });
-    });
-    ui.add_space(10.);
+            center
+        })
+        .inner;
+    let center: egui::Pos2 = row;
+    ui.painter().circle_filled(center, 10., node_fill);
+    ui.painter().text(
+        center,
+        egui::Align2::CENTER_CENTER,
+        node,
+        crate::medium_font(11.),
+        node_ink,
+    );
+    ui.add_space(12.);
+    center
 }
 
 fn scheduled_task_label(id: &Value, en: bool) -> String {
@@ -6005,8 +6226,8 @@ fn scheduled_task_label(id: &Value, en: bool) -> String {
         "webdav-sync" => "WebDAV 同步".into(),
         "client-model-sync" if en => "Client Model Sync".into(),
         "client-model-sync" => "客户端模型同步".into(),
-        "image-context-cleanup" if en => "Image Context Sweep".into(),
-        "image-context-cleanup" => "图像上下文清理".into(),
+        "image-context-cleanup" if en => "Attachment Context Cleanup".into(),
+        "image-context-cleanup" => "附件上下文清理".into(),
         "proxy-supervision" if en => "Proxy Supervision".into(),
         "proxy-supervision" => "代理服务监控".into(),
         other => other.to_owned(),
@@ -6049,224 +6270,96 @@ fn scheduled_interval(seconds: f64, en: bool) -> String {
     }
 }
 
-fn log_local_offset_seconds() -> i64 {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        static OFFSET: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
-        return *OFFSET.get_or_init(|| {
-            #[cfg(target_os = "windows")]
-            let output = std::process::Command::new("powershell")
-                .args([
-                    "-NoProfile",
-                    "-Command",
-                    "[DateTimeOffset]::Now.Offset.TotalSeconds",
-                ])
-                .output();
-            #[cfg(not(target_os = "windows"))]
-            let output = std::process::Command::new("date").arg("+%z").output();
-            let Ok(output) = output else {
-                return 0;
-            };
-            let text = String::from_utf8_lossy(&output.stdout);
-            let trimmed = text.trim();
-            if let Ok(seconds) = trimmed.parse::<i64>() {
-                return seconds;
-            }
-            if trimmed.len() == 5 {
-                let sign = if trimmed.starts_with('-') { -1 } else { 1 };
-                let hours = trimmed[1..3].parse::<i64>().unwrap_or_default();
-                let minutes = trimmed[3..5].parse::<i64>().unwrap_or_default();
-                return sign * (hours * 3600 + minutes * 60);
-            }
-            0
-        });
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-        -(web_sys::js_sys::Date::new_0().get_timezone_offset() as i64) * 60
-    }
-}
-
-fn local_day_start_ms(now_ms: i64) -> i64 {
-    let offset_ms = log_local_offset_seconds() * 1000;
-    let local_now = now_ms.saturating_add(offset_ms);
-    let local_midnight = local_now.div_euclid(86_400_000) * 86_400_000;
-    local_midnight.saturating_sub(offset_ms)
-}
-
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = year - i64::from(month <= 2);
-    let era = if year >= 0 { year } else { year - 399 } / 400;
-    let yoe = year - era * 400;
-    let month_prime = month + if month > 2 { -3 } else { 9 };
-    let doy = (153 * month_prime + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let mut year = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = doy - (153 * mp + 2) / 5 + 1;
-    let month = mp + if mp < 10 { 3 } else { -9 };
-    year += i64::from(month <= 2);
-    (year, month, day)
-}
-
-fn parse_datetime_parts(text: &str) -> Option<(i64, i64, i64, i64, i64, i64)> {
-    let trimmed = text.trim();
-    if trimmed.len() < 16 {
-        return None;
-    }
-    let split = trimmed.find(['T', ' '])?;
-    let date = &trimmed[..split];
-    let time = &trimmed[split + 1..];
-    if date.len() != 10 || &date[4..5] != "-" || &date[7..8] != "-" {
-        return None;
-    }
-    let year = date[0..4].parse().ok()?;
-    let month = date[5..7].parse().ok()?;
-    let day = date[8..10].parse().ok()?;
-    let hour = time.get(0..2)?.parse().ok()?;
-    let minute = time.get(3..5)?.parse().ok()?;
-    let second = time
-        .get(6..8)
-        .filter(|value| value.chars().all(|ch| ch.is_ascii_digit()))
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(0);
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || minute > 59
-        || second > 59
-    {
-        return None;
-    }
-    Some((year, month, day, hour, minute, second))
-}
-
-fn parse_log_timestamp_ms(raw: &str) -> Option<i64> {
-    let text = raw.trim();
-    if text.is_empty() {
-        return None;
-    }
-    if let Ok(number) = text.parse::<f64>() {
-        return Some(if number.abs() < 100_000_000_000.0 {
-            (number * 1000.0) as i64
-        } else {
-            number as i64
-        });
-    }
-    let (year, month, day, hour, minute, second) = parse_datetime_parts(text)?;
-    let days = days_from_civil(year, month, day);
-    let mut seconds = days * 86_400 + hour * 3600 + minute * 60 + second;
-    let suffix = text.get(19..).unwrap_or_default();
-    if suffix.starts_with('+') || suffix.starts_with('-') {
-        let digits: String = suffix
-            .chars()
-            .skip(1)
-            .take_while(|ch| ch.is_ascii_digit())
-            .collect();
-        if digits.len() >= 4 {
-            let offset =
-                digits[0..2].parse::<i64>().ok()? * 3600 + digits[2..4].parse::<i64>().ok()? * 60;
-            if suffix.starts_with('+') {
-                seconds -= offset;
-            } else {
-                seconds += offset;
-            }
-        }
-    }
-    Some(seconds * 1000)
-}
-
-fn format_log_time(raw: &str) -> String {
-    let Some(milliseconds) = parse_log_timestamp_ms(raw) else {
-        return raw.to_owned();
-    };
-    let seconds = milliseconds.div_euclid(1000) + log_local_offset_seconds();
-    let days = seconds.div_euclid(86_400);
-    let daytime = seconds.rem_euclid(86_400);
-    let (_, month, day) = civil_from_days(days);
-    format!(
-        "{month:02}-{day:02} {:02}:{:02}:{:02}",
-        daytime / 3600,
-        (daytime % 3600) / 60,
-        daytime % 60
+fn local_day_start_ms(now_ms: i64) -> Option<i64> {
+    let day = chrono::DateTime::from_timestamp_millis(now_ms)?
+        .with_timezone(&chrono::Local)
+        .date_naive();
+    Some(
+        day.and_hms_opt(0, 0, 0)?
+            .and_local_timezone(chrono::Local)
+            .earliest()?
+            .timestamp_millis(),
     )
 }
 
-/// The compact timestamp the original uses beside a client file: the time of
-/// day while it happened today, the date first once it is older.
+fn parse_log_time(raw: &str) -> Option<chrono::DateTime<chrono::Local>> {
+    use chrono::{DateTime, Local, NaiveDateTime};
+    let text = raw.trim();
+    if let Ok(value) = text.parse::<f64>() {
+        if !value.is_finite() {
+            return None;
+        }
+        let ms = if value.abs() >= 100_000_000_000.0 {
+            value
+        } else {
+            value * 1000.0
+        };
+        return DateTime::from_timestamp_millis(ms.floor() as i64).map(|t| t.with_timezone(&Local));
+    }
+    if let Ok(t) = DateTime::parse_from_rfc3339(text).or_else(|_| {
+        DateTime::parse_from_str(&text.replacen(' ', "T", 1), "%Y-%m-%dT%H:%M:%S%.f%z")
+    }) {
+        return Some(t.with_timezone(&Local));
+    }
+    let local =
+        NaiveDateTime::parse_from_str(&text.replace('T', " "), "%Y-%m-%d %H:%M:%S%.f").ok()?;
+    local.and_local_timezone(Local).earliest()
+}
+
+fn format_log_time(raw: &str) -> String {
+    parse_log_time(raw)
+        .map(|time| time.format("%m-%d %H:%M:%S").to_string())
+        .unwrap_or_else(|| raw.to_owned())
+}
+
 pub(crate) fn format_action_timestamp(raw: &str) -> String {
-    let Some(milliseconds) = parse_log_timestamp_ms(raw) else {
+    let Some(time) = parse_log_time(raw) else {
         return raw.to_owned();
     };
-    let offset = log_local_offset_seconds();
-    let seconds = milliseconds.div_euclid(1000) + offset;
-    let days = seconds.div_euclid(86_400);
-    let daytime = seconds.rem_euclid(86_400);
-    let today = web_time::SystemTime::now()
-        .duration_since(web_time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs() as i64)
-        .unwrap_or_default()
-        .div_euclid(86_400)
-        + offset / 86_400;
-    let (_, month, day) = civil_from_days(days);
-    let clock = format!("{:02}:{:02}", daytime / 3600, (daytime % 3600) / 60);
-    if days == today {
-        clock
+    let format = if time.date_naive() == chrono::Local::now().date_naive() {
+        "%H:%M"
     } else {
-        format!("{month:02}-{day:02} {clock}")
-    }
+        "%m-%d %H:%M"
+    };
+    time.format(format).to_string()
 }
 
 fn format_task_schedule_time(raw: &str, now_ms: i64) -> String {
-    let Some(milliseconds) = parse_log_timestamp_ms(raw) else {
+    let Some(time) = parse_log_time(raw) else {
         return raw.to_owned();
     };
-    let offset = log_local_offset_seconds();
-    let seconds = milliseconds.div_euclid(1000) + offset;
-    let now_seconds = now_ms.div_euclid(1000) + offset;
-    let days = seconds.div_euclid(86_400);
-    let daytime = seconds.rem_euclid(86_400);
-    let (_, month, day) = civil_from_days(days);
-    if days == now_seconds.div_euclid(86_400) {
-        format!(
-            "{:02}:{:02}:{:02}",
-            daytime / 3600,
-            (daytime % 3600) / 60,
-            daytime % 60
-        )
+    let today = chrono::DateTime::from_timestamp_millis(now_ms)
+        .map(|t| t.with_timezone(&chrono::Local).date_naive());
+    let format = if Some(time.date_naive()) == today {
+        "%H:%M:%S"
     } else {
-        format!(
-            "{month:02}-{day:02} {:02}:{:02}",
-            daytime / 3600,
-            (daytime % 3600) / 60
-        )
-    }
+        "%m-%d %H:%M"
+    };
+    time.format(format).to_string()
 }
 
 fn parse_log_range_time(raw: &str, end: bool) -> Option<i64> {
-    let text = raw.trim();
-    let has_time = text.contains(['T', ' ']);
-    let normalized = if has_time {
-        text.to_owned()
+    use chrono::{Local, NaiveDate, NaiveDateTime};
+    let text = raw.trim().replace('T', " ");
+    let local = if text.contains(' ') {
+        NaiveDateTime::parse_from_str(&text, "%Y-%m-%d %H:%M:%S")
+            .or_else(|_| NaiveDateTime::parse_from_str(&text, "%Y-%m-%d %H:%M"))
+            .ok()?
     } else {
-        format!("{text} {}", if end { "23:59" } else { "00:00" })
+        let date = NaiveDate::parse_from_str(&text, "%Y-%m-%d").ok()?;
+        if end {
+            date.and_hms_opt(23, 59, 59)?
+        } else {
+            date.and_hms_opt(0, 0, 0)?
+        }
     };
-    let (year, month, day, hour, minute, mut second) = parse_datetime_parts(&normalized)?;
-    if !text.contains(':') && end {
-        second = 59;
-    }
-    let utc_ms =
-        (days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second) * 1000;
-    Some(utc_ms - log_local_offset_seconds() * 1000)
+    let times = local.and_local_timezone(Local);
+    let selected = if end {
+        times.latest()?
+    } else {
+        times.earliest()?
+    };
+    Some(selected.timestamp_millis())
 }
 
 fn compact_log_value(value: &Value) -> String {
@@ -6290,6 +6383,42 @@ fn first_log_value(row: &Value, keys: &[&str]) -> String {
     keys.iter()
         .map(|key| compact_log_value(&row[*key]))
         .find(|value| !value.is_empty())
+        .unwrap_or_default()
+}
+
+fn log_timestamp_raw(row: &Value) -> String {
+    let value = first_log_value(
+        row,
+        &[
+            "ts",
+            "timestamp",
+            "time",
+            "created_at",
+            "updated_at",
+            "checked_at",
+            "heartbeat_at",
+            "started_at",
+        ],
+    );
+    if !value.is_empty() {
+        return value;
+    }
+    let Some(line) = row.as_str().map(str::trim_start) else {
+        return String::new();
+    };
+    let line = line.strip_prefix("Updated ").unwrap_or(line);
+    let candidate =
+        if let Some((stamp, _)) = line.strip_prefix('[').and_then(|line| line.split_once(']')) {
+            stamp
+        } else if let Some(rest) = line.get(11..)
+            && matches!(line.as_bytes().get(10), Some(b'T' | b' '))
+        {
+            &line[..11 + rest.find(char::is_whitespace).unwrap_or(rest.len())]
+        } else {
+            return String::new();
+        };
+    parse_log_time(candidate)
+        .map(|_| candidate.to_owned())
         .unwrap_or_default()
 }
 
@@ -7232,20 +7361,23 @@ fn log_cell_tooltip(row: &Value, tab: &str, field: &str, en: bool) -> String {
 }
 
 fn log_cell(row: &Value, field: &str, en: bool) -> String {
+    if let Some(line) = row.as_str()
+        && matches!(field, "detail_service" | "action")
+    {
+        let stamp = log_timestamp_raw(row);
+        return if stamp.is_empty() {
+            line.to_owned()
+        } else {
+            line.split_once(&stamp)
+                .unwrap()
+                .1
+                .trim_start_matches(']')
+                .trim_start()
+                .to_owned()
+        };
+    }
     match field {
-        "time" => format_log_time(&first_log_value(
-            row,
-            &[
-                "ts",
-                "timestamp",
-                "time",
-                "created_at",
-                "updated_at",
-                "checked_at",
-                "heartbeat_at",
-                "started_at",
-            ],
-        )),
+        "time" => format_log_time(&log_timestamp_raw(row)),
         "protocol" => {
             let client = first_log_value(row, &["client_surface"]);
             let upstream = first_log_value(row, &["upstream_surface"]);
@@ -7684,6 +7816,9 @@ fn fit_log_columns(
             .x
             * if label.is_ascii() { 1.2 } else { 1.0 };
         for row in rows {
+            if widest + 18. >= *width {
+                break;
+            }
             let value = log_cell(row, field, en);
             let measured = ui
                 .painter()
@@ -7758,18 +7893,7 @@ pub(crate) fn native_text_field(
     enabled: bool,
     hint: &str,
 ) -> egui::Response {
-    native_text_field_inner(ui, id_salt, value, width, enabled, hint, false, false)
-}
-
-pub(crate) fn native_password_field(
-    ui: &mut egui::Ui,
-    id_salt: impl Hash,
-    value: &mut String,
-    width: f32,
-    enabled: bool,
-    hint: &str,
-) -> egui::Response {
-    native_text_field_inner(ui, id_salt, value, width, enabled, hint, true, false)
+    native_text_field_inner(ui, id_salt, value, width, enabled, hint, false)
 }
 
 fn native_text_field_invalid(
@@ -7781,7 +7905,7 @@ fn native_text_field_invalid(
     hint: &str,
     invalid: bool,
 ) -> egui::Response {
-    native_text_field_inner(ui, id_salt, value, width, enabled, hint, false, invalid)
+    native_text_field_inner(ui, id_salt, value, width, enabled, hint, invalid)
 }
 
 fn native_text_field_inner(
@@ -7791,7 +7915,6 @@ fn native_text_field_inner(
     width: f32,
     enabled: bool,
     hint: &str,
-    password: bool,
     invalid: bool,
 ) -> egui::Response {
     let tokens = ui.tokens();
@@ -7818,7 +7941,6 @@ fn native_text_field_inner(
             .text_color(tokens.foreground)
             .font(egui::TextStyle::Body)
             .vertical_align(egui::Align::Center)
-            .password(password)
             .hint_text(hint),
     );
     let border = if invalid {
@@ -8009,74 +8131,121 @@ fn runtime_default_display(item: &Value, en: bool) -> String {
     }
 }
 
-fn runtime_meta_row(ui: &mut egui::Ui, item: &Value, en: bool) {
-    let secondary = ui.tokens().muted_foreground;
-    let default = runtime_default_display(item, en);
+/// The left column of a runtime setting row: the shadcn `Label`, the help
+/// sentence and the default value as muted text.
+fn runtime_row_heading(ui: &mut egui::Ui, item: &Value, en: bool, hint: Option<&str>) {
+    use shadcn_egui::components::label::{Label, description};
+    ui.add(Label::new(localized(item, en, "label", "label_zh")));
     let help = localized(item, en, "help", "help_zh");
-    let meta = format!(
-        "{}: {default}{}",
-        if en { "Default" } else { "默认值" },
-        if help.is_empty() {
-            String::new()
-        } else {
-            format!(" · {help}")
+    if !help.is_empty() {
+        description(ui, help);
+    }
+    if let Some(hint) = hint.filter(|hint| !hint.is_empty()) {
+        description(ui, hint);
+    }
+    let default = runtime_default_display(item, en);
+    ui.add(
+        egui::Label::new(
+            RichText::new(format!(
+                "{}: {default}",
+                if en { "Default" } else { "默认值" }
+            ))
+            .size(12.)
+            .color(ui.tokens().muted_foreground),
+        )
+        .wrap(),
+    );
+}
+
+/// One runtime setting as a shadcn settings row: the heading on the left,
+/// the controls flush with the trailing edge and centred in the row's
+/// height, the two stacked where the pane is narrow. A modified setting is
+/// marked by a primary bar beside the row.
+///
+/// The wide layout is laid out in a single pass. The controls are laid out
+/// once, unseen and inert, to learn how wide they are; the heading then
+/// wraps in the width they leave it, and the controls are laid out again,
+/// for real, in a box that ends at the trailing edge. A row laid out that
+/// way needs no second look, so it never asks egui to redo the pass.
+fn runtime_row(
+    ui: &mut egui::Ui,
+    modified: bool,
+    add_heading: impl FnOnce(&mut egui::Ui),
+    mut add_controls: impl FnMut(&mut egui::Ui),
+) {
+    let response = ui.scope(|ui| {
+        if ui.available_width() < 560. {
+            ui.spacing_mut().item_spacing.y = 4.;
+            ui.vertical(|ui| {
+                add_heading(ui);
+                ui.add_space(4.);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.;
+                    add_controls(ui);
+                });
+            });
+            return;
         }
-    );
-    // A plain horizontal row would sit its content on egui's interactive row
-    // line (interact_size.y / 2 below the cursor), which opened the gap under
-    // the field to 21 pt instead of the original's 12. An explicit top-aligned
-    // row keeps the help one 2 pt spacing below the field, like the original.
-    ui.allocate_ui_with_layout(
-        egui::Vec2::new(ui.available_width(), 0.),
-        egui::Layout::left_to_right(egui::Align::Min),
-        |ui| {
-            ui.spacing_mut().item_spacing.x = 0.;
-            if ui.available_width() >= 390. {
-                ui.add_space(142.);
-            }
-            // A horizontal layout hands its children unbounded width, so the
-            // help sentence has to be given the pane's remaining width
-            // explicitly or it runs past the edge instead of wrapping.
-            let width = ui.available_width().max(120.);
-            ui.allocate_ui_with_layout(
-                egui::Vec2::new(width, 0.),
-                egui::Layout::top_down(egui::Align::Min),
-                |ui| {
-                    ui.add(egui::Label::new(RichText::new(meta).size(12.).color(secondary)).wrap());
-                },
-            );
-        },
-    );
+        let room = ui.available_rect_before_wrap();
+        let gap = 16.;
+        // Unseen and inert, the controls take their own widths. The room
+        // runs to the trailing edge so nothing of theirs is capped.
+        let mut measure = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("runtime-row-measure")
+                .max_rect(room)
+                .layout(egui::Layout::left_to_right(egui::Align::Min))
+                .invisible(),
+        );
+        measure.spacing_mut().item_spacing.x = 8.;
+        add_controls(&mut measure);
+        let controls_width = measure.min_rect().width();
+        // The heading wraps in the width the controls leave it.
+        let left_width = (room.width() - controls_width - gap).max(120.);
+        let mut heading = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("runtime-row-heading")
+                .max_rect(egui::Rect::from_min_size(
+                    room.min,
+                    egui::vec2(left_width, 0.),
+                ))
+                .layout(egui::Layout::top_down(egui::Align::Min)),
+        );
+        heading.set_min_width(left_width);
+        add_heading(&mut heading);
+        let height = heading.min_rect().height();
+        // For real: in a box that ends at the trailing edge and is as high
+        // as the heading, which centres the controls in it.
+        let mut controls = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("runtime-row-controls")
+                .max_rect(egui::Rect::from_min_max(
+                    egui::pos2(room.right() - controls_width, room.top()),
+                    egui::pos2(room.right(), room.top() + height),
+                ))
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        controls.spacing_mut().item_spacing.x = 8.;
+        add_controls(&mut controls);
+        let height = height.max(controls.min_rect().height());
+        ui.advance_cursor_after_rect(egui::Rect::from_min_size(
+            room.min,
+            egui::vec2(room.width(), height),
+        ));
+    });
+    paint_runtime_marker(ui, response.response.rect, modified);
 }
 
-fn runtime_error_row(ui: &mut egui::Ui, error: &str) {
-    let error_color = ui.tokens().destructive;
-    ui.allocate_ui_with_layout(
-        egui::Vec2::new(ui.available_width(), 0.),
-        egui::Layout::left_to_right(egui::Align::Min),
-        |ui| {
-            ui.spacing_mut().item_spacing.x = 0.;
-            if ui.available_width() >= 390. {
-                ui.add_space(142.);
-            }
-            ui.add(egui::Label::new(RichText::new(error).size(12.).color(error_color)).wrap());
-        },
+fn runtime_row_error(ui: &mut egui::Ui, error: &str) {
+    ui.add_space(6.);
+    ui.add(
+        egui::Label::new(
+            RichText::new(error)
+                .size(12.)
+                .color(ui.tokens().destructive),
+        )
+        .wrap(),
     );
-}
-
-fn runtime_action_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> bool {
-    crate::providers::native_action_button(
-        ui,
-        label,
-        egui::Vec2::new(
-            crate::providers::native_tight_button_width(ui, label).max(72.),
-            20.,
-        ),
-        enabled,
-        false,
-        crate::providers::NativeButtonKind::Secondary,
-    )
-    .clicked()
 }
 
 fn paint_runtime_marker(ui: &egui::Ui, rect: egui::Rect, active: bool) {
@@ -8084,7 +8253,7 @@ fn paint_runtime_marker(ui: &egui::Ui, rect: egui::Rect, active: bool) {
         let accent = ui.tokens().primary;
         ui.painter().rect_filled(
             egui::Rect::from_min_size(
-                egui::pos2(rect.left(), rect.top() + 3.),
+                egui::pos2(rect.left() - 12., rect.top() + 3.),
                 egui::vec2(2., (rect.height() - 6.).max(16.)),
             ),
             1.,
@@ -8125,6 +8294,30 @@ fn runtime_reset_button(ui: &mut egui::Ui, en: bool) -> egui::Response {
     response
 }
 
+/// The trailing 28 pt slot of every row: holds the reset button when the
+/// setting differs from its default, so the controls line up across rows.
+fn runtime_reset_slot(ui: &mut egui::Ui, modified: bool, en: bool) -> bool {
+    ui.allocate_ui_with_layout(
+        egui::Vec2::new(28., 22.),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_size(egui::Vec2::new(28., 22.));
+            modified && runtime_reset_button(ui, en).clicked()
+        },
+    )
+    .inner
+}
+
+fn runtime_clear_label(item: &Value, en: bool) -> &'static str {
+    if item["will_clear"] == true {
+        if en { "Will Clear" } else { "将清除" }
+    } else if en {
+        "Clear"
+    } else {
+        "清除"
+    }
+}
+
 fn runtime_secret_control(
     ui: &mut egui::Ui,
     item: &Value,
@@ -8132,80 +8325,50 @@ fn runtime_secret_control(
     en: bool,
 ) -> (bool, bool) {
     let key = txt(item, "key");
-    let label = localized(item, en, "label", "label_zh");
     let default = runtime_default(item);
     let snapshot_value = txt(item, "value");
     let modified = !snapshot_value.is_empty() && snapshot_value != default;
-    let hint = if item["retained"] == true {
-        if en {
-            "Existing secret is retained until replaced or cleared."
-        } else {
-            "现有密钥会保留，直到被替换或清除。"
-        }
+    let retained_hint = (item["retained"] == true).then_some(if en {
+        "Existing secret is retained until replaced or cleared."
     } else {
-        ""
-    };
+        "现有密钥会保留，直到被替换或清除。"
+    });
     let mut clear = false;
     let mut commit = false;
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 2.;
-        let stacked = ui.available_width() < 390.;
-        if stacked {
-            ui.label(label);
-        }
-        let row = ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.;
-            if !stacked {
-                ui.add_space(8.);
-                settings_label(ui, label);
+    let enabled = !field.busy();
+    runtime_row(
+        ui,
+        modified,
+        |ui| runtime_row_heading(ui, item, en, retained_hint),
+        |ui| {
+            let response = ui.add(
+                shadcn_egui::components::input::Input::new(&mut field.value)
+                    .id_salt(("runtime-secret", key))
+                    .max_width(220.)
+                    .enabled(enabled),
+            );
+            commit |= field.changed()
+                && (response.lost_focus()
+                    || response.has_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter)));
+            if ui
+                .add(
+                    shadcn_egui::components::button::Button::new(runtime_clear_label(item, en))
+                        .variant(shadcn_egui::components::button::ButtonVariant::Outline)
+                        .size(shadcn_egui::components::button::ButtonSize::Sm)
+                        .enabled(
+                            item["retained"] == true && item["will_clear"] != true && !field.busy(),
+                        ),
+                )
+                .clicked()
+            {
+                clear = true;
             }
-            let width = (ui.available_width() - 78.).min(160.);
-            ui.allocate_ui_with_layout(
-                egui::Vec2::new(width, 26.),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    let enabled = !field.busy();
-                    let response = native_password_field(
-                        ui,
-                        ("runtime-secret", key),
-                        &mut field.value,
-                        width,
-                        enabled,
-                        hint,
-                    );
-                    commit |= field.changed()
-                        && (response.lost_focus()
-                            || response.has_focus()
-                                && ui.input(|input| input.key_pressed(egui::Key::Enter)));
-                },
-            );
-            ui.allocate_ui_with_layout(
-                egui::Vec2::new(72., 26.),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    clear = runtime_action_button(
-                        ui,
-                        if item["will_clear"] == true {
-                            if en { "Will Clear" } else { "将清除" }
-                        } else if en {
-                            "Clear"
-                        } else {
-                            "清除"
-                        },
-                        item["retained"] == true && item["will_clear"] != true && !field.busy(),
-                    );
-                },
-            );
-        });
-        paint_runtime_marker(ui, row.response.rect, modified);
-        if let Some(error) = &field.error {
-            runtime_error_row(ui, error);
-        }
-        runtime_meta_row(ui, item, en);
-        // With the outer list's 4 pt spacing this is the original 10 pt
-        // field-list gap.
-        ui.add_space(6.);
-    });
+        },
+    );
+    if let Some(error) = &field.error {
+        runtime_row_error(ui, error);
+    }
     (clear, commit)
 }
 
@@ -8216,8 +8379,6 @@ fn runtime_json_control(
     en: bool,
 ) -> (bool, bool) {
     let key = txt(item, "key");
-    let label = localized(item, en, "label", "label_zh");
-    let help = localized(item, en, "help", "help_zh");
     let default = runtime_default(item);
     let snapshot_value = txt(item, "value");
     let modified = !snapshot_value.is_empty() && snapshot_value != default;
@@ -8240,87 +8401,70 @@ fn runtime_json_control(
     };
     let mut clear = false;
     let mut commit = false;
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 0.;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.;
-            ui.add_space(8.);
-            let (marker, _) =
-                ui.allocate_exact_size(egui::Vec2::new(2., 16.), egui::Sense::hover());
-            if modified {
-                ui.painter().rect_filled(marker, 1., ui.tokens().primary);
+    runtime_row(
+        ui,
+        modified,
+        |ui| runtime_row_heading(ui, item, en, None),
+        |ui| {
+            if ui
+                .add(
+                    shadcn_egui::components::button::Button::new(runtime_clear_label(item, en))
+                        .variant(shadcn_egui::components::button::ButtonVariant::Outline)
+                        .size(shadcn_egui::components::button::ButtonSize::Sm)
+                        .enabled(
+                            item["retained"] == true && item["will_clear"] != true && !field.busy(),
+                        ),
+                )
+                .clicked()
+            {
+                clear = true;
             }
-            ui.add(egui::Label::new(RichText::new(label).semibold()));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                clear = runtime_action_button(
-                    ui,
-                    if item["will_clear"] == true {
-                        if en { "Will Clear" } else { "将清除" }
-                    } else if en {
-                        "Clear"
+        },
+    );
+    ui.add_space(10.);
+    let enabled = field.loaded() && !field.busy();
+    let invalid = field.error.is_some();
+    let response = ui.add_enabled(
+        enabled,
+        shadcn_egui::components::textarea::Textarea::new(&mut field.value)
+            .id_salt(("runtime-json", key))
+            .hint_text(hint)
+            .desired_width(f32::INFINITY)
+            .invalid(invalid),
+    );
+    if response.lost_focus() && field.loaded() && !field.busy() {
+        let next = field.value.trim();
+        if next != field.baseline.trim() {
+            if !next.is_empty() && serde_json::from_str::<Value>(next).is_err() {
+                field.error = Some(
+                    if en {
+                        "This is not valid JSON, so the change was not saved."
                     } else {
-                        "清除"
-                    },
-                    item["retained"] == true && item["will_clear"] != true && !field.busy(),
+                        "这不是有效的 JSON，改动未保存。"
+                    }
+                    .into(),
                 );
-            });
-        });
-        let width = ui.available_width().max(120.);
-        let enabled = field.loaded() && !field.busy();
-        let invalid = field.error.is_some();
-        let response = native_text_area(
-            ui,
-            ("runtime-json", key),
-            &mut field.value,
-            width,
-            132.,
-            enabled,
-            invalid,
-            true,
-            hint,
-        );
-        if response.lost_focus() && field.loaded() && !field.busy() {
-            let next = field.value.trim();
-            if next != field.baseline.trim() {
-                if !next.is_empty() && serde_json::from_str::<Value>(next).is_err() {
-                    field.error = Some(
-                        if en {
-                            "This is not valid JSON, so the change was not saved."
-                        } else {
-                            "这不是有效的 JSON，改动未保存。"
-                        }
-                        .into(),
-                    );
-                } else {
-                    commit = true;
-                }
+            } else {
+                commit = true;
             }
         }
-        if let Some(error) = &field.error {
-            let error_color = ui.tokens().destructive;
-            ui.add(egui::Label::new(RichText::new(error).size(12.).color(error_color)).wrap());
-        }
-        ui.add_space(6.);
-        let secondary = ui.tokens().muted_foreground;
-        ui.add(
-            egui::Label::new(
-                RichText::new(if en {
-                    "Clear the field to restore the built-in template."
-                } else {
-                    "清除输入框即可恢复内置模板。"
-                })
-                .size(12.)
-                .semibold()
-                .color(secondary),
-            )
-            .wrap(),
-        );
-        if !help.is_empty() {
-            ui.add_space(3.);
-            ui.add(egui::Label::new(RichText::new(help).size(12.).color(secondary)).wrap());
-        }
-        ui.add_space(6.);
-    });
+    }
+    if let Some(error) = &field.error {
+        runtime_row_error(ui, error);
+    }
+    ui.add_space(8.);
+    ui.add(
+        egui::Label::new(
+            RichText::new(if en {
+                "Clear the field to restore the built-in template."
+            } else {
+                "清除输入框即可恢复内置模板。"
+            })
+            .size(12.)
+            .color(ui.tokens().muted_foreground),
+        )
+        .wrap(),
+    );
     (clear, commit)
 }
 
@@ -8331,7 +8475,6 @@ fn runtime_control(
     en: bool,
 ) -> Option<String> {
     let key = txt(item, "key");
-    let label = localized(item, en, "label", "label_zh");
     let default = runtime_default(item);
     let unit = localized(item, en, "unit", "unit_zh");
     let kind = txt(item, "kind");
@@ -8362,230 +8505,191 @@ fn runtime_control(
         } else {
             value != default
         };
-    let text_value = !boolean && !select && !numeric;
-    let stacked = ui.available_width() < 390.;
-    let indent = if stacked { 0. } else { 142. };
-    let cell_width = if text_value {
-        (ui.available_width() - indent - 72. - 6.).clamp(84., 420.)
-    } else {
-        160.
-    };
     let mut commit: Option<String> = None;
     let mut validation: Option<String> = None;
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 2.;
-        if stacked {
-            ui.label(label);
-        }
-        let row = ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.;
-            if !stacked {
-                ui.add_space(8.);
-                settings_label(ui, label);
-            }
-            ui.allocate_ui_with_layout(
-                egui::Vec2::new(cell_width, 26.),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.;
-                    if boolean {
-                        let mut enabled = boolean_truth(value.as_str());
-                        if switch(ui, &mut enabled).changed() {
-                            let next = match (kind, enabled) {
-                                ("bool_auto", true) => "auto",
-                                ("bool_auto", false) => "off",
-                                (_, true) => "1",
-                                (_, false) => "0",
-                            };
-                            *value = next.to_owned();
-                            commit = Some(next.to_owned());
-                        }
-                    } else if select {
-                        let options: Vec<&str> = item["options"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .filter_map(Value::as_str)
-                            .filter(|option| !(runtime_quick_option(key) && *option == "inherit"))
-                            .collect();
-                        let selected = if options.contains(&value.as_str()) {
-                            option_label(key, value, en).to_owned()
-                        } else {
-                            options
-                                .first()
-                                .map(|option| option_label(key, option, en))
-                                .unwrap_or(value.as_str())
-                                .to_owned()
-                        };
-                        with_native_settings_picker(ui, |ui| {
-                            egui::ComboBox::from_id_salt(("runtime-choice", key))
-                                .selected_text(selected)
-                                .width(160.)
-                                .icon(crate::providers::native_picker_icon)
-                                .show_ui(ui, |ui| {
-                                    for option in options {
-                                        if ui
-                                            .selectable_value(
-                                                value,
-                                                option.to_owned(),
-                                                option_label(key, option, en),
-                                            )
-                                            .changed()
-                                        {
-                                            commit = Some(option.to_owned());
-                                        }
-                                    }
-                                });
-                        });
-                    } else {
-                        let trimmed_now = value.trim();
-                        let parsed_now = trimmed_now.parse::<f64>().ok();
-                        let invalid = numeric
-                            && ((!optional && trimmed_now.is_empty())
-                                || (!trimmed_now.is_empty()
-                                    && (if matches!(storage_kind, "integer" | "int") {
-                                        trimmed_now.parse::<i64>().is_err()
-                                    } else {
-                                        parsed_now.is_none()
-                                    }))
-                                || item["minimum"]
-                                    .as_f64()
-                                    .zip(parsed_now)
-                                    .is_some_and(|(min, number)| number < min)
-                                || item["maximum"]
-                                    .as_f64()
-                                    .zip(parsed_now)
-                                    .is_some_and(|(max, number)| number > max));
-                        let response = native_text_field_invalid(
-                            ui,
-                            ("runtime-value", key),
-                            value,
-                            if numeric { 84. } else { cell_width },
-                            true,
-                            if optional {
-                                if en { "Use default" } else { "使用默认值" }
+    let mut reset = false;
+    runtime_row(
+        ui,
+        modified,
+        |ui| runtime_row_heading(ui, item, en, None),
+        |ui| {
+            if boolean {
+                let mut enabled = boolean_truth(value.as_str());
+                if switch(ui, &mut enabled).changed() {
+                    let next = match (kind, enabled) {
+                        ("bool_auto", true) => "auto",
+                        ("bool_auto", false) => "off",
+                        (_, true) => "1",
+                        (_, false) => "0",
+                    };
+                    *value = next.to_owned();
+                    commit = Some(next.to_owned());
+                }
+            } else if select {
+                let options: Vec<&str> = item["options"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .filter(|option| !(runtime_quick_option(key) && *option == "inherit"))
+                    .collect();
+                let labels: Vec<&str> = options
+                    .iter()
+                    .map(|option| option_label(key, option, en))
+                    .collect();
+                let mut selected = options
+                    .iter()
+                    .position(|option| *option == value.as_str())
+                    .unwrap_or(options.len());
+                if ui
+                    .add(
+                        shadcn_egui::components::select::Select::new(
+                            "runtime-choice",
+                            &mut selected,
+                            &labels,
+                        )
+                        .placeholder(option_label(key, value, en)),
+                    )
+                    .changed()
+                    && let Some(option) = options.get(selected)
+                {
+                    commit = Some((*option).to_owned());
+                }
+            } else {
+                let trimmed_now = value.trim();
+                let parsed_now = trimmed_now.parse::<f64>().ok();
+                let invalid = numeric
+                    && ((!optional && trimmed_now.is_empty())
+                        || (!trimmed_now.is_empty()
+                            && (if matches!(storage_kind, "integer" | "int") {
+                                trimmed_now.parse::<i64>().is_err()
                             } else {
-                                ""
-                            },
-                            invalid,
-                        );
-                        if !unit.is_empty() {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(unit).size(13.).color(ui.tokens().foreground),
-                                )
-                                .truncate(),
-                            );
-                        }
-                        if response.changed() {
-                            validation = None;
-                        }
-                        if response.lost_focus()
-                            || response.has_focus()
-                                && ui.input(|input| input.key_pressed(egui::Key::Enter))
-                        {
-                            let trimmed = value.trim();
-                            if numeric {
-                                if trimmed.is_empty() {
-                                    if optional {
-                                        commit = Some(String::new());
+                                parsed_now.is_none()
+                            }))
+                        || item["minimum"]
+                            .as_f64()
+                            .zip(parsed_now)
+                            .is_some_and(|(min, number)| number < min)
+                        || item["maximum"]
+                            .as_f64()
+                            .zip(parsed_now)
+                            .is_some_and(|(max, number)| number > max));
+                let hint = if optional {
+                    if en { "Use default" } else { "使用默认值" }
+                } else {
+                    ""
+                };
+                let mut input = shadcn_egui::components::input::Input::new(value)
+                    .id_salt(("runtime-value", key))
+                    .max_width(if numeric { 96. } else { 220. })
+                    .invalid(invalid);
+                if !hint.is_empty() {
+                    input = input.hint(hint);
+                }
+                let response = ui.add(input);
+                if !unit.is_empty() {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(unit).size(13.).color(ui.tokens().foreground),
+                        )
+                        .truncate(),
+                    );
+                }
+                if response.changed() {
+                    validation = None;
+                }
+                if response.lost_focus()
+                    || response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                {
+                    let trimmed = value.trim();
+                    if numeric {
+                        if trimmed.is_empty() {
+                            if optional {
+                                commit = Some(String::new());
+                            } else {
+                                validation = Some(
+                                    if en {
+                                        "Enter a number"
                                     } else {
-                                        validation = Some(
-                                            if en {
-                                                "Enter a number"
-                                            } else {
-                                                "请输入数字"
-                                            }
-                                            .into(),
-                                        );
+                                        "请输入数字"
                                     }
-                                } else if matches!(storage_kind, "integer" | "int")
-                                    && trimmed.parse::<i64>().is_err()
-                                {
-                                    validation = Some(
-                                        if en {
-                                            "Enter a whole number"
-                                        } else {
-                                            "请输入整数"
-                                        }
-                                        .into(),
-                                    );
-                                } else if let Ok(number) = trimmed.parse::<f64>() {
-                                    if item["minimum"].as_f64().is_some_and(|min| number < min)
-                                        || item["maximum"].as_f64().is_some_and(|max| number > max)
-                                    {
-                                        validation = Some(
-                                            match (
-                                                item["minimum"].as_f64(),
-                                                item["maximum"].as_f64(),
-                                            ) {
-                                                (Some(min), Some(max)) if en => {
-                                                    format!("Enter a value between {min} and {max}")
-                                                }
-                                                (Some(min), Some(max)) => {
-                                                    format!("请输入 {min} - {max} 之间的值")
-                                                }
-                                                (Some(min), _) if en => {
-                                                    format!("Enter a value of at least {min}.")
-                                                }
-                                                (Some(min), _) => {
-                                                    format!("请输入不小于 {min} 的值。")
-                                                }
-                                                (_, Some(max)) if en => {
-                                                    format!("Enter a value no greater than {max}.")
-                                                }
-                                                (_, Some(max)) => {
-                                                    format!("请输入不大于 {max} 的值。")
-                                                }
-                                                _ => if en {
-                                                    "Enter a number"
-                                                } else {
-                                                    "请输入数字"
-                                                }
-                                                .into(),
-                                            },
-                                        );
-                                    } else if value.trim() != txt(item, "value") {
-                                        commit = Some(value.clone());
-                                    }
+                                    .into(),
+                                );
+                            }
+                        } else if matches!(storage_kind, "integer" | "int")
+                            && trimmed.parse::<i64>().is_err()
+                        {
+                            validation = Some(
+                                if en {
+                                    "Enter a whole number"
                                 } else {
-                                    validation = Some(
-                                        if en {
+                                    "请输入整数"
+                                }
+                                .into(),
+                            );
+                        } else if let Ok(number) = trimmed.parse::<f64>() {
+                            if item["minimum"].as_f64().is_some_and(|min| number < min)
+                                || item["maximum"].as_f64().is_some_and(|max| number > max)
+                            {
+                                validation = Some(
+                                    match (item["minimum"].as_f64(), item["maximum"].as_f64()) {
+                                        (Some(min), Some(max)) if en => {
+                                            format!("Enter a value between {min} and {max}")
+                                        }
+                                        (Some(min), Some(max)) => {
+                                            format!("请输入 {min} - {max} 之间的值")
+                                        }
+                                        (Some(min), _) if en => {
+                                            format!("Enter a value of at least {min}.")
+                                        }
+                                        (Some(min), _) => {
+                                            format!("请输入不小于 {min} 的值。")
+                                        }
+                                        (_, Some(max)) if en => {
+                                            format!("Enter a value no greater than {max}.")
+                                        }
+                                        (_, Some(max)) => {
+                                            format!("请输入不大于 {max} 的值。")
+                                        }
+                                        _ => if en {
                                             "Enter a number"
                                         } else {
                                             "请输入数字"
                                         }
                                         .into(),
-                                    );
-                                }
-                            } else if value != txt(item, "value") {
+                                    },
+                                );
+                            } else if value.trim() != txt(item, "value") {
                                 commit = Some(value.clone());
                             }
+                        } else {
+                            validation = Some(
+                                if en {
+                                    "Enter a number"
+                                } else {
+                                    "请输入数字"
+                                }
+                                .into(),
+                            );
                         }
+                    } else if value != txt(item, "value") {
+                        commit = Some(value.clone());
                     }
-                },
-            );
-            ui.allocate_ui_with_layout(
-                egui::Vec2::new(72., 26.),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    if modified && runtime_reset_button(ui, en).clicked() {
-                        *value = default.to_owned();
-                        validation = None;
-                        commit = Some(default.to_owned());
-                    }
-                },
-            );
-        });
-        paint_runtime_marker(ui, row.response.rect, modified);
-        if let Some(error) = &validation {
-            runtime_error_row(ui, error);
-        }
-        runtime_meta_row(ui, item, en);
-        // With the outer list's 4 pt spacing this is the original 10 pt
-        // field-list gap.
-        ui.add_space(6.);
-    });
+                }
+            }
+            if runtime_reset_slot(ui, modified, en) {
+                reset = true;
+            }
+        },
+    );
+    if reset {
+        *value = default.to_owned();
+        validation = None;
+        commit = Some(default.to_owned());
+    }
+    if let Some(error) = &validation {
+        runtime_row_error(ui, error);
+    }
     commit
 }
 
@@ -8792,6 +8896,96 @@ fn runtime_fields_render_defaults_and_keep_private_json_out_of_plain_controls() 
             .any(|text| text.contains("Default: Enabled"))
     );
     assert_eq!(optional_value, "");
+}
+
+#[test]
+fn runtime_rows_center_their_controls_flush_right_without_redoing_passes() {
+    use egui::RawInput;
+    use std::cell::Cell;
+    let context = egui::Context::default();
+    crate::install_style(&context);
+    // A first pass at one point per pixel, then the 2x scale a Retina
+    // window runs at: egui carries the 790x560 window over to it.
+    let frame = |screen_rect| {
+        context.run(
+            RawInput {
+                screen_rect,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.label("");
+                });
+            },
+        )
+    };
+    frame(Some(egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::vec2(1580., 1120.),
+    )));
+    context.set_pixels_per_point(2.0);
+    frame(None);
+    let help = "一条回答因路由撞到自身输出上限而最多可被续写的次数。每轮都是一次完整的上游调用，从已交付内容继续。设为 0 时保留路由留下的截断结果。";
+    // (heading max_rect right, control rects of the last, real, layout)
+    let seen = Cell::new(None);
+    let mut discards = Vec::new();
+    for _ in 0..6 {
+        let out = context.run(RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                // The 790 pt window less the panel's margins.
+                assert!(
+                    (ui.available_width() - 774.).abs() < 1.,
+                    "{}",
+                    ui.available_width()
+                );
+                let row = ui.scope(|ui| {
+                    runtime_row(
+                        ui,
+                        false,
+                        |ui| {
+                            ui.label("续写轮数上限");
+                            ui.add(egui::Label::new(help).wrap());
+                            seen.set(Some((ui.max_rect().right(), Vec::new())));
+                        },
+                        |ui| {
+                            let (input, _) =
+                                ui.allocate_exact_size(egui::vec2(96., 36.), egui::Sense::hover());
+                            let (reset, _) =
+                                ui.allocate_exact_size(egui::vec2(28., 22.), egui::Sense::hover());
+                            if let Some((right, mut rects)) = seen.take() {
+                                rects.push(input);
+                                rects.push(reset);
+                                seen.set(Some((right, rects)));
+                            }
+                        },
+                    );
+                });
+                let (heading_right, controls) = seen.take().expect("row laid out");
+                let [input, reset] = [controls[0], controls[1]];
+                // The controls keep their order and end at the row's
+                // trailing edge, centred in its height.
+                assert!(input.left() < reset.left(), "{input:?} {reset:?}");
+                assert!(
+                    (reset.right() - row.response.rect.right()).abs() < 0.5,
+                    "{reset:?} vs {:?}",
+                    row.response.rect
+                );
+                assert!(
+                    (input.center().y - row.response.rect.center().y).abs() < 0.5,
+                    "{input:?} vs {:?}",
+                    row.response.rect
+                );
+                // The heading wraps beside the controls, not under them.
+                assert!(
+                    heading_right <= input.left(),
+                    "{heading_right} vs {input:?}"
+                );
+                assert!(row.response.rect.height() > 40., "{:?}", row.response.rect);
+            });
+        });
+        discards.push(out.platform_output.requested_discard());
+    }
+    assert!(!discards.iter().any(|d| *d), "{discards:?}");
 }
 
 #[test]
@@ -9061,7 +9255,7 @@ fn request_log_columns_fit_content_and_keep_original_floors() {
 
 #[cfg(test)]
 #[test]
-fn general_web_address_link_keeps_the_system_link_ink_without_decoration() {
+fn general_web_address_is_underlined_and_interactive() {
     let ctx = egui::Context::default();
     crate::install_style(&ctx);
     let rect = std::cell::Cell::new(egui::Rect::NOTHING);
@@ -9090,8 +9284,10 @@ fn general_web_address_link_keeps_the_system_link_ink_without_decoration() {
             .find_map(|clipped| match &clipped.shape {
                 egui::Shape::Text(shape) if shape.galley.text() == "http://127.0.0.1:12390/ui" => {
                     Some((
-                        shape.galley.job.sections[0].format.color,
-                        shape.underline.width,
+                        shape
+                            .override_text_color
+                            .unwrap_or(shape.galley.job.sections[0].format.color),
+                        shape.galley.job.sections[0].format.underline.width,
                     ))
                 }
                 _ => None,
@@ -9101,16 +9297,12 @@ fn general_web_address_link_keeps_the_system_link_ink_without_decoration() {
     };
 
     let (color, underline, cursor) = run(None);
-    assert_eq!(color, crate::theme::Tokens::from_context(&ctx).primary);
-    assert_eq!(underline, 0., "the address carries no underline");
+    assert!(color.b() > color.r() && color.b() > color.g());
+    assert!(underline > 0.);
     assert_eq!(cursor, egui::CursorIcon::Default);
 
     let (_, _, hover_cursor) = run(Some(rect.get().center()));
-    assert_eq!(
-        hover_cursor,
-        egui::CursorIcon::Default,
-        "the original Pressable sets no pointer cursor"
-    );
+    assert_eq!(hover_cursor, egui::CursorIcon::PointingHand);
 }
 
 #[cfg(test)]
@@ -9127,6 +9319,52 @@ fn action_timestamps_use_the_clock_today_and_the_date_once_older() {
     assert_eq!(older.len(), 11, "{older}");
     assert_eq!(older.as_bytes()[5], b' ', "{older}");
     assert_eq!(format_action_timestamp("not a time"), "not a time");
+}
+
+#[test]
+fn log_times_use_the_local_zone_for_display_and_ranges() {
+    let raw = "2026-12-28T11:23:34.238Z";
+    let utc = chrono::DateTime::parse_from_rfc3339(raw).unwrap();
+    let local = utc.with_timezone(&chrono::Local);
+    let shown = local.format("%m-%d %H:%M:%S").to_string();
+    for row in [
+        json!({"ts":raw}),
+        json!({"timestamp":"2026-12-28T19:23:34.238+08:00"}),
+        json!({"time":"2026-12-28 19:23:34.238+0800"}),
+        json!({"time":utc.timestamp_millis()}),
+        json!({"ts":utc.timestamp()}),
+        json!("[2026-12-28T11:23:34.238Z] event"),
+        json!("Updated 2026-12-28 11:23:34Z event"),
+    ] {
+        assert_eq!(log_cell(&row, "time", false), shown);
+    }
+    assert_eq!(
+        parse_log_range_time(&local.format("%Y-%m-%d %H:%M:%S").to_string(), false),
+        Some(utc.timestamp() * 1000)
+    );
+    assert_eq!(
+        local_day_start_ms(utc.timestamp_millis()),
+        parse_log_range_time(&local.date_naive().to_string(), false)
+    );
+    assert_eq!(parse_log_range_time("2026-02-30", false), None);
+}
+
+#[cfg(test)]
+#[test]
+fn log_history_pages_leave_newest_at_the_top() {
+    let mut log = json!({"records":[{"id":1},{"id":2}]});
+    assert_eq!(newest_log_rows(&log)[0]["id"], 2);
+    log["records"]
+        .as_array_mut()
+        .unwrap()
+        .insert(0, json!({"id":0}));
+    assert_eq!(
+        newest_log_rows(&log)
+            .iter()
+            .map(|r| r["id"].as_i64().unwrap())
+            .collect::<Vec<_>>(),
+        [2, 1, 0]
+    );
 }
 
 #[cfg(test)]
@@ -9329,25 +9567,40 @@ fn webdav_conflict_footer_reports_state_and_recorded_time() {
 
 #[cfg(test)]
 #[test]
-fn route_trace_totals_use_the_same_filter_as_the_visible_requests() {
-    let log = json!({
-        "line_count": 2,
-        "records": [
-            {"request_id":"alpha", "time":"2026-12-21T10:00:00Z", "model":"m", "route":{"provider":"p", "upstream_model":"u", "deployment_id":"d1"}},
-            {"request_id":"beta", "time":"2026-12-21T10:00:01Z", "model":"m", "route":{"provider":"p", "upstream_model":"u", "deployment_id":"d2"}}
-        ]
-    });
+fn route_trace_totals_count_the_filtered_events_and_show_newest_request_first() {
+    let log = json!({"records":[
+        {"request_id":"alpha", "time":"2026-12-21T10:00:00Z", "model":"one", "route":{"provider":"p", "upstream_model":"u", "deployment_id":"d1"}},
+        {"request_id":"beta", "time":"2026-12-21T10:00:01Z", "model":"two", "route":{"provider":"p", "upstream_model":"u", "deployment_id":"d2"}}
+    ]});
     assert_eq!(
-        route_trace_totals(&log, "alpha", true),
-        "Requests: 1 · Trace events: 1"
-    );
-    assert_eq!(
-        route_trace_totals(&log, "alpha", false),
-        "1 个请求 · 1 条跟踪事件"
-    );
-    assert_eq!(
-        route_trace_totals(&log, "", true),
+        route_trace_totals(&log, true, route_trace_requests(&log, true).len()),
         "Requests: 2 · Trace events: 2"
+    );
+    let mut scroll = RouteTraceScrollState::default();
+    let ctx = egui::Context::default();
+    let log = std::sync::Arc::new(log);
+    let mut grouped = |en| {
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(rows) = scroll.grouped_requests(&log, en, &ctx).unwrap() {
+                break rows;
+            }
+            assert!(start.elapsed().as_secs() < 5);
+            std::thread::yield_now();
+        }
+    };
+    let first = grouped(true);
+    assert_eq!(first[0].model, "two");
+    assert!(std::sync::Arc::ptr_eq(&first, &grouped(true)));
+    assert!(!std::sync::Arc::ptr_eq(&first, &grouped(false)));
+    let filtered = json!({"records":[log["records"][0]]});
+    assert_eq!(
+        route_trace_totals(
+            &filtered,
+            false,
+            route_trace_requests(&filtered, false).len()
+        ),
+        "1 个请求 · 1 条跟踪事件"
     );
 }
 
@@ -9367,44 +9620,44 @@ fn route_trace_visible_requests_wait_for_scroll_idle() {
 
     let mut state = RouteTraceScrollState::default();
     assert_eq!(
-        state.requests_for_frame(vec![request("one")], 1.0)[0].model,
+        state.requests_for_frame(vec![request("one")].into(), 1.0)[0].model,
         "one"
     );
     assert!(state.observe_timeline_scroll(egui::vec2(0., 20.), 1.0));
     assert_eq!(
-        state.requests_for_frame(vec![request("two")], 1.05)[0].model,
+        state.requests_for_frame(vec![request("two")].into(), 1.05)[0].model,
         "one"
     );
     assert_eq!(
-        state.requests_for_frame(vec![request("three")], 1.10)[0].model,
+        state.requests_for_frame(vec![request("three")].into(), 1.10)[0].model,
         "one"
     );
     assert!(state.observe_timeline_scroll(egui::vec2(0., 30.), 1.10));
     assert_eq!(
-        state.requests_for_frame(vec![request("four")], 1.20)[0].model,
+        state.requests_for_frame(vec![request("four")].into(), 1.20)[0].model,
         "one"
     );
     assert_eq!(
-        state.requests_for_frame(vec![request("four")], 1.251)[0].model,
+        state.requests_for_frame(vec![request("four")].into(), 1.251)[0].model,
         "four"
     );
     assert_eq!(
-        state.requests_for_frame(vec![request("five")], 1.30)[0].model,
+        state.requests_for_frame(vec![request("five")].into(), 1.30)[0].model,
         "five"
     );
     state.reset();
     assert_eq!(
-        state.requests_for_frame(vec![request("after-reset")], 2.0)[0].model,
+        state.requests_for_frame(vec![request("after-reset")].into(), 2.0)[0].model,
         "after-reset"
     );
     assert!(!state.scrolling);
     assert!(state.idle_at.is_none());
 
     let mut sidebar = RouteTraceScrollState::default();
-    let _ = sidebar.requests_for_frame(vec![request("first")], 1.0);
+    let _ = sidebar.requests_for_frame(vec![request("first")].into(), 1.0);
     assert!(sidebar.observe_sidebar_scroll(egui::vec2(0., 12.), 1.0));
     assert_eq!(
-        sidebar.requests_for_frame(vec![request("second")], 1.05)[0].model,
+        sidebar.requests_for_frame(vec![request("second")].into(), 1.05)[0].model,
         "first"
     );
     assert!(!sidebar.observe_timeline_scroll(egui::Vec2::ZERO, 1.05));
@@ -9416,7 +9669,7 @@ fn deep_link_log_tabs_reset_the_view_and_unknown_tabs_return_to_requests() {
     let mut settings = Settings::default();
     settings.tab = 4;
     settings.filter = "stale".into();
-    settings.log = Some(json!({"records": []}));
+    settings.log = Some(std::sync::Arc::new(json!({"records": []})));
     settings.log_error = Some("old error".into());
     settings.log_filter_queued = true;
     settings.log_filter_changed_at = Some(3.);

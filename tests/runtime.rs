@@ -119,6 +119,8 @@ mod responses_request;
 #[path = "runtime/routes.rs"]
 mod routes;
 #[allow(dead_code)]
+#[path = "../src/runtime_paths.rs"]
+mod runtime_paths;
 #[path = "../src/runtime_store.rs"]
 mod runtime_store;
 #[path = "runtime/search.rs"]
@@ -1807,7 +1809,7 @@ async fn usage_details_survive_protocol_and_stream_conversion() {
             "/v1/messages"=>{
                 let initial=json!({"input_tokens":4,"cache_read_input_tokens":7,"cache_creation_input_tokens":2,"output_tokens":0});
                 let mut full=initial.clone();full["output_tokens"]=5.into();
-                (json!({"type":"message","id":"m","content":[],"stop_reason":"end_turn","usage":full}),vec![json!({"type":"message_start","message":{"id":"m","usage":initial}}),json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}),json!({"type":"message_stop"})])
+                (json!({"type":"message","id":"m","content":[],"stop_reason":"end_turn","usage":full}),vec![json!({"type":"message_start","message":{"id":"m","content":[],"usage":initial}}),json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}),json!({"type":"message_stop"})])
             },
             "/v1/chat/completions"=>{
                 if v["stream"]==true {assert_eq!(v["stream_options"]["include_usage"],true,"{v}");}

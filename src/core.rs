@@ -750,12 +750,13 @@ fn provider_summary(detail: &Value) -> Value {
     })
 }
 
-fn snapshot_contract(snapshot: Value) -> Value {
-    let language = snapshot["language"]["choice"]
+fn snapshot_contract(mut snapshot: Value) -> Value {
+    let language = snapshot["domains"]["language"]["choice"]
         .as_str()
         .filter(|choice| matches!(*choice, "system" | "en" | "zh-Hans"))
-        .unwrap_or("system");
-    let webdav = &snapshot["webdav"];
+        .unwrap_or("system")
+        .to_owned();
+    let webdav = &snapshot["domains"]["webdav"];
     let webdav_configured = webdav.get("configured").map_or_else(
         || webdav["url"].as_str().is_some_and(|url| !url.is_empty()),
         |value| value == true,
@@ -774,30 +775,7 @@ fn snapshot_contract(snapshot: Value) -> Value {
         "password": {"present": webdav["password"]["present"] == true
             || webdav["password_configured"] == true},
     });
-    let mut domains = serde_json::Map::new();
-    for domain in [
-        "providers_models",
-        "codex",
-        "claude",
-        "antigravity",
-        "clients",
-        "runtime",
-        "webdav",
-        "logs",
-        "language",
-        "relay_accounts",
-    ] {
-        if let Some(value) = snapshot["domains"].get(domain) {
-            domains.insert(domain.to_owned(), value.clone());
-        }
-    }
-    if let Some(existing) = snapshot["domains"].as_object() {
-        for (domain, value) in existing {
-            domains
-                .entry(domain.clone())
-                .or_insert_with(|| value.clone());
-        }
-    }
+    let domains = snapshot["domains"].take();
     let mut view = serde_json::Map::new();
     for key in [
         "protocol_version",
@@ -806,23 +784,23 @@ fn snapshot_contract(snapshot: Value) -> Value {
         "core_instance_id",
         "service",
     ] {
-        view.insert(key.to_owned(), snapshot[key].clone());
+        view.insert(key.to_owned(), snapshot[key].take());
     }
     view.insert(
         "providers_models".into(),
-        provider_summary(&snapshot["providers_models"]),
+        provider_summary(&domains["providers_models"]),
     );
     for key in ["drafts", "disk"] {
-        view.insert(key.to_owned(), snapshot[key].clone());
+        view.insert(key.to_owned(), snapshot[key].take());
     }
     view.insert("webdav".into(), webdav_summary);
-    view.insert("logs".into(), snapshot["logs"].clone());
+    view.insert("logs".into(), snapshot["logs"].take());
     view.insert("language".into(), language.into());
     view.insert(
         "action_summaries".into(),
-        snapshot["action_summaries"].clone(),
+        snapshot["action_summaries"].take(),
     );
-    view.insert("domains".into(), Value::Object(domains));
+    view.insert("domains".into(), domains);
     Value::Object(view)
 }
 
@@ -1886,8 +1864,17 @@ impl Core {
         self.reset_disk_baseline(app, "relay_accounts");
     }
     pub(crate) fn projected(&self) -> Result<Value, Failure> {
-        let mut doc = Config::parse_draft(self.source()).map_err(|_| INVALID)?.doc;
-        if let Some(raw) = self.staged_disabled.as_ref().unwrap_or(&self.disabled) {
+        Self::project_document(
+            self.source(),
+            self.staged_disabled
+                .as_ref()
+                .unwrap_or(&self.disabled)
+                .as_deref(),
+        )
+    }
+    fn project_document(source: &str, disabled: Option<&str>) -> Result<Value, Failure> {
+        let mut doc = Config::parse_draft(source).map_err(|_| INVALID)?.doc;
+        if let Some(raw) = disabled {
             let mut side: Value = serde_yaml::from_str(raw).map_err(|_| INVALID)?;
             for mut row in side["disabled_model_list"]
                 .take()
@@ -2350,6 +2337,74 @@ impl Core {
         self.pending_probes.retain(|id, _| unchanged(id));
         self.probe_overlay.retain(|id, _| unchanged(id));
     }
+    fn provider_validation(source: &str) -> Value {
+        if Config::parse(source).is_ok() {
+            json!({"valid":true,"issues":[]})
+        } else {
+            json!({"valid":false,"issues":[{"path":"config","code":"invalid_config","message":"Configuration validation failed","severity":"error"}]})
+        }
+    }
+
+    // Capture a single revision, then build the expensive provider projection
+    // and relay bindings without serializing other requests behind this read.
+    pub(crate) fn snapshot(
+        app: &crate::Shared,
+        session: &str,
+        params: &Value,
+    ) -> Result<Value, Failure> {
+        let mut core = match app.core.try_lock() {
+            Ok(core) => core,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                if let Some(current) = app.cached_snapshot() {
+                    return Ok(current);
+                }
+                app.core.lock().map_err(|_| IO)?
+            }
+            Err(std::sync::TryLockError::Poisoned(_)) => return Err(IO),
+        };
+        let mut result = core.run(app, session, "snapshot", params)?;
+        let revision = core.rev;
+        let source = core.source().to_owned();
+        let disabled = core
+            .staged_disabled
+            .as_ref()
+            .unwrap_or(&core.disabled)
+            .clone();
+        let probes = core.probe_overlay.clone();
+        let windows = core.listing_windows.clone();
+        let lanes = core.listing_lanes.clone();
+        let relay = core.relay.clone();
+        drop(core);
+
+        let projected = Self::project_document(&source, disabled.as_deref())?;
+        let providers = providers::summary(
+            &projected,
+            revision,
+            Some(&probes),
+            &app.file,
+            &app.settings,
+            &app.provider_auth,
+            &windows,
+            &lanes,
+        );
+        result["snapshot"]["domains"]["providers_models"] = providers;
+        result["snapshot"]["drafts"]["providers_models"]["validation"] =
+            Self::provider_validation(&source);
+        let disk = result["snapshot"]["disk"].take();
+        relay.project(
+            &app.file,
+            "snapshot",
+            &mut result,
+            revision,
+            Some(&projected),
+            Some(&app.relay_http),
+        )?;
+        result["snapshot"]["disk"] = disk;
+        result["snapshot"] = snapshot_contract(result["snapshot"].take());
+        app.remember_snapshot(&result);
+        Ok(result)
+    }
+
     pub fn run(
         &mut self,
         app: &crate::Shared,
@@ -2371,11 +2426,6 @@ impl Core {
                     result = Err(error);
                 }
             }
-        }
-        if method == "snapshot"
-            && let Ok(result) = &result
-        {
-            app.remember_snapshot(result);
         }
         result
     }
@@ -2420,7 +2470,9 @@ impl Core {
             }
         }
         if method == "dispatch" && p["action"]["domain"] == "logs" {
-            return app.activity.dispatch(&p["action"]);
+            return app
+                .activity
+                .dispatch(&app.admin.log_session(session), &p["action"]);
         }
         let requested_disk_domains = if matches!(method, "disk_state" | "staged") {
             Some(Self::requested_domains(p)?)
@@ -2795,7 +2847,15 @@ impl Core {
             match method {
                 "dispatch" => {
                     draft.patch(&p["action"])?;
-                    self.language_draft = Some(draft.clone());
+                    if normalize_action_name(p["action"]["type"].as_str().unwrap_or_default())
+                        == "set_apply"
+                    {
+                        language.apply(&draft)?;
+                        self.language_draft = None;
+                        draft = language.draft()?;
+                    } else {
+                        self.language_draft = Some(draft.clone());
+                    }
                 }
                 "validate" => {
                     return Ok(json!({"validate":{"valid":true,"issues":[],"revision":self.rev}}));
@@ -3278,6 +3338,11 @@ impl Core {
                     .replace(['.', '-'], "_")
                     .to_ascii_lowercase();
                 match action.as_str() {
+                    "use_local_api" | "leave_local_api"
+                        if p["action"]["domain"] == "claude" && value["applied"] == true =>
+                    {
+                        self.reset_disk_baseline(app, "claude");
+                    }
                     "use_direct_api" => {
                         if let Some(domain) = p["action"]["domain"].as_str() {
                             self.reset_disk_baseline(app, domain);
@@ -3313,10 +3378,10 @@ impl Core {
             json!({"valid":false,"issues":[{"path":"url","code":"invalid_config","message":"WebDAV URL is required before enabling sync","severity":"error"}]})
         };
         let validation = || {
-            if Config::parse(self.source()).is_ok() {
-                json!({"valid":true,"issues":[]})
+            if method == "snapshot" {
+                Value::Null
             } else {
-                json!({"valid":false,"issues":[{"path":"config","code":"invalid_config","message":"Configuration validation failed","severity":"error"}]})
+                Self::provider_validation(self.source())
             }
         };
         let runtime_draft = match &self.runtime_draft {
@@ -3329,11 +3394,6 @@ impl Core {
         };
         let runtime_dirty = runtime_draft.dirty() || self.master_key_dirty();
         let drafts = || json!({"webdav":{"base_revision":dav_base,"edited":dav_dirty,"dirty":dav_dirty,"validation":dav_validation},"providers_models":{"base_revision":self.base,"edited":dirty,"dirty":dirty,"validation":validation()},"runtime":{"base_revision":revision,"edited":runtime_dirty,"dirty":runtime_dirty,"validation":{"valid":true,"issues":[]}},"language":{"base_revision":revision,"edited":language_draft.dirty(),"dirty":language_draft.dirty(),"validation":{"valid":true,"issues":[]}},"logs":{"base_revision":revision,"edited":false,"dirty":false,"validation":{"valid":true,"issues":[]}}});
-        let all_disk = self.disk_json(None);
-        let requested_disk = requested_disk_domains
-            .as_ref()
-            .map(|domains| self.disk_json(Some(domains)))
-            .unwrap_or_else(|| all_disk.clone());
         let risks = if requested_disk_domains
             .as_ref()
             .is_some_and(|domains| domains.iter().any(|domain| domain == "claude"))
@@ -3368,29 +3428,9 @@ impl Core {
         } else if let Some(detail) = app.start_failure.lock().ok().and_then(|slot| slot.clone()) {
             service["detail"] = detail.into();
         }
-        let antigravity = self.clients.antigravity_snapshot(app, revision);
         let result = match method {
-            "web_launch_url" => {
-                let url = app
-                    .web_url
-                    .lock()
-                    .unwrap()
-                    .clone()
-                    .ok_or(("web_unavailable", "The browser page is not being served"))?;
-                json!({"url":url})
-            }
             "snapshot" => {
-                let c = app.current();
-                let providers = providers::summary(
-                    &self.projected()?,
-                    revision,
-                    Some(&self.probe_overlay),
-                    &app.file,
-                    &app.settings,
-                    &app.provider_auth,
-                    &self.listing_windows,
-                    &self.listing_lanes,
-                );
+                let antigravity = self.clients.antigravity_snapshot(app, revision);
                 let webdav = crate::webdav::snapshot(
                     &app.runtime,
                     &app.file,
@@ -3402,24 +3442,21 @@ impl Core {
                 );
                 let runtime = runtime_draft.snapshot(revision);
                 let language = language_draft.snapshot(revision);
-                let applied_language = app.language.lock().unwrap().choice().to_owned();
-                json!({"snapshot":{"revision":revision,"projected_revision":revision,"runtime":runtime,"language":language,"applied_language":applied_language,"resolved_language":crate::language::resolve(&applied_language),"protocol_version":1,"core_instance_id":self.instance,"service":service,"providers_models":providers,"webdav":webdav,"logs":app.activity.summary(),"antigravity":antigravity,"codex_model_catalog_enabled":self.clients.codex_model_catalog_enabled(app),"antigravity_bridge":{"enabled":app.antigravity_bridge.lock().unwrap().enabled,"service":app.antigravity_bridge.lock().unwrap().service},"action_summaries":self.action_summaries.clone(),"domains":{"providers_models":providers,"webdav":webdav,"runtime":runtime,"language":language,"logs":app.activity.domain_snapshot(),"antigravity":antigravity},"drafts":drafts(),"disk":all_disk,"models":c.listing("/models",false,false)}})
+                let logs = app
+                    .activity
+                    .domain_snapshot(&app.admin.log_session(session));
+                json!({"snapshot":{
+                    "revision":revision,"projected_revision":revision,"protocol_version":1,
+                    "core_instance_id":self.instance,"service":service,"logs":logs["tabs"],
+                    "action_summaries":self.action_summaries,
+                    "domains":{"webdav":webdav,"runtime":runtime,"language":language,"logs":logs,"antigravity":antigravity},
+                    "drafts":drafts()
+                }})
             }
-            "disk_state" => json!({"revision":revision,"disk":requested_disk}),
             "staged" => {
-                json!({"revision":revision,"projected_revision":revision,"drafts":drafts(),"service":service,"disk":requested_disk,"risks":risks})
+                json!({"revision":revision,"projected_revision":revision,"drafts":drafts(),"service":service,"risks":risks})
             }
             "validate" => json!({"validate":validation()}),
-            "files" => {
-                json!({"revision":revision,"files":crate::activity::visible_files(&app.home)})
-            }
-            "logs" => {
-                if p["tab"] == "online-usage" {
-                    app.activity.set_online_sources(&app.file);
-                }
-                app.activity.view(p)?
-            }
-            "subscribe" => app.activity.subscribe(session, p)?,
             "export" | "import_preview" | "import" => {
                 let combined = p["sections"].as_array().is_some_and(|items| {
                     items.len() == 2
@@ -4064,36 +4101,24 @@ impl Core {
             app.activity.publish(self.rev, method);
         }
         let mut result = result;
-        let relay_config = self.projected().ok();
-        if method != "disk_state" {
+        if method == "staged" {
             self.relay.project(
                 &app.file,
                 method,
                 &mut result,
                 self.rev,
-                relay_config.as_ref(),
+                None,
                 Some(&app.relay_http),
             )?;
+        }
+        if matches!(method, "snapshot" | "staged") {
             self.clients.project(app, method, &mut result, self.rev)?;
-        }
-        let tracked_disk = if method == "snapshot" {
-            self.disk_json(None)
-        } else {
-            self.disk_json(requested_disk_domains.as_deref())
-        };
-        match method {
-            "snapshot" => {
-                result["snapshot"]["disk"] = tracked_disk;
-            }
-            "disk_state" | "staged" => {
-                result["disk"] = tracked_disk;
-            }
-            _ => {}
-        }
-        if method == "snapshot"
-            && let Some(snapshot) = result.get_mut("snapshot")
-        {
-            *snapshot = snapshot_contract(snapshot.take());
+            let target = if method == "snapshot" {
+                &mut result["snapshot"]
+            } else {
+                &mut result
+            };
+            target["disk"] = self.disk_json(requested_disk_domains.as_deref());
         }
         Ok(result)
     }

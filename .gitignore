@@ -5,8 +5,5 @@
 /.litellm-runtime/
 /config.yaml
 /model-contexts.json
-/YoungRouter.app/Contents/Resources/
 /GOAL.md
 .env
-/YoungRouter.app/Contents/MacOS/
-/YoungRouter.app/Contents/_CodeSignature/

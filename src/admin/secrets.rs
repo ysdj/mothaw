@@ -214,10 +214,13 @@ fn descriptor(
             ) {
                 return Err(INVALID);
             }
-            let present = core.runtime_secret_present(app, &target)?;
             let value = read
                 .then(|| core.runtime_secret_value(app, &target))
                 .transpose()?;
+            let present = match &value {
+                Some(value) => !value.trim().is_empty(),
+                None => core.runtime_secret_present(app, &target)?,
+            };
             Ok(Descriptor {
                 domain,
                 field,
@@ -619,22 +622,46 @@ pub async fn handle(
             false,
         );
     };
-    let _guard = app.relay_edits.lock().await;
-    if app.admin.auth(&headers) != Some(session) {
-        return host_failure(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "Core IPC authentication failed",
-            false,
-        );
-    }
+    let _guard = if op == "stage" {
+        Some(app.relay_edits.lock().await)
+    } else {
+        None
+    };
     let p = match super::message::decode_object(&body) {
         Ok(p) => p,
         Err(error) => {
             return host_failure(StatusCode::BAD_REQUEST, error.code, error.message, false);
         }
     };
-    match operate(&app, session, &op, &p) {
+    let worker = app.clone();
+    let session = session.to_owned();
+    let result = tokio::task::spawn_blocking(move || {
+        if worker.admin.auth(&headers) != Some(session.as_str()) {
+            return None;
+        }
+        Some(operate(&worker, &session, &op, &p))
+    })
+    .await;
+    let result = match result {
+        Ok(Some(result)) => result,
+        Ok(None) => {
+            return host_failure(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "Core IPC authentication failed",
+                false,
+            );
+        }
+        Err(_) => {
+            return host_failure(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "core_error",
+                "Core unavailable",
+                true,
+            );
+        }
+    };
+    match result {
         Ok(value) => Json(value).into_response(),
         Err((code, message)) => host_failure(
             StatusCode::BAD_REQUEST,

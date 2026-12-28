@@ -1083,10 +1083,8 @@ fn media_kind(
             ])
             || params["mode"] == "image_generation"
             || info["mode"] == "image_generation");
-    let remembered_image =
-        metadata.image_generation(public_name) || metadata.image_generation(model_name);
-    let remembered_video =
-        metadata.video_generation(public_name) || metadata.video_generation(model_name);
+    let (remembered_image, remembered_video, _) =
+        metadata.media_generation(public_name, model_name);
     (image || remembered_image, video || remembered_video)
 }
 
@@ -1195,28 +1193,35 @@ pub fn summary(
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let mut names = doc["providers"]
+    let mut names: Vec<String> = doc["providers"]
         .as_object()
         .into_iter()
         .flat_map(|map| map.keys().cloned())
-        .collect::<Vec<_>>();
-    for row in rows {
+        .collect();
+    let mut grouped: std::collections::HashMap<String, Vec<(usize, &Value)>> = names
+        .iter()
+        .map(|name| (name.clone(), Vec::new()))
+        .collect();
+    for (idx, row) in rows.iter().enumerate() {
         let name = scalar_string(&row["model_info"]["provider"])
             .trim()
             .to_owned();
-        if !names.contains(&name) {
-            names.push(name);
-        }
+        grouped
+            .entry(name.clone())
+            .or_insert_with(|| {
+                names.push(name);
+                Vec::new()
+            })
+            .push((idx, row));
     }
     for n in names {
+        let provider_rows = grouped.remove(&n).unwrap_or_default();
         let mut p_owned = doc["providers"]
             .get(n.as_str())
             .cloned()
             .unwrap_or(Value::Null);
         if !p_owned.is_object() {
-            let first = rows
-                .iter()
-                .find(|row| scalar_string(&row["model_info"]["provider"]).trim() == n);
+            let first = provider_rows.first().map(|(_, row)| *row);
             let mut provider = json!({
                 "enabled":true,
                 "api_base":first
@@ -1332,11 +1337,8 @@ pub fn summary(
         let mut key_records = provider_key_records(&n, p);
         let mut models = Vec::new();
         let mut bindings = Vec::new();
-        for (idx, row) in rows.iter().enumerate() {
+        for (idx, row) in provider_rows {
             let info = &row["model_info"];
-            if scalar_string(&info["provider"]).trim() != n {
-                continue;
-            }
             let params = &row["litellm_params"];
             let model_name = scalar_string(&row["model_name"]);
             let litellm_model = scalar_string(&params["model"]);
@@ -1675,7 +1677,7 @@ pub fn summary(
             "extra": provider_extra(p, &key_records),
         }));
     }
-    let model_contexts = crate::model_contexts::projection(doc, config, settings);
+    let model_contexts = crate::model_contexts::projection(doc, &media_metadata, config, settings);
     let provider_count = list.len();
     json!({
         "providers": list,
@@ -1683,238 +1685,6 @@ pub fn summary(
         "model_contexts": model_contexts,
         "model_concurrency_default": crate::model_contexts::model_concurrency_default(settings),
         "service_account_recheck_seconds": crate::workbuddy::recheck_seconds(settings),
-        "revision": revision
-    })
-}
-
-#[allow(dead_code)]
-fn summary_legacy(
-    doc: &Value,
-    revision: u64,
-    probes: Option<&std::collections::HashMap<String, Value>>,
-    config: &std::path::Path,
-    settings: &crate::runtime::Runtime,
-) -> Value {
-    let mut list = Vec::new();
-    let mut media_metadata = crate::model_contexts::ListingMetadata::new(doc, Some(config));
-    let rows = doc["model_list"].as_array().unwrap();
-    let mut names = doc["providers"]
-        .as_object()
-        .into_iter()
-        .flat_map(|m| m.keys().map(String::as_str))
-        .collect::<Vec<_>>();
-    for r in rows {
-        let n = text(&r["model_info"]["provider"]);
-        if !names.contains(&n) {
-            names.push(n)
-        }
-    }
-    for n in names {
-        let p = &doc["providers"][n];
-        let source = &p["x-young-router-provider-source"];
-        let provider_type = source["kind"]
-            .as_str()
-            .filter(|kind| !kind.is_empty())
-            .unwrap_or("custom");
-        let relay_station_id = source["station_id"].as_str().unwrap_or("");
-        let auth_kind = p["x-young-router-provider-auth"]["kind"]
-            .as_str()
-            .filter(|kind| !kind.is_empty())
-            .unwrap_or("api_key");
-        let mut models = vec![];
-        for (idx, row) in rows.iter().enumerate() {
-            let i = &row["model_info"];
-            if text(&i["provider"]) != n {
-                continue;
-            }
-            let params = &row["litellm_params"];
-            let name = &row["model_name"];
-            let id = model_id(row, idx);
-            let effective_order = i
-                .get("effective_order")
-                .or_else(|| i.get("order"))
-                .cloned()
-                .unwrap_or_else(|| params.get("order").cloned().unwrap_or(json!(0)));
-            let model_enabled = i["x-young-router-model-enabled"]
-                .as_bool()
-                .or_else(|| i["model_enabled"].as_bool())
-                .or_else(|| i["enabled"].as_bool())
-                .unwrap_or(true)
-                && row["enabled"] != false;
-            let (serves_images, serves_video) = media_kind(
-                text(&params["model"]),
-                text(name),
-                params,
-                i,
-                &mut media_metadata,
-            );
-            let protocol_mode = i["x-young-router-upstream-protocol-mode"]
-                .as_str()
-                .or_else(|| i["upstream_protocol_mode"].as_str())
-                .filter(|mode| !mode.is_empty())
-                .unwrap_or("fallback");
-            let upstream_surface = i["x-young-router-upstream-url-surface"]
-                .as_str()
-                .or_else(|| i["upstream_url_surface"].as_str())
-                .filter(|surface| !surface.is_empty())
-                .unwrap_or_else(|| {
-                    if text(&params["model"]).starts_with("anthropic/") {
-                        "anthropic"
-                    } else {
-                        "openai/chat"
-                    }
-                });
-            let probe_surfaces = if serves_images {
-                vec!["openai/images"]
-            } else if serves_video {
-                vec!["openai/videos"]
-            } else if auth_kind != "api_key" {
-                vec![upstream_surface]
-            } else {
-                vec!["openai/responses", "openai/chat", "anthropic"]
-            };
-            let mut model = json!({
-                "id": id,
-                "editor_id": id,
-                "display_name": name,
-                "name": name,
-                "model_name": name,
-                "public_model": name,
-                "litellm_model": params["model"],
-                "upstream_model": display_upstream_model(text(&params["model"])),
-                "provider": n,
-                "api_base": endpoint(
-                    if p["api_base"].as_str().is_some_and(|value| !value.is_empty()) {
-                        &p["api_base"]
-                    } else {
-                        &params["api_base"]
-                    },
-                ),
-                "enabled": model_enabled,
-                "model_enabled": model_enabled,
-                "order": effective_order,
-                "effective_order": effective_order,
-                "order_mode": i.get("x-young-router-order-mode").or_else(|| i.get("order_mode")).cloned().unwrap_or_else(|| json!("manual")),
-                "manual_order": i.get("x-young-router-manual-order").or_else(|| i.get("manual_order")).cloned().unwrap_or_else(|| effective_order.clone()),
-                "api_key_name": i["api_key_name"],
-                "provider_key_id": i.get("x-young-router-provider-key-id").or_else(|| i.get("provider_key_id")).cloned().unwrap_or(Value::Null),
-                "account_ref": i["account_ref"],
-                "credit_multiplier": i["credit_multiplier"],
-                "rate": i["rate"],
-                "max_concurrency": i.get("x-young-router-max-concurrency").or_else(|| i.get("max_concurrency")).cloned().unwrap_or(Value::Null),
-                "max_input_tokens": i["max_input_tokens"],
-                "note": i.get("x-young-router-note").or_else(|| i.get("note")).cloned().unwrap_or(Value::Null),
-                "upstream_protocol_mode": protocol_mode,
-                "upstream_url_surface": upstream_surface,
-                "probe_surfaces": probe_surfaces,
-                "serves_images": serves_images,
-                "serves_video": serves_video,
-            });
-            if let Some(probe) = probes.and_then(|p| p.get(&id)) {
-                model["probe"] = probe.clone();
-            }
-            models.push(model);
-        }
-        let slots = p["x-young-router-relay-keys"]["slots"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let entries = p["api_keys"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        let auth_accounts: Vec<_> = p["auth_accounts"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|account| {
-                account["ref"].as_str().is_some_and(|reference| {
-                    !reference.is_empty()
-                        && reference.len() <= 128
-                        && reference
-                            .bytes()
-                            .all(|byte| byte.is_ascii_alphanumeric() || b"_.:-".contains(&byte))
-                })
-            })
-            .map(|account| {
-                json!({
-                    "ref": account["ref"],
-                    "label": account["label"],
-                    "enabled": account["enabled"] != false
-                })
-            })
-            .collect();
-        let mut keys = Vec::new();
-        for label in entries.iter().map(|k| &k["name"]).chain(
-            slots
-                .iter()
-                .map(|s| &s["api_key_name"])
-                .filter(|name| !entries.iter().any(|k| &k["name"] == *name)),
-        ) {
-            let slot = slots.iter().find(|s| s["api_key_name"] == *label);
-            let entry = entries.iter().find(|k| k["name"] == *label);
-            let mut source = json!({"kind":"independent"});
-            if let Some(s) = slot.filter(|s| s["source"]["kind"] == "relay") {
-                source = json!({"kind":"relay","station_id":s["source"]["station_id"],"account_id":s["source"]["account_id"],"resource_id":s["source"]["resource_id"]})
-            }
-            let id = slot
-                .map(|s| &s["id"])
-                .or_else(|| entry?.get("id"))
-                .unwrap_or(label);
-            let configured = entry.is_some_and(|key| !text(&key["value"]).is_empty());
-            let managed = entry.is_some_and(|key| managed_key_value(text(&key["value"])));
-            let count = rows
-                .iter()
-                .filter(|r| {
-                    let info = &r["model_info"];
-                    info["provider"] == n
-                        && info["x-young-router-provider-key-id"]
-                            .as_str()
-                            .map_or_else(|| info["api_key_name"] == *label, |v| v == id)
-                })
-                .count();
-            keys.push(json!({
-                "id": id,
-                "name": label,
-                "configured": configured,
-                "model_count": count,
-                "source": source,
-                "managed": managed,
-            }));
-        }
-        let key_names: Vec<_> = keys.iter().map(|key| key["name"].clone()).collect();
-        let configured = keys.iter().any(|key| key["configured"] == true);
-        list.push(json!({
-            "id": n,
-            "editor_id": n,
-            "name": n,
-            "display_name": n,
-            "auth_kind": auth_kind,
-            "auth_accounts": auth_accounts,
-            "accounts": auth_accounts,
-            "auth_status": "signed_out",
-            "auth_active": false,
-            "auth_account": "",
-            "provider_type": provider_type,
-            "relay_station_id": relay_station_id,
-            "enabled": p["enabled"] != false,
-            "endpoint": endpoint(&p["api_base"]),
-            "api_base": endpoint(&p["api_base"]),
-            "api_key_configured": configured,
-            "api_key_names": key_names,
-            "model_count": models.len(),
-            "models": models,
-            "api_key": {"configured": configured},
-            "key_states": keys,
-        }));
-    }
-    let model_contexts = crate::model_contexts::projection(doc, config, settings);
-    let provider_count = list.len();
-    json!({
-        "providers": list,
-        "provider_count": provider_count,
-        "model_contexts": model_contexts,
-        "model_concurrency_default": crate::model_contexts::model_concurrency_default(settings),
         "revision": revision
     })
 }

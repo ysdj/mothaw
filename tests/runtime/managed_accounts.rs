@@ -1,159 +1,126 @@
 use super::*;
-
-struct WorkBuddyFixture {
-    _root: tempfile::TempDir,
-    worker: std::path::PathBuf,
-    stage: std::path::PathBuf,
-    state: std::path::PathBuf,
-    calls: std::path::PathBuf,
-    pid: std::path::PathBuf,
+use std::sync::{Arc, Mutex};
+const BALANCE: &str = "/billing/meter/get-user-resource-summary";
+const MODELS: &str = "/v3/config";
+pub(super) struct WorkBuddyFixture {
+    base: String,
+    state: Arc<Mutex<String>>,
+    calls: Arc<Mutex<Vec<String>>>,
+    task: tokio::task::JoinHandle<()>,
 }
-
-impl WorkBuddyFixture {
-    fn new(state: &str, catalog: Value) -> Self {
-        let root = tempfile::tempdir().unwrap();
-        let stage = root.path().join("stage");
-        fs::create_dir_all(stage.join("lib")).unwrap();
-        fs::write(stage.join("package.json"), "{}").unwrap();
-        fs::write(stage.join("lib/index.js"), "export {};\n").unwrap();
-        let worker = root.path().join("worker.mjs");
-        let state_path = root.path().join("state.txt");
-        let catalog_path = root.path().join("catalog.json");
-        let calls = root.path().join("calls.log");
-        let pid = root.path().join("worker.pid");
-        fs::write(&state_path, format!("{state}\n")).unwrap();
-        fs::write(&catalog_path, catalog.to_string()).unwrap();
-        fs::write(
-            &worker,
-            r#"
-import http from "node:http";
-import fs from "node:fs";
-
-const statePath = __STATE__;
-const catalogPath = __CATALOG__;
-const callLog = __CALLS__;
-const pidPath = __PID__;
-const parent = process.ppid;
-setInterval(() => {
-  if (process.ppid !== parent) process.exit(0);
-}, 250).unref();
-
-function account(provider) {
-  const state = fs.readFileSync(statePath, "utf8").trim();
-  const result = {
-    provider,
-    state,
-    nickname: state === "signed-in" ? "Example User" : "",
-    domain: provider === "workbuddy" ? "www.codebuddy.cn" : "www.workbuddy.ai",
-    signInSource: state === "signed-in" ? "desktop" : "",
-    appProfile: state === "signed-in" ? "default" : "",
-    catalogSource: "live",
-  };
-  if (state === "signed-in") result.credits = {total: 42, unlimited: false};
-  return result;
-}
-
-const server = http.createServer((request, response) => {
-  fs.appendFileSync(callLog, request.url + "\n");
-  response.setHeader("content-type", "application/json");
-  const url = new URL(request.url, "http://127.0.0.1");
-  if (url.pathname === "/control/status") {
-    response.end(JSON.stringify({
-      ready: true,
-      providers: {
-        workbuddy: account("workbuddy"),
-        "workbuddy-global": account("workbuddy-global"),
-      },
-    }));
-    return;
-  }
-  if (url.pathname === "/control/models") {
-    const provider = url.searchParams.get("provider") || "workbuddy";
-    const status = account(provider);
-    if (status.state !== "signed-in") {
-      response.end(JSON.stringify({
-        provider,
-        available: false,
-        detail: "signed out",
-        status,
-        models: [],
-      }));
-      return;
+impl Drop for WorkBuddyFixture {
+    fn drop(&mut self) {
+        self.task.abort()
     }
-    response.end(JSON.stringify({
-      provider,
-      available: true,
-      source: "live",
-      fetchedAtMs: 1,
-      status,
-      models: JSON.parse(fs.readFileSync(catalogPath, "utf8")),
-    }));
-    return;
-  }
-  response.statusCode = 404;
-  response.end(JSON.stringify({error: {message: "not found"}}));
-});
-server.listen(0, "127.0.0.1", () => {
-  fs.writeFileSync(pidPath, String(process.pid));
-  console.log(JSON.stringify({ready: true, port: server.address().port}));
-});
-"#
-            .replace(
-                "__STATE__",
-                &serde_json::to_string(&state_path.to_string_lossy()).unwrap(),
-            )
-            .replace(
-                "__CATALOG__",
-                &serde_json::to_string(&catalog_path.to_string_lossy()).unwrap(),
-            )
-            .replace(
-                "__CALLS__",
-                &serde_json::to_string(&calls.to_string_lossy()).unwrap(),
-            )
-            .replace(
-                "__PID__",
-                &serde_json::to_string(&pid.to_string_lossy()).unwrap(),
-            ),
-        )
-        .unwrap();
+}
+impl WorkBuddyFixture {
+    pub(super) fn new(state: &str, mut catalog: Value) -> Self {
+        use axum::{Json, Router, http::StatusCode, response::IntoResponse};
+        for model in catalog.as_array_mut().unwrap() {
+            model["maxInputTokens"] = model["contextWindow"].take();
+            model["maxOutputTokens"] = 8192.into();
+            model["credits"] = model["creditMultiplier"].take();
+        }
+        let state = Arc::new(Mutex::new(state.to_owned()));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let base = format!("http://{}/v2", socket.local_addr().unwrap());
+        let listener = tokio::net::TcpListener::from_std(socket).unwrap();
+        let app=Router::new().fallback({let state=state.clone();let calls=calls.clone();move |req:axum::extract::Request|{
+            let state=state.clone();let calls=calls.clone();let catalog=catalog.clone();
+            async move{
+                let path=req.uri().path();
+                calls.lock().unwrap().push(path.to_owned());
+                if state.lock().unwrap().as_str()!="signed-in" || !req.headers().get("authorization").is_some_and(|value|value=="Bearer fixture"){return StatusCode::UNAUTHORIZED.into_response()}
+                let data=match path {
+                    MODELS=>json!({"models":catalog,"nickname":"Example User"}),
+                    BALANCE=>json!({"Packages":[{"CycleRemainCapacity":"40"},{"CycleRemainCapacity":2}],"nickname":"Example User"}),
+                    "/v2/chat/completions"=>return Json(json!({"id":"test","model":"wb-chat","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]})).into_response(),
+                    _=>return StatusCode::NOT_FOUND.into_response()
+                };
+                Json(json!({"code":0,"data":data})).into_response()
+            }
+        }});
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Self {
-            _root: root,
-            worker,
-            stage,
-            state: state_path,
+            base,
+            state,
             calls,
-            pid,
+            task,
         }
     }
-
     fn set_state(&self, state: &str) {
-        fs::write(&self.state, format!("{state}\n")).unwrap();
+        *self.state.lock().unwrap() = state.to_owned();
     }
-
-    fn calls(&self) -> Vec<String> {
-        fs::read_to_string(&self.calls)
-            .unwrap_or_default()
-            .lines()
-            .map(str::to_owned)
-            .collect()
+    pub(super) fn calls(&self) -> Vec<String> {
+        self.calls.lock().unwrap().clone()
     }
-
-    fn start(&self, raw: &str) -> Server {
+    pub(super) fn start(&self, raw: &str) -> Server {
         Server::start_with_env(
             raw,
             &[
-                (
-                    "YOUNG_ROUTER_WORKBUDDY_WORKER".into(),
-                    self.worker.to_string_lossy().into_owned(),
-                ),
-                (
-                    "YOUNG_ROUTER_WORKBUDDY_DIR".into(),
-                    self.stage.to_string_lossy().into_owned(),
-                ),
-                ("YOUNG_ROUTER_WORKBUDDY_NODE".into(), "node".into()),
+                ("YOUNG_ROUTER_WORKBUDDY_BASE".into(), self.base.clone()),
+                ("YOUNG_ROUTER_WORKBUDDY_KEY".into(), "fixture".into()),
+                ("YOUNG_ROUTER_WORKBUDDY_GLOBAL_KEY".into(), String::new()),
             ],
         )
     }
+}
+#[tokio::test]
+async fn workbuddy_gateway_reloads_only_the_configured_file_for_each_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let auth = dir.path().join("workbuddyconfig");
+    let fixture = WorkBuddyFixture::new("signed-in", core_workbuddy_catalog());
+    fs::write(
+        &auth,
+        "YOUNG_ROUTER_WORKBUDDY_KEY=fixture\nYOUNG_ROUTER_WORKBUDDY_GLOBAL_KEY=other\n",
+    )
+    .unwrap();
+    let raw = saved_workbuddy_route_config()
+        .replace("master_key: client", "master_key: local-fixture-client");
+    let server = Server::start_with_env(
+        &raw,
+        &[
+            ("YOUNG_ROUTER_HOST_PROFILE".into(), "gateway".into()),
+            (
+                "WORKBUDDY_AUTH_FILE".into(),
+                auth.to_string_lossy().into_owned(),
+            ),
+            ("YOUNG_ROUTER_WORKBUDDY_BASE".into(), fixture.base.clone()),
+            (
+                "YOUNG_ROUTER_WORKBUDDY_GLOBAL_BASE".into(),
+                fixture.base.clone(),
+            ),
+            ("YOUNG_ROUTER_WORKBUDDY_KEY".into(), "stale".into()),
+        ],
+    );
+    let send = || async {
+        server
+            .http
+            .post(format!("{}/v1/chat/completions", server.proxy_base))
+            .bearer_auth("local-fixture-client")
+            .json(&json!({"model":"wb-chat","messages":[{"role":"user","content":"test"}]}))
+            .send()
+            .await
+            .unwrap()
+            .status()
+    };
+    assert_eq!(send().await, 200);
+    fs::write(&auth, "YOUNG_ROUTER_WORKBUDDY_GLOBAL_KEY=fixture\n").unwrap();
+    assert_eq!(send().await, 401);
+    fs::write(&auth, "YOUNG_ROUTER_WORKBUDDY_KEY=fixture\n").unwrap();
+    assert_eq!(send().await, 200);
+    fs::remove_file(&auth).unwrap();
+    assert_eq!(send().await, 401);
+    assert_eq!(
+        fixture
+            .calls()
+            .iter()
+            .filter(|path| path.as_str() == "/v2/chat/completions")
+            .count(),
+        2
+    );
 }
 
 fn core_workbuddy_catalog() -> Value {
@@ -196,26 +163,6 @@ model_list:
 "#
 }
 
-fn fixture_pid(fixture: &WorkBuddyFixture) -> u32 {
-    fs::read_to_string(&fixture.pid)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap()
-}
-
-async fn wait_until_dead(pid: u32) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while unsafe { libc::kill(pid as i32, 0) } == 0 && std::time::Instant::now() < deadline {
-        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-    }
-    assert_ne!(
-        unsafe { libc::kill(pid as i32, 0) },
-        0,
-        "the worker process must stop"
-    );
-}
-
 #[tokio::test]
 async fn launch_and_apply_follow_saved_workbuddy_routes() {
     let fixture = WorkBuddyFixture::new("signed-in", core_workbuddy_catalog());
@@ -232,17 +179,11 @@ providers:
 model_list: []
 "#;
     let server = fixture.start(provider_only);
-    assert!(
-        !fixture.pid.exists(),
-        "a provider without a saved route must not start the worker"
-    );
+    assert!(fixture.calls().is_empty());
     let cookie = server.login_cookie().await;
     let snapshot = server.ipc(&cookie, "snapshot", json!({})).await;
     assert_eq!(snapshot["ok"], true, "{snapshot}");
-    assert!(
-        !fixture.pid.exists(),
-        "a provider without a saved route must not start the worker"
-    );
+    assert!(fixture.calls().is_empty());
     assert!(
         !server
             .dir
@@ -252,8 +193,28 @@ model_list: []
     );
 
     let server = fixture.start(saved_workbuddy_route_config());
-    let first_pid = fixture_pid(&fixture);
-    assert_eq!(unsafe { libc::kill(first_pid as i32, 0) }, 0);
+    let response = server
+        .http
+        .post(format!("{}/v1/chat/completions", server.proxy_base))
+        .bearer_auth("client")
+        .json(&json!({"model":"wb-chat","messages":[{"role":"user","content":"test"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let calls = fixture.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|path| path.as_str() == "/v2/chat/completions")
+            .count(),
+        1
+    );
+    assert!(
+        calls
+            .iter()
+            .all(|path| matches!(path.as_str(), BALANCE | MODELS | "/v2/chat/completions"))
+    );
     let cookie = server.login_cookie().await;
     let snapshot = server.ipc(&cookie, "snapshot", json!({})).await;
     let provider_id = snapshot["result"]["snapshot"]["domains"]["providers_models"]["providers"][0]
@@ -279,7 +240,6 @@ model_list: []
         .await;
     assert_eq!(deleted["ok"], true, "{deleted}");
     assert_eq!(deleted["result"]["action_summary"]["applied"], true);
-    wait_until_dead(first_pid).await;
 
     fs::write(
         server.dir.path().join("router.yaml"),
@@ -294,9 +254,13 @@ model_list: []
         )
         .await;
     assert_eq!(reloaded["ok"], true, "{reloaded}");
-    let second_pid = fixture_pid(&fixture);
-    assert_ne!(first_pid, second_pid);
-    assert_eq!(unsafe { libc::kill(second_pid as i32, 0) }, 0);
+    assert!(
+        !server
+            .dir
+            .path()
+            .join(".litellm-runtime/workbuddy/worker.json")
+            .exists()
+    );
 }
 
 #[tokio::test]
@@ -330,7 +294,7 @@ async fn workbuddy_projection_and_recheck_window_follow_live_observations() {
         created["result"]["action_summary"]["auth_status"],
         "signed_in"
     );
-    assert_eq!(fixture.calls(), vec!["/control/status"]);
+    assert_eq!(fixture.calls(), vec![BALANCE]);
 
     let refreshed = server
         .ipc(
@@ -352,10 +316,7 @@ async fn workbuddy_projection_and_recheck_window_follow_live_observations() {
         refreshed["result"]["action_summary"]["providers"]["workbuddy"]["nickname"],
         "Example User"
     );
-    assert_eq!(
-        fixture.calls(),
-        vec!["/control/status", "/control/status?refresh=1"]
-    );
+    assert_eq!(fixture.calls(), vec![BALANCE, BALANCE]);
 
     let observed = server.ipc(&cookie, "snapshot", json!({})).await;
     let snapshot = &observed["result"]["snapshot"];
@@ -364,7 +325,7 @@ async fn workbuddy_projection_and_recheck_window_follow_live_observations() {
     assert_eq!(row["auth_configured"], true);
     assert_eq!(row["auth_observed"]["state"], "signed-in");
     assert_eq!(row["auth_observed"]["nickname"], "Example User");
-    assert_eq!(row["auth_observed"]["credits"]["total"], 42);
+    assert_eq!(row["auth_observed"]["credits"]["total"], 42.0);
     assert!(row["auth_observed_seconds_ago"].is_number());
     let compact = &snapshot["providers_models"]["providers"][0];
     assert_eq!(compact["auth_observed"]["nickname"], "Example User");
@@ -423,7 +384,7 @@ async fn workbuddy_projection_and_recheck_window_follow_live_observations() {
     assert_eq!(row["auth_configured"], false);
     assert_eq!(row["auth_observed"]["state"], "signed-out");
     assert_eq!(
-        row["auth_observed"]["credits"]["total"], 42,
+        row["auth_observed"]["credits"]["total"], 42.0,
         "a live read that omits credits preserves the last stated balance"
     );
 
@@ -542,7 +503,7 @@ async fn workbuddy_selected_catalog_create_resolves_public_name_and_imports_only
         created["result"]["action_summary"]["auth_status"],
         "signed_in"
     );
-    assert_eq!(fixture.calls(), vec!["/control/models?provider=workbuddy"]);
+    assert_eq!(fixture.calls(), vec![MODELS, BALANCE]);
     let snapshot = server.ipc(&cookie, "snapshot", json!({})).await;
     let provider = &snapshot["result"]["snapshot"]["domains"]["providers_models"]["providers"][0];
     assert_eq!(provider["auth_status"], "signed_in");
@@ -617,13 +578,7 @@ async fn workbuddy_signed_out_catalog_create_refuses_while_explicit_empty_creati
     assert_eq!(provider["auth_configured"], false);
     assert_eq!(provider["auth_observed"]["state"], "signed-out");
     assert!(provider["models"].as_array().unwrap().is_empty());
-    assert_eq!(
-        fixture.calls(),
-        vec![
-            "/control/models?provider=workbuddy&refresh=1",
-            "/control/status"
-        ]
-    );
+    assert_eq!(fixture.calls(), vec![MODELS, BALANCE]);
 }
 
 #[tokio::test]
@@ -658,7 +613,7 @@ async fn workbuddy_models_live_read_updates_observation_and_revision() {
         .await;
     assert_eq!(created["ok"], true, "{created}");
     assert_eq!(created["result"]["revision"], 1, "{created}");
-    assert_eq!(fixture.calls(), vec!["/control/status"]);
+    assert_eq!(fixture.calls(), vec![BALANCE]);
     let before = server.ipc(&cookie, "snapshot", json!({})).await;
     assert_eq!(
         before["result"]["snapshot"]["domains"]["providers_models"]["providers"][0]["models"][0]["upstream_context_window"],
@@ -689,9 +644,8 @@ async fn workbuddy_models_live_read_updates_observation_and_revision() {
             .len(),
         2
     );
-    assert_eq!(fixture.calls().len(), 2);
-    assert!(fixture.calls()[1].starts_with("/control/models?provider=workbuddy"));
-    assert!(fixture.calls()[1].contains("refresh=1"));
+    assert_eq!(fixture.calls(), [BALANCE, MODELS, BALANCE]);
+
     let snapshot = server.ipc(&cookie, "snapshot", json!({})).await;
     let provider = &snapshot["result"]["snapshot"]["domains"]["providers_models"]["providers"][0];
     assert_eq!(provider["auth_status"], "signed_in");
@@ -716,7 +670,7 @@ async fn workbuddy_models_live_read_updates_observation_and_revision() {
     assert_eq!(cached["result"]["revision"], 1, "{cached}");
     assert_eq!(
         fixture.calls().len(),
-        2,
+        3,
         "a catalog read inside the worker cache window must not reach upstream"
     );
 
@@ -738,7 +692,7 @@ async fn workbuddy_models_live_read_updates_observation_and_revision() {
     assert_eq!(signed_out["ok"], true, "{signed_out}");
     assert_eq!(signed_out["result"]["revision"], 2, "{signed_out}");
     assert_eq!(signed_out["result"]["action_summary"]["available"], false);
-    assert_eq!(fixture.calls().len(), 3);
+    assert_eq!(fixture.calls(), [BALANCE, MODELS, BALANCE, MODELS]);
     let snapshot = server.ipc(&cookie, "snapshot", json!({})).await;
     let provider = &snapshot["result"]["snapshot"]["domains"]["providers_models"]["providers"][0];
     assert_eq!(provider["auth_status"], "signed_out");
@@ -936,19 +890,14 @@ async fn workbuddy_routes_added_later_inherit_the_account_route_without_rewritin
     assert_eq!(models[1]["upstream_url_surface"], "openai/chat");
     assert_eq!(models[1]["api_key_name"], "workbuddy-local");
     assert_eq!(models[1]["provider_key_id"], key_id);
-    assert_eq!(fixture.calls(), vec!["/control/status"]);
+    assert_eq!(fixture.calls(), vec![BALANCE]);
 }
 
 #[tokio::test]
-async fn unstaged_workbuddy_explicit_empty_create_reports_unsupported_without_a_worker() {
-    let root = tempfile::tempdir().unwrap();
-    let missing_stage = root.path().join("missing-stage");
+async fn workbuddy_without_credentials_reports_signed_out_without_a_worker() {
     let server = Server::start_with_env(
         "general_settings: {master_key: client}\nproviders: {}\nmodel_list: []\n",
-        &[(
-            "YOUNG_ROUTER_WORKBUDDY_DIR".into(),
-            missing_stage.to_string_lossy().into_owned(),
-        )],
+        &[("YOUNG_ROUTER_WORKBUDDY_KEY".into(), String::new())],
     );
     let cookie = server.login_cookie().await;
     let created = server
@@ -968,12 +917,12 @@ async fn unstaged_workbuddy_explicit_empty_create_reports_unsupported_without_a_
     assert_eq!(created["ok"], true, "{created}");
     assert_eq!(
         created["result"]["action_summary"]["auth_status"],
-        "unsupported"
+        "signed_out"
     );
     let snapshot = server.ipc(&cookie, "snapshot", json!({})).await;
     let provider = &snapshot["result"]["snapshot"]["domains"]["providers_models"]["providers"][0];
-    assert_eq!(provider["auth_status"], "unsupported");
+    assert_eq!(provider["auth_status"], "signed_out");
     assert_eq!(provider["auth_configured"], false);
-    assert_eq!(provider["auth_observed"], json!({}));
-    assert_eq!(provider["auth_observed_seconds_ago"], Value::Null);
+    assert_eq!(provider["auth_observed"]["state"], "signed-out");
+    assert!(provider["auth_observed_seconds_ago"].is_number());
 }

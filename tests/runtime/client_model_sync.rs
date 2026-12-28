@@ -509,6 +509,67 @@ async fn external_runtime_settings_change_reloads_the_live_snapshot() {
 }
 
 #[tokio::test]
+async fn antigravity_native_stream_uses_gateway_once_and_wraps_terminal_event() {
+    use axum::{Router, http::HeaderMap, routing::post};
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = socket.local_addr().unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let router=Router::new().route("/v1/chat/completions",post({let calls=calls.clone();move |headers:HeaderMap,axum::Json(body):axum::Json<Value>|{
+        let calls=calls.clone();async move {
+            calls.lock().unwrap().push((headers.get("authorization").is_some_and(|v|v=="Bearer local"),body["model"]=="demo",body["stream"]==true));
+            let start=json!({"id":"turn","model":"demo","choices":[{"index":0,"delta":{"role":"assistant","content":"answer"},"finish_reason":null}]});
+            let end=json!({"id":"turn","model":"demo","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]});
+            ([("content-type","text/event-stream")],format!("data: {start}\n\ndata: {end}\n\ndata: [DONE]\n\n"))
+        }
+    }}));
+    let upstream = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("router.yaml"),
+        config(&["demo"]).replace("127.0.0.1:9", &address.to_string()),
+    )
+    .unwrap();
+    let data = dir.path().join(".gemini/antigravity");
+    fs::create_dir_all(&data).unwrap();
+    let marker = data.join("native_catalog.on");
+    fs::write(&marker, "1\n").unwrap();
+    let server = Server::launch_with(dir, "300", &[]);
+    let url = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let raw = fs::read_to_string(&marker).unwrap();
+            if raw.starts_with(&server.proxy_base) {
+                break raw.trim().to_owned();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let res=server.http.post(format!("{url}/v1internal:streamGenerateContent?alt=sse")).bearer_auth("fixture").json(&json!({"model":"MODEL_PLACEHOLDER_M100","request":{"contents":[{"role":"user","parts":[{"text":"test"}]}]}})).send().await.unwrap();
+    assert_eq!(res.status(), 200);
+    let text = res.text().await.unwrap();
+    let events: Vec<Value> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("data:"))
+        .map(|d| serde_json::from_str(d).unwrap())
+        .collect();
+    assert!(
+        events
+            .iter()
+            .any(|v| v["response"]["candidates"][0]["content"]["parts"][0]["text"] == "answer")
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|v| v["response"]["candidates"][0]["finishReason"] == "STOP")
+            .count(),
+        1
+    );
+    assert_eq!(*calls.lock().unwrap(), [(true, true, true)]);
+    upstream.abort();
+}
+
+#[tokio::test]
 async fn external_router_change_refreshes_enabled_antigravity_native_catalog() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("router.yaml"), config(&["before"])).unwrap();
@@ -517,14 +578,7 @@ async fn external_router_change_refreshes_enabled_antigravity_native_catalog() {
     fs::write(antigravity.join("native_catalog.on"), "1\n").unwrap();
     let path = antigravity.join("custom_models.json");
     fs::write(&path, r#"{"models":[]}"#).unwrap();
-    let server = Server::launch_with(
-        dir,
-        "300",
-        &[(
-            "YOUNG_ROUTER_ANTIGRAVITY_NODE".into(),
-            "/missing/test/node".into(),
-        )],
-    );
+    let server = Server::launch_with(dir, "300", &[]);
     let model_ids = || async {
         let raw = fs::read_to_string(&path).unwrap();
         let value: Value = serde_json::from_str(&raw).unwrap();
@@ -547,6 +601,39 @@ async fn external_router_change_refreshes_enabled_antigravity_native_catalog() {
     })
     .await
     .expect("startup should project the enabled native catalog");
+    let marker = fs::read_to_string(antigravity.join("native_catalog.on")).unwrap();
+    let endpoint = marker.trim();
+    assert!(endpoint.starts_with(&format!("{}/antigravity/", server.proxy_base)));
+    assert!(!antigravity.join("native_catalog.port").exists());
+    let catalog = || async {
+        server
+            .http
+            .post(format!("{endpoint}/v1internal:fetchAvailableModels"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+    };
+    assert_eq!(
+        catalog().await["models"]["custom-before"]["model"],
+        "MODEL_PLACEHOLDER_M100"
+    );
+    assert_eq!(
+        server
+            .http
+            .post(format!(
+                "{}/antigravity/wrong/v1internal:fetchAvailableModels",
+                server.proxy_base
+            ))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
     fs::write(
         server.dir.path().join("router.yaml"),
         config(&["after", "also-after"]),
@@ -562,6 +649,9 @@ async fn external_router_change_refreshes_enabled_antigravity_native_catalog() {
     })
     .await
     .expect("external edits should refresh Antigravity's native catalog");
+    let changed = catalog().await;
+    assert!(changed["models"]["custom-before"].is_null());
+    assert!(changed["models"]["custom-after"].is_object());
     fs::write(
         server.dir.path().join("router.yaml"),
         config(&[]).replace("model_list:\n", "model_list: []\n"),

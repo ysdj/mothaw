@@ -1556,6 +1556,7 @@ pub fn filter_records(
     filter: &str,
     since: Option<f64>,
     until: Option<f64>,
+    time_zone: Option<chrono_tz::Tz>,
 ) -> Vec<Value> {
     let since = since.and_then(epoch_seconds);
     let until = until.and_then(epoch_seconds);
@@ -1576,7 +1577,7 @@ pub fn filter_records(
                     return false;
                 }
             }
-            needle.is_empty() || record.to_string().to_lowercase().contains(&needle)
+            needle.is_empty() || crate::activity::logs::matches_log_text(record, &needle, time_zone)
         })
         .cloned()
         .collect()
@@ -2122,9 +2123,16 @@ model_list:
             json!({"timestamp":"2025-06-15T15:06:40Z","model":"Alpha"}),
             json!({"timestamp":"2025-06-15T16:00:00Z","model":"Beta"}),
         ];
-        assert_eq!(filter_records(&records, "alpha", None, None).len(), 1);
+        assert_eq!(filter_records(&records, "alpha", None, None, None).len(), 1);
         assert_eq!(
-            filter_records(&records, "", Some(1_750_000_000.0), Some(1_750_003_000.0)).len(),
+            filter_records(
+                &records,
+                "",
+                Some(1_750_000_000.0),
+                Some(1_750_003_000.0),
+                None
+            )
+            .len(),
             1
         );
         assert_eq!(
@@ -2132,11 +2140,18 @@ model_list:
                 &records,
                 "",
                 Some(1_750_000_000_000.0),
-                Some(1_750_003_000_000.0)
+                Some(1_750_003_000_000.0),
+                None
             )
             .len(),
             1
         );
+        let zone = Some(chrono_tz::Asia::Shanghai);
+        assert_eq!(
+            filter_records(&records, "2025-06-15 23:06:40", None, None, zone),
+            records[..1]
+        );
+        assert!(filter_records(&records, "15:06:40", None, None, zone).is_empty());
     }
 
     #[tokio::test]

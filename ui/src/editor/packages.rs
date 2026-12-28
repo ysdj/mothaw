@@ -598,7 +598,7 @@ impl Packages {
     ) -> bool {
         self.poll(ui, api);
         let en = api.english();
-        let other_busy = api.committing || api.loading;
+        let other_busy = api.committing;
         let actions = package_action_state(
             self.pending.as_ref().map(|(_, step)| step),
             self.file.is_some(),

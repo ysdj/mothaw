@@ -473,17 +473,15 @@ pub(super) fn key_slots(provider: &Value) -> Vec<KeySlot> {
         .collect()
 }
 
-pub(super) fn slot_for_row(slot: &KeySlot, rows: &[ProvidedRow]) -> Option<ProvidedRow> {
+fn slot_for_row<'a>(slot: &KeySlot, rows: &'a [ProvidedRow]) -> Option<&'a ProvidedRow> {
     if slot.source_kind != "relay" {
         return None;
     }
-    rows.iter()
-        .find(|row| {
-            row.account_id == slot.account_id
-                && row.resource_id == slot.resource_id
-                && (slot.station_id.is_empty() || row.station_id == slot.station_id)
-        })
-        .cloned()
+    rows.iter().find(|row| {
+        row.account_id == slot.account_id
+            && row.resource_id == slot.resource_id
+            && (slot.station_id.is_empty() || row.station_id == slot.station_id)
+    })
 }
 
 pub(super) fn slot_label(
@@ -494,7 +492,7 @@ pub(super) fn slot_label(
 ) -> String {
     if slot.source_kind == "relay" {
         if let Some(row) = slot_for_row(slot, rows) {
-            return row.label;
+            return row.label.clone();
         }
         if let Some(account) = accounts
             .iter()
@@ -525,35 +523,28 @@ pub(super) fn api_key_display_name(name: &str, english: bool) -> String {
     }
 }
 
-pub(super) fn model_slot(model: &Value, provider: &Value) -> Option<KeySlot> {
-    let slots = key_slots(provider);
+fn model_slot<'a>(model: &Value, slots: &'a [KeySlot]) -> Option<&'a KeySlot> {
     let id = text(&model["provider_key_id"]).trim();
     if !id.is_empty()
         && let Some(slot) = slots.iter().find(|slot| slot.id == id)
     {
-        return Some(slot.clone());
+        return Some(slot);
     }
     let name = text(&model["api_key_name"]).trim();
-    if name.is_empty() {
-        return None;
-    }
-    let matches: Vec<_> = slots
-        .iter()
-        .filter(|slot| slot.name == name)
-        .cloned()
-        .collect();
-    (matches.len() == 1).then(|| matches[0].clone())
+    let mut matches = slots.iter().filter(|slot| slot.name == name);
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
 }
 
 pub(super) fn model_key_label(
     model: &Value,
-    provider: &Value,
+    slots: &[KeySlot],
     rows: &[ProvidedRow],
     accounts: &[RelayAccount],
     english: bool,
 ) -> String {
-    if let Some(slot) = model_slot(model, provider) {
-        return slot_label(&slot, rows, accounts, english);
+    if let Some(slot) = model_slot(model, slots) {
+        return slot_label(slot, rows, accounts, english);
     }
     let name = text(&model["api_key_name"]).trim();
     if name.is_empty() {
@@ -567,8 +558,8 @@ pub(super) fn model_key_label(
     }
 }
 
-pub(super) fn model_group_id(model: &Value, provider: &Value) -> String {
-    if let Some(slot) = model_slot(model, provider) {
+pub(super) fn model_group_id(model: &Value, slots: &[KeySlot]) -> String {
+    if let Some(slot) = model_slot(model, slots) {
         return format!("custom:{}", slot.id);
     }
     let account_ref = text(&model["account_ref"]).trim();
@@ -581,16 +572,15 @@ pub(super) fn model_group_id(model: &Value, provider: &Value) -> String {
 pub(super) fn model_group_label(
     group_id: &str,
     provider: &Value,
+    slots: &[KeySlot],
     rows: &[ProvidedRow],
     accounts: &[RelayAccount],
     english: bool,
 ) -> String {
     if let Some(slot_id) = group_id.strip_prefix("custom:")
-        && let Some(slot) = key_slots(provider)
-            .into_iter()
-            .find(|slot| slot.id == slot_id)
+        && let Some(slot) = slots.iter().find(|slot| slot.id == slot_id)
     {
-        return slot_label(&slot, rows, accounts, english);
+        return slot_label(slot, rows, accounts, english);
     }
     if let Some(account_ref) = group_id.strip_prefix("account:") {
         let account = provider["accounts"]
@@ -615,14 +605,14 @@ pub(super) fn model_group_label(
 
 pub(super) fn model_multiplier(
     model: &Value,
-    provider: &Value,
+    slots: &[KeySlot],
     rows: &[ProvidedRow],
 ) -> Option<f64> {
     if text(&model["order_mode"]) != "relay_multiplier" {
         return None;
     }
-    let slot = model_slot(model, provider)?;
-    let row = slot_for_row(&slot, rows)?;
+    let slot = model_slot(model, slots)?;
+    let row = slot_for_row(slot, rows)?;
     row.multiplier
 }
 
@@ -755,6 +745,27 @@ pub(super) fn key_delete_enabled(
 mod credential_choice_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn model_slot_prefers_id_and_requires_an_unambiguous_name() {
+        let slots = key_slots(&json!({"key_states":[
+            {"id":"a","name":"shared"},
+            {"id":"b","name":"shared"},
+            {"id":"c","name":"unique"}
+        ]}));
+        assert_eq!(
+            model_group_id(
+                &json!({"provider_key_id":"b","api_key_name":"unique"}),
+                &slots
+            ),
+            "custom:b"
+        );
+        assert_eq!(
+            model_group_id(&json!({"api_key_name":"unique"}), &slots),
+            "custom:c"
+        );
+        assert!(model_group_id(&json!({"api_key_name":"shared"}), &slots).is_empty());
+    }
 
     #[test]
     fn orphan_relay_slot_keeps_relay_ownership_without_provider_secret_target() {

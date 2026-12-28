@@ -202,7 +202,65 @@ async fn requests_log_load_older_prepends_one_history_page_over_ipc() {
     let second_records = second_log["records"].as_array().unwrap();
     assert_eq!(second_records[0]["request_id"], "row-600");
     assert_eq!(second_records[599]["request_id"], "row-1199");
+
     assert_eq!(&second_records[300..], first_records.as_slice());
+}
+
+#[tokio::test]
+async fn log_search_uses_each_browser_clock_and_keeps_sessions_independent() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("recent-requests.jsonl"),
+        concat!(
+            r#"{"time":"2026-08-01T11:59:00Z","request_id":"early","status":"success"}"#,
+            "\n",
+            r#"{"time":"2026-08-01T19:59:00Z","request_id":"late","status":"success"}"#,
+            "\n",
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("router.yaml"),
+        include_str!("../../config.example.yaml"),
+    )
+    .unwrap();
+    let server = Server::launch(dir);
+    let shanghai = server.login_cookie().await;
+    let new_york = server.login_cookie().await;
+    for (cookie, filter) in [(&shanghai, "19:59:00"), (&new_york, "08-01 15:59:00")] {
+        let filtered = server
+            .ipc(
+                cookie,
+                "dispatch",
+                json!({"action":{
+                    "domain":"logs", "type":"logs.set_filter",
+                    "payload":{"tab":"requests", "filter":filter}
+                }}),
+            )
+            .await;
+        assert_eq!(filtered["ok"], true, "{filtered}");
+    }
+    let mut revision = None;
+    for (cookie, zone, expected) in [
+        (&shanghai, "Asia/Shanghai", "early"),
+        (&new_york, "America/New_York", "late"),
+        (&shanghai, "UTC", "late"),
+    ] {
+        let mut params = json!({"tab":"requests", "time_zone":zone});
+        if cookie == &shanghai
+            && let Some(previous) = revision
+        {
+            params["revision"] = json!(previous);
+        }
+        let view = server.ipc(cookie, "logs", params).await;
+        assert_eq!(view["ok"], true, "{view}");
+        let rows = view["result"]["log"]["records"].as_array().unwrap();
+        assert_eq!(rows.len(), 1, "{zone}");
+        assert_eq!(rows[0]["request_id"], expected, "{zone}");
+        if cookie == &shanghai {
+            revision = view["result"]["revision"].as_u64();
+        }
+    }
 }
 
 #[tokio::test]

@@ -335,6 +335,61 @@ async fn codex_responses_requests_publish_only_image_bytes_to_replay_cache() {
 }
 
 #[tokio::test]
+async fn attachment_replay_omits_audio_and_video_then_restores_only_the_requested_original() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let upstream = Router::new().route(
+        "/v1/responses",
+        post(move |Json(body): Json<Value>| {
+            let tx = tx.clone();
+            async move {
+                tx.send(body["input"].clone()).unwrap();
+                Json(json!({"id":"reply","object":"response","status":"completed","output":[]}))
+            }
+        }),
+    );
+    let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let config = format!(
+        "general_settings: {{master_key: client}}\nmodel_list:\n - model_name: Demo\n   litellm_params: {{model: openai/demo, api_base: http://{addr}}}\n   model_info: {{upstream_protocol_mode: fixed, upstream_url_surface: openai/responses}}\n"
+    );
+    let server =
+        launch_with_runtime_settings(&config, "YOUNG_ROUTER_CODEX_IMAGE_CONTEXT_MIN_BYTES=0\n");
+    let audio = json!({"type":"input_audio","input_audio":{"data":"QUJD","format":"wav"}});
+    let video = json!({"type":"input_video","video_url":"data:video/mp4;base64,REVG"});
+    for (reply, restore) in [("ok", false), ("need VID-001", true)] {
+        let input = json!([{"type":"message","role":"user","content":[audio,video]}, {"type":"message","role":"assistant","content":[{"type":"output_text","text":reply}]},{"type":"message","role":"user","content":[audio]}]);
+        let res = server
+            .http
+            .post(format!("{}/v1/responses", server.proxy_base))
+            .bearer_auth("client")
+            .header("x-codex-turn-metadata", r#"{"thread_id":"media-test"}"#)
+            .json(&json!({"model":"Demo","input":input}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 200);
+        let seen = rx.recv().await.unwrap();
+        assert!(
+            seen[0]["content"][0]["text"]
+                .as_str()
+                .is_some_and(|s| s.contains("AUD-001"))
+        );
+        if restore {
+            assert_eq!(seen[0]["content"][1], video);
+        } else {
+            assert!(
+                seen[0]["content"][1]["text"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("VID-001"))
+            );
+        }
+        assert_eq!(seen[2]["content"][0], audio);
+    }
+    task.abort();
+}
+
+#[tokio::test]
 async fn codex_responses_replay_retires_old_images_and_restores_requested_originals() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1031,8 +1086,10 @@ async fn antigravity_image_context_runtime_rewrites_tool_media_and_dedupes_note(
         ),
         addr = addr
     );
-    let enabled =
-        launch_with_runtime_settings(&config, "YOUNG_ROUTER_CODEX_IMAGE_CONTEXT_MIN_BYTES=0\n");
+    let enabled = launch_with_runtime_settings(
+        &config,
+        "YOUNG_ROUTER_CODEX_IMAGE_CONTEXT_MIN_BYTES=0\nYOUNG_ROUTER_AUTO_STREAM_NON_STREAMING=false\n",
+    );
     let antigravity_headers = [
         ("x-young-router-client", "antigravity"),
         ("x-young-router-antigravity-tool-media", "3"),
@@ -1152,7 +1209,7 @@ async fn antigravity_image_context_runtime_rewrites_tool_media_and_dedupes_note(
 
     let disabled = launch_with_runtime_settings(
         &config,
-        "YOUNG_ROUTER_ANTIGRAVITY_IMAGE_CONTEXT_ENABLED=0\n",
+        "YOUNG_ROUTER_ANTIGRAVITY_IMAGE_CONTEXT_ENABLED=0\nYOUNG_ROUTER_AUTO_STREAM_NON_STREAMING=false\n",
     );
     let response = post_with_headers(
         &disabled,

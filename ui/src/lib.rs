@@ -4,6 +4,10 @@ mod assistant;
 mod deep_link;
 mod editor;
 mod language;
+#[cfg(target_os = "macos")]
+mod native_relay_login;
+#[cfg(target_os = "macos")]
+pub use native_relay_login::{RelayHost, RelayRequest};
 mod providers;
 mod relay;
 mod scroll;
@@ -19,10 +23,10 @@ use api::Api;
 use assistant::Assistant;
 use editor::Editor;
 use eframe::egui::{self, RichText, Vec2};
-use language::Language;
+
 use providers::Providers;
 use settings::Settings;
-use theme::{SUCCESS, ThemeTokens, WARNING};
+use theme::{SUCCESS, ThemeTokens};
 
 const SEMIBOLD_FAMILY: &str = "semibold";
 const MEDIUM_FAMILY: &str = "medium";
@@ -198,79 +202,7 @@ impl Page {
             Self::Logs => "运行日志",
         }
     }
-    fn domain(self, assistant: &Assistant) -> Option<&str> {
-        match self {
-            Self::Routes | Self::Providers => Some("providers_models"),
-            Self::Webdav => Some("webdav"),
-            Self::Runtime => Some("runtime"),
-            Self::General => Some("language"),
-            Self::Codex
-            | Self::Claude
-            | Self::Antigravity
-            | Self::Pi
-            | Self::Dsh
-            | Self::OpenCode => assistant.domain(),
-            Self::Data | Self::Export => None,
-            Self::Logs => None,
-        }
-    }
 }
-fn page_rail<T: Clone + PartialEq>(
-    ui: &mut egui::Ui,
-    width: f32,
-    height: f32,
-    rows: &[(T, String)],
-    selected: &mut T,
-) {
-    ui.allocate_ui_with_layout(
-        Vec2::new(width, height),
-        egui::Layout::top_down(egui::Align::LEFT),
-        |ui| {
-            ui.spacing_mut().item_spacing.y = 0.;
-            ui.add(shadcn_egui::components::separator::Separator::new());
-            ui.add_space(15.);
-            for (page, label) in rows {
-                let active = page == selected;
-                let (rect, response) = ui.allocate_exact_size(
-                    Vec2::new(ui.available_width(), 32.),
-                    egui::Sense::click(),
-                );
-                if active {
-                    ui.painter().rect_filled(
-                        rect.shrink2(Vec2::new(10., 0.)),
-                        8.,
-                        ui.tokens().menu_active(),
-                    );
-                } else if response.hovered() {
-                    ui.painter().rect_filled(
-                        rect.shrink2(Vec2::new(10., 0.)),
-                        8.,
-                        ui.tokens().menu_hover(),
-                    );
-                }
-                ui.painter().text(
-                    rect.left_center() + Vec2::new(24., 0.),
-                    egui::Align2::LEFT_CENTER,
-                    label,
-                    medium_font(SOURCE_LIST_FONT_SIZE),
-                    ui.tokens().foreground,
-                );
-                response.widget_info(|| {
-                    egui::WidgetInfo::selected(
-                        egui::WidgetType::SelectableLabel,
-                        true,
-                        active,
-                        label,
-                    )
-                });
-                if response.clicked() {
-                    *selected = page.clone();
-                }
-            }
-        },
-    );
-}
-
 fn style_picker(ui: &mut egui::Ui) {
     let tokens = ui.tokens();
     let widgets = &mut ui.visuals_mut().widgets;
@@ -334,6 +266,83 @@ fn section_tabs(ui: &mut egui::Ui, id: &str, selected: &mut usize, labels: &[&st
     }
 }
 
+/// A shadcn `Tabs` list in the `Line` variant. Tabs that do not fit the
+/// width of `ui` continue on another line, so a long list (the runtime
+/// categories) stays visible instead of overflowing the pane.
+fn line_tabs(ui: &mut egui::Ui, selected: &mut usize, labels: &[&str]) {
+    use shadcn_egui::components::tabs::{Tabs, TabsVariant};
+    use shadcn_egui::style::{Recipe, State, pick};
+    let theme = shadcn_egui::Theme::current(ui.ctx());
+    let state = theme.state(ui.ctx(), State::HORIZONTAL.or(State::VARIANT_LINE));
+    let trigger = [&*theme.style.tabs_trigger];
+    let list = [
+        &*theme.style.tabs_list,
+        &*theme.style.tabs_list_variant_line,
+    ];
+    let look = shadcn_egui::components::text::TextLook::resolve(ui, &trigger, state);
+    let len = |layers: &[&Recipe], field: fn(&Recipe) -> &shadcn_egui::style::Prop<f32>| {
+        pick(layers, field, state).unwrap_or(0.)
+    };
+    let (pad_l, pad_r) = (
+        len(&trigger, |r| &r.pad_left),
+        len(&trigger, |r| &r.pad_right),
+    );
+    let border = shadcn_egui::components::shared::line_width(
+        len(&trigger, |r| &r.border_width),
+        ui.ctx().pixels_per_point(),
+    );
+    let gap = len(&list, |r| &r.gap);
+    let list_pad = len(&list, |r| &r.pad_left) + len(&list, |r| &r.pad_right);
+    let widths: Vec<f32> = labels
+        .iter()
+        .map(|label| {
+            look.layout(ui, *label, egui::TextWrapMode::Extend, f32::INFINITY)
+                .size()
+                .x
+                + pad_l
+                + pad_r
+                + border * 2.
+        })
+        .collect();
+    let room = ui.available_width() - 1.;
+    let mut lines: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0;
+    let mut used = list_pad;
+    for (index, width) in widths.iter().enumerate() {
+        let step = if index == start { *width } else { gap + *width };
+        if index > start && used + step > room {
+            lines.push((start, index));
+            start = index;
+            used = list_pad + *width;
+        } else {
+            used += step;
+        }
+    }
+    lines.push((start, labels.len()));
+    // Each line is its own tab list: the line holding the selection draws it
+    // active, the others none. A line's indicator reaches a few points below
+    // its list, so the lines are spaced to clear it.
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 6.;
+        for (from, to) in lines {
+            let mut local = if (from..to).contains(&*selected) {
+                *selected - from
+            } else {
+                to - from
+            };
+            let response =
+                ui.add(Tabs::new(&mut local, &labels[from..to]).variant(TabsVariant::Line));
+            if response.changed() {
+                *selected = from + local;
+            }
+        }
+    });
+}
+
+/// The pane of a page that switches between several views: a shadcn
+/// `Tabs` bar pinned to the top, a separator, and the selected view below.
+/// A detail view names itself in the active tab, so it does not repeat
+/// its title.
 fn settings_shell<T: Clone + PartialEq>(
     ui: &mut egui::Ui,
     rows: &[(T, String)],
@@ -362,28 +371,26 @@ fn settings_shell<T: Clone + PartialEq>(
         add_detail(ui);
         return selected;
     }
-    ui.painter().rect_filled(
-        egui::Rect::from_min_size(area.min, Vec2::new(200., area.height())),
-        0.,
-        ui.tokens().sidebar,
-    );
-    ui.horizontal_top(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.;
-        page_rail(ui, 200., area.height(), rows, &mut selected);
-        ui.painter().rect_filled(
-            egui::Rect::from_min_size(
-                egui::pos2(area.left() + 198.5, area.top()),
-                Vec2::new(1., area.height()),
-            ),
-            0.,
-            ui.tokens().border,
-        );
-        ui.add_space(8.);
-        ui.vertical(|ui| {
-            ui.set_min_width(ui.available_width());
-            add_detail(ui);
-        });
-    });
+    let mut index = rows
+        .iter()
+        .position(|(value, _)| *value == selected)
+        .unwrap_or_default();
+    if !rows.is_empty() {
+        let labels: Vec<&str> = rows.iter().map(|(_, label)| label.as_str()).collect();
+        egui::Frame::NONE
+            .inner_margin(egui::Margin {
+                left: 24,
+                right: 24,
+                top: 8,
+                bottom: 4,
+            })
+            .show(ui, |ui| {
+                line_tabs(ui, &mut index, &labels);
+            });
+        ui.add(shadcn_egui::components::separator::Separator::new());
+        selected = rows[index].0.clone();
+    }
+    add_detail(ui);
     selected
 }
 fn icon(ctx: &egui::Context, name: &str, bytes: &[u8]) -> egui::TextureHandle {
@@ -407,14 +414,13 @@ struct YoungApp {
     page: Page,
     providers: Providers,
     settings: Settings,
-    language: Language,
+
     editor: Editor,
     assistant: Assistant,
     password: String,
     login_epoch: u64,
     #[cfg(not(target_arch = "wasm32"))]
     launch_presented: bool,
-    reload_confirm: bool,
     #[cfg(not(target_arch = "wasm32"))]
     shutdown: Option<std::sync::Arc<DesktopShutdown>>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -447,6 +453,7 @@ impl YoungApp {
             deep_link::install();
             deep_link::attach_context(cc.egui_ctx.clone());
         }
+        let api = Api::new(cc.egui_ctx.clone(), origin, token, launch);
         install_style(&cc.egui_ctx);
         Self {
             logo: icon(
@@ -455,19 +462,17 @@ impl YoungApp {
                 include_bytes!("../assets/sidebar/YoungRouter.png"),
             ),
             icons: navigation_icons(),
-            api: Api::new(cc.egui_ctx.clone(), origin, token, launch),
+            api,
             nav: Nav::Providers,
             page: Page::Providers,
             providers: Providers::default(),
             settings: Settings::default(),
-            language: Language::default(),
             editor: Editor::default(),
             assistant: Assistant::default(),
             password: String::new(),
             login_epoch: 0,
             #[cfg(not(target_arch = "wasm32"))]
             launch_presented: false,
-            reload_confirm: false,
             #[cfg(not(target_arch = "wasm32"))]
             shutdown: None,
             #[cfg(not(target_arch = "wasm32"))]
@@ -493,7 +498,6 @@ impl YoungApp {
                 let width = ui.available_width().min(280.);
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut self.password)
-                        .password(true)
                         .hint_text(if en { "Admin key" } else { "管理密钥" })
                         .vertical_align(egui::Align::Center)
                         .desired_width(width),
@@ -844,6 +848,20 @@ impl YoungApp {
                 .frame(egui::Frame::NONE.fill(chrome))
                 .show(ctx, |ui| {
                     let bar = ui.max_rect();
+                    #[cfg(target_os = "macos")]
+                    {
+                        let titlebar = ui.interact(
+                            egui::Rect::from_min_max(
+                                bar.left_top() + Vec2::new(90., 0.),
+                                bar.right_bottom(),
+                            ),
+                            ui.id().with("window-zoom"),
+                            egui::Sense::click(),
+                        );
+                        if titlebar.double_clicked() {
+                            toggle_window_zoom(ctx);
+                        }
+                    }
                     let rail = egui::Rect::from_min_size(bar.min, Vec2::new(sidebar, bar.height()));
                     ui.painter().rect_filled(rail, 0., tokens.sidebar);
                     ui.painter().vline(
@@ -970,9 +988,8 @@ impl YoungApp {
                     }
                 });
         }
-        let two_rows = compact && self.page != Page::Logs;
         egui::TopBottomPanel::bottom("route-status")
-            .exact_height(if two_rows { 58. } else { 24. })
+            .exact_height(24.)
             .show_separator_line(false)
             .frame(
                 egui::Frame::NONE
@@ -987,182 +1004,41 @@ impl YoungApp {
                     self.settings.log_status_bar(ui, &mut self.api);
                     return;
                 }
-                let status_rect = if two_rows {
-                    ui.allocate_exact_size(
-                        Vec2::new(ui.available_width(), 20.),
-                        egui::Sense::hover(),
-                    )
-                    .0
-                } else {
-                    ui.max_rect()
-                };
-                if self.api.loading || self.api.committing {
-                    ui.painter().text(
-                        status_rect.left_center() + Vec2::new(22., 0.),
-                        egui::Align2::LEFT_CENTER,
+                let rect = ui.max_rect();
+                let busy = self.api.committing || self.api.initial_loading();
+                let (label, color) = if busy {
+                    spinner::paint(
+                        ui,
+                        rect.left_center() + Vec2::new(8., 0.),
+                        spinner::SIZE,
+                        tokens.muted_foreground,
+                    );
+                    (
                         if english {
                             "Working…"
                         } else {
                             "正在处理…"
                         },
-                        egui::FontId::proportional(12.),
                         tokens.muted_foreground,
-                    );
-                    spinner::paint(
-                        ui,
-                        status_rect.left_center() + Vec2::new(8., 0.),
-                        spinner::SIZE,
-                        tokens.muted_foreground,
-                    );
-                } else if let Some((bad, msg)) = &self.api.message {
-                    let message_clip = if *bad && !two_rows {
-                        egui::Rect::from_min_max(
-                            egui::pos2(status_rect.left() + 48., status_rect.top()),
-                            status_rect.right_bottom(),
-                        )
-                    } else {
-                        status_rect
-                    };
-                    ui.painter().with_clip_rect(message_clip).text(
-                        status_rect.left_center() + Vec2::new(1., 0.),
-                        egui::Align2::LEFT_CENTER,
-                        msg,
-                        egui::FontId::proportional(12.),
+                    )
+                } else if let Some((bad, message)) = &self.api.message {
+                    (
+                        message.as_str(),
                         if *bad { tokens.destructive } else { SUCCESS },
-                    );
+                    )
                 } else {
-                    let log_count = (self.page == Page::Logs)
-                        .then(|| self.settings.log_line_count())
-                        .flatten();
-                    let label = log_count
-                        .map(|count| {
-                            if english {
-                                format!("{count} lines")
-                            } else {
-                                format!("{count} 行")
-                            }
-                        })
-                        .unwrap_or_else(|| {
-                            if english {
-                                "Ready".into()
-                            } else {
-                                "就绪".into()
-                            }
-                        });
-                    ui.painter().text(
-                        status_rect.left_center() + Vec2::new(1., 0.),
-                        egui::Align2::LEFT_CENTER,
-                        label,
-                        egui::FontId::proportional(12.),
+                    (
+                        if english { "Ready" } else { "就绪" },
                         tokens.muted_foreground,
-                    );
-                }
-                let domain = self.page.domain(&self.assistant).map(str::to_owned);
-                let dirty = domain
-                    .as_deref()
-                    .is_some_and(|domain| self.api.snapshot["drafts"][domain]["dirty"] == true);
-                let conflicted = domain
-                    .as_deref()
-                    .is_some_and(|domain| self.api.snapshot["disk"][domain]["changed"] == true);
-                let edited = if self.page == Page::Webdav {
-                    self.settings.changed()
-                } else if self.page == Page::Runtime {
-                    self.settings.runtime_changed()
-                } else if self.page == Page::General {
-                    self.language.changed()
-                } else if matches!(
-                    self.page,
-                    Page::Codex
-                        | Page::Claude
-                        | Page::Antigravity
-                        | Page::Pi
-                        | Page::Dsh
-                        | Page::OpenCode
-                ) {
-                    self.assistant.changed()
-                } else {
-                    false
+                    )
                 };
-                if conflicted || dirty || edited {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 8.;
-                        if let Some(domain) = domain.as_deref() {
-                            let apply_label = if compact && english {
-                                "Apply"
-                            } else if english {
-                                "Apply changes"
-                            } else {
-                                "应用更改"
-                            };
-                            if crate::providers::native_primary_button(
-                                ui,
-                                apply_label,
-                                dirty && !conflicted && !self.api.committing && !edited,
-                                false,
-                            )
-                            .clicked()
-                            {
-                                self.api.commit(domain, true)
-                            }
-                            let reload_label = if compact && english {
-                                "Reload"
-                            } else if english {
-                                "Reload from disk"
-                            } else {
-                                "从磁盘重载"
-                            };
-                            if crate::providers::native_compact_button(
-                                ui,
-                                reload_label,
-                                crate::providers::native_tight_button_width(ui, reload_label),
-                                !self.api.committing,
-                                13.,
-                            )
-                            .clicked()
-                            {
-                                if dirty || edited {
-                                    self.reload_confirm = true
-                                } else {
-                                    self.api.commit(domain, false)
-                                }
-                            }
-                            if conflicted {
-                                ui.colored_label(
-                                    tokens.destructive,
-                                    if english {
-                                        "Files changed on disk"
-                                    } else {
-                                        "磁盘内容已变化"
-                                    },
-                                );
-                            } else if dirty || edited {
-                                ui.label(
-                                    RichText::new(if english {
-                                        "Unapplied changes"
-                                    } else {
-                                        "有未应用的更改"
-                                    })
-                                    .color(WARNING),
-                                );
-                            }
-                        }
-                    });
-                } else if self.api.message.as_ref().is_some_and(|(bad, _)| *bad) {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let refresh_label = if english { "Refresh" } else { "刷新" };
-                        if crate::providers::native_compact_button(
-                            ui,
-                            refresh_label,
-                            crate::providers::native_tight_button_width(ui, refresh_label),
-                            true,
-                            13.,
-                        )
-                        .clicked()
-                        {
-                            self.api.refresh()
-                        }
-                    });
-                }
+                ui.painter().with_clip_rect(rect).text(
+                    rect.left_center() + Vec2::new(if busy { 22. } else { 1. }, 0.),
+                    egui::Align2::LEFT_CENTER,
+                    label,
+                    egui::FontId::proportional(12.),
+                    color,
+                );
             });
         let settings_margin =
             if !compact && matches!(self.nav, Nav::Runtime | Nav::External | Nav::Sync) {
@@ -1311,7 +1187,7 @@ impl YoungApp {
                             Page::Webdav => self.settings.webdav(ui, &mut self.api),
                             Page::Runtime => self.settings.runtime(ui, &mut self.api),
                             Page::General => {
-                                self.settings.general(ui, &mut self.api, &mut self.language);
+                                self.settings.general(ui, &mut self.api);
                             }
                             Page::Data => self.editor.data_management(ui, &mut self.api, false),
                             Page::Export => self.editor.data_management(ui, &mut self.api, true),
@@ -1348,62 +1224,6 @@ impl YoungApp {
         }
         if self.providers.take_open_routes() {
             self.page = Page::Routes;
-        }
-        if self.reload_confirm {
-            let title = if english {
-                "Discard unapplied changes?"
-            } else {
-                "放弃未应用的更改？"
-            };
-            let message = if english {
-                "Reloading discards the current draft. This cannot be undone."
-            } else {
-                "重载会放弃当前配置域的草稿。此操作无法撤销。"
-            };
-            let result = settings::show_decision_viewport(
-                ctx,
-                "reload-confirm",
-                egui::Id::new("reload-confirm"),
-                title,
-                Vec2::new(420., 160.),
-                |ui, native| {
-                    if native {
-                        ui.add(egui::Label::new(RichText::new(title).size(13.).semibold()).wrap());
-                        ui.add_space(11.);
-                    }
-                    ui.add(egui::Label::new(RichText::new(message).size(13.)).wrap());
-                    ui.add_space(11.);
-                    settings::decision_buttons(
-                        ui,
-                        if english {
-                            "Keep editing"
-                        } else {
-                            "继续编辑"
-                        },
-                        if english { "Reload" } else { "重载" },
-                        true,
-                    )
-                },
-            );
-            match result {
-                settings::DecisionResult::Confirm => {
-                    if let Some(domain) = self.page.domain(&self.assistant).map(str::to_owned) {
-                        self.api.commit(&domain, false);
-                        if domain == "webdav" {
-                            self.settings.reset()
-                        } else if domain == "runtime" {
-                            self.settings.reset_runtime()
-                        } else if domain == "language" {
-                            self.language.reset()
-                        } else if matches!(domain.as_str(), "codex" | "claude" | "clients") {
-                            self.assistant.reset()
-                        }
-                    }
-                    self.reload_confirm = false;
-                }
-                settings::DecisionResult::Cancel => self.reload_confirm = false,
-                settings::DecisionResult::Open => {}
-            }
         }
         #[cfg(not(target_arch = "wasm32"))]
         if self.settings.take_hide_window_request() {
@@ -1447,6 +1267,104 @@ fn page_change_clears_message(previous: Page, next: Page) -> bool {
             (previous, next),
             (Page::Providers, Page::Routes) | (Page::Routes, Page::Providers)
         )
+}
+
+#[cfg(test)]
+mod line_tabs_tests {
+    use super::{install_style, line_tabs};
+    use eframe::egui::{self, Event, PointerButton, RawInput};
+    use std::cell::Cell;
+
+    /// The twelve runtime categories, in the order the page lists them.
+    const LABELS: [&str; 12] = [
+        "超时",
+        "恢复与续写",
+        "视觉回退",
+        "模型上下文",
+        "附件上下文",
+        "路由与故障转移",
+        "网页搜索",
+        "MCP",
+        "日志",
+        "网络",
+        "服务",
+        "Our Free Model",
+    ];
+
+    #[test]
+    fn line_tabs_wrap_and_select_on_any_line() {
+        let ctx = egui::Context::default();
+        install_style(&ctx);
+        let selected = Cell::new(0usize);
+        let frame = |events| {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(742., 300.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let mut index = selected.get();
+                        line_tabs(ui, &mut index, &LABELS);
+                        selected.set(index);
+                    });
+                },
+            )
+        };
+        let centers = |out: egui::FullOutput| {
+            out.shapes
+                .into_iter()
+                .filter_map(|clipped| match clipped.shape {
+                    egui::epaint::Shape::Text(text) => Some((
+                        text.galley.text().to_owned(),
+                        text.visual_bounding_rect().center(),
+                    )),
+                    _ => None,
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let click = |point: egui::Pos2| {
+            vec![
+                Event::PointerMoved(point),
+                Event::PointerButton {
+                    pos: point,
+                    button: PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                Event::PointerButton {
+                    pos: point,
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+
+        // Every category is drawn, and the list continues on a second line.
+        let drawn = centers(frame(vec![]));
+        for label in LABELS {
+            assert!(drawn.contains_key(label), "{label} is missing");
+        }
+        assert!(
+            drawn["Our Free Model"].y > drawn["超时"].y,
+            "the list did not wrap: {drawn:?}"
+        );
+        assert_eq!(selected.get(), 0);
+
+        // A tab on the second line selects its own category.
+        frame(click(drawn["Our Free Model"]));
+        assert_eq!(selected.get(), 11);
+
+        // And one on the first line selects its own.
+        let drawn = centers(frame(vec![]));
+        frame(click(drawn["路由与故障转移"]));
+        assert_eq!(selected.get(), 5);
+    }
 }
 
 #[cfg(test)]
@@ -1517,6 +1435,7 @@ impl eframe::App for YoungApp {
         let ctx = &owned_ctx;
         let previous_children = begin_child_viewport_frame(ctx);
         self.api.poll();
+        self.assistant.poll_claude_api(&mut self.api);
         #[cfg(all(
             not(target_arch = "wasm32"),
             any(target_os = "macos", target_os = "windows")
@@ -1528,7 +1447,7 @@ impl eframe::App for YoungApp {
             self.editor = Editor::default();
             self.assistant = Assistant::default();
             self.settings = Settings::default();
-            self.language = Language::default();
+
             self.password.clear();
         }
         #[cfg(target_os = "macos")]
@@ -2260,6 +2179,31 @@ fn selected_popup_rows_use_a_light_surface_and_dark_ink() {
 }
 
 #[test]
+fn titlebar_zoom_toggles_the_native_window_maximized_state() {
+    let ctx = egui::Context::default();
+    for maximized in [false, true] {
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(960., 660.),
+            )),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .maximized = Some(maximized);
+        let output = ctx.run(input, toggle_window_zoom);
+        assert!(
+            output.viewport_output[&egui::ViewportId::ROOT]
+                .commands
+                .contains(&egui::ViewportCommand::Maximized(!maximized))
+        );
+    }
+}
+
+#[test]
 fn navigation_icons_use_the_bundled_lucide_outline_set() {
     let icons = navigation_icons();
     assert_eq!(
@@ -2412,6 +2356,7 @@ pub fn run_native(
     token: String,
     shutdown: std::sync::Arc<DesktopShutdown>,
     desktop_control: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    #[cfg(target_os = "macos")] relay_host: RelayHost,
 ) -> eframe::Result {
     #[cfg(target_os = "macos")]
     deep_link::install();
@@ -2461,6 +2406,10 @@ pub fn run_native(
             shutdown.context.get_or_init(|| cc.egui_ctx.clone());
             app.shutdown = Some(shutdown);
             app.desktop_control = Some(desktop_control);
+            #[cfg(target_os = "macos")]
+            {
+                app.api.relay_host = Some(relay_host);
+            }
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             {
                 app.tray = Some(tray::Tray::new(app.api.english()).map_err(std::io::Error::other)?);
@@ -2469,6 +2418,12 @@ pub fn run_native(
         }),
     )
 }
+
+fn toggle_window_zoom(ctx: &egui::Context) {
+    let maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+}
+
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen]
 pub async fn start(canvas: web_sys::HtmlCanvasElement) -> Result<(), wasm_bindgen::JsValue> {

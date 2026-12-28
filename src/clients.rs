@@ -186,10 +186,7 @@ fn normalise_codex_direct_connection(value: &Value) -> Option<Value> {
 }
 
 fn codex_route_state_path(app: &App) -> PathBuf {
-    app.file
-        .parent()
-        .unwrap_or(&app.runtime)
-        .join("client-routes.json")
+    crate::runtime_paths::install_root(&app.file).join("client-routes.json")
 }
 
 fn read_codex_route_state(app: &App) -> serde_json::Map<String, Value> {
@@ -1225,6 +1222,52 @@ fn codex_text_remove_legacy_computer_mcp(text: &str) -> Result<String, Failure> 
     Ok(retained)
 }
 
+fn codex_remove_legacy_forced_token_budget(
+    text: &str,
+    runtime_config_path: &Path,
+    codex_home: &Path,
+) -> String {
+    let resolved_home = fs::canonicalize(codex_home).unwrap_or_else(|_| codex_home.to_path_buf());
+    let digest = format!(
+        "{:x}",
+        Sha256::digest(resolved_home.to_string_lossy().as_bytes())
+    );
+    let marker = crate::runtime_paths::runtime_directory(runtime_config_path).join(format!(
+        ".codex-legacy-token-budget-migrated-{}",
+        &digest[..16]
+    ));
+    match marker.try_exists() {
+        Ok(true) | Err(_) => return text.to_owned(),
+        Ok(false) => {}
+    }
+
+    let parsed = match toml::from_str::<toml::Table>(text) {
+        Ok(parsed) => parsed,
+        Err(_) => return text.to_owned(),
+    };
+    let forced = parsed
+        .get("features")
+        .and_then(toml::Value::as_table)
+        .and_then(|features| features.get("token_budget"))
+        .and_then(toml::Value::as_bool)
+        == Some(true);
+    let updated = if forced {
+        crate::codex_toml::remove_table_value(text, &["features"], "token_budget")
+    } else {
+        text.to_owned()
+    };
+    if updated == text {
+        if forced {
+            return updated;
+        }
+    }
+    if let Some(parent) = marker.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let _ = fs::write(marker, "");
+    updated
+}
+
 const CODEX_PATCH_INVALID: Failure = ("invalid_action", "The Codex settings patch is invalid");
 
 fn codex_table_mut<'a>(
@@ -1922,6 +1965,7 @@ fn codex_text_apply_model_selection(
         "base_url",
         &toml::Value::String(endpoint),
     )?;
+    result = Documents::codex_local_catalog(app, &parsed, &result, &provider_path)?;
     result = codex_text_set_table(
         &result,
         &provider_path,
@@ -1950,6 +1994,11 @@ fn codex_text_apply_model_selection(
         &toml::Value::String("live".to_owned()),
     )
     .map_err(codex_edit_failure)?;
+    result = codex_remove_legacy_forced_token_budget(
+        &result,
+        &app.file,
+        &crate::activity::codex_home(&app.home),
+    );
     let key = local_api_key(&app.current().doc).ok_or(LOCAL_KEY_UNAVAILABLE)?;
     let auth = auth.as_object_mut().ok_or(CODEX_PATCH_INVALID)?;
     let changed = auth.get("OPENAI_API_KEY").and_then(Value::as_str) != Some(key.as_str());
@@ -4799,6 +4848,35 @@ impl Documents {
         ))
     }
 
+    fn codex_local_catalog(
+        app: &App,
+        config: &toml::Table,
+        text: &str,
+        path: &[&str],
+    ) -> Result<String, Failure> {
+        // Codex gives static files precedence over provider URLs. Preserve
+        // third-party files, but retire our own pointer when adopting the API.
+        if Self::codex_catalog_pointer(config).is_some()
+            && !Self::codex_catalog_pointer_is_managed(config, app)
+        {
+            return Ok(crate::codex_toml::remove_table_value(
+                text,
+                path,
+                "model_catalog_url",
+            ));
+        }
+        if !app.current().has_codex_models() {
+            return Ok(text.to_owned());
+        }
+        let text = crate::codex_toml::remove_top_level_value(text, "model_catalog_json");
+        codex_text_set_table(
+            &text,
+            path,
+            "model_catalog_url",
+            &toml::Value::String(Self::served_catalog_url(app)),
+        )
+    }
+
     fn codex_adopt_local_api(
         &self,
         app: &App,
@@ -4883,6 +4961,7 @@ impl Documents {
             "base_url",
             &Value::String(endpoint.clone()),
         )?;
+        result = Self::codex_local_catalog(app, &config, &result, &path)?;
         result = codex_text_patch_optional_string(
             &result,
             Some(&path),
@@ -7847,6 +7926,9 @@ impl Documents {
             return Err(("invalid_action", "payload must be an object"));
         }
         let client = match payload.get("client") {
+            Some(Value::String(client)) if client == "both" => {
+                return self.switch_claude_api(app, kind, &payload, rev);
+            }
             None | Some(Value::Null) => "claudeCode",
             Some(Value::String(client))
                 if matches!(client.as_str(), "claudeCode" | "claudeDesktop") =>
@@ -7860,6 +7942,57 @@ impl Documents {
                 ));
             }
         };
+        self.claude_connection(app, kind, client, &payload, rev)
+    }
+
+    fn switch_claude_api(&mut self, app: &App, kind: &str, payload: &Value, rev: u64) -> Reply {
+        let desktop = document_row(app, "claude", "desktop").is_some();
+        // The pane represents both clients. A single click commits their connection fields together.
+        if self.opened.values().any(|doc| {
+            doc.domain == "claude"
+                && matches!(doc.name.as_str(), "settings" | "desktop")
+                && doc.draft.is_some()
+        }) {
+            return Err(CONFLICT);
+        }
+        let mut switch = Documents::default();
+        for client in ["claudeCode", "claudeDesktop"] {
+            if client == "claudeDesktop" && !desktop {
+                continue;
+            }
+            let (_, changed) = switch.claude_connection(app, kind, client, payload, rev)?;
+            if !changed
+                && kind == "leave_local_api"
+                && switch.claude_client_state(app, rev)["clients"][client]["uses_yrapi_api"] == true
+            {
+                return Err((
+                    "missing_direct_connection",
+                    "No previous connection found. Edit the direct API first.",
+                ));
+            }
+        }
+        switch.merge_claude_plugin_fields_before_apply(app)?;
+        let (_, changed) = switch.commit(&["claude"], "apply", &json!({"revision":rev}), rev)?;
+        if changed {
+            self.opened.retain(|_, doc| {
+                doc.domain != "claude" || !matches!(doc.name.as_str(), "settings" | "desktop")
+            });
+            self.refresh_claude_baseline(app);
+        }
+        Ok((
+            json!({"revision":rev + u64::from(changed),"applied":true}),
+            changed,
+        ))
+    }
+
+    fn claude_connection(
+        &mut self,
+        app: &App,
+        kind: &str,
+        client: &str,
+        payload: &Value,
+        rev: u64,
+    ) -> Reply {
         let code_backup = app
             .runtime
             .join("client-state/claude-direct-connection.json");
@@ -7871,7 +8004,7 @@ impl Documents {
                 let current = self.current_claude_desktop(app)?;
                 self.adopt_claude_desktop_local(app, &current, &desktop_backup, rev)?
             } else {
-                let current = self.claude_action_settings(app, &payload)?;
+                let current = self.claude_action_settings(app, payload)?;
                 let model = payload.get("model").and_then(Value::as_str);
                 self.adopt_claude_code_local(app, &current, model, &code_backup, rev)?
             };
@@ -7903,7 +8036,7 @@ impl Documents {
                     false,
                 ));
             };
-            let current = self.claude_action_settings(app, &payload)?;
+            let current = self.claude_action_settings(app, payload)?;
             let next = leave_claude_code(&current, &remembered).map_err(|_| INVALID)?;
             let body = serde_json::to_string_pretty(&next).map_err(|_| INVALID)? + "\n";
             stage_text(app, self, "claude", "settings", "json", &body, rev)?
@@ -8241,6 +8374,29 @@ impl Documents {
 #[cfg(test)]
 mod snapshot_tests {
     use super::*;
+
+    #[test]
+    fn legacy_codex_token_budget_is_removed_once_and_later_user_value_survives() {
+        let dir = tempfile::tempdir().unwrap();
+        let runtime_config = dir.path().join("config.yaml");
+        let codex_home = dir.path().join("codex-home");
+        let first = codex_remove_legacy_forced_token_budget(
+            "[features]\ntoken_budget = true\ngoals = true\n",
+            &runtime_config,
+            &codex_home,
+        );
+        let first: toml::Table = toml::from_str(&first).unwrap();
+        assert!(first["features"].get("token_budget").is_none());
+        assert_eq!(first["features"]["goals"].as_bool(), Some(true));
+
+        let second = codex_remove_legacy_forced_token_budget(
+            "[features]\ntoken_budget = true\ngoals = true\n",
+            &runtime_config,
+            &codex_home,
+        );
+        let second: toml::Table = toml::from_str(&second).unwrap();
+        assert_eq!(second["features"]["token_budget"].as_bool(), Some(true));
+    }
 
     #[test]
     fn codex_snapshot_projects_feature_switches_and_provider_search() {

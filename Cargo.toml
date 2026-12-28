@@ -23,6 +23,7 @@ sha2 = "0.10"
 percent-encoding = "2"
 async-stream = "0.3.6"
 chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = "0.10"
 base64 = "0.22"
 toml = { version = "0.9", features = ["preserve_order"] }
 json5 = "1"
@@ -40,6 +41,7 @@ rusqlite = { version = "0.44.0", default-features = false, features = ["bundled"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+rustix = { version = "1", features = ["net"] }
 objc2 = { version = "0.6.5", optional = true, features = ["exception"] }
 
 [features]

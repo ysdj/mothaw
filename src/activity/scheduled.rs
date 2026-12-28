@@ -421,6 +421,10 @@ impl Scheduled {
         }
     }
 
+    pub(super) fn metadata(&self) -> Value {
+        json!({"tab":"scheduled-tasks","available":true,"paused":false,"filter":"","limit":LIMIT,"line_count":TASKS.len()})
+    }
+
     pub fn view(&self, known_revision: &Value) -> Value {
         let state = self.state.lock().unwrap();
         let revision = state.revision;
@@ -450,7 +454,9 @@ impl Scheduled {
                     })
                 })
                 .collect();
-            json!({"tab":"scheduled-tasks","available":true,"paused":false,"filter":"","limit":LIMIT,"line_count":records.len(),"records":records})
+            let mut log = self.metadata();
+            log["records"] = Value::Array(records);
+            log
         } else {
             Value::Null
         };

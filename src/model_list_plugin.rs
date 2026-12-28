@@ -167,13 +167,13 @@ fn status(host: &str, cli: &Path, home: &Path) -> Result<Value, String> {
 }
 
 fn run_plugin(host: &str, cli: &Path, home: &Path, operation: &str) -> Result<Value, String> {
+    if operation == "status" {
+        return status(host, cli, home);
+    }
     let listing = run(cli, &["plugin", "list", "--json"], home)?;
     let data: Value = serde_json::from_str(&listing)
         .map_err(|_| "The client returned an invalid plugin list".to_owned())?;
     let mut row = installed_row(host, &data);
-    if operation == "status" {
-        return status(host, cli, home);
-    }
     if operation == "takeover" {
         if host != "claude" {
             return Err("Takeover is only available for Claude Code".into());

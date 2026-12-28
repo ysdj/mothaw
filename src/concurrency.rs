@@ -359,27 +359,7 @@ fn epoch() -> f64 {
 }
 
 pub(crate) fn state_directory(config_path: &Path) -> PathBuf {
-    for name in ["LITELLM_RUNTIME_ROOT", "YOUNG_ROUTER_HOME"] {
-        if let Some(root) = std::env::var_os(name)
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-        {
-            return if root.ends_with(".litellm-runtime") {
-                root
-            } else {
-                root.join(".litellm-runtime")
-            };
-        }
-    }
-    let parent = config_path.parent().unwrap_or_else(|| Path::new("."));
-    if parent
-        .file_name()
-        .is_some_and(|name| name == ".litellm-runtime")
-    {
-        parent.to_owned()
-    } else {
-        parent.join(".litellm-runtime")
-    }
+    crate::runtime_paths::runtime_directory(config_path)
 }
 
 fn lease_seconds(directory: Option<&Path>) -> f64 {

@@ -2827,8 +2827,22 @@ fn declared_window(cfg: &Config, name: &str) -> Option<u64> {
         .min()
 }
 
+fn upstream_window(cfg: &Config, name: &str) -> Option<u64> {
+    cfg.routes
+        .iter()
+        .filter(|route| route.name == name)
+        .filter_map(|route| {
+            crate::model_contexts::litellm_input_context_window(&route.stored_model)
+        })
+        .filter(|window| *window > 0)
+        .min()
+}
+
 pub(super) fn window_for(app: &Shared, cfg: &Config, name: &str) -> Option<u64> {
     if let Some(window) = declared_window(cfg, name) {
+        return Some(window);
+    }
+    if let Some(window) = upstream_window(cfg, name) {
         return Some(window);
     }
     let mut metadata = crate::model_contexts::ListingMetadata::new(&cfg.doc, Some(&app.file));

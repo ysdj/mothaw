@@ -395,7 +395,8 @@ async fn runtime_timeouts_take_effect_after_apply_and_survive_restart() {
         if body["stream"] == true {
             let stream = async_stream::stream! {
                 tokio::time::sleep(Duration::from_millis(350)).await;
-                yield Ok::<_,std::io::Error>(axum::body::Bytes::from_static(b"data: {\"id\":\"fixture\",\"choices\":[]}\n\ndata: [DONE]\n\n"));
+                let frame = json!({"id":"fixture","choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]});
+                yield Ok::<_,std::io::Error>(format!("data: {frame}\n\ndata: [DONE]\n\n"));
             };
             let mut response = Body::from_stream(stream).into_response();
             response.headers_mut().insert("content-type", HeaderValue::from_static("text/event-stream"));

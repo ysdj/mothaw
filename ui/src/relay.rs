@@ -1,5 +1,7 @@
 use crate::Api;
 use crate::SemiboldText;
+#[cfg(target_os = "macos")]
+use crate::native_relay_login::Browser as NativeBrowser;
 use crate::theme::ThemeTokens;
 use base64::Engine;
 use eframe::egui::{self, RichText, Ui};
@@ -22,6 +24,11 @@ pub(crate) struct Relay {
     mirror_texture: Option<egui::TextureHandle>,
     mirror_next: Option<web_time::Instant>,
     mirror_events: Vec<Value>,
+    #[cfg(target_os = "macos")]
+    native_browser: Option<NativeBrowser>,
+    dashboard_request: Option<u64>,
+    #[cfg(target_os = "macos")]
+    dashboard: Option<NativeBrowser>,
     completed_login: Option<(String, String)>,
 }
 
@@ -96,12 +103,30 @@ fn account_display_name(account: &Value, english: bool) -> String {
 }
 
 impl Relay {
+    fn start_login_request(api: &mut Api, payload: Value) -> (u64, &'static str) {
+        #[cfg(target_os = "macos")]
+        if !api.is_web() {
+            return (
+                api.desktop_relay(crate::RelayRequest::Login(payload)),
+                "native_start",
+            );
+        }
+        (
+            api.host("/host/relay/browser/start", payload),
+            "browser_start",
+        )
+    }
+
     pub(crate) fn start_browser_login(&mut self, api: &mut Api, payload: Value) {
+        if self.pending.is_some() {
+            return;
+        }
         self.error = None;
         self.dialog = None;
+        let (id, action) = Self::start_login_request(api, payload.clone());
         self.pending = Some(Pending {
-            id: api.host("/host/relay/browser/start", payload.clone()),
-            action: "browser_start",
+            id,
+            action,
             payload: Some(payload),
             login_id: None,
             next_poll: web_time::Instant::now(),
@@ -109,6 +134,45 @@ impl Relay {
             cancel_requested: false,
             cancel_notice: None,
         });
+    }
+
+    pub(crate) fn open_dashboard(&mut self, api: &mut Api, payload: Value) {
+        if self.dashboard_request.is_some() {
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        if !api.is_web() {
+            self.dashboard_request =
+                Some(api.desktop_relay(crate::RelayRequest::Dashboard(payload)));
+            return;
+        }
+        self.dashboard_request = Some(api.host("/host/relay/browser/dashboard", payload));
+    }
+
+    fn poll_dashboard(&mut self, api: &mut Api) {
+        #[cfg(target_os = "macos")]
+        if self.dashboard.as_ref().is_some_and(|view| !view.is_open()) {
+            self.dashboard = None;
+        }
+        let Some(id) = self.dashboard_request else {
+            return;
+        };
+        let Some(reply) = api.take(id) else { return };
+        self.dashboard_request = None;
+        match reply {
+            #[cfg(target_os = "macos")]
+            Ok(config) if !api.is_web() => match NativeBrowser::open(&config, api.english()) {
+                Ok(view) => self.dashboard = Some(view),
+                Err(error) => api.error(error),
+            },
+            Ok(result) if result["opened"] == true => (),
+            Ok(_) => api.error(if api.english() {
+                "Could not open the station dashboard."
+            } else {
+                "无法打开站点仪表盘。"
+            }),
+            Err(error) => api.error(error),
+        }
     }
 
     pub(crate) fn take_completed_login(&mut self) -> Option<(String, String)> {
@@ -119,7 +183,12 @@ impl Relay {
         self.pending.as_ref().is_some_and(|task| {
             matches!(
                 task.action,
-                "login" | "browser_start" | "browser_poll" | "browser_cancel"
+                "login"
+                    | "browser_start"
+                    | "browser_poll"
+                    | "browser_cancel"
+                    | "native_start"
+                    | "native_poll"
             )
         })
     }
@@ -130,7 +199,10 @@ impl Relay {
     pub(crate) fn sign_in_active(&self) -> bool {
         self.pending.as_ref().is_some_and(|task| {
             !task.cancel_requested
-                && matches!(task.action, "login" | "browser_start" | "browser_poll")
+                && matches!(
+                    task.action,
+                    "login" | "browser_start" | "browser_poll" | "native_start" | "native_poll"
+                )
         })
     }
 
@@ -144,7 +216,12 @@ impl Relay {
             .filter(|task| {
                 matches!(
                     task.action,
-                    "login" | "browser_start" | "browser_poll" | "browser_cancel"
+                    "login"
+                        | "browser_start"
+                        | "browser_poll"
+                        | "browser_cancel"
+                        | "native_start"
+                        | "native_poll"
                 )
             })
             .and_then(|task| task.payload.as_ref())
@@ -167,7 +244,10 @@ impl Relay {
         };
         let revision = api.snapshot["revision"].clone();
         self.error = None;
-        let pending_payload = (action == "browser_login").then(|| payload.clone());
+        if action == "browser_login" {
+            self.start_browser_login(api, payload);
+            return;
+        }
         let id = match action {
             "login" | "resources" | "import" | "remember" => {
                 if matches!(action, "resources" | "import") {
@@ -175,17 +255,12 @@ impl Relay {
                 }
                 api.host(&format!("/host/relay/{action}"), payload)
             }
-            "browser_login" => api.host("/host/relay/browser/start", payload.clone()),
             _ => api.dispatch(DOMAIN, action, payload),
         };
         self.pending = Some(Pending {
             id,
-            action: if action == "browser_login" {
-                "browser_start"
-            } else {
-                action
-            },
-            payload: pending_payload,
+            action,
+            payload: None,
             login_id: None,
             next_poll: web_time::Instant::now(),
             started_at: web_time::Instant::now(),
@@ -202,7 +277,7 @@ impl Relay {
             ui.horizontal(|ui| {
                 crate::spinner::show(ui);
                 ui.label(match pending.action {
-                    "login" | "browser_start" | "browser_poll" => {
+                    "login" | "browser_start" | "browser_poll" | "native_start" | "native_poll" => {
                         if english {
                             "Signing in…"
                         } else {
@@ -224,7 +299,10 @@ impl Relay {
                         }
                     }
                 });
-                if matches!(pending.action, "browser_start" | "browser_poll") {
+                if matches!(
+                    pending.action,
+                    "browser_start" | "browser_poll" | "native_start" | "native_poll"
+                ) {
                     let label = if english {
                         "Cancel sign-in"
                     } else {
@@ -252,7 +330,19 @@ impl Relay {
             self.cancel_browser(api, None);
             self.dialog = None;
         }
-        if let Some(login_id) = self.pending.as_ref().and_then(|task| task.login_id.clone()) {
+        if self.dialog.is_none()
+            && let Some(error) = self.error.as_deref()
+        {
+            ui.colored_label(ui.tokens().destructive, error);
+        }
+    }
+
+    fn show_mirror(&mut self, ui: &mut Ui, api: &mut Api, english: bool) {
+        if self.mirror_next.is_some()
+            && let Some(login_id) = self.pending.as_ref().and_then(|task| task.login_id.clone())
+        {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(200));
             let mut events = Vec::new();
             let keyboard_focused;
             if let Some(texture) = &self.mirror_texture {
@@ -261,7 +351,13 @@ impl Relay {
                 } else {
                     "请在下方临时浏览器窗口完成登录。"
                 });
-                let size = egui::vec2(448.0, 656.0);
+                let width = ui
+                    .ctx()
+                    .content_rect()
+                    .width()
+                    .min(ui.ctx().content_rect().height() * 560. / 820.)
+                    * 0.82;
+                let size = egui::vec2(width, width * 820. / 560.);
                 let image =
                     egui::Image::new((texture.id(), size)).sense(egui::Sense::click_and_drag());
                 let response = ui.add(image);
@@ -325,16 +421,11 @@ impl Relay {
             {
                 self.mirror_request = Some(api.host(
                     "/host/relay/browser/mirror",
-                    json!({"login_id":login_id,"events":std::mem::take(&mut self.mirror_events)}),
+                    json!({"login_id":login_id,"events":self.mirror_events.drain(..self.mirror_events.len().min(32)).collect::<Vec<_>>()}),
                 ));
                 self.mirror_next =
                     Some(web_time::Instant::now() + std::time::Duration::from_millis(200));
             }
-        }
-        if self.dialog.is_none()
-            && let Some(error) = self.error.as_deref()
-        {
-            ui.colored_label(ui.tokens().destructive, error);
         }
     }
 
@@ -355,6 +446,20 @@ impl Relay {
                 self.cancel_browser(api, None);
                 self.dialog = None;
                 self.error = None;
+            }
+        }
+        if self.mirror_next.is_some() && self.sign_in_active() {
+            let modal = egui::Modal::new(egui::Id::new("relay-station-browser")).show(ctx, |ui| {
+                self.show_mirror(ui, api, english);
+                ui.button(if english {
+                    "Cancel sign-in"
+                } else {
+                    "取消登录"
+                })
+                .clicked()
+            });
+            if modal.inner || modal.should_close() {
+                self.cancel_login(api);
             }
         }
         self.show_remember_password_prompt(ctx, english, &mut request);
@@ -484,6 +589,17 @@ impl Relay {
             task.cancel_requested = true;
             return;
         }
+        #[cfg(target_os = "macos")]
+        if matches!(task.action, "native_start" | "native_poll") {
+            self.native_browser = None;
+            task.cancel_requested = true;
+            task.cancel_notice = notice;
+            if task.id == 0 {
+                self.error = task.cancel_notice.take();
+                self.pending = None;
+            }
+            return;
+        }
         if !matches!(task.action, "browser_start" | "browser_poll") {
             return;
         }
@@ -496,31 +612,37 @@ impl Relay {
     }
 
     pub(crate) fn poll(&mut self, api: &mut Api) {
+        self.poll_dashboard(api);
         if let Some(id) = self.mirror_request {
-            if let Some(Ok(result)) = api.take(id)
-                && let Some(encoded) = result["png_base64"].as_str()
-                && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded)
-                && let Ok(image) = image::load_from_memory(&bytes)
-            {
-                let image = image.to_rgba8();
-                let color = egui::ColorImage::from_rgba_unmultiplied(
-                    [image.width() as usize, image.height() as usize],
-                    image.as_raw(),
-                );
-                if let Some(texture) = self.mirror_texture.as_mut() {
-                    texture.set(color, egui::TextureOptions::LINEAR);
-                } else {
-                    self.mirror_texture = Some(api.context().load_texture(
-                        "relay-browser-mirror",
-                        color,
-                        egui::TextureOptions::LINEAR,
-                    ));
+            if let Some(reply) = api.take(id) {
+                if let Ok(result) = reply
+                    && let Some(encoded) = result["png_base64"].as_str()
+                    && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(encoded)
+                    && let Ok(image) = image::load_from_memory(&bytes)
+                {
+                    let image = image.to_rgba8();
+                    let color = egui::ColorImage::from_rgba_unmultiplied(
+                        [image.width() as usize, image.height() as usize],
+                        image.as_raw(),
+                    );
+                    if let Some(texture) = self.mirror_texture.as_mut() {
+                        texture.set(color, egui::TextureOptions::LINEAR);
+                    } else {
+                        self.mirror_texture = Some(api.context().load_texture(
+                            "relay-browser-mirror",
+                            color,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
                 }
+                self.mirror_request = None;
             }
-            self.mirror_request = None;
         }
         let timed_out = self.pending.as_ref().is_some_and(|task| {
-            matches!(task.action, "browser_start" | "browser_poll")
+            matches!(
+                task.action,
+                "browser_start" | "browser_poll" | "native_start" | "native_poll"
+            ) && !task.cancel_requested
                 && task.started_at.elapsed() >= BROWSER_LOGIN_TIMEOUT
         });
         if timed_out {
@@ -534,6 +656,29 @@ impl Relay {
         let Some(task) = self.pending.as_mut() else {
             return;
         };
+        #[cfg(target_os = "macos")]
+        if task.action == "native_poll" && !task.cancel_requested {
+            api.context()
+                .request_repaint_after(std::time::Duration::from_millis(200));
+            let browser = self.native_browser.as_mut().expect("active sign-in window");
+            if !browser.is_open() {
+                let message = if api.english() {
+                    "The sign-in window was closed before sign-in finished."
+                } else {
+                    "登录完成前已关闭登录窗口。"
+                };
+                self.cancel_browser(api, Some(message.into()));
+                return;
+            }
+            if task.id == 0 {
+                if let Some(request) =
+                    browser.poll(api.context(), task.payload.as_ref().expect("station login"))
+                {
+                    task.id = api.desktop_relay(request);
+                }
+                return;
+            }
+        }
         if task.action == "browser_poll" && task.id == 0 {
             if web_time::Instant::now() >= task.next_poll {
                 let Some(login_id) = task.login_id.as_ref() else {
@@ -600,7 +745,7 @@ impl Relay {
                 };
                 task.login_id = Some(login_id.to_owned());
                 self.mirror_texture = None;
-                self.mirror_next = Some(web_time::Instant::now());
+                self.mirror_next = result["mirror"].is_object().then(web_time::Instant::now);
                 if task.cancel_requested {
                     task.action = "browser_cancel";
                     task.id = api.host("/host/relay/browser/cancel", json!({"login_id":login_id}));
@@ -610,14 +755,57 @@ impl Relay {
                     task.next_poll = web_time::Instant::now() + std::time::Duration::from_secs(1);
                 }
             }
-            Ok(result) if action == "browser_poll" && result["status"] == "waiting" => {
+            #[cfg(target_os = "macos")]
+            Ok(result) if action == "native_start" => {
+                if cancelled {
+                    self.pending = None;
+                    self.dialog = None;
+                    self.error = cancel_notice;
+                    return;
+                }
+                let opened = NativeBrowser::open(&result, api.english());
+                match opened {
+                    Ok(browser) => {
+                        self.native_browser = Some(browser);
+                        if let Some(task) = self.pending.as_mut() {
+                            task.action = "native_poll";
+                            task.id = 0;
+                            task.next_poll = web_time::Instant::now();
+                        }
+                    }
+                    Err(error) => {
+                        self.pending = None;
+                        self.error = Some(error);
+                    }
+                }
+            }
+            Ok(result)
+                if matches!(action, "browser_poll" | "native_poll")
+                    && result["status"] == "waiting" =>
+            {
+                if cancelled {
+                    #[cfg(target_os = "macos")]
+                    {
+                        self.native_browser = None;
+                    }
+                    self.pending = None;
+                    self.error = cancel_notice;
+                    return;
+                }
                 if let Some(task) = self.pending.as_mut() {
                     task.id = 0;
                     task.next_poll = web_time::Instant::now() + std::time::Duration::from_secs(1);
                 }
             }
-            Ok(result) if action == "browser_poll" && result["status"] == "signed_in" => {
+            Ok(result)
+                if matches!(action, "browser_poll" | "native_poll")
+                    && result["status"] == "signed_in" =>
+            {
                 if cancelled {
+                    #[cfg(target_os = "macos")]
+                    {
+                        self.native_browser = None;
+                    }
                     self.pending = None;
                     self.dialog = None;
                     self.error = cancel_notice;
@@ -627,6 +815,10 @@ impl Relay {
                 self.pending = None;
                 self.dialog = None;
                 self.error = None;
+                #[cfg(target_os = "macos")]
+                {
+                    self.native_browser = None;
+                }
                 self.mirror_texture = None;
                 self.mirror_next = None;
                 self.mirror_events.clear();
@@ -670,7 +862,11 @@ impl Relay {
                 task.id = api.host("/host/relay/login", payload);
                 task.login_id = None;
             }
-            Ok(result) if action == "browser_poll" => {
+            Ok(result) if matches!(action, "browser_poll" | "native_poll") => {
+                #[cfg(target_os = "macos")]
+                {
+                    self.native_browser = None;
+                }
                 self.pending = None;
                 let status = result["status"].as_str().unwrap_or("unknown");
                 self.error = Some(if api.english() {
@@ -764,6 +960,10 @@ impl Relay {
                 self.pending = None;
             }
             Err(error) => {
+                #[cfg(target_os = "macos")]
+                if action == "native_poll" {
+                    self.native_browser = None;
+                }
                 self.pending = None;
                 if action == "remember" {
                     api.refresh();

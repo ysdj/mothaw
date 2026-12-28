@@ -738,6 +738,143 @@ async fn an_occupied_port_keeps_core_available_and_reclaim_restarts_the_gateway(
 
 #[cfg(unix)]
 #[tokio::test]
+async fn sigterm_drains_messages_before_and_after_first_output() {
+    exercise_messages_shutdown(false).await;
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn desktop_update_interrupts_messages_before_and_after_first_output() {
+    exercise_messages_shutdown(true).await;
+}
+
+#[cfg(unix)]
+async fn exercise_messages_shutdown(update: bool) {
+    use axum::{Router, body::Body, response::IntoResponse};
+    use std::time::Duration;
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (started, mut arrivals) = tokio::sync::mpsc::unbounded_channel();
+    let app = Router::new().fallback(move || {
+        let started = started.clone();
+        async move {
+            let events = async_stream::stream! {
+                let (release, wait) = tokio::sync::oneshot::channel();
+                let (finish, ending) = tokio::sync::oneshot::channel();
+                started.send((release, finish)).unwrap();
+                wait.await.unwrap();
+                for event in [
+                    json!({"type":"message_start", "message":{"type":"message","role":"assistant","id":"msg_test","content":[]}}),
+                    json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                    json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"first"}}),
+                ] {
+                    yield Ok::<_, std::convert::Infallible>(format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap()));
+                }
+                ending.await.unwrap();
+                for event in [
+                    json!({"type":"content_block_stop","index":0}),
+                    json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+                    json!({"type":"message_stop"}),
+                ] {
+                    yield Ok(format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap()));
+                }
+            };
+            ([("content-type", "text/event-stream")], Body::from_stream(events)).into_response()
+        }
+    });
+    let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut server = Server::start(&format!(
+        r#"general_settings: {{master_key: client}}
+model_list:
+  - model_name: claude-opus-5-6
+    litellm_params: {{model: anthropic/claude-opus-5-6, api_key: k, api_base: http://{addr}}}
+    model_info: {{id: a1b2c3d4, upstream_url_surface: anthropic, upstream_protocol_mode: fixed}}
+"#
+    ));
+    let request = || {
+        let send = server
+            .http
+            .post(format!("{}/v1/messages", server.proxy_base))
+            .bearer_auth("client")
+            .json(
+                &json!({"model":"claude-opus-5-6","stream":true,"max_tokens":64,
+                "messages":[{"role":"user","content":"hi"}]}),
+            )
+            .send();
+        tokio::spawn(send)
+    };
+    let first = request();
+    let (release_first, finish_first) = arrivals.recv().await.unwrap();
+    release_first.send(()).unwrap();
+    let mut streaming = first.await.unwrap().unwrap();
+    let mut first_body = Vec::new();
+    while !String::from_utf8_lossy(&first_body).contains("text_delta") {
+        first_body.extend_from_slice(&streaming.chunk().await.unwrap().unwrap());
+    }
+    let second = request();
+    let (release, finish_second) = arrivals.recv().await.unwrap();
+    let channel = update.then(|| {
+        let path = server
+            .dir
+            .path()
+            .join(".litellm-runtime")
+            .join(format!("dev-loop-{}.sock", server.child.id()));
+        tokio::net::UnixListener::bind(path).unwrap()
+    });
+    // SAFETY: only this test's own gateway child receives the signal.
+    assert_eq!(
+        unsafe { libc::kill(server.child.id() as libc::pid_t, libc::SIGTERM) },
+        0
+    );
+    if let Some(channel) = channel {
+        use tokio::io::AsyncReadExt;
+        let (mut sender, _) = tokio::time::timeout(Duration::from_secs(3), channel.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sender.read_u8().await.unwrap(), b'L');
+        drop(sender);
+        // Both upstream responses remain blocked until the old gateway exits.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while server.child.try_wait().unwrap().is_none() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(streaming.bytes().await.is_err());
+            assert!(second.await.unwrap().is_err());
+        })
+        .await
+        .expect("desktop update waited for active streams");
+        upstream.abort();
+        return;
+    } else {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    release.send(()).unwrap();
+    finish_second.send(()).unwrap();
+    finish_first.send(()).unwrap();
+    first_body.extend_from_slice(&streaming.bytes().await.unwrap());
+    let second_body = second.await.unwrap().unwrap().bytes().await.unwrap();
+    for bytes in [first_body.as_slice(), second_body.as_ref()] {
+        let text = std::str::from_utf8(bytes).unwrap();
+        assert_eq!(text.matches("event: message_start").count(), 1);
+        assert_eq!(text.matches("event: content_block_delta").count(), 1);
+        assert_eq!(text.matches("event: message_stop").count(), 1);
+        assert!(!text.contains("event: error"));
+    }
+    assert!(arrivals.try_recv().is_err());
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while server.child.try_wait().unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("gateway did not exit after draining both streams");
+    upstream.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn sigterm_exits_promptly_with_a_long_lived_ipc_event_stream() {
     let mut server = Server::start(include_str!("../../config.example.yaml"));
     let cookie = server.login_cookie().await;

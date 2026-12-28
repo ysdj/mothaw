@@ -901,9 +901,6 @@ impl ResponsesDelivery {
     }
 
     fn shape_completed_frame(&self, mut value: Value) -> Value {
-        let Some(choice) = self.required_call_choice.as_deref() else {
-            return value;
-        };
         if value["type"] != "response.completed" || !value["response"].is_object() {
             return value;
         }
@@ -924,6 +921,34 @@ impl ResponsesDelivery {
                         .is_some_and(|role| role.eq_ignore_ascii_case("assistant"))
             })
             .collect();
+        let Some(choice) = self.required_call_choice.as_deref() else {
+            if self.codex
+                && self.model.starts_with("deepseek-")
+                && self.trailing_progress < 2
+                && !self.progress_loop_checkpoint
+                && value["response"]["status"] == "completed"
+                && value["response"]["end_turn"].is_null()
+                && value["response"]["error"].is_null()
+                && value["error"].is_null()
+                && let [item] = assistant_items.as_slice()
+                && item["phase"].is_null()
+                && super::codex_contract::message_promises_tool_work(item)
+                && self
+                    .web_search_request
+                    .as_ref()
+                    .is_some_and(super::codex_contract::has_automatic_function_tool)
+            {
+                // Codex treats commentary alone as a completed turn unless
+                // the terminal explicitly asks it to continue.
+                for item in value["response"]["output"].as_array_mut().unwrap() {
+                    if item["type"] == "message" && item["role"] == "assistant" {
+                        item["phase"] = "commentary".into();
+                    }
+                }
+                value["response"]["end_turn"] = false.into();
+            }
+            return value;
+        };
         if value["response"]["end_turn"] == false
             && !assistant_items.is_empty()
             && assistant_items
@@ -1004,23 +1029,7 @@ impl ResponsesDelivery {
         }
         let response = value.get("response")?.as_object()?;
         let output = response.get("output")?.as_array()?;
-        let assistant_items: Vec<&Value> = output
-            .iter()
-            .filter(|item| {
-                item["type"] == "message"
-                    && item["role"]
-                        .as_str()
-                        .is_some_and(|role| role.eq_ignore_ascii_case("assistant"))
-            })
-            .collect();
-        if assistant_items.is_empty()
-            || !assistant_items.iter().all(|item| {
-                item["phase"]
-                    .as_str()
-                    .is_some_and(|phase| phase.eq_ignore_ascii_case("commentary"))
-            })
-            || output.iter().any(is_tool_call)
-        {
+        if !responses_terminal::commentary_only(output) {
             return None;
         }
         let label = if self.model.trim().is_empty() {
@@ -1437,53 +1446,58 @@ impl ResponsesDelivery {
         if !self.bridged && responses_terminal::is_incomplete_terminal(&value) {
             let reason = responses_terminal::incomplete_terminal_reason(&value);
             let output_limit = responses_terminal::is_output_limit_reason(&reason);
-            let completed_compat = output_limit
-                .then(|| {
-                    self.terminal
-                        .output_limit_direct_completed(&value, self.output_budget)
-                })
-                .flatten();
+            let mut completed_compat = self
+                .terminal
+                .output_limit_direct_completed(&value, self.output_budget)
+                .map(|event| {
+                    (
+                        event,
+                        "responses_stream_output_limit_incomplete_completed_compat",
+                    )
+                });
             if completed_compat.is_none() {
                 let custom_events = self.terminal.custom_tool_completion_events();
                 if !custom_events.is_empty() {
                     return self.deliver_generated(custom_events);
                 }
                 if output_limit {
-                    if let Some(completed) = self
+                    let Some(completed) = self
                         .terminal
                         .output_limit_state_completed(&value, self.output_budget)
-                    {
-                        if let Some(app) = &self.app {
-                            app.activity.record(
-                                "route-trace",
-                                super::codex_contract::route_trace_from_context(
-                                    &self.trace_context,
-                                    "responses_stream_output_limit_state_completed_compat",
-                                    serde_json::json!({
-                                        "reason": reason,
-                                        "response": super::trace_details::trace_response_summary(
-                                            &completed["response"]
-                                        ),
-                                    }),
-                                ),
-                            );
-                        }
-                        return self.deliver_generated(vec![completed]);
-                    }
-                    return self
-                        .deliver_generated(vec![self.terminal.upstream_incomplete_failure()]);
+                    else {
+                        return self
+                            .deliver_generated(vec![self.terminal.upstream_incomplete_failure()]);
+                    };
+                    completed_compat = Some((
+                        completed,
+                        "responses_stream_output_limit_state_completed_compat",
+                    ));
                 }
             }
-            if let Some(mut completed) = completed_compat {
+            if let Some((mut completed, trace_event)) = completed_compat {
+                // A completed stream closes the Codex turn by default, even if
+                // the only message before the output limit was progress.
+                if self.codex
+                    && !self.compact
+                    && value["type"] == "response.incomplete"
+                    && !Self::has_named_error(&value)
+                    && completed["response"]["end_turn"].is_null()
+                    && completed["response"]["output"]
+                        .as_array()
+                        .is_some_and(|items| responses_terminal::commentary_only(items))
+                {
+                    completed["response"]["end_turn"] = false.into();
+                }
                 self.normalize_usage(&mut completed);
                 if let Some(app) = &self.app {
                     app.activity.record(
                         "route-trace",
                         super::codex_contract::route_trace_from_context(
                             &self.trace_context,
-                            "responses_stream_output_limit_incomplete_completed_compat",
+                            trace_event,
                             serde_json::json!({
                                 "reason": reason,
+                                "end_turn": completed["response"]["end_turn"],
                                 "response": super::trace_details::trace_response_summary(
                                     &completed["response"]
                                 ),
@@ -1902,6 +1916,109 @@ mod tests {
         }
         output.extend(delivery.finish());
         decode(output)
+    }
+
+    #[test]
+    fn deepseek_progress_without_a_call_keeps_the_turn_open_when_tools_are_available() {
+        let response = completed(
+            vec![message("msg-progress", "I'll inspect the logs now.", None)],
+            None,
+        );
+        let mut delivery = ResponsesDelivery::new(true, false)
+            .required_call(None, 0, "deepseek-v4.1-flash")
+            .web_search_request(json!({
+                "tools":[{"type":"namespace","name":"functions","tools":[{"type":"function","name":"read_file"}]}]
+            }));
+        let values = decode(delivery.push(&frame(response)));
+        let terminal = values.last().unwrap();
+        assert_eq!(terminal["type"], "response.completed");
+        assert_eq!(terminal["response"]["end_turn"], false);
+        assert_eq!(terminal["response"]["output"][0]["phase"], "commentary");
+        assert_eq!(
+            terminal["response"]["output"][0]["content"][0]["text"],
+            "I'll inspect the logs now."
+        );
+    }
+
+    #[test]
+    fn deepseek_progress_respects_explicit_terminals_and_tool_calls() {
+        let progress = message("msg-progress", "I'll inspect the logs now.", None);
+        let mut commentary_progress = progress.clone();
+        commentary_progress["phase"] = "commentary".into();
+        let mut final_answer = progress.clone();
+        final_answer["phase"] = "final_answer".into();
+        let call = json!({"id":"fc_read","type":"function_call","name":"read_file","call_id":"read","arguments":"{}","status":"completed"});
+        let mut failed = completed(vec![progress.clone()], None);
+        failed["type"] = "response.failed".into();
+        failed["response"]["status"] = "failed".into();
+        failed["response"]["error"] = json!({"code":"server_error","message":"upstream failed"});
+        for response in [
+            completed(vec![progress.clone()], Some(true)),
+            completed(vec![progress.clone()], Some(false)),
+            completed(vec![final_answer], None),
+            completed(vec![commentary_progress], None),
+            completed(vec![progress, call], None),
+            failed,
+        ] {
+            let mut delivery = ResponsesDelivery::new(true, false)
+                .required_call(None, 0, "deepseek-v4.1-flash")
+                .web_search_request(json!({"tools":[{"type":"function","name":"read_file"}]}));
+            let values = decode(delivery.push(&frame(response.clone())));
+            let terminal = values.last().unwrap();
+            assert_eq!(terminal["type"], response["type"]);
+            for field in ["status", "output", "end_turn", "error"] {
+                assert_eq!(
+                    terminal["response"][field], response["response"][field],
+                    "{field}: {response}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn deepseek_progress_requires_available_automatic_tools() {
+        let response = completed(
+            vec![message("msg-answer", "I'll inspect the logs now.", None)],
+            None,
+        );
+        let tools = json!([{"type":"function","name":"read_file"}]);
+        for request in [
+            json!({"tools":[]}),
+            json!({"tools":tools,"tool_choice":"none"}),
+            json!({"tools":tools,"tool_choice":{"type":"none"}}),
+            json!({"tools":tools,"tool_choice":"auto","extra_body":{"tool_choice":"none"}}),
+            json!({"tools":tools,"litellm_params":{"tool_choice":"none"}}),
+        ] {
+            let mut delivery = ResponsesDelivery::new(true, false)
+                .required_call(None, 0, "deepseek-v4.1-flash")
+                .web_search_request(request);
+            let values = decode(delivery.push(&frame(response.clone())));
+            let terminal = values.last().unwrap();
+            assert!(terminal["response"]["end_turn"].is_null());
+            assert!(terminal["response"]["output"][0]["phase"].is_null());
+        }
+    }
+
+    #[test]
+    fn deepseek_progress_stays_bounded_and_model_specific() {
+        for (model, count, checkpoint) in [
+            ("gpt-6.3-astra", 0, false),
+            ("deepseek-v4.1-flash", 2, false),
+            ("deepseek-v4.1-flash", 0, true),
+        ] {
+            let response = completed(
+                vec![message("msg-answer", "I'll inspect the logs now.", None)],
+                None,
+            );
+            let mut delivery = ResponsesDelivery::new(true, false)
+                .required_call(None, count, model)
+                .progress_loop_checkpoint(checkpoint)
+                .web_search_request(json!({"tools":[{"type":"function","name":"read_file"}]}));
+            let values = decode(delivery.push(&frame(response)));
+            let terminal = values.last().unwrap();
+            assert!(terminal["response"]["end_turn"].is_null());
+            assert!(terminal["response"]["output"][0]["phase"].is_null());
+        }
     }
 
     #[test]
@@ -2770,6 +2887,48 @@ mod tests {
             values[completed_index]["response"]["output"],
             json!([commentary, call])
         );
+    }
+
+    #[test]
+    fn output_limit_continues_only_unfinished_codex_commentary() {
+        let progress = message("msg-progress", "Checking.", Some("commentary"));
+        let mut cut = json!({
+            "type":"response.incomplete",
+            "response":{
+                "id":"resp-progress","status":"incomplete",
+                "incomplete_details":{"reason":"max_output_tokens"},
+                "output":[progress]
+            }
+        });
+        let terminal = |mut delivery: ResponsesDelivery, event: &Value| {
+            let mut out = delivery.push(&frame(event.clone()));
+            out.extend(delivery.finish());
+            decode(out).pop().unwrap()
+        };
+        let codex = || ResponsesDelivery::new(true, true).required_call(None, 0, "Probe");
+        let live = terminal(codex(), &cut);
+        assert_eq!(live["response"]["end_turn"], false);
+        assert_eq!(live["response"]["output"], cut["response"]["output"]);
+        for delivery in [ResponsesDelivery::new(false, false), codex().compact(true)] {
+            assert!(terminal(delivery, &cut)["response"]["end_turn"].is_null());
+        }
+        let repeated = terminal(codex().progress_loop_checkpoint(true), &cut);
+        assert_eq!(repeated["type"], "response.failed");
+        assert_eq!(repeated["response"]["error"]["code"], "invalid_prompt");
+
+        cut["response"]["end_turn"] = true.into();
+        assert_eq!(terminal(codex(), &cut)["response"]["end_turn"], true);
+        cut["response"].as_object_mut().unwrap().remove("end_turn");
+        for item in [
+            message("msg-answer", "Done.", Some("final_answer")),
+            message("msg-answer", "Done.", None),
+            json!({"id":"fc_1","type":"function_call","status":"completed","call_id":"call_1","name":"note","arguments":"{}"}),
+        ] {
+            cut["response"]["output"] = json!([progress, item]);
+            let result = terminal(codex(), &cut);
+            assert_eq!(result["type"], "response.completed");
+            assert!(result["response"]["end_turn"].is_null());
+        }
     }
 
     #[test]

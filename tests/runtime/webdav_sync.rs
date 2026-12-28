@@ -128,6 +128,7 @@ async fn configured_status_reports_human_readable_cli_output() {
 #[derive(Clone)]
 struct Dav {
     objects: Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+    puts: Arc<Mutex<Vec<String>>>,
 }
 
 async fn dav(
@@ -140,6 +141,7 @@ async fn dav(
     let path = uri.path().to_owned();
     match method.as_str() {
         "PUT" => {
+            state.puts.lock().unwrap().push(path.clone());
             state
                 .objects
                 .lock()
@@ -185,6 +187,7 @@ async fn dav(
 async fn cli_push_pull_and_sync_print_the_original_human_summaries() {
     let state = Dav {
         objects: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        puts: Arc::new(Mutex::new(Vec::new())),
     };
     let app = Router::new()
         .fallback(axum::routing::any(dav))
@@ -314,6 +317,7 @@ async fn cli_push_pull_and_sync_print_the_original_human_summaries() {
         "{replace_lines:?}"
     );
 
+    let puts_before_unchanged = state.puts.lock().unwrap().len();
     let unchanged = run("webdav-sync").await.unwrap();
     assert!(
         unchanged.status.success(),
@@ -328,6 +332,11 @@ async fn cli_push_pull_and_sync_print_the_original_human_summaries() {
     assert!(unchanged_lines[1].starts_with("Remote snapshot: "));
     assert_eq!(unchanged_lines[2], "WebDAV sync: already up to date");
     assert_eq!(unchanged_lines.len(), 3);
+    assert_eq!(
+        state.puts.lock().unwrap().len(),
+        puts_before_unchanged,
+        "an unchanged sync must not rewrite remote files"
+    );
 
     state.objects.lock().unwrap().clear();
     let recreated = run("webdav-sync").await.unwrap();
@@ -413,6 +422,7 @@ async fn cli_push_pull_and_sync_print_the_original_human_summaries() {
 async fn manual_sync_push_reports_ok_and_saves_failure_contract() {
     let state = Dav {
         objects: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        puts: Arc::new(Mutex::new(Vec::new())),
     };
     let app = Router::new()
         .fallback(axum::routing::any(dav))
@@ -834,6 +844,7 @@ async fn webdav_draft_aliases_stage_and_reload_the_original_settings() {
 async fn pull_does_not_rewrite_a_store_that_only_differs_in_observations() {
     let state = Dav {
         objects: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        puts: Arc::new(Mutex::new(Vec::new())),
     };
     let app = Router::new()
         .fallback(axum::routing::any(dav))
@@ -939,6 +950,7 @@ async fn pull_does_not_rewrite_a_store_that_only_differs_in_observations() {
 async fn explicit_pull_replaces_a_non_object_local_relay_document() {
     let state = Dav {
         objects: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        puts: Arc::new(Mutex::new(Vec::new())),
     };
     let app = Router::new()
         .fallback(axum::routing::any(dav))
@@ -1021,6 +1033,7 @@ async fn explicit_pull_replaces_a_non_object_local_relay_document() {
 async fn probe_outcome_is_independent_of_generic_sync_status() {
     let state = Dav {
         objects: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        puts: Arc::new(Mutex::new(Vec::new())),
     };
     let app = Router::new()
         .fallback(axum::routing::any(dav))

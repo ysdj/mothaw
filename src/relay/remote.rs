@@ -1032,6 +1032,22 @@ fn session_limit_refusal(payload: &Value) -> bool {
         .as_str()
         .is_some_and(|code| code.trim().eq_ignore_ascii_case("AUTH_SESSION_LIMIT"))
 }
+pub(super) async fn browser_profile(
+    app: &Shared,
+    base: &str,
+    kind: &str,
+    session: &Value,
+) -> Result<Value, Failure> {
+    let station = Station::from_session(
+        app,
+        base.to_owned(),
+        kind == "newapi",
+        session,
+        &session["user_id"],
+    )?;
+    station.profile().await
+}
+
 impl Station {
     fn new(app: &Shared, doc: &Value, a: &Value) -> Result<Self, Failure> {
         let st = rows(doc, "stations")
@@ -1042,9 +1058,23 @@ impl Station {
         if st["type"] != a["type"] || !matches!(text(&st["type"]), "newapi" | "sub2api") {
             return Err(BAD);
         }
-        let newapi = st["type"] == "newapi";
+        Self::from_session(
+            app,
+            base,
+            st["type"] == "newapi",
+            &a["session"],
+            &a["user_id"],
+        )
+    }
+
+    fn from_session(
+        app: &Shared,
+        base: String,
+        newapi: bool,
+        session: &Value,
+        user_id: &Value,
+    ) -> Result<Self, Failure> {
         let mut headers = HeaderMap::new();
-        let session = &a["session"];
         let cookie = text(&session["cookie"]);
         let access = text(&session["access_token"]);
         if !cookie.is_empty() {
@@ -1059,8 +1089,7 @@ impl Station {
         if headers.is_empty() {
             return Err(("relay_login_failed", "Relay login is unavailable"));
         }
-        if newapi
-            && let Some(id) = ident(&a["user_id"]).filter(|s| s.bytes().all(|c| c.is_ascii_digit()))
+        if newapi && let Some(id) = ident(user_id).filter(|s| s.bytes().all(|c| c.is_ascii_digit()))
         {
             headers.insert("new-api-user", id.parse().map_err(|_| BAD)?);
         }

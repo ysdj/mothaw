@@ -2,6 +2,55 @@ use super::Server;
 use serde_json::{Value, json};
 
 #[tokio::test]
+async fn codex_metadata_compaction_is_not_context_window_elided() {
+    use axum::{Json, Router};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let router = Router::new().fallback(move |Json(body): Json<Value>| {
+        let tx = tx.clone();
+        async move {
+            tx.send(body).unwrap();
+            Json(json!({
+                "id":"resp_compact","object":"response","created_at":1,"model":"test",
+                "status":"completed","output":[{
+                    "type":"message","id":"msg_1","role":"assistant",
+                    "content":[{"type":"output_text","text":"summary"}]
+                }],"usage":{"input_tokens":12,"output_tokens":2,"total_tokens":14}
+            }))
+        }
+    });
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let config = format!(
+        "general_settings: {{master_key: client}}\nproviders:\n  p:\n    enabled: true\n    api_base: http://{addr}/v1\n    api_keys: [{{name: key, value: fixture}}]\nmodel_list:\n  - model_name: Compact\n    litellm_params: {{model: openai/test, api_base: http://{addr}/v1}}\n    model_info: {{id: a1b2c3d4, provider: p, upstream_url_surface: openai/responses, max_input_tokens: 600}}\n"
+    );
+    let server = Server::start(&config);
+    let input = vec![
+        json!({"type":"message","role":"user","content":[{"type":"input_text","text":"earlier request"}]}),
+        json!({"type":"function_call","call_id":"call_1","name":"shell","arguments":"{}"}),
+        json!({"type":"function_call_output","call_id":"call_1","output":"x".repeat(8_000)}),
+        json!({"type":"message","role":"user","content":[{"type":"input_text","text":"summarize exactly"}]}),
+    ];
+    let response = server
+        .http
+        .post(format!("{}/v1/responses", server.base))
+        .bearer_auth("client")
+        .header("originator", "Codex Desktop")
+        .json(&json!({
+            "model":"Compact",
+            "client_metadata":{"x-codex-turn-metadata":"{\"request_kind\":\"compaction\"}"},
+            "input":input
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let forwarded = rx.try_recv().unwrap();
+    assert_eq!(forwarded["input"], json!(input));
+    task.abort();
+}
+
+#[tokio::test]
 async fn opaque_thinking_signature_does_not_evict_useful_tool_history() {
     use axum::{Json, Router, routing::post};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

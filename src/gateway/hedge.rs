@@ -76,9 +76,9 @@ pub(super) fn messages_opening(frame: &[u8]) -> bool {
     match event["type"].as_str() {
         Some("message_start" | "ping" | "content_block_stop" | "message_delta") => true,
         Some("content_block_delta") => event["delta"].as_object().is_some_and(|delta| {
-            delta.iter().all(|(key, value)| {
-                key == "type" || value.is_null() || value.as_str() == Some("")
-            })
+            delta
+                .iter()
+                .all(|(key, value)| key == "type" || value.is_null() || value.as_str() == Some(""))
         }),
         Some("content_block_start") => {
             let block = &event["content_block"];

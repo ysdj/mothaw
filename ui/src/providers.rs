@@ -316,9 +316,10 @@ impl Providers {
         {
             self.editor = None;
         }
-        let providers = api.snapshot["domains"]["providers_models"]["providers"]
+        let snapshot = api.snapshot.clone();
+        let providers = snapshot["domains"]["providers_models"]["providers"]
             .as_array()
-            .cloned()
+            .map(Vec::as_slice)
             .unwrap_or_default();
         if !self.pending_provider.is_empty()
             && providers
@@ -375,9 +376,9 @@ impl Providers {
             self.integration_models_pending = Some((id, self.selected_provider.clone()));
         }
         match page {
-            "providers" => self.provider_workbench(ui, api, &providers),
-            "models" => self.public_models(ui, api, &providers),
-            _ => self.routes(ui, api, &providers),
+            "providers" => self.provider_workbench(ui, api, providers),
+            "models" => self.public_models(ui, api, providers),
+            _ => self.routes(ui, api, providers),
         }
         if let Some(mut editor) = self.editor.take()
             && editor.show(ui.ctx(), api)
@@ -572,10 +573,10 @@ impl Providers {
                             sheet.set_loading(false);
                         }
                         api.error(if english {
-                            "API resources could not be loaded. Select Refresh; if the problem continues, sign in again."
-                        } else {
-                            "无法加载 API 资源。请点击“刷新”；若问题持续，请重新登录。"
-                        });
+                        "API resources could not be loaded. Select Refresh; if the problem continues, sign in again."
+                    } else {
+                        "无法加载 API 资源。请点击“刷新”；若问题持续，请重新登录。"
+                    });
                     }
                     _ => {}
                 }
@@ -616,9 +617,9 @@ impl Providers {
         let all_accounts = projection::relay_accounts(&snapshot);
         let stations = projection::relay_stations(&snapshot, &all_accounts);
         let station_accounts = projection::provider_accounts(provider, &all_accounts, &stations);
-        let raw_accounts: Vec<Value> = station_accounts
+        let raw_accounts: Vec<&Value> = station_accounts
             .iter()
-            .filter_map(|account| raw_relay_account(&snapshot, &account.id).cloned())
+            .filter_map(|account| raw_relay_account(&snapshot, &account.id))
             .collect();
         let mut present = std::collections::BTreeSet::new();
         for raw in &raw_accounts {
@@ -1073,19 +1074,20 @@ impl Providers {
                         .filter(|_| self.integration_models_provider == self.selected_provider);
                     crate::scroll::PersistentVertical::new().id_salt("provider-workbench-models").auto_shrink([false, false]).min_scrolled_height(body_height).max_height(body_height).show(ui,|ui|{
                         ui.spacing_mut().item_spacing.y = 0.;
+                        let slots = projection::key_slots(provider);
                         let mut groups: Vec<(String, Vec<&Value>)> = Vec::new();
+                        let mut positions = std::collections::HashMap::new();
                         for model in models {
                             let upstream=text(&model["upstream_model"]);let public=text(&model["model_name"]);
                             if !self.matches(&[upstream,public]){continue;}
-                            let key = projection::model_group_id(model, provider);
-                            if let Some((_, rows)) = groups.iter_mut().find(|(name, _)| name == &key) {
-                                rows.push(model);
-                            } else {
-                                groups.push((key, vec![model]));
-                            }
+                            let key = projection::model_group_id(model, &slots);
+                            let position = *positions.entry(key.clone()).or_insert_with(|| {
+                                groups.push((key, Vec::new()));
+                                groups.len() - 1
+                            });
+                            groups[position].1.push(model);
                         }
-                        let group_order: Vec<String> = projection::key_slots(provider)
-                            .into_iter()
+                        let group_order: Vec<String> = slots.iter()
                             .map(|slot| format!("custom:{}", slot.id))
                             .collect();
                         let group_position = |id: &str| {
@@ -1112,6 +1114,7 @@ impl Providers {
                             let key = projection::model_group_label(
                                 &group_id,
                                 provider,
+                                &slots,
                                 &provided_rows,
                                 &station_accounts,
                                 en,
@@ -1124,6 +1127,10 @@ impl Providers {
                                 let public = text(&model["model_name"]);
                                 let checked = self.model_rows.selected.contains(id);
                                 let (rect,response)=ui.allocate_exact_size(Vec2::new(ui.available_width(),22.),egui::Sense::click());
+                                if !ui.is_rect_visible(rect) {
+                                    self.model_rows.row(ui, &response, id, "model-table");
+                                    continue;
+                                }
                                 if checked {
                                     ui.painter().rect_filled(rect,0.,table_selected_fill(ui));
                                 } else if ui.rect_contains_pointer(rect) {
@@ -1133,7 +1140,7 @@ impl Providers {
                                 let row_ink = table::ink(ui, checked, secondary, table::needs_attention(model, en));
                                 let upstream_right = rect.left() + first;
                                 let public_right = upstream_right + second;
-                                let rate = model_rate(model, provider, &provided_rows, integration).map(rate_text).unwrap_or_default();
+                                let rate = model_rate(model, &slots, &provided_rows, integration).map(rate_text).unwrap_or_default();
                                 describe_table_row(&response, checked, format!("{upstream}, {public}, {rate}"));
                                 table::cell(ui, &response, rect.left()+24., upstream_right, upstream, row_ink);
                                 table::cell(ui, &response, upstream_right+8., public_right, public, row_ink);
@@ -1185,7 +1192,7 @@ impl Providers {
                     let fetching = self.catalog.fetching();
                     let enabled = busy_action_enabled(
                         fetching,
-                        api.busy || api.committing || api.loading,
+                        api.busy || api.committing,
                     );
                     if native_action_button(
                         ui,
@@ -1531,7 +1538,7 @@ impl Providers {
                             let fetching = self.catalog.fetching();
                             let enabled = busy_action_enabled(
                                 fetching,
-                                api.busy || api.committing || api.loading,
+                                api.busy || api.committing,
                             );
                             if native_action_button(
                                 ui,
@@ -1965,7 +1972,7 @@ impl Providers {
                                     native_input(ui, &mut unavailable, 124., None, false)
                                 } else {
                                     let input_id = format!("provider-key-value:{}", choice.id);
-                                    crate::settings::native_password_field(
+                                    crate::settings::native_text_field(
                                         ui,
                                         &input_id,
                                         &mut secret.value,
@@ -2162,27 +2169,58 @@ impl Providers {
                             .is_some_and(|(_, account_id)| account_id == &account.id);
                         let signing = self.relay.login_account_id() == Some(account.id.as_str());
                         let raw = raw_relay_account(&api.snapshot, &account.id).cloned();
-                        ui.horizontal_wrapped(|ui| {
-                            native_field_label(ui, if en { "Account" } else { "账号" }, 88., 24.);
+                        let row_width = ui.available_width();
+                        let account_label = if en { "Account" } else { "账号" };
+                        let account_label_width = ui.painter().layout_no_wrap(
+                            account_label.to_owned(), egui::FontId::proportional(13.), ui.tokens().foreground,
+                        ).size().x.ceil();
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.;
+                            native_field_label(ui, account_label, account_label_width, 24.);
                             let account_name = projection::account_display_name(account);
-                            if native_plain_link(
-                                ui,
-                                ("relay-account-name", account.id.as_str()),
-                                &account_name,
-                                &account_name,
-                                true,
-                                13.,
-                            )
-                            .clicked()
-                            {
-                                self.open_dashboard(api, account, raw.as_ref(), current_station);
+                            let groups_label = if en { "Groups" } else { "分组" };
+                            let retry_label = if en { "Retry sign-in" } else { "重试登录" };
+                            let sign_in_label = if en { "Sign in" } else { "去登录" };
+                            let show_sign_in = !signed && !checking && !signing;
+                            let retry_account = raw.as_ref().filter(|raw| {
+                                show_sign_in && text(&raw["login_failure"]) == "session_limit"
+                                    && !text(&raw["login_failure_at"]).is_empty()
+                            });
+                            let groups_width = native_tight_button_width(ui, groups_label);
+                            let mut actions_width = groups_width + 24. + 4.;
+                            if retry_account.is_some() {
+                                actions_width += native_tight_button_width(ui, retry_label) + 4.;
                             }
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let groups_label = if en { "Groups" } else { "分组" };
+                            if show_sign_in {
+                                actions_width += native_tight_button_width(ui, sign_in_label) + 4.;
+                            }
+                            let name_width = (row_width - account_label_width - actions_width - 8.).max(0.);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(name_width, 24.),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.set_min_width(name_width);
+                                    if native_plain_link(
+                                        ui,
+                                        ("relay-account-name", account.id.as_str()),
+                                        &account_name,
+                                        &account_name,
+                                        true,
+                                        13.,
+                                    ).clicked() {
+                                        self.open_dashboard(api, account, raw.as_ref(), current_station);
+                                    }
+                                },
+                            );
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(actions_width, 24.),
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.;
                                 if native_compact_button(
                                     ui,
                                     groups_label,
-                                    native_tight_button_width(ui, groups_label),
+                                    groups_width,
                                     signed && !checking && !signing,
                                     13.,
                                 )
@@ -2211,20 +2249,11 @@ impl Providers {
                                         }),
                                     ));
                                 }
-                                let retry_label = if en { "Retry sign-in" } else { "重试登录" };
-                                let retry_session = !signed
-                                    && raw.as_ref().is_some_and(|raw| {
-                                        text(&raw["login_failure"]) == "session_limit"
-                                            && !text(&raw["login_failure_at"]).is_empty()
-                                    });
-                                if retry_session
-                                    && !checking
-                                    && !signing
-                                    && let Some(raw) = raw.as_ref()
+                                if let Some(raw) = retry_account
                                     && native_compact_button(
                                         ui,
                                         retry_label,
-                                        native_compact_button_width(retry_label),
+                                        native_tight_button_width(ui, retry_label),
                                         true,
                                         13.,
                                     )
@@ -2232,14 +2261,11 @@ impl Providers {
                                 {
                                     self.retry_relay_restore(api, raw);
                                 }
-                                let sign_in_label = if en { "Sign in" } else { "去登录" };
-                                if !signed
-                                    && !checking
-                                    && !signing
+                                if show_sign_in
                                     && native_compact_button(
                                         ui,
                                         sign_in_label,
-                                        native_compact_button_width(sign_in_label),
+                                        native_tight_button_width(ui, sign_in_label),
                                         true,
                                         13.,
                                     )
@@ -2806,8 +2832,8 @@ impl Providers {
                     station.name.clone()
                 }
             });
-        self.pending.push(api.host(
-            "/host/relay/dashboard",
+        self.relay.open_dashboard(
+            api,
             json!({
                 "account_id": &account.id,
                 "type": kind,
@@ -2815,7 +2841,7 @@ impl Providers {
                 "origin": origin,
                 "dashboard_path": dashboard,
             }),
-        ));
+        );
     }
 
     fn retry_relay_restore(&mut self, api: &mut Api, raw: &Value) {
@@ -3776,11 +3802,11 @@ fn integration_methods(
 
 fn model_rate(
     model: &Value,
-    provider: &Value,
+    slots: &[projection::KeySlot],
     provided_rows: &[projection::ProvidedRow],
     integration: Option<&Value>,
 ) -> Option<f64> {
-    if let Some(rate) = projection::model_multiplier(model, provider, provided_rows) {
+    if let Some(rate) = projection::model_multiplier(model, slots, provided_rows) {
         return Some(rate);
     }
     if text(&model["order_mode"]) == "relay_multiplier"
@@ -4086,12 +4112,15 @@ pub(crate) fn native_plain_link(
 ) -> egui::Response {
     ui.push_id(id_salt, |ui| {
         let ink = native_plain_link_ink(ui.tokens(), enabled);
-        let galley = ui.painter().layout_no_wrap(
+        let mut job = egui::text::LayoutJob::simple_singleline(
             label.to_owned(),
             egui::FontId::proportional(font_size),
             ink,
         );
-        let width = galley.size().x.min(ui.available_width().max(0.));
+        job.wrap = egui::text::TextWrapping::truncate_at_width(ui.available_width().max(0.));
+        let galley = ui.painter().layout_job(job);
+        let galley_elided = galley.elided;
+        let width = galley.size().x;
         let (rect, response) = ui.allocate_exact_size(
             egui::vec2(width, (font_size + 9.).max(18.)),
             if enabled {
@@ -4107,10 +4136,16 @@ pub(crate) fn native_plain_link(
             egui::Stroke::NONE
         };
         ui.painter()
+            .with_clip_rect(rect)
             .add(egui::epaint::TextShape::new(pos, galley, ink).with_underline(underline));
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Link, enabled, accessible_label)
         });
+        let response = if galley_elided {
+            response.on_hover_text(label)
+        } else {
+            response
+        };
         if enabled {
             response.on_hover_cursor(egui::CursorIcon::PointingHand)
         } else {
@@ -5157,7 +5192,8 @@ mod relay_key_panel_tests {
                 "groups": [{"id": "g1", "name": "Default", "multiplier": 1}],
                 "resources": [{"id": "key-a", "name": "Primary", "enabled": true, "group_id": "g1"}]
             }]}}
-        });
+        })
+        .into();
         let accounts = projection::relay_accounts(&api.snapshot);
         let mut providers = Providers::default();
         providers.open_group_manager(&mut api, &accounts[0], true);
@@ -5603,6 +5639,54 @@ mod native_plain_link_tests {
 
         assert_eq!(native_plain_link_ink(tokens, true), tokens.muted_foreground);
         assert_eq!(native_plain_link_ink(tokens, false), tokens.ring);
+    }
+
+    #[test]
+    fn plain_link_shows_an_ellipsis_when_its_row_is_narrow() {
+        let ctx = egui::Context::default();
+        crate::install_style(&ctx);
+        let output = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(pos2(0., 0.), vec2(120., 80.))),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.allocate_ui_with_layout(
+                        vec2(80., 24.),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            native_plain_link(
+                                ui,
+                                "narrow-plain-link-test",
+                                "a-very-long-relay-account@example.com",
+                                "Open the account dashboard",
+                                true,
+                                13.,
+                            );
+                        },
+                    );
+                });
+            },
+        );
+        let visible_text = output
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                Shape::Text(shape)
+                    if shape.galley.text() == "a-very-long-relay-account@example.com" =>
+                {
+                    assert!(shape.galley.elided);
+                    assert_eq!(shape.galley.rows.len(), 1);
+                    Some(shape.galley.rows[0].text())
+                }
+                _ => None,
+            })
+            .expect("the account link should be painted");
+        assert!(
+            visible_text.ends_with('…'),
+            "visible text was {visible_text:?}"
+        );
     }
 }
 

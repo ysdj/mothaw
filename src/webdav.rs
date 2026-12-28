@@ -3032,6 +3032,7 @@ async fn transfer(
     let mut etag = None;
     let mut remote_created_at = None;
     let mut remote_was_present = false;
+    let mut remote_digests_current = false;
     let mut archived_remote = None;
     if action != "push" {
         let mut adopted = false;
@@ -3072,6 +3073,7 @@ async fn transfer(
                         if let Ok(reply) = client.get(&digests_url(&url)?, DIGESTS_LIMIT).await
                             && let Some(digests) = read_digest_record(&reply.body, manifest)
                         {
+                            remote_digests_current = true;
                             snapshot.digests = Some(digests);
                         }
                     }
@@ -3127,7 +3129,7 @@ async fn transfer(
                 match plan {
                     "unchanged" => {
                         agreed = remote_snapshot.clone();
-                        publish_digests = true;
+                        publish_digests = !remote_digests_current;
                         decision = "unchanged";
                     }
                     "push" => {
@@ -3139,7 +3141,7 @@ async fn transfer(
                             merge::pull(&local_docs, remote_snapshot.contents.as_ref().unwrap())?;
                         agreed = remote_snapshot.clone();
                         download = local_docs != next;
-                        publish_digests = true;
+                        publish_digests = !remote_digests_current;
                         decision = "pull";
                     }
                     _ => {

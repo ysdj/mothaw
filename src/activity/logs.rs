@@ -1,4 +1,4 @@
-use super::{Activity, DEFAULT_LOG_LIMIT, Tab};
+use super::{Activity, DEFAULT_LOG_LIMIT, LogSession, Tab};
 use crate::core::Failure;
 use regex::Regex;
 use serde_json::{Map, Value, json};
@@ -58,7 +58,7 @@ const LOG_TABS: &[&str] = &[
     "online-usage",
     "scheduled-tasks",
 ];
-const TRACE_TIMESTAMP_FIELDS: &[&str] = &[
+const LOG_TIME_KEYS: &[&str] = &[
     "ts",
     "timestamp",
     "time",
@@ -285,13 +285,14 @@ pub(super) struct TraceTail {
 #[derive(Clone)]
 struct TabState {
     filter: String,
+    time_zone: Option<chrono_tz::Tz>,
     limit: usize,
     page_rows: usize,
     paused: bool,
     cleared: bool,
     clear_cursor: Option<SourceCursor>,
     source_signature: Option<Value>,
-    last_log: Option<Value>,
+    last_log: Option<std::sync::Arc<Value>>,
 }
 
 fn epoch() -> f64 {
@@ -819,46 +820,56 @@ fn safe_scalar(value: Option<&Value>, limit: usize) -> Value {
 }
 
 pub(crate) fn safe_public_value(value: &Value) -> Value {
+    // Log rows repeat the same column names. Keep classifications local to this response.
+    redact_value(value, &mut std::collections::HashMap::new())
+}
+
+#[derive(Clone, Copy)]
+enum LogField {
+    Document,
+    Sensitive,
+    Public,
+}
+
+fn redact_value<'a>(
+    value: &'a Value,
+    fields: &mut std::collections::HashMap<&'a str, LogField>,
+) -> Value {
     match value {
-        Value::Array(values) => Value::Array(values.iter().map(safe_public_value).collect()),
+        Value::Array(values) => Value::Array(
+            values
+                .iter()
+                .map(|item| redact_value(item, fields))
+                .collect(),
+        ),
         Value::Object(values) => {
             let mut result = Map::new();
             for (key, item) in values {
-                if is_raw_document_key(key) {
-                    let empty = item.is_null()
-                        || item.as_str().is_some_and(str::is_empty)
-                        || item == &Value::Bool(false)
-                        || item.as_f64().is_some_and(|number| number == 0.0)
-                        || item.as_array().is_some_and(Vec::is_empty)
-                        || item.as_object().is_some_and(Map::is_empty);
-                    result.insert(
-                        key.clone(),
-                        if empty {
-                            item.clone()
-                        } else {
-                            Value::String("configured".into())
-                        },
-                    );
-                    continue;
-                }
-                if is_secret_key(key) || is_path_key(key) {
-                    let empty = item.is_null()
-                        || item.as_str().is_some_and(str::is_empty)
-                        || item == &Value::Bool(false)
-                        || item.as_f64().is_some_and(|number| number == 0.0)
-                        || item.as_array().is_some_and(Vec::is_empty)
-                        || item.as_object().is_some_and(Map::is_empty);
-                    let sanitized = if empty {
-                        item.clone()
-                    } else if item.is_array() {
-                        json!(["configured"])
+                let field = *fields.entry(key.as_str()).or_insert_with(|| {
+                    if is_raw_document_key(key) {
+                        LogField::Document
+                    } else if is_secret_key(key) || is_path_key(key) {
+                        LogField::Sensitive
                     } else {
-                        Value::String("configured".into())
-                    };
-                    result.insert(key.clone(), sanitized);
-                    continue;
-                }
-                result.insert(key.clone(), safe_public_value(item));
+                        LogField::Public
+                    }
+                });
+                let sanitized = if matches!(field, LogField::Public) {
+                    redact_value(item, fields)
+                } else if item.is_null()
+                    || item.as_str().is_some_and(str::is_empty)
+                    || item == &Value::Bool(false)
+                    || item.as_f64().is_some_and(|number| number == 0.0)
+                    || item.as_array().is_some_and(Vec::is_empty)
+                    || item.as_object().is_some_and(Map::is_empty)
+                {
+                    item.clone()
+                } else if matches!(field, LogField::Sensitive) && item.is_array() {
+                    json!(["configured"])
+                } else {
+                    Value::String("configured".into())
+                };
+                result.insert(key.clone(), sanitized);
             }
             Value::Object(result)
         }
@@ -1235,13 +1246,12 @@ fn parse_timestamp_number(value: &Value) -> Option<f64> {
                     number
                 });
             }
-            if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(text) {
-                return Some(parsed.timestamp_millis() as f64 / 1000.0);
-            }
-            if let Some((date, time)) = text.split_once(' ')
-                && !time.is_empty()
-                && let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(&format!("{date}T{time}"))
-            {
+            if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(text).or_else(|_| {
+                chrono::DateTime::parse_from_str(
+                    &text.replacen(' ', "T", 1),
+                    "%Y-%m-%dT%H:%M:%S%.f%z",
+                )
+            }) {
                 return Some(parsed.timestamp_millis() as f64 / 1000.0);
             }
             use chrono::{Local, NaiveDate, NaiveDateTime, TimeZone};
@@ -1292,27 +1302,33 @@ fn leading_timestamp(line: &str) -> String {
 
 fn record_timestamp(record: &Value) -> Option<f64> {
     if let Some(object) = record.as_object() {
-        for key in [
-            "ts",
-            "timestamp",
-            "time",
-            "created_at",
-            "updated_at",
-            "checked_at",
-            "heartbeat_at",
-            "started_at",
-        ] {
-            if let Some(value) = object.get(key)
-                && let Some(parsed) = parse_timestamp_number(value)
-            {
-                return Some(parsed);
-            }
-        }
-        return None;
+        return LOG_TIME_KEYS
+            .iter()
+            .find_map(|key| object.get(*key).and_then(parse_timestamp_number));
     }
     record
         .as_str()
         .and_then(|line| parse_timestamp_number(&Value::String(leading_timestamp(line))))
+}
+
+pub(super) fn filter_time_zone(payload: &Value) -> Result<Option<chrono_tz::Tz>, Failure> {
+    payload
+        .get("time_zone")
+        .map(|zone| {
+            zone.as_str()
+                .and_then(|name| name.parse().ok())
+                .ok_or(("invalid_filter", "Log time zone is invalid"))
+        })
+        .transpose()
+}
+
+fn local_timestamp_text(timestamp: f64, zone: Option<chrono_tz::Tz>) -> Option<String> {
+    let utc = chrono::DateTime::from_timestamp(timestamp.floor() as i64, 0)?;
+    let local = match zone {
+        Some(zone) => utc.with_timezone(&zone).naive_local(),
+        None => utc.with_timezone(&chrono::Local).naive_local(),
+    };
+    Some(local.format("%Y-%m-%d %H:%M:%S").to_string())
 }
 
 fn sort_records_by_time(mut records: Vec<Value>) -> Vec<Value> {
@@ -1332,6 +1348,13 @@ fn sort_records_by_time(mut records: Vec<Value>) -> Vec<Value> {
 }
 
 fn canonical_json_text(value: &Value) -> String {
+    render_json_text(value, &|_, _| None)
+}
+
+fn render_json_text(
+    value: &Value,
+    render_field: &impl Fn(&str, &Value) -> Option<String>,
+) -> String {
     match value {
         Value::Null => "null".into(),
         Value::Bool(value) => value.to_string(),
@@ -1341,7 +1364,7 @@ fn canonical_json_text(value: &Value) -> String {
             "[{}]",
             values
                 .iter()
-                .map(canonical_json_text)
+                .map(|value| render_json_text(value, render_field))
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
@@ -1354,7 +1377,8 @@ fn canonical_json_text(value: &Value) -> String {
                     .map(|key| format!(
                         "{}: {}",
                         serde_json::to_string(key).unwrap_or_default(),
-                        canonical_json_text(&values[key])
+                        render_field(key, &values[key])
+                            .unwrap_or_else(|| render_json_text(&values[key], render_field))
                     ))
                     .collect::<Vec<_>>()
                     .join(", ")
@@ -1371,7 +1395,38 @@ fn mode_named_by_filter(needle: &str) -> Option<bool> {
     }
 }
 
-fn record_matches_filter(record: &Value, needle: &str, tab: &str) -> bool {
+pub(crate) fn matches_log_text(record: &Value, needle: &str, zone: Option<chrono_tz::Tz>) -> bool {
+    // The filter searches the reader's clock, including on the day either side of midnight.
+    let text = if !needle.bytes().any(|b| b.is_ascii_digit()) {
+        canonical_json_text(record)
+    } else if let Some(line) = record.as_str() {
+        let stamp = leading_timestamp(line);
+        match parse_timestamp_number(&Value::String(stamp.clone()))
+            .and_then(|time| local_timestamp_text(time, zone))
+        {
+            Some(local) => line.replacen(&stamp, &local, 1),
+            None => line.to_owned(),
+        }
+    } else {
+        render_json_text(record, &|key, value| {
+            if !LOG_TIME_KEYS.contains(&key)
+                && !matches!(key, "settled_at" | "finished_at" | "first_stream_output_at")
+            {
+                return None;
+            }
+            let local = local_timestamp_text(parse_timestamp_number(value)?, zone)?;
+            Some(format!("\"{local}\""))
+        })
+    };
+    text.to_lowercase().contains(needle)
+}
+
+fn record_matches_filter(
+    record: &Value,
+    needle: &str,
+    tab: &str,
+    time_zone: Option<chrono_tz::Tz>,
+) -> bool {
     if tab == "requests"
         && matches!(
             needle,
@@ -1380,7 +1435,7 @@ fn record_matches_filter(record: &Value, needle: &str, tab: &str) -> bool {
     {
         return record["stream"] == false && record["upstream_stream"] == true;
     }
-    if canonical_json_text(record).to_lowercase().contains(needle) {
+    if matches_log_text(record, needle, time_zone) {
         return true;
     }
     let Some(mode) = mode_named_by_filter(needle) else {
@@ -2480,7 +2535,7 @@ fn safe_route_candidates(
 }
 
 fn trace_timestamp_value(raw: &Map<String, Value>) -> Option<&Value> {
-    TRACE_TIMESTAMP_FIELDS
+    LOG_TIME_KEYS
         .iter()
         .find_map(|key| raw.get(*key))
         .filter(|value| !value.is_null() && !value.as_str().is_some_and(str::is_empty))
@@ -3459,7 +3514,7 @@ fn safe_recovery_record(
     .into_iter()
     .find(|value| !value.is_empty())
     .unwrap_or_default();
-    let timestamp = TRACE_TIMESTAMP_FIELDS
+    let timestamp = LOG_TIME_KEYS
         .iter()
         .find_map(|key| raw.get(*key))
         .filter(|value| !value.is_null() && !value.as_str().is_some_and(str::is_empty));
@@ -3607,13 +3662,14 @@ fn active_cooldown_states(value: Option<&Value>, now: f64) -> Vec<(String, Map<S
 fn route_trace_records(
     lines: Vec<String>,
     deployments: &HashMap<String, DeploymentInfo>,
+    limit: usize,
 ) -> Vec<Value> {
     let configured_public = configured_public_models(deployments);
     let route_models = configured_route_models(deployments);
     let mut records = Vec::new();
-    for line in lines {
-        if !line.contains("litellm_route_trace") {
-            continue;
+    for line in lines.into_iter().rev() {
+        if records.len() == limit {
+            break;
         }
         let Some((_, payload)) = line.split_once("litellm_route_trace ") else {
             continue;
@@ -3632,6 +3688,7 @@ fn route_trace_records(
             records.push(Value::Object(record));
         }
     }
+    records.reverse();
     records
 }
 
@@ -3639,7 +3696,7 @@ fn fit_view_records(mut value: Value) -> Value {
     let records = value
         .get("records")
         .and_then(Value::as_array)
-        .cloned()
+        .map(Vec::as_slice)
         .unwrap_or_default();
     if records.is_empty() {
         return value;
@@ -3651,20 +3708,23 @@ fn fit_view_records(mut value: Value) -> Value {
     let Some(metadata) = value.as_object_mut() else {
         return value;
     };
-    metadata.insert("records".into(), Value::Array(Vec::new()));
+    let Some(Value::Array(records)) = metadata.insert("records".into(), Value::Array(Vec::new()))
+    else {
+        return value;
+    };
     let metadata_size = serde_json::to_vec(&value).map_or(0, |bytes| bytes.len());
     let budget = MAX_VIEW_BYTES
         .saturating_sub(metadata_size)
         .saturating_sub(2);
     let mut selected = Vec::new();
     let mut used = 0usize;
-    for record in records.iter().rev() {
-        let record_size = serde_json::to_vec(record).map_or(usize::MAX, |bytes| bytes.len());
+    for record in records.into_iter().rev() {
+        let record_size = serde_json::to_vec(&record).map_or(usize::MAX, |bytes| bytes.len());
         let extra = record_size + usize::from(!selected.is_empty());
         if used.saturating_add(extra) > budget {
             break;
         }
-        selected.push(record.clone());
+        selected.push(record);
         used += extra;
     }
     selected.reverse();
@@ -3719,11 +3779,10 @@ impl Activity {
     pub(super) fn record_builtin(&self, tab: &'static str, mut record: Value) {
         match tab {
             "requests" => {
-                if !record.as_object().is_some_and(|object| {
-                    TRACE_TIMESTAMP_FIELDS
-                        .iter()
-                        .any(|key| object.contains_key(*key))
-                }) {
+                if !record
+                    .as_object()
+                    .is_some_and(|object| LOG_TIME_KEYS.iter().any(|key| object.contains_key(*key)))
+                {
                     if let Some(object) = record.as_object_mut() {
                         object.insert("time".into(), Value::String(now_iso()));
                     }
@@ -3770,11 +3829,12 @@ impl Activity {
         }
     }
 
-    fn tab_state(&self, tab: &'static str) -> TabState {
-        let tabs = self.tabs.lock().unwrap();
+    fn tab_state(&self, session: &LogSession, tab: &'static str) -> TabState {
+        let tabs = session.tabs.lock().unwrap();
         let value = tabs.get(tab).cloned().unwrap_or_default();
         TabState {
             filter: value.filter.clone(),
+            time_zone: value.time_zone,
             limit: self.line_limit(&value),
             page_rows: value.page_rows,
             paused: value.paused,
@@ -3787,36 +3847,47 @@ impl Activity {
 
     fn store_builtin_log(
         &self,
+        session: &LogSession,
         tab: &'static str,
         log: Value,
         signature: Option<Value>,
         update_signature: bool,
     ) {
-        let mut tabs = self.tabs.lock().unwrap();
+        let mut tabs = session.tabs.lock().unwrap();
         let entry = tabs.entry(tab).or_default();
-        let previous = entry
-            .last_log
-            .clone()
-            .unwrap_or_else(|| empty_log(tab, "", DEFAULT_LOG_LIMIT, false));
-        if previous != log {
+        let changed = entry.last_log.as_deref().map_or_else(
+            || empty_log(tab, "", DEFAULT_LOG_LIMIT, false) != log,
+            |previous| previous != &log,
+        );
+        if changed {
             entry.revision += 1;
-            entry.last_log = Some(log.clone());
-            entry.records = log["records"].as_array().cloned().unwrap_or_default();
             entry.available = log["available"] == true;
             entry.line_count = log["line_count"].as_u64().unwrap_or(0) as usize;
-        } else if entry.last_log.is_none() {
-            entry.last_log = Some(log);
+        }
+        if changed || entry.last_log.is_none() {
+            entry.last_log = Some(std::sync::Arc::new(log));
         }
         if update_signature {
             entry.source_signature = signature;
         }
     }
 
-    pub(super) fn view_builtin(&self, tab: &'static str, params: &Value) -> Result<Value, Failure> {
+    pub(super) fn view_builtin(
+        &self,
+        session: &LogSession,
+        tab: &'static str,
+        params: &Value,
+        time_zone: Option<chrono_tz::Tz>,
+    ) -> Result<Value, Failure> {
         let now = Instant::now();
         {
-            let mut tabs = self.tabs.lock().unwrap();
+            let mut tabs = session.tabs.lock().unwrap();
             let entry = tabs.entry(tab).or_default();
+            if entry.time_zone != time_zone {
+                entry.time_zone = time_zone;
+                entry.source_signature = None;
+                entry.revision += 1;
+            }
             if entry.last_view_at.is_some_and(|last| {
                 now.duration_since(last).as_secs_f64() > PAGE_IDLE_RESET_SECONDS
             }) && entry.page_rows > 0
@@ -3826,28 +3897,39 @@ impl Activity {
             }
             entry.last_view_at = Some(now);
         }
-        self.refresh_builtin(tab, false)?;
-        let tabs = self.tabs.lock().unwrap();
-        let entry = tabs.get(tab).cloned().unwrap_or_default();
+        self.refresh_builtin(session, tab, false)?;
         let known = params.get("revision").and_then(Value::as_u64);
-        let changed = known != Some(entry.revision);
+        let (revision, changed, log) = {
+            let tabs = session.tabs.lock().unwrap();
+            let entry = tabs.get(tab);
+            let revision = entry.map_or(0, |entry| entry.revision);
+            let changed = known != Some(revision);
+            let log = if changed {
+                entry.and_then(|entry| entry.last_log.clone())
+            } else {
+                None
+            };
+            (revision, changed, log)
+        };
         Ok(json!({
             "changed": changed,
-            "revision": entry.revision,
-            "log": if changed {
-                entry.last_log.unwrap_or(Value::Null)
-            } else {
-                Value::Null
-            },
+            "revision": revision,
+            "log": log.as_deref(),
         }))
     }
 
-    fn refresh_builtin(&self, tab: &'static str, force: bool) -> Result<(), Failure> {
-        let state = self.tab_state(tab);
+    fn refresh_builtin(
+        &self,
+        session: &LogSession,
+        tab: &'static str,
+        force: bool,
+    ) -> Result<(), Failure> {
+        let state = self.tab_state(session, tab);
         if state.paused {
             let mut log = state
                 .last_log
-                .clone()
+                .as_deref()
+                .cloned()
                 .unwrap_or_else(|| empty_log(tab, &state.filter, state.limit, true));
             if let Some(object) = log.as_object_mut() {
                 object.insert("paused".into(), Value::Bool(true));
@@ -3858,7 +3940,7 @@ impl Activity {
                 }
             }
             let log = fit_view_records(safe_public_value(&log));
-            self.store_builtin_log(tab, log, None, false);
+            self.store_builtin_log(session, tab, log, None, false);
             return Ok(());
         }
         let signature = self.log_source_signature(tab, &state)?;
@@ -3882,18 +3964,31 @@ impl Activity {
             }
         }
         let log = fit_view_records(safe_public_value(&log));
-        self.store_builtin_log(tab, log, Some(signature), true);
+        self.store_builtin_log(session, tab, log, Some(signature), true);
         Ok(())
     }
 
-    pub(super) fn builtin_metadata(&self, tab: &str) -> Value {
-        let tabs = self.tabs.lock().unwrap();
+    pub(super) fn builtin_metadata(&self, session: &LogSession, tab: &str) -> Value {
+        let tabs = session.tabs.lock().unwrap();
         let entry = tabs.get(tab).cloned().unwrap_or_default();
         let limit = self.line_limit(&entry);
+        drop(tabs);
         let mut value = entry
             .last_log
-            .clone()
-            .unwrap_or_else(|| empty_log(tab, &entry.filter, limit, entry.paused));
+            .as_deref()
+            .and_then(Value::as_object)
+            .map_or_else(
+                || empty_log(tab, &entry.filter, limit, entry.paused),
+                |fields| {
+                    Value::Object(
+                        fields
+                            .iter()
+                            .filter(|(key, _)| *key != "records")
+                            .map(|(key, value)| (key.clone(), value.clone()))
+                            .collect(),
+                    )
+                },
+            );
         if let Some(object) = value.as_object_mut() {
             object.remove("records");
             object.insert("filter".into(), Value::String(entry.filter.clone()));
@@ -4010,17 +4105,15 @@ impl Activity {
         let line_limit = state.limit;
         let page_rows = request_page_rows(line_limit, state.page_rows);
         let window = (page_rows * 2).max(400);
-        let mut tail_guard = self.request_tail.lock().unwrap();
-        let usable = tail_guard.as_ref().is_some_and(|tail| {
+        let cached = self.request_tail.lock().unwrap().take();
+        if let Some(tail) = cached.filter(|tail| {
             tail.signature == signature
                 && tail.page_rows <= page_rows
                 && tail.cleared_seq == cleared_seq
                 && cleared_seq <= tail.seq
                 && tail.seq <= latest
-        });
-        if usable {
-            let tail = tail_guard.as_mut().unwrap();
-            let mut entries = tail.entries.clone();
+        }) {
+            let mut entries = tail.entries;
             let mut oldest_seq = tail.oldest_seq;
             let cached_seq = tail.seq;
             let cached_page_rows = tail.page_rows;
@@ -4053,7 +4146,7 @@ impl Activity {
                 .map_or(if cleared_seq > 0 { cleared_seq } else { 0 }, |entry| {
                     entry.0
                 });
-            *tail = RequestTail {
+            let next = RequestTail {
                 signature,
                 seq: latest,
                 page_rows,
@@ -4061,6 +4154,7 @@ impl Activity {
                 oldest_seq,
                 entries: entries.clone(),
             };
+            *self.request_tail.lock().unwrap() = Some(next);
             return Ok(entries.into_iter().map(|(_, record)| record).collect());
         }
         let page_rows = page_rows.min(line_limit);
@@ -4081,14 +4175,15 @@ impl Activity {
             .map_or(if cleared_seq > 0 { cleared_seq } else { 0 }, |entry| {
                 entry.0
             });
-        *tail_guard = Some(RequestTail {
+        let next = RequestTail {
             signature,
             seq: latest,
             page_rows,
             cleared_seq,
             oldest_seq,
             entries: entries.clone(),
-        });
+        };
+        *self.request_tail.lock().unwrap() = Some(next);
         Ok(entries.into_iter().map(|(_, record)| record).collect())
     }
 
@@ -4187,62 +4282,55 @@ impl Activity {
                 Value::Null
             }
         ]);
-        let mut records = Vec::new();
-        let mut reusable = false;
-        if !state.cleared {
-            let mut tail_guard = self.trace_tail.lock().unwrap();
-            if let Some(tail) = tail_guard.as_ref()
-                && tail.key == key
-                && cursor.valid
-                && tail.dev == cursor.dev
-                && tail.ino == cursor.ino
-                && tail.offset <= cursor.size
-            {
-                reusable = true;
-                records = tail.records.clone();
-                let offset = tail.offset;
-                let mut new_offset = offset;
-                if cursor.size > offset {
-                    let (lines, updated) =
-                        read_appended_lines(&self.service_log, offset, MAX_READ_BYTES)?;
-                    new_offset = updated;
-                    records.extend(route_trace_records(lines, &deployments));
-                    if records.len() > line_limit {
-                        records = records[records.len() - line_limit..].to_vec();
-                    }
-                }
-                *tail_guard = Some(TraceTail {
-                    key: key.clone(),
-                    dev: cursor.dev,
-                    ino: cursor.ino,
-                    offset: new_offset,
-                    records: records.clone(),
-                });
+        let cached = self.trace_tail.lock().unwrap().take();
+        let mut records = if let Some(tail) = cached
+            && !state.cleared
+            && tail.key == key
+            && cursor.valid
+            && tail.dev == cursor.dev
+            && tail.ino == cursor.ino
+            && tail.offset <= cursor.size
+        {
+            let mut records = tail.records;
+            let mut offset = tail.offset;
+            if cursor.size > offset {
+                let (lines, updated) =
+                    read_appended_lines(&self.service_log, offset, MAX_READ_BYTES)?;
+                offset = updated;
+                records.extend(route_trace_records(lines, &deployments, line_limit));
+                records.drain(..records.len().saturating_sub(line_limit));
             }
+            let next = TraceTail {
+                key,
+                dev: cursor.dev,
+                ino: cursor.ino,
+                offset,
+                records: records.clone(),
+            };
+            *self.trace_tail.lock().unwrap() = Some(next);
+            records
         } else {
-            *self.trace_tail.lock().unwrap() = None;
-        }
-        if !reusable {
             let lines = if state.cleared {
                 self.lines_for_cleared_file(state, &self.service_log, None, true)?
             } else {
                 read_current_and_previous_lines(&self.service_log, MAX_READ_BYTES)?
             };
-            records = route_trace_records(lines, &deployments);
-            if records.len() > line_limit {
-                records = records[records.len() - line_limit..].to_vec();
-            }
-            *self.trace_tail.lock().unwrap() = Some(TraceTail {
+            let records = route_trace_records(lines, &deployments, line_limit);
+            let next = TraceTail {
                 key,
                 dev: cursor.dev,
                 ino: cursor.ino,
                 offset: if cursor.valid { cursor.size } else { 0 },
                 records: records.clone(),
-            });
-        }
+            };
+            *self.trace_tail.lock().unwrap() = Some(next);
+            records
+        };
         let needle = state.filter.trim().to_lowercase();
         if !needle.is_empty() {
-            records.retain(|record| record_matches_filter(record, &needle, "route-trace"));
+            records.retain(|record| {
+                record_matches_filter(record, &needle, "route-trace", state.time_zone)
+            });
         }
         let available = self.service_log.exists() || self.previous_path(&self.service_log).exists();
         let mut records = sort_records_by_time(records);
@@ -4287,7 +4375,9 @@ impl Activity {
         }
         let needle = state.filter.trim().to_lowercase();
         if !needle.is_empty() {
-            records.retain(|record| canonical_json_text(record).to_lowercase().contains(&needle));
+            records.retain(|record| {
+                record_matches_filter(record, &needle, "recovery", state.time_zone)
+            });
         }
         let mut records = sort_records_by_time(records);
         if records.len() > state.limit {
@@ -4319,7 +4409,9 @@ impl Activity {
                 mark_parallel_request_attempts(&mut records);
                 let needle = state.filter.trim().to_lowercase();
                 if !needle.is_empty() {
-                    records.retain(|record| record_matches_filter(record, &needle, "requests"));
+                    records.retain(|record| {
+                        record_matches_filter(record, &needle, "requests", state.time_zone)
+                    });
                 }
                 let mut records = sort_records_by_time(records);
                 let page_rows = request_page_rows(state.limit, state.page_rows);
@@ -4351,7 +4443,8 @@ impl Activity {
                     .filter(|line| !line.trim().is_empty())
                     .map(|line| Value::String(line.chars().take(MAX_TEXT_LOG_CHARS).collect()))
                     .filter(|record| {
-                        needle.is_empty() || record_matches_filter(record, &needle, "service")
+                        needle.is_empty()
+                            || record_matches_filter(record, &needle, "service", state.time_zone)
                     })
                     .collect();
                 let mut records = sort_records_by_time(records.drain(..).collect());
@@ -4372,7 +4465,8 @@ impl Activity {
                     .filter(|line| !line.trim().is_empty())
                     .map(|line| Value::String(redact_service_text(&strip_ansi(&line))))
                     .filter(|record| {
-                        needle.is_empty() || record_matches_filter(record, &needle, "actions")
+                        needle.is_empty()
+                            || record_matches_filter(record, &needle, "actions", state.time_zone)
                     })
                     .collect();
                 let mut records = sort_records_by_time(records.drain(..).collect());
@@ -4447,6 +4541,7 @@ impl Activity {
 
     pub(super) fn dispatch_builtin(
         &self,
+        session: &LogSession,
         operation: &str,
         payload: &Value,
         tab: &'static str,
@@ -4527,7 +4622,7 @@ impl Activity {
         }
 
         {
-            let mut tabs = self.tabs.lock().unwrap();
+            let mut tabs = session.tabs.lock().unwrap();
             let entry = tabs.entry(tab).or_default();
             match operation {
                 "set_filter" | "filter" => {
@@ -4573,9 +4668,9 @@ impl Activity {
             }
             entry.source_signature = None;
         }
-        self.revision.fetch_add(1, Ordering::Relaxed);
-        self.refresh_builtin(tab, true)?;
-        Ok(json!({"revision": self.revision.load(Ordering::Relaxed)}))
+        session.revision.fetch_add(1, Ordering::Relaxed);
+        self.refresh_builtin(session, tab, true)?;
+        Ok(json!({"revision": session.revision.load(Ordering::Relaxed)}))
     }
 }
 
@@ -4768,10 +4863,73 @@ mod tests {
             json!({"timestamp":"2026-08-01T04:10:12Z","public_model":"middle","detail":"stream=false"}),
             json!({"timestamp":"2026-08-01T04:10:13Z","public_model":"newer","detail":"stream=true"}),
         ];
-        assert!(record_matches_filter(&records[0], "流式", "route-trace"));
-        assert!(!record_matches_filter(&records[1], "流式", "route-trace"));
-        assert!(record_matches_filter(&records[1], "非流式", "route-trace"));
-        assert!(!record_matches_filter(&records[0], "流", "route-trace"));
+        assert!(record_matches_filter(
+            &records[0],
+            "流式",
+            "route-trace",
+            None
+        ));
+        assert!(!record_matches_filter(
+            &records[1],
+            "流式",
+            "route-trace",
+            None
+        ));
+        assert!(record_matches_filter(
+            &records[1],
+            "非流式",
+            "route-trace",
+            None
+        ));
+        assert!(!record_matches_filter(
+            &records[0],
+            "流",
+            "route-trace",
+            None
+        ));
+    }
+
+    #[test]
+    fn log_filter_matches_the_timestamp_in_the_reader_timezone() {
+        let zone = Some(chrono_tz::Asia::Shanghai);
+        let repeated = json!({"ts": 1798457014, "model":"route-1798457014"});
+        assert!(matches_log_text(&repeated, "route-1798457014", zone));
+        let nested =
+            json!({"ts":"2026-12-28T11:23:34Z", "aborted":{"settled_at":"2026-12-28T11:23:34Z"}});
+        assert!(!matches_log_text(&nested, "11:23:34", zone));
+        let record = json!({"ts":"2026-12-28T11:23:34.238Z","model":"Claude"});
+        for needle in ["claude", "19:23:34", "12-28 19:23:34", "2026-12-28 19:23"] {
+            assert!(
+                record_matches_filter(&record, needle, "requests", zone),
+                "{needle}"
+            );
+        }
+        assert!(!record_matches_filter(
+            &record, "11:23:34", "requests", zone
+        ));
+        let streamed = json!({
+            "ts": "2026-12-29T00:10:48.631+0800",
+            "first_stream_output_at": "2026-12-28T16:09:46.517Z"
+        });
+        assert!(matches_log_text(&streamed, "12-29 00:10:48", zone));
+        assert!(matches_log_text(&streamed, "12-29 00:09:46", zone));
+        assert!(!matches_log_text(&streamed, "16:09:46", zone));
+        assert!(!matches_log_text(&streamed, "12-28", zone));
+        let line = json!("[2026-12-28T16:23:34Z] started");
+        assert!(record_matches_filter(&line, "12-29 00:23", "service", zone));
+        assert!(!record_matches_filter(&line, "12-28", "service", zone));
+        let ny = Some(chrono_tz::America::New_York);
+        for (utc, clock) in [
+            ("2026-07-01T12:00:00Z", "08:00"),
+            ("2026-01-01T12:00:00Z", "07:00"),
+        ] {
+            assert!(record_matches_filter(
+                &json!({"timestamp":utc}),
+                clock,
+                "requests",
+                ny
+            ));
+        }
     }
 
     #[test]
@@ -4842,6 +5000,29 @@ mod tests {
     }
 
     #[test]
+    fn trace_tail_counts_valid_events_and_keeps_append_order() {
+        let event = |name: &str| {
+            format!(
+                "litellm_route_trace {}",
+                json!({
+                    "timestamp": "2026-08-01T04:10:13Z", "event": "selected_deployment", "model_group": name
+                })
+            )
+        };
+        let lines = vec![
+            event("older"),
+            event("middle"),
+            "ordinary".into(),
+            event("newest"),
+            "litellm_route_trace {".into(),
+        ];
+        let rows = route_trace_records(lines, &HashMap::new(), 2);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0]["public_model"], "middle");
+        assert_eq!(rows[1]["public_model"], "newest");
+    }
+
+    #[test]
     fn route_trace_filters_before_the_limit_and_service_ignores_previous_segment() {
         let root = tempfile::tempdir().unwrap();
         let previous = root.path().join("server.log.1");
@@ -4864,13 +5045,19 @@ mod tests {
         )
         .unwrap();
         let activity = Activity::new(root.path());
+        let session = LogSession::default();
         activity
-            .dispatch(&json!({
-                "type": "logs.set_limit",
-                "payload": {"tab": "route-trace", "limit": 2}
-            }))
+            .dispatch(
+                &session,
+                &json!({
+                    "type": "logs.set_limit",
+                    "payload": {"tab": "route-trace", "limit": 2}
+                }),
+            )
             .unwrap();
-        let models = activity.view(&json!({"tab":"route-trace"})).unwrap()["log"]["records"]
+        let models = activity
+            .view(&session, &json!({"tab":"route-trace"}))
+            .unwrap()["log"]["records"]
             .as_array()
             .unwrap()
             .iter()
@@ -4878,7 +5065,8 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(models, ["middle-chat", "newer-chat"]);
 
-        let service = activity.view(&json!({"tab":"service"})).unwrap()["log"]["records"].clone();
+        let service =
+            activity.view(&session, &json!({"tab":"service"})).unwrap()["log"]["records"].clone();
         assert_eq!(service.as_array().unwrap().len(), 1);
         assert_eq!(service[0], "service current only");
     }

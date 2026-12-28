@@ -1,7 +1,7 @@
 use crate::config::{Config, Route, text};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, path::Path};
+use std::collections::HashMap;
 
 #[derive(Default)]
 pub struct Model {
@@ -326,18 +326,6 @@ fn reasoning_levels(efforts: &[String]) -> Vec<Value> {
         .collect()
 }
 
-fn runtime_root(config: &Path) -> &Path {
-    let parent = config.parent().unwrap_or_else(|| Path::new("."));
-    if parent
-        .file_name()
-        .is_some_and(|name| name == ".litellm-runtime")
-    {
-        parent.parent().unwrap_or(parent)
-    } else {
-        parent
-    }
-}
-
 fn profile_has_instructions(profile: &Value) -> bool {
     profile["model_messages"]["instructions_template"]
         .as_str()
@@ -412,7 +400,7 @@ impl Config {
             .runtime_config
             .as_deref()
             .and_then(|path| {
-                crate::runtime::Runtime::open(runtime_root(path))
+                crate::runtime::Runtime::open(&crate::runtime_paths::install_root(path))
                     .ok()
                     .and_then(|runtime| runtime.get("YOUNG_ROUTER_CATALOG_BASE_PROFILE"))
             })
@@ -436,6 +424,14 @@ impl Config {
     fn models(&self) -> Vec<(&str, Model)> {
         let native = crate::native_codex_catalog::cached();
         self.models_with_native(&native)
+    }
+
+    pub(crate) fn has_codex_models(&self) -> bool {
+        // Eligibility depends on active routes, not on the installed CLI's
+        // optional presentation profiles. Don't launch it while staging edits.
+        self.models_with_native(&[])
+            .into_iter()
+            .any(|(_, model)| model.chat)
     }
 
     fn models_with_native(&self, native: &[Value]) -> Vec<(&str, Model)> {
@@ -501,16 +497,12 @@ impl Config {
                     named_video |= video;
                     named_audio |= audio;
                 }
-                let remembered_image = !base_image
-                    && metadata.as_mut().is_some_and(|metadata| {
-                        metadata.image_generation(&r.name)
-                            || metadata.image_generation(&r.stored_model)
-                    });
-                let remembered_video = !base_video
-                    && metadata.as_mut().is_some_and(|metadata| {
-                        metadata.video_generation(&r.name)
-                            || metadata.video_generation(&r.stored_model)
-                    });
+                let (remembered_image, remembered_video, _) = metadata
+                    .as_mut()
+                    .map(|metadata| metadata.media_generation(&r.name, &r.stored_model))
+                    .unwrap_or_default();
+                let remembered_image = !base_image && remembered_image;
+                let remembered_video = !base_video && remembered_video;
                 let video = base_video || remembered_video || named_video;
                 let image = base_image || remembered_image || named_image || video;
                 let audio = base_audio || named_audio;
@@ -738,9 +730,8 @@ impl Config {
         }
         if let Some(metadata) = metadata.as_mut() {
             for (name, model) in &mut models {
-                let registry_generation = metadata.image_generation(name)
-                    || metadata.video_generation(name)
-                    || metadata.audio_generation(name);
+                let (image, video, audio) = metadata.media_generation(name, name);
+                let registry_generation = image || video || audio;
                 let record = metadata.record(name);
                 if let Some((context, maximum, percent)) = record {
                     if registry_generation && model.mode.is_none() {
@@ -882,19 +873,6 @@ impl Config {
             }
         }
         json!({"list":list})
-    }
-
-    pub fn raw_input_window(&self, public_name: &str) -> Option<u64> {
-        let (name, model) = self
-            .models()
-            .into_iter()
-            .find(|(name, _)| *name == public_name)?;
-        let (_, cost_input, _) = crate::model_contexts::facts_for(&self.doc, name);
-        model.max_input.or(cost_input).or_else(|| {
-            name.to_ascii_lowercase()
-                .contains("claude")
-                .then(|| model.window.unwrap_or(1_000_000))
-        })
     }
 
     pub fn antigravity_listing(
@@ -1388,7 +1366,6 @@ impl Config {
                             "truncation_policy": {"mode": "tokens", "limit": 10000},
                             "experimental_supported_tools": [],
                             "input_modalities": if name.to_ascii_lowercase().contains("claude") { json!(["text", "image"]) } else { json!(["text"]) },
-                            "context_window": if name.to_ascii_lowercase().contains("claude") { json!(1_000_000) } else { m.max_input.map(Value::from).unwrap_or(Value::Null) },
                             "base_instructions": include_str!("../resources/codex_base_instructions.md"),
                             "supports_search_tool": name.to_ascii_lowercase().contains("claude"),
                         });
@@ -1455,20 +1432,13 @@ impl Config {
                     }
                     row["visibility"] = json!("list");
                     row["supported_in_api"] = json!(true);
-                    if !preserve_codex_order
-                        && let Some(value) = m.window.or_else(|| codex_default_window(name, &m))
-                    {
-                        row["context_window"] = value.into();
-                    }
-                    if !preserve_codex_order
-                        && let Some(value) = m.max_window.or_else(|| codex_default_window(name, &m))
-                    {
-                        row["max_context_window"] = value.into();
-                    }
-                    if !preserve_codex_order && let Some(value) = m.effective_window_percent {
-                        row["effective_context_window_percent"] = value.into();
-                    } else if !preserve_codex_order && row["context_window"].is_number() {
-                        row["effective_context_window_percent"] = json!(95);
+                    // Discovery order must not change the public window. A null
+                    // window lets Codex substitute its bundled model profile.
+                    if let Some(window) = codex_default_window(name, &m) {
+                        row["context_window"] = window.into();
+                        row["max_context_window"] = m.max_window.unwrap_or(window).into();
+                        row["effective_context_window_percent"] =
+                            m.effective_window_percent.unwrap_or(95).into();
                     }
                     if let Some(value) = &m.input_modalities {
                         row["input_modalities"] = json!(value);
@@ -1552,6 +1522,8 @@ impl Config {
                             "experimental_supported_tools",
                             "input_modalities",
                             "context_window",
+                            "max_context_window",
+                            "effective_context_window_percent",
                             "supports_search_tool",
                             "use_responses_lite",
                             "supported_reasoning_levels",
@@ -1772,9 +1744,9 @@ impl Config {
             for row in rows {
                 let name = row["id"].as_str().unwrap_or("").to_owned();
                 let generation = row["conversation"] == false || row_is_generation(&row);
-                let window = row["max_input_tokens"]
+                let window = row["context_window"]
                     .as_u64()
-                    .or_else(|| row["context_window"].as_u64())
+                    .or_else(|| row["max_input_tokens"].as_u64())
                     .map(|window| window.min(1_000_000));
                 let (alias, tier) = claude(&name, window);
                 let mut result = json!({

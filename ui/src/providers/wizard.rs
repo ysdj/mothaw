@@ -8,7 +8,7 @@ use super::forms::Confirm;
 use super::viewport::ChildViewport;
 use super::{Api, Value, json};
 use crate::relay::Relay;
-use crate::settings::{native_password_field, native_text_field};
+use crate::settings::native_text_field;
 use crate::theme::ThemeTokens;
 
 const WINDOW_WIDTH: f32 = 620.;
@@ -289,7 +289,7 @@ impl WizardBusyState {
             wizard.pending.as_ref().map(|(_, job)| job),
             !wizard.discard_requests.is_empty(),
             wizard.relay.sign_in_active(),
-            api.committing || api.busy || api.loading,
+            api.committing || api.busy || api.initial_loading(),
         );
         state.workbuddy_busy = wizard.workbuddy_pending.is_some();
         state
@@ -3434,7 +3434,7 @@ impl Wizard {
             );
             let rect = Rect::from_min_size(Pos2::new(form_x, y + 19.), Vec2::new(form_width, 26.));
             let response = place(ui, rect, |ui| {
-                native_password_field(
+                native_text_field(
                     ui,
                     "provider-wizard-key-value",
                     &mut self.key_value,
@@ -4515,7 +4515,7 @@ fn relay_model_binding_payload(
 /// this wizard speaks to the same draft the service just changed.
 pub(super) fn sync_revision(api: &mut Api, value: &Value) {
     if let Some(revision) = value["revision"].as_u64()
-        && let Some(snapshot) = api.snapshot.as_object_mut()
+        && let Some(snapshot) = std::sync::Arc::make_mut(&mut api.snapshot).as_object_mut()
     {
         snapshot.insert("revision".into(), json!(revision));
     }
@@ -5146,7 +5146,8 @@ mod tests {
             "domains": {"relay_accounts": {"stations": [{
                 "id": "station-a", "name": "Fixture", "origin": "http://127.0.0.1:43319"
             }]}}
-        });
+        })
+        .into();
         assert_eq!(
             text_of(
                 &relay_station_at_endpoint(&api, "http://127.0.0.1:43319/v1/").unwrap(),
@@ -5547,7 +5548,8 @@ mod tests {
                 "password_saved": true,
                 "resources": []
             }]}}
-        });
+        })
+        .into();
         let mut wizard = Wizard {
             open: true,
             kind: Kind::Api,
@@ -5729,6 +5731,8 @@ mod tests {
 
         api.loading = true;
         assert!(WizardBusyState::from_wizard(&wizard, &api).is_global_busy());
+        api.snapshot = json!({"revision":7}).into();
+        assert!(WizardBusyState::from_wizard(&wizard, &api).can_start_action());
         api.loading = false;
         api.busy = true;
         assert!(WizardBusyState::from_wizard(&wizard, &api).is_global_busy());
@@ -5767,7 +5771,7 @@ mod tests {
             None,
         );
         api.loading = false;
-        api.snapshot = json!({"revision":1,"domains":{}});
+        api.snapshot = json!({"revision":1,"domains":{}}).into();
 
         let model = Wizard {
             kind: Kind::Api,
@@ -6062,7 +6066,7 @@ mod tests {
             None,
         );
         api.loading = false;
-        api.snapshot = json!({"revision":1,"domains":{}});
+        api.snapshot = json!({"revision":1,"domains":{}}).into();
         let wizard = Wizard {
             kind: Kind::Api,
             step: Step::Model,
@@ -6112,7 +6116,7 @@ mod tests {
             None,
         );
         api.loading = false;
-        api.snapshot = json!({"language":language,"revision":1,"domains":{}});
+        api.snapshot = json!({"language":language,"revision":1,"domains":{}}).into();
         api
     }
 

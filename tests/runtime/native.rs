@@ -179,6 +179,18 @@ async fn custom_tools_round_trip_through_chat_and_messages() {
         async move {
             let is_messages = uri.path().ends_with("messages");
             tx.send((uri.path().to_owned(), v.clone())).unwrap();
+            if is_messages && v["stream"] == true {
+                let frames = [
+                    json!({"type":"message_start","message":{"id":"m1","type":"message","role":"assistant","content":[],"usage":{"input_tokens":1}}}),
+                    json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_1","name":"apply_patch","input":{}}}),
+                    json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":json!({"input":patch}).to_string()}}),
+                    json!({"type":"content_block_stop","index":0}),
+                    json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":1}}),
+                    json!({"type":"message_stop"}),
+                ];
+                let body = frames.into_iter().map(|v| format!("data: {v}\n\n")).collect::<String>();
+                return ([("content-type", "text/event-stream")], body);
+            }
             if v["stream"] == true {
                 let arguments = json!({"extra":1,"input":patch}).to_string().replace("😀", "\\ud83d\\ude00");
                 let mut frames = vec![json!({"choices":[{"delta":{"tool_calls":[{"index":0}]}}]}), json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_","function":{"name":"apply_"}}]}}]}), json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"1","function":{"name":"patch"}}]}}]})];

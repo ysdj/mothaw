@@ -531,6 +531,25 @@ fn assistant_message(item: &Value) -> bool {
             .is_some_and(|role| role.eq_ignore_ascii_case("assistant"))
 }
 
+pub(super) fn commentary_only(output: &[Value]) -> bool {
+    let mut progress = false;
+    for item in output {
+        if is_tool_call(item) {
+            return false;
+        }
+        if assistant_message(item) {
+            if !item["phase"]
+                .as_str()
+                .is_some_and(|phase| phase.eq_ignore_ascii_case("commentary"))
+            {
+                return false;
+            }
+            progress = true;
+        }
+    }
+    progress
+}
+
 fn client_completed_tool(item: &Value) -> bool {
     if item["status"].as_str() != Some("completed") {
         return false;
@@ -1018,8 +1037,8 @@ impl CompletionState {
             &output_items,
             has_visible_text(&Value::String(text.clone())).then_some(text.as_str()),
             None,
-            None,
-            &Value::Null,
+            terminal["response"]["end_turn"].as_bool(),
+            terminal,
         )
     }
 

@@ -872,7 +872,30 @@ async fn streamed_responses_request_negotiates_plaintext_headers() {
         Some("text/event-stream")
     );
 
+    // A buffered client still negotiates SSE when the gateway collects the stream.
+    let response = server
+        .http
+        .post(format!("{}/v1/responses", server.base))
+        .bearer_auth("client")
+        .header("accept-encoding", "gzip")
+        .json(&json!({"model":"HeaderParity","input":"hi","stream":false}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.json::<Value>().await.unwrap()["id"], "resp_hdr");
+    let headers = seen.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(headers["accept-encoding"], "identity");
+    assert_eq!(headers["accept"], "text/event-stream");
+
     // A buffered same-wire request keeps the client's negotiation.
+    let server = Server::start_with_env(
+        &raw,
+        &[(
+            "YOUNG_ROUTER_AUTO_STREAM_NON_STREAMING".into(),
+            "false".into(),
+        )],
+    );
     let response = server
         .http
         .post(format!("{}/v1/responses", server.base))

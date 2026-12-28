@@ -6,6 +6,7 @@ license = "MIT"
 [lib]
 crate-type = ["rlib", "cdylib"]
 [dependencies]
+chrono = "0.4"
 image = { version = "0.25", default-features = false, features = ["png"] }
 serde_json = "1"
 toml = "0.9"
@@ -22,9 +23,13 @@ tray-icon = "0.21"
 fontoxide-ttlib = { version = "0.2.0", default-features = false }
 fontoxide-varlib = "0.2.0"
 objc2 = "0.6.5"
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSAppleEventDescriptor", "NSAppleEventManager", "NSObject", "NSString", "objc2-core-services", "std"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["NSAppleEventDescriptor", "NSAppleEventManager", "NSHTTPCookie", "NSGeometry", "NSObject", "NSString", "NSURL", "NSURLRequest", "objc2-core-services", "std"] }
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["NSWindow", "NSView", "NSGraphics", "NSScreen"] }
+objc2-web-kit = { version = "0.3.2", default-features = false, features = ["objc2-app-kit", "objc2-core-foundation", "WKWebView", "WKWebViewConfiguration", "WKWebsiteDataStore", "WKHTTPCookieStore", "WKNavigation", "WKContentWorld", "WKFrameInfo", "WKUserScript", "WKUserContentController", "block2"] }
+block2 = "0.6.2"
 percent-encoding = "2"
 [target.wasm32-unknown-unknown.dependencies]
+iana-time-zone = "0.1"
 ehttp = { version = "0.5", features = ["json"] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
