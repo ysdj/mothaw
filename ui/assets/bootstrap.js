@@ -6,7 +6,7 @@ const status = document.getElementById('status');
 const error = document.getElementById('error');
 const retry = document.getElementById('retry');
 const progress = document.getElementById('progress');
-const starting = en ? 'Starting management interface…' : '正在启动管理界面…';
+const starting = en ? 'Checking access…' : '正在验证访问权限…';
 if (en) {
   document.documentElement.lang = 'en';
   document.title = document.querySelector('h1').textContent = 'Sign in';
@@ -39,27 +39,29 @@ async function loadUi() {
       if (!compressed.ok) throw new Error('CDN HTTP ' + compressed.status);
       const total = Number(compressed.headers.get('content-length')) || 0;
       progress.max = total || 1;
-      const reader = compressed.body.getReader();
-      const chunks = [];
       let loaded = 0;
-      while (true) {
-        const {done, value} = await Promise.race([reader.read(), timeout]);
-        if (done) break;
-        chunks.push(value);
-        loaded += value.byteLength;
-        if (total) progress.value = loaded;
-        const current = (loaded / 1048576).toFixed(1);
-        const expected = total ? (total / 1048576).toFixed(1) + ' MB' : '…';
-        status.textContent = en
-          ? 'Downloading UI assets ' + current + ' / ' + expected
-          : '正在下载界面资源 ' + current + ' / ' + expected;
-      }
-      progress.removeAttribute('value');
-      status.textContent = en ? 'Starting interface…' : '正在启动界面…';
-      const body = new Blob(chunks).stream().pipeThrough(new DecompressionStream('gzip'));
-      await ui.default({module_or_path: new Response(body, {
+      const tracked = new TransformStream({
+        transform(chunk, output) {
+          loaded += chunk.byteLength;
+          if (total) progress.value = loaded;
+          const current = (loaded / 1048576).toFixed(1) + ' MB';
+          const expected = total
+            ? (total / 1048576).toFixed(1) + ' MB (' + Math.min(100, Math.floor(loaded * 100 / total)) + '%)'
+            : '';
+          status.textContent = en
+            ? 'Downloading UI from CDN ' + current + (expected ? ' / ' + expected : '')
+            : '正在从 CDN 下载界面 ' + current + (expected ? ' / ' + expected : '');
+          output.enqueue(chunk);
+        },
+        flush() {
+          progress.removeAttribute('value');
+          status.textContent = en ? 'Starting interface…' : '正在启动界面…';
+        },
+      });
+      const body = compressed.body.pipeThrough(tracked).pipeThrough(new DecompressionStream('gzip'));
+      await Promise.race([ui.default({module_or_path: new Response(body, {
         headers: {'Content-Type': 'application/wasm'},
-      })});
+      })}), timeout]);
       return ui.start;
     } catch (cause) {
       controller.abort();
@@ -102,6 +104,7 @@ async function authenticate(path, params) {
     }
     if (!response.ok || !(await response.json()).ok) throw new Error();
   } catch {
+    progress.hidden = true;
     status.textContent = '';
     error.textContent = en ? 'Unable to connect to the service.' : '无法连接管理服务。';
     retry.hidden = !form.hidden;
@@ -111,13 +114,14 @@ async function authenticate(path, params) {
   }
 
   form.hidden = true;
-  status.textContent = en ? 'Checking the admin key…' : '正在检查管理密钥…';
+  status.textContent = en ? 'Loading management interface…' : '正在加载管理界面…';
   document.title = en ? 'Young Router' : '漾路由 · Young Router';
   try {
     const start = await loadUi();
     await start(document.getElementById('canvas'));
     document.getElementById('loading').remove();
   } catch (cause) {
+    progress.hidden = true;
     console.error(cause);
     status.textContent = '';
     error.textContent = en ? 'Unable to start. Check WebGPU or WebGL2 support.' : '启动失败，请检查浏览器是否支持 WebGPU 或 WebGL2。';
