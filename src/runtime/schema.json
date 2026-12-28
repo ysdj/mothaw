@@ -1116,14 +1116,14 @@
   {
     "key": "YOUNG_ROUTER_WEB_PASSWORD",
     "category": "Service",
-    "label": "Web key",
+    "label": "Web admin key",
     "kind": "string",
     "default": "",
     "secret": true,
     "hidden": true,
     "help": "The key a browser types to open this router’s page at /ui on the local port. Generated when empty. Configure it in General settings.",
     "category_zh": "服务",
-    "label_zh": "Web 密钥",
+    "label_zh": "网页管理密钥",
     "help_zh": "浏览器打开本地端口上的页面时用来登录的密钥。留空时自动生成。在「常规」中设置。",
     "unit_zh": ""
   },

@@ -916,7 +916,7 @@ impl Settings {
         ));
         ui.add_space(6.);
         ui.vertical(|ui| {
-            settings_field_row(ui, if en { "Web key" } else { "网页密钥" }, |ui| {
+            settings_field_row(ui, if en { "Web admin key" } else { "网页管理密钥" }, |ui| {
                 let enabled = self.general_web_key.loaded()
                     && !self.general_web_key.busy()
                     && !api.committing;
@@ -926,7 +926,7 @@ impl Settings {
                     &mut self.general_web_key.value,
                     ui.available_width().min(420.),
                     enabled,
-                    if en { "Enter a web key" } else { "输入网页密钥" },
+                    if en { "Enter a web key" } else { "输入网页管理密钥" },
                 );
                 if self.general_web_key.changed()
                     && (response.lost_focus()

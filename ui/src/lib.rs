@@ -494,7 +494,7 @@ impl YoungApp {
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut self.password)
                         .password(true)
-                        .hint_text(if en { "Admin password" } else { "管理密码" })
+                        .hint_text(if en { "Admin key" } else { "管理密钥" })
                         .vertical_align(egui::Align::Center)
                         .desired_width(width),
                 );

@@ -5,11 +5,12 @@ const submit = form.querySelector('button');
 const status = document.getElementById('status');
 const error = document.getElementById('error');
 const retry = document.getElementById('retry');
-const starting = en ? 'Starting Young Router…' : '正在启动管理界面…';
+const progress = document.getElementById('progress');
+const starting = en ? 'Starting management interface…' : '正在启动管理界面…';
 if (en) {
   document.documentElement.lang = 'en';
-  document.title = document.querySelector('h1').textContent = 'Young Router';
-  form.querySelector('label').textContent = 'Admin password';
+  document.title = document.querySelector('h1').textContent = 'Sign in';
+  form.querySelector('label').textContent = 'Web admin key';
   submit.textContent = 'Sign in';
   retry.textContent = 'Retry';
   status.textContent = starting;
@@ -26,6 +27,9 @@ async function loadUi() {
     });
     const timer = setTimeout(() => controller.abort(), 30000);
     try {
+      progress.hidden = false;
+      progress.removeAttribute('value');
+      status.textContent = en ? 'Loading interface code from CDN…' : '正在从 CDN 加载界面代码…';
       const [ui, compressed] = await Promise.all([
         Promise.race([import(base + 'young_router_ui.js'), timeout]),
         fetch(base + 'young_router_ui_bg.wasm.gz', {
@@ -33,7 +37,26 @@ async function loadUi() {
         }),
       ]);
       if (!compressed.ok) throw new Error('CDN HTTP ' + compressed.status);
-      const body = compressed.body.pipeThrough(new DecompressionStream('gzip'));
+      const total = Number(compressed.headers.get('content-length')) || 0;
+      progress.max = total || 1;
+      const reader = compressed.body.getReader();
+      const chunks = [];
+      let loaded = 0;
+      while (true) {
+        const {done, value} = await Promise.race([reader.read(), timeout]);
+        if (done) break;
+        chunks.push(value);
+        loaded += value.byteLength;
+        if (total) progress.value = loaded;
+        const current = (loaded / 1048576).toFixed(1);
+        const expected = total ? (total / 1048576).toFixed(1) + ' MB' : '…';
+        status.textContent = en
+          ? 'Downloading UI assets ' + current + ' / ' + expected
+          : '正在下载界面资源 ' + current + ' / ' + expected;
+      }
+      progress.removeAttribute('value');
+      status.textContent = en ? 'Starting interface…' : '正在启动界面…';
+      const body = new Blob(chunks).stream().pipeThrough(new DecompressionStream('gzip'));
       await ui.default({module_or_path: new Response(body, {
         headers: {'Content-Type': 'application/wasm'},
       })});
@@ -45,6 +68,9 @@ async function loadUi() {
       clearTimeout(timer);
     }
   }
+  progress.hidden = false;
+  progress.removeAttribute('value');
+  status.textContent = en ? 'Loading interface from the original server…' : '正在从原站加载界面…';
   const [ui, wasm] = await Promise.all([
     import('./young_router_ui.js'), fetch('./young_router_ui_bg.wasm'),
   ]);
@@ -85,7 +111,8 @@ async function authenticate(path, params) {
   }
 
   form.hidden = true;
-  status.textContent = starting;
+  status.textContent = en ? 'Checking the admin key…' : '正在检查管理密钥…';
+  document.title = en ? 'Young Router' : '漾路由 · Young Router';
   try {
     const start = await loadUi();
     await start(document.getElementById('canvas'));
