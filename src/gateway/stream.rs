@@ -255,8 +255,7 @@ fn heavy_replay_with_weight(body: &Value, threshold: f64, weight: usize) -> bool
         && (weight as f64 >= threshold || replay_text_chars(body) as f64 >= threshold / 2.0)
 }
 
-#[cfg(test)]
-fn heavy_replay(body: &Value, threshold: f64) -> bool {
+pub(super) fn heavy_replay(body: &Value, threshold: f64) -> bool {
     heavy_replay_with_weight(
         body,
         threshold,

@@ -105,6 +105,18 @@
     "unit_zh": "秒"
   },
   {
+    "key": "YOUNG_ROUTER_AUTO_STREAM_NON_STREAMING",
+    "category": "Timeouts",
+    "label": "Auto-stream upstream",
+    "kind": "bool",
+    "default": "1",
+    "help": "For supported non-streaming requests, read the upstream response as a stream and return one complete JSON response to the client.",
+    "category_zh": "超时",
+    "label_zh": "非流式转流式",
+    "help_zh": "客户端请求非流式回复时，路由器从支持流式输出的上游分段接收内容，合并后向客户端返回完整的 JSON。",
+    "unit_zh": ""
+  },
+  {
     "key": "YOUNG_ROUTER_STREAM_HEDGE_ENABLED",
     "category": "Timeouts",
     "label": "Parallel requests",

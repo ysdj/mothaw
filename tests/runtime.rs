@@ -8,6 +8,8 @@ mod audio;
 mod audio_generation;
 #[path = "runtime/auth_headers.rs"]
 mod auth_headers;
+#[path = "runtime/auto_stream.rs"]
+mod auto_stream;
 #[path = "runtime/balance.rs"]
 mod balance;
 #[path = "runtime/browser_compat.rs"]

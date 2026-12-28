@@ -21,6 +21,7 @@ use subtle::ConstantTimeEq;
 mod antigravity;
 mod audio;
 mod audio_generation;
+mod auto_stream;
 mod browser_compat;
 mod capability_state;
 mod codex_contract;
@@ -1581,7 +1582,20 @@ async fn serve_inner(
             client_body = prepared;
         }
     }
-    let timers = stream::Timers::new_cached(&app.settings, &mut client_body, streaming);
+    let auto_stream = !streaming
+        && matches!(operation, "messages" | "chat/completions" | "responses")
+        && gemini_client.is_none()
+        && !client_has_audio
+        && !audio_compaction
+        && !image_generation_tool_request
+        && client_body["background"] != true
+        && client_body["audio"].is_null()
+        && !client_body["modalities"]
+            .as_array()
+            .is_some_and(|values| values.iter().any(|value| value != "text"))
+        && app.settings.auto_stream_non_streaming();
+    let timers =
+        stream::Timers::new_cached(&app.settings, &mut client_body, streaming || auto_stream);
     let gemini_log_body = gemini_client
         .as_ref()
         .map(|gemini| generation_request.as_ref().unwrap_or(&gemini.body));
@@ -1644,10 +1658,49 @@ async fn serve_inner(
     let dispatch_generation_request = generation_request.clone();
     let dispatch_generation_followup = std::sync::Arc::downgrade(&generation_followup_slot);
     let dispatch_gemini_origin = gemini_recovery_origin.clone();
+    // Claude retries a stalled stream with a non-streaming Messages request.
+    let messages = operation == "messages";
+    let hedge_eligible = (streaming
+        || (messages && stream::heavy_replay(&client_body, app.settings.heavy_replay_threshold())))
+        && (!messages
+            || (file_owner.is_none()
+                && client_body["container"].is_null()
+                && client_body["mcp_servers"]
+                    .as_array()
+                    .is_none_or(Vec::is_empty)))
+        && upload.is_none()
+        && !direct
+        && !media
+        && !native_operation
+        && !search
+        && hedge::cache_allows_race(&name, client_wire, &client_body)
+        && client_wire != Wire::Images
+        && !client_body["litellm_metadata"]["_young_router_head_hedge_attempt"]
+            .as_bool()
+            .unwrap_or(false)
+        && !client_body["metadata"]["_young_router_head_hedge_attempt"]
+            .as_bool()
+            .unwrap_or(false)
+        && cfg
+            .routes
+            .iter()
+            .filter(|route| {
+                route.name == name
+                    && !route.video()
+                    && !route.audio
+                    && (!route.image() || image_generation_tool_request)
+            })
+            .count()
+            > 1;
+    let hedge_delay = hedge_eligible
+        .then(|| hedge::delay(&app.settings, &mut client_body, timers.start_limit()))
+        .flatten();
+    let hedge_messages = messages && hedge_delay.is_some();
     let dispatch_once = std::sync::Arc::new(
         move |claims: std::sync::Arc<hedge::Claims>,
               body_override: Option<Value>,
-              internal_followup: bool| {
+              internal_followup: bool,
+              sibling: bool| {
             let app = dispatch_app.clone();
             let request_path = dispatch_path.clone();
             let cfg = dispatch_cfg.clone();
@@ -3153,6 +3206,15 @@ async fn serve_inner(
                                         .filter(|state| !state.marker.is_empty());
                             }
                             let is_stream = native_gemini.as_ref().map_or(streaming, |native| native.target().is_streaming());
+                            let collect_stream = auto_stream && !internal_followup
+                                && native_gemini.is_none() && !route.image() && !route.video() && !route.audio
+                                && matches!(wire, Wire::Messages | Wire::Chat | Wire::Responses)
+                                && !reasoning_capability::should_fake_stream(
+                                    &cfg.model_cost, &Value::String(route.stored_model.clone()), &Value::Bool(true)
+                                ).fake;
+                            if collect_stream {
+                                auto_stream::prepare(&mut translated, wire);
+                            }
                             if wire == Wire::Responses {
                                 let fake_stream = reasoning_capability::should_fake_stream(
                                     &cfg.model_cost,
@@ -3206,15 +3268,16 @@ async fn serve_inner(
                                 .get("user-agent")
                                 .and_then(|value| value.to_str().ok())
                                 .filter(|value| !value.trim().is_empty());
+                            let header_request = if collect_stream { &translated } else { &client_body };
                             let response_headers = if client_wire == Wire::Responses {
                                 crate::responses_request::response_request_headers(
-                                    &client_body,
+                                    header_request,
                                     &headers,
                                     audio_compaction,
                                 )
                             } else {
                                 crate::responses_request::with_streaming_plaintext_headers(
-                                    &client_body,
+                                    header_request,
                                 )
                                 .unwrap_or_default()
                             };
@@ -3407,7 +3470,9 @@ async fn serve_inner(
                                     }
                                 })
                                 .flatten();
-                            let request_timeout = if image_bridge {
+                            let request_timeout = if sibling && hedge_messages && !streaming {
+                                Some(hedge::messages_sibling_limit(timers.request))
+                            } else if image_bridge {
                                 bridge_timeout
                             } else {
                                 timers.request
@@ -3415,7 +3480,9 @@ async fn serve_inner(
                             if let Some(timeout) = request_timeout {
                                 builder = builder.timeout(timeout);
                             }
-                            let timeout = if image_bridge {
+                            let timeout = if sibling && hedge_messages {
+                                Some(hedge::messages_sibling_limit(timers.start_limit()))
+                            } else if image_bridge {
                                 bridge_timeout
                             } else {
                                 timers.start_limit()
@@ -3491,12 +3558,42 @@ async fn serve_inner(
                             let mut up_headers = up.headers().clone();
                             let mut consumed_error_body = None;
                             let mut checked_json = None;
+                            if collect_stream && status.is_success() && up_headers.get("content-type")
+                                .and_then(|v| v.to_str().ok()).is_some_and(|s| s.contains("text/event-stream"))
+                            {
+                                up_headers.insert("content-type", axum::http::HeaderValue::from_static("application/json"));
+                                match auto_stream::read(&mut up, wire, deadline, timers.gap()).await {
+                                    Ok(bytes) => checked_json = Some(Ok(bytes)),
+                                    Err((code, bytes)) => {
+                                        status = code;
+                                        consumed_error_body = Some(bytes);
+                                    }
+                                }
+                            }
+                            if hedge_messages && !internal_followup && !is_stream && status.is_success() && wire == Wire::Messages {
+                                // A successful header cannot settle the race or update affinity.
+                                let bytes = match checked_json.take() {
+                                    Some(bytes) => bytes,
+                                    None => read_response_bytes(&mut up).await,
+                                };
+                                if bytes.as_ref().ok().is_some_and(|body| hedge::complete_message(body)) {
+                                    checked_json = Some(bytes);
+                                } else {
+                                    status = StatusCode::BAD_GATEWAY;
+                                    consumed_error_body = Some(axum::body::Bytes::from_static(
+                                        br#"{"error":{"type":"api_error","message":"Incomplete upstream Messages response"}}"#,
+                                    ));
+                                }
+                            }
                             if status.is_success() && !is_stream && !direct && !native_operation
                                 && matches!(operation, "chat/completions" | "responses")
                                 && native_gemini.is_none()
                                 && up_headers.get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|s| s.contains("application/json"))
                             {
-                                let bytes = read_response_bytes(&mut up).await;
+                                let bytes = match checked_json.take() {
+                                    Some(bytes) => bytes,
+                                    None => read_response_bytes(&mut up).await,
+                                };
                                 if let Ok(data) = &bytes
                                     && let Ok(value) = serde_json::from_slice::<Value>(data)
                                     && let Some(reason) = stream::rejected_answer(&value)
@@ -3975,6 +4072,11 @@ async fn serve_inner(
                                                     } else {
                                                         replay::StartFrame::Continue
                                                     }
+                                                } else if hedge_messages && wire == Wire::Messages
+                                                    && hedge::messages_opening(frame)
+                                                {
+                                                    frame_start += len + separator;
+                                                    continue;
                                                 } else if stream::has_data(frame) {
                                                     replay::StartFrame::Visible
                                                 } else {
@@ -7046,6 +7148,7 @@ async fn serve_inner(
                     std::sync::Arc::new(hedge::Claims::default()),
                     Some(dispatch_body),
                     true,
+                    false,
                 )
                 .await;
                 let status = response.status();
@@ -7127,7 +7230,8 @@ async fn serve_inner(
                     if !continuation {
                         claims.try_claim(&failed_route);
                     }
-                    let response = dispatch_retry(claims.clone(), body_override, false).await;
+                    let response =
+                        dispatch_retry(claims.clone(), body_override, false, false).await;
                     let selected = claims.snapshot().last().cloned();
                     (response, selected)
                 })
@@ -7145,41 +7249,14 @@ async fn serve_inner(
                 let dispatch_retry = dispatch_retry.clone();
                 Box::pin(async move {
                     let claims = std::sync::Arc::new(hedge::Claims::default());
-                    let response = dispatch_retry(claims.clone(), body_override, false).await;
+                    let response =
+                        dispatch_retry(claims.clone(), body_override, false, false).await;
                     let selected = claims.snapshot().last().cloned();
                     (response, selected)
                 })
             });
         *system_prompt_retry_slot.lock().unwrap() = Some(retry);
     }
-    let hedge_eligible = streaming
-        && upload.is_none()
-        && !direct
-        && !media
-        && !native_operation
-        && !search
-        && hedge::cache_allows_race(&name, client_wire, &client_body)
-        && client_wire != Wire::Images
-        && !client_body["litellm_metadata"]["_young_router_head_hedge_attempt"]
-            .as_bool()
-            .unwrap_or(false)
-        && !client_body["metadata"]["_young_router_head_hedge_attempt"]
-            .as_bool()
-            .unwrap_or(false)
-        && cfg
-            .routes
-            .iter()
-            .filter(|route| {
-                route.name == name
-                    && !route.video()
-                    && !route.audio
-                    && (!route.image() || image_generation_tool_request)
-            })
-            .count()
-            > 1;
-    let hedge_delay = hedge_eligible
-        .then(|| hedge::delay(&app.settings, &mut client_body, timers.start_limit()))
-        .flatten();
     let recovery_eligible = streaming
         && upload.is_none()
         && !direct
@@ -7201,12 +7278,12 @@ async fn serve_inner(
         async move {
             let claims = std::sync::Arc::new(hedge::Claims::default());
             let response = if let Some(delay) = hedge_delay {
-                let mut primary = Box::pin(dispatch_once(claims.clone(), None, false));
+                let mut primary = Box::pin(dispatch_once(claims.clone(), None, false, false));
                 if let Ok(response) = tokio::time::timeout(delay, &mut primary).await {
                     response
                 } else {
                     let before = claims.snapshot();
-                    let mut sibling = Box::pin(dispatch_once(claims.clone(), None, false));
+                    let mut sibling = Box::pin(dispatch_once(claims.clone(), None, false, true));
                     tokio::select! {
                         response = &mut sibling => {
                             if response.status().is_success() {
@@ -7238,7 +7315,7 @@ async fn serve_inner(
                     }
                 }
             } else {
-                dispatch_once(claims.clone(), None, false).await
+                dispatch_once(claims.clone(), None, false, false).await
             };
             let status = response.status();
             let local_timeout = response.extensions().get::<LocalStreamTimeout>().is_some();
@@ -7864,6 +7941,7 @@ async fn serve_inner(
                     let mut probe = Box::pin(dispatch_once(
                         probe_claims.clone(),
                         Some(probe_body.clone()),
+                        false,
                         false,
                     ));
                     let probe_interval =

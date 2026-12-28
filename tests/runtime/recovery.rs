@@ -431,6 +431,152 @@ async fn stream_hedge_races_a_slow_primary_with_separate_credentials_and_charges
 }
 
 #[tokio::test]
+async fn heavy_messages_hedge_waits_for_content_and_complete_json() {
+    for auto_stream in [true, false] {
+        verify_heavy_messages_hedge(auto_stream).await;
+    }
+}
+
+async fn verify_heavy_messages_hedge(auto_stream: bool) {
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new()
+        .fallback(
+            |State(calls): State<Arc<Mutex<Vec<String>>>>, uri: Uri, Json(body): Json<Value>| async move {
+                let route = uri.path().split('/').nth(1).unwrap().to_owned();
+                calls.lock().unwrap().push(route.clone());
+                if body["stream"] == true {
+                    let start = format!("event: message_start\ndata: {}\n\n", json!({
+                        "type":"message_start", "message":{"type":"message","id":route,"role":"assistant","content":[]}
+                    }));
+                    let events = async_stream::stream! {
+                        yield Ok::<_, std::convert::Infallible>(start);
+                        yield Ok("event: ping\ndata: {\"type\":\"ping\"}\n\n".repeat(22));
+                        yield Ok(": keepalive\n\n".repeat(22));
+                        yield Ok(format!("event: content_block_start\ndata: {}\n\n", json!({
+                            "type":"content_block_start","index":0,"content_block":{"type":"text","text":""}
+                        })));
+                        yield Ok(format!("event: content_block_delta\ndata: {}\n\n", json!({
+                            "type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":""}
+                        })));
+                        if route == "slow" {
+                            let wait = if body["max_tokens"] == 100 { 2000 } else { 300 };
+                            tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+                        } else if body["max_tokens"] == 101 {
+                            return;
+                        }
+                        for event in [
+                            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":route}}),
+                            json!({"type":"content_block_stop","index":0}),
+                            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+                            json!({"type":"message_stop"}),
+                        ] {
+                            yield Ok(format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap()));
+                        }
+                    };
+                    return Response::builder().header("content-type", "text/event-stream")
+                        .body(Body::from_stream(events)).unwrap();
+                }
+                if route == "fast" && body["max_tokens"] == 101 {
+                    return Json(json!({"type":"message","content":[]})).into_response();
+                }
+                let bytes = async_stream::stream! {
+                    yield Ok::<_, std::convert::Infallible>(" ".to_owned());
+                    if route == "slow" {
+                        let wait = if body["max_tokens"] == 100 { 2000 } else { 300 };
+                        tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+                    }
+                    yield Ok(json!({"type":"message", "role":"assistant", "id":route,
+                        "content":[{"type":"text","text":route}], "stop_reason":"end_turn"}).to_string());
+                };
+                Response::builder().header("content-type", "application/json")
+                    .body(Body::from_stream(bytes)).unwrap()
+            },
+        )
+        .with_state(calls.clone());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("router.yaml"), format!(
+        concat!(
+            "general_settings: {{master_key: client}}\nmodel_list:\n",
+            "  - model_name: claude-opus-5-6\n",
+            "    litellm_params: {{model: anthropic/claude-opus-5-6, api_key: a, api_base: http://{addr}/slow, order: 0}}\n",
+            "    model_info: {{id: a1b2c3d4, upstream_url_surface: anthropic, upstream_protocol_mode: fixed}}\n",
+            "  - model_name: claude-opus-5-6\n",
+            "    litellm_params: {{model: anthropic/claude-opus-5-6, api_key: b, api_base: http://{addr}/fast, order: 1}}\n",
+            "    model_info: {{id: b1b2c3d4, upstream_url_surface: anthropic, upstream_protocol_mode: fixed}}\n",
+            "  - model_name: gpt-image-1\n",
+            "    litellm_params: {{model: openai/gpt-image-1, api_key: c, api_base: http://{addr}/media}}\n",
+            "    model_info: {{id: c1b2c3d4, mode: image_generation}}\n",
+        ), addr=addr
+    )).unwrap();
+    fs::write(
+        dir.path().join("runtime-settings.env"),
+        format!(
+            concat!(
+                "YOUNG_ROUTER_HEAVY_REPLAY_STREAM_START_THRESHOLD_BYTES=8192\n",
+                "YOUNG_ROUTER_STREAM_HEDGE_DELAY_SECONDS=0.08\n",
+                "YOUNG_ROUTER_HEAD_HEDGE_ABANDONED_FAILURES=3\n",
+                "YOUNG_ROUTER_AUTO_STREAM_NON_STREAMING={}\n",
+            ),
+            auto_stream
+        ),
+    )
+    .unwrap();
+    let server = Server::launch(dir);
+    for (stream, max_tokens, size, winner) in [
+        (false, 102, 5, "slow"),
+        (false, 103, 16384, "slow"),
+        (false, 104, 16384, "slow"),
+        (false, 101, 16384, "slow"),
+        (false, 100, 16384, "fast"),
+        (true, 100, 16384, "fast"),
+    ] {
+        calls.lock().unwrap().clear();
+        let started = std::time::Instant::now();
+        let mut request = json!({
+            "model":"claude-opus-5-6", "stream":stream, "max_tokens":max_tokens,
+            "messages":[{"role":"user","content":"x".repeat(size)}]
+        });
+        if max_tokens == 103 {
+            request["container"] = json!("cntr_test");
+        } else if max_tokens == 104 {
+            request["mcp_servers"] =
+                json!([{"type":"url", "url":"http://127.0.0.1/fixture", "name":"test"}]);
+        }
+        let response = server
+            .http
+            .post(format!("{}/v1/messages", server.base))
+            .bearer_auth("client")
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body = response.text().await.unwrap();
+        if size == 5 || matches!(max_tokens, 103 | 104) {
+            assert_eq!(*calls.lock().unwrap(), ["slow"]);
+        } else {
+            assert_eq!(*calls.lock().unwrap(), ["slow", "fast"]);
+        }
+        assert!(started.elapsed() < std::time::Duration::from_millis(1500));
+        if stream {
+            assert_eq!(body.matches("event: message_start").count(), 1);
+            assert_eq!(body.matches("event: ping").count(), 22);
+            assert_eq!(body.matches("event: message_stop").count(), 1);
+            assert!(body.contains("fast"));
+            assert!(!body.contains("slow"));
+        } else {
+            let value: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(value["content"][0]["text"], winner);
+            assert_eq!(value["stop_reason"], "end_turn");
+        }
+    }
+    task.abort();
+}
+
+#[tokio::test]
 async fn a_sole_route_stream_start_timeout_is_not_parked() {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let (server, task) = stream_fixture(

@@ -56,6 +56,41 @@ fn image_request(body: &Value) -> bool {
         .any(|marker| model.contains(marker))
 }
 
+pub(super) fn messages_sibling_limit(limit: Option<Duration>) -> Duration {
+    let cap = Duration::from_secs(60);
+    limit.unwrap_or(cap).min(cap)
+}
+
+pub(super) fn complete_message(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(bytes).is_ok_and(|value| {
+        value["type"] == "message"
+            && value["content"].is_array()
+            && value["stop_reason"].is_string()
+    })
+}
+
+pub(super) fn messages_opening(frame: &[u8]) -> bool {
+    let Some(event) = super::replay::frame_json(frame) else {
+        return false;
+    };
+    match event["type"].as_str() {
+        Some("message_start" | "ping" | "content_block_stop" | "message_delta") => true,
+        Some("content_block_delta") => event["delta"].as_object().is_some_and(|delta| {
+            delta.iter().all(|(key, value)| {
+                key == "type" || value.is_null() || value.as_str() == Some("")
+            })
+        }),
+        Some("content_block_start") => {
+            let block = &event["content_block"];
+            matches!(block["type"].as_str(), Some("text" | "thinking"))
+                && ["text", "thinking"]
+                    .iter()
+                    .all(|key| block[*key].as_str().is_none_or(str::is_empty))
+        }
+        _ => false,
+    }
+}
+
 pub(super) fn cache_allows_race(name: &str, wire: super::Wire, body: &Value) -> bool {
     if !crate::affinity::has_prompt_cache_key(body) {
         return true;

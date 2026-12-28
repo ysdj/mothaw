@@ -509,6 +509,7 @@ async fn runtime_schema_round_trip_redaction_and_disk_conflict() {
     const OLLAMA: &str = "YOUNG_ROUTER_DSH_VISION_ROUTER_LOCAL_OLLAMA_ENABLED";
     const LOG: &str = "YOUNG_ROUTER_LOG_MAX_BYTES";
     const ENABLED: &str = "YOUNG_ROUTER_STREAM_HEDGE_ENABLED";
+    const AUTO_STREAM: &str = "YOUNG_ROUTER_AUTO_STREAM_NON_STREAMING";
     const POLICY: &str = "YOUNG_ROUTER_RECOVERY_POLICY_NETWORK";
     const DIR: &str = "YOUNG_ROUTER_CODEX_IMAGE_CONTEXT_DATA_DIR";
     const WEB: &str = "YOUNG_ROUTER_WEB_PASSWORD";
@@ -525,6 +526,18 @@ async fn runtime_schema_round_trip_redaction_and_disk_conflict() {
         &settings_override,
     );
     let cookie = server.login_cookie().await;
+    let initial_snapshot = server.ipc(&cookie, "snapshot", json!({})).await;
+    let runtime = &initial_snapshot["result"]["snapshot"]["domains"]["runtime"];
+    let toggle = runtime["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|field| field["key"] == AUTO_STREAM)
+        .unwrap();
+    assert_eq!(toggle["kind"], "toggle");
+    assert_eq!(toggle["label_zh"], "非流式转流式");
+    assert_eq!(toggle["default"], "1");
+    assert_eq!(toggle["value"], "1");
     for invalid in [
         json!({(LOG):"0.2"}),
         json!({(LOG):"NaN"}),
@@ -555,8 +568,10 @@ async fn runtime_schema_round_trip_redaction_and_disk_conflict() {
     assert_eq!(config_staged["present"], true, "{config_staged}");
     assert!(!config_staged.to_string().contains("fixture-#secret"));
     let config_revision = config_staged["revision"].as_u64().unwrap();
-    let patch =
-        json!({(LOG):"2.5",(ENABLED):"Off",(POLICY):"ERROR",(DIR):"data dir",(OLLAMA):"on"});
+    let patch = json!({
+        (LOG):"2.5", (ENABLED):"Off", (AUTO_STREAM):"0",
+        (POLICY):"ERROR", (DIR):"data dir", (OLLAMA):"on"
+    });
     let staged=server.ipc(&cookie,"dispatch",json!({"revision":config_revision,"action":{"domain":"runtime","type":"patch","payload":{"values":patch}}})).await;
     assert_eq!(staged["ok"], true);
     assert!(!staged.to_string().contains("fixture-#secret"));
@@ -566,6 +581,7 @@ async fn runtime_schema_round_trip_redaction_and_disk_conflict() {
     assert_eq!(values[CONFIG], "configured");
     assert_eq!(values[BACKEND], "api");
     assert_eq!(values[ENABLED], "0");
+    assert_eq!(values[AUTO_STREAM], "0");
     assert_eq!(values[POLICY], "error");
     assert_eq!(values[DIR], "data dir");
     assert_eq!(fs::read_to_string(&path).unwrap(), initial);
@@ -585,6 +601,7 @@ async fn runtime_schema_round_trip_redaction_and_disk_conflict() {
     assert!(disk.starts_with(initial));
     assert!(!disk.contains("test-pass"));
     assert!(disk.contains(&format!("{LOG}=2621440")));
+    assert!(disk.contains(&format!("{AUTO_STREAM}=0")));
     assert!(!disk.contains(BACKEND));
     let encoded = disk
         .lines()
@@ -610,6 +627,7 @@ async fn runtime_schema_round_trip_redaction_and_disk_conflict() {
     assert_eq!(values[BACKEND], "local");
     assert_eq!(values[OLLAMA], "on");
     assert_eq!(values[LOG], "2.5");
+    assert_eq!(values[AUTO_STREAM], "0");
     let resumed_revision = snap["result"]["snapshot"]["revision"].as_u64().unwrap();
     let staged=server.ipc(&cookie,"dispatch",json!({"revision":resumed_revision,"action":{"domain":"runtime","type":"set_setting","payload":{"key":ENABLED,"value":true}}})).await;
     assert_eq!(staged["ok"], true, "{staged}");

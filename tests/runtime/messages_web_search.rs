@@ -190,13 +190,13 @@ async fn a_non_streaming_messages_side_query_prepends_the_blocks_and_search_coun
                 return Json(search_answer()).into_response();
             }
             assert!(path.ends_with("/chat/completions"), "unexpected path {path}");
-            assert_eq!(body["stream"], false);
-            Json(json!({
+            assert_eq!(body["stream"], true);
+            let event = json!({
                 "id": "c1",
-                "choices": [{"message": {"role": "assistant", "content": "hello"}, "finish_reason": "stop"}],
+                "choices": [{"index":0, "delta": {"role": "assistant", "content": "hello"}, "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 3, "completion_tokens": 2},
-            }))
-            .into_response()
+            });
+            ([("content-type", "text/event-stream")], format!("data: {event}\n\ndata: [DONE]\n\n")).into_response()
         }
     });
     let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });

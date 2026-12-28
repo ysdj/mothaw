@@ -17,6 +17,7 @@ const INTERVAL_KEYS: [&str; 2] = [
 ];
 const REQUEST: &str = "YOUNG_ROUTER_REQUEST_TIMEOUT_SECONDS";
 const STREAM: &str = "YOUNG_ROUTER_STREAM_START_TIMEOUT_SECONDS";
+const AUTO_STREAM_NON_STREAMING: &str = "YOUNG_ROUTER_AUTO_STREAM_NON_STREAMING";
 pub(crate) const HEAVY_START: &str = "YOUNG_ROUTER_HEAVY_REPLAY_STREAM_START_TIMEOUT_SECONDS";
 pub(crate) const HEAVY_BYTES: &str = "YOUNG_ROUTER_HEAVY_REPLAY_STREAM_START_THRESHOLD_BYTES";
 const HEAVY_BYTES_DEFAULT: f64 = 1024.0 * 1024.0;
@@ -128,6 +129,7 @@ fn environment(key: &str) -> Option<String> {
         | COMPACTION_START
         | STALL
         | KEEPALIVE
+        | AUTO_STREAM_NON_STREAMING
         | "YOUNG_ROUTER_WEBSOCKET_MAX_FRAME_BYTES"
         | "YOUNG_ROUTER_PROTOCOL_FALLBACK_TTL_SECONDS"
         | "YOUNG_ROUTER_SESSION_DEPLOYMENT_AFFINITY"
@@ -187,6 +189,7 @@ fn parse_with_environment(
             COMPACTION_START,
             STALL,
             KEEPALIVE,
+            AUTO_STREAM_NON_STREAMING,
             "YOUNG_ROUTER_WEBSOCKET_MAX_FRAME_BYTES",
             INTERVAL_KEYS[0],
             INTERVAL_KEYS[1],
@@ -333,6 +336,9 @@ impl Runtime {
     }
     pub fn stream_start_timeout(&self) -> Option<Duration> {
         self.timeout(STREAM)
+    }
+    pub(crate) fn auto_stream_non_streaming(&self) -> bool {
+        self.values.read().unwrap()[AUTO_STREAM_NON_STREAMING] == "1"
     }
     pub fn search_unsupported_ttl(&self) -> Duration {
         Duration::from_secs_f64(self.seconds(SEARCH))

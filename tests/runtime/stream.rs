@@ -2875,7 +2875,14 @@ async fn system_prompt_guard_non_streaming_retries_without_stream_options() {
     let raw = format!(
         "general_settings: {{master_key: client}}\nmodel_list:\n - model_name: Continue\n   litellm_params: {{model: openai/upstream-chat, api_key: k, api_base: http://{addr}/one}}\n   model_info: {{id: a1a1a1a1, order: 0, upstream_url_surface: openai/chat, upstream_protocol_mode: fixed}}\n - model_name: Continue\n   litellm_params: {{model: openai/upstream-chat, api_key: k, api_base: http://{addr}/two}}\n   model_info: {{id: b2b2b2b2, order: 1, upstream_url_surface: openai/chat, upstream_protocol_mode: fixed}}\n"
     );
-    let server = Server::start(&raw);
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("router.yaml"), raw).unwrap();
+    fs::write(
+        dir.path().join("runtime-settings.env"),
+        "YOUNG_ROUTER_AUTO_STREAM_NON_STREAMING=false\n",
+    )
+    .unwrap();
+    let server = Server::launch(dir);
     let response = server
         .http
         .post(format!("{}/v1/chat/completions", server.base))
