@@ -696,9 +696,14 @@ pub async fn ui() -> Response {
         .into_response()
 }
 pub async fn ui_bootstrap() -> Response {
+    let script = include_str!("../ui/assets/bootstrap.js");
+    let revision = std::env::var("YOUNG_ROUTER_WEB_CDN_COMMIT")
+        .ok()
+        .filter(|value| value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit()))
+        .unwrap_or_default();
     (
         [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        include_str!("../ui/assets/bootstrap.js"),
+        script.replace("__YR_CDN_COMMIT__", &revision),
     )
         .into_response()
 }

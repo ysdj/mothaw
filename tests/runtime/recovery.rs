@@ -555,6 +555,18 @@ async fn verify_heavy_messages_hedge(auto_stream: bool) {
             .unwrap();
         assert_eq!(response.status(), 200);
         let body = response.text().await.unwrap();
+        let rows = super::logs::request_records(&server);
+        for pending in rows.iter().filter(|row| row["status"] == "pending") {
+            assert!(
+                rows.iter().any(|r| r["request_id"] == pending["request_id"]
+                    && r["deployment_id"] == pending["deployment_id"]
+                    && matches!(
+                        r["status"].as_str(),
+                        Some("success" | "failure" | "aborted")
+                    )),
+                "unfinished attempt for stream={stream}, auto_stream={auto_stream}"
+            );
+        }
         if size == 5 || matches!(max_tokens, 103 | 104) {
             assert_eq!(*calls.lock().unwrap(), ["slow"]);
         } else {

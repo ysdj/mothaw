@@ -220,6 +220,7 @@ pub(super) async fn read(
     wire: Wire,
     mut deadline: Option<Instant>,
     idle: Option<Duration>,
+    attempt: &super::request_log::Attempt,
 ) -> Result<Bytes, (StatusCode, Bytes)> {
     let bad = |error| (StatusCode::BAD_GATEWAY, as_bytes(error));
     let timeout = || {
@@ -290,6 +291,7 @@ pub(super) async fn read(
                 _ => return Err(bad(invalid())),
             };
             if progress {
+                attempt.collecting();
                 deadline = idle.map(|gap| Instant::now() + gap);
             }
         }

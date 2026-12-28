@@ -1605,7 +1605,7 @@ async fn serve_inner(
     };
     let gemini_recovery_origin =
         gemini_log_body.map(|body| trace_details::GeminiTraceRequest::new(body, &path, Some(name)));
-    let request_log_slot = std::sync::Arc::new(std::sync::Mutex::new(None::<request_log::Attempt>));
+    let request_log_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
     let name = name.to_owned();
     let operation = operation.to_owned();
     let dispatch_app = app.clone();
@@ -3292,6 +3292,7 @@ async fn serve_inner(
                                 format!("{endpoint}{query}")
                             };
                             let mut builder = app.client.request(method.clone(), request_url);
+                            let mut upstream_stream = is_stream;
                             builder = if let Some(native) = native_gemini.as_ref() {
                                 builder.json(native.body())
                             } else if json_attempt
@@ -3330,13 +3331,10 @@ async fn serve_inner(
                                 } else {
                                     raw_base.clone()
                                 };
-                                if let Some(lifted) =
-                                    crate::responses_request::lift_extra_body_passthrough(&base)
-                                {
-                                    builder.json(&lifted)
-                                } else {
-                                    builder.json(&base)
-                                }
+                                let body = crate::responses_request::lift_extra_body_passthrough(&base)
+                                    .unwrap_or(base);
+                                upstream_stream = body["stream"] == true;
+                                builder.json(&body)
                             };
                             if let Some(native) = native_gemini.as_ref() {
                                 builder = builder.headers(native.headers(&route_key));
@@ -3489,6 +3487,7 @@ async fn serve_inner(
                             };
                             let deadline =
                                 timeout.map(|duration| tokio::time::Instant::now() + duration);
+                            request_attempt.sending(upstream_stream);
                             let mut up = match with_deadline(deadline, builder.send()).await {
                                 Ok(Ok(up)) => up,
                                 error => {
@@ -3558,11 +3557,17 @@ async fn serve_inner(
                             let mut up_headers = up.headers().clone();
                             let mut consumed_error_body = None;
                             let mut checked_json = None;
-                            if collect_stream && status.is_success() && up_headers.get("content-type")
-                                .and_then(|v| v.to_str().ok()).is_some_and(|s| s.contains("text/event-stream"))
-                            {
+                            let mime = up_headers.get("content-type").and_then(|v| v.to_str().ok())
+                                .unwrap_or_default().split(';').next().unwrap_or_default().trim();
+                            let sse = mime.eq_ignore_ascii_case("text/event-stream");
+                            if sse {
+                                request_attempt.response_format("sse");
+                            } else if mime.eq_ignore_ascii_case("application/json") {
+                                request_attempt.response_format("json");
+                            }
+                            if collect_stream && status.is_success() && sse {
                                 up_headers.insert("content-type", axum::http::HeaderValue::from_static("application/json"));
-                                match auto_stream::read(&mut up, wire, deadline, timers.gap()).await {
+                                match auto_stream::read(&mut up, wire, deadline, timers.gap(), &request_attempt).await {
                                     Ok(bytes) => checked_json = Some(Ok(bytes)),
                                     Err((code, bytes)) => {
                                         status = code;

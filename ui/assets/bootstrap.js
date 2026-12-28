@@ -15,6 +15,43 @@ if (en) {
   status.textContent = starting;
 }
 
+const cdnCommit = '__YR_CDN_COMMIT__';
+
+async function loadUi() {
+  if (/^[a-f0-9]{40}$/i.test(cdnCommit) && 'DecompressionStream' in window) {
+    const base = 'https://cdn.jsdelivr.net/gh/ysdj/young-router@' + cdnCommit + '/';
+    const controller = new AbortController();
+    const timeout = new Promise((_, reject) => {
+      controller.signal.addEventListener('abort', () => reject(controller.signal.reason));
+    });
+    const timer = setTimeout(() => controller.abort(), 30000);
+    try {
+      const [ui, compressed] = await Promise.all([
+        Promise.race([import(base + 'young_router_ui.js'), timeout]),
+        fetch(base + 'young_router_ui_bg.wasm.gz', {
+          credentials: 'omit', referrerPolicy: 'no-referrer', signal: controller.signal,
+        }),
+      ]);
+      if (!compressed.ok) throw new Error('CDN HTTP ' + compressed.status);
+      const body = compressed.body.pipeThrough(new DecompressionStream('gzip'));
+      await ui.default({module_or_path: new Response(body, {
+        headers: {'Content-Type': 'application/wasm'},
+      })});
+      return ui.start;
+    } catch (cause) {
+      controller.abort();
+      console.warn('Loading Young Router from origin', cause);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  const [ui, wasm] = await Promise.all([
+    import('./young_router_ui.js'), fetch('./young_router_ui_bg.wasm'),
+  ]);
+  await ui.default({module_or_path: wasm});
+  return ui.start;
+}
+
 async function authenticate(path, params) {
   error.textContent = '';
   submit.disabled = true;
@@ -50,8 +87,7 @@ async function authenticate(path, params) {
   form.hidden = true;
   status.textContent = starting;
   try {
-    const {default: init, start} = await import('./young_router_ui.js');
-    await init();
+    const start = await loadUi();
     await start(document.getElementById('canvas'));
     document.getElementById('loading').remove();
   } catch (cause) {

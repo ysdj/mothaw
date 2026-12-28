@@ -321,7 +321,7 @@ async fn fully_cooled_down_group_logs_no_available_deployment_routing_state() {
     let _ = std::fs::remove_file(&cooldown_file);
 }
 
-fn request_records(server: &Server) -> Vec<serde_json::Value> {
+pub(super) fn request_records(server: &Server) -> Vec<serde_json::Value> {
     super::runtime_store::read_records(&server.dir.path().join("recent-requests.jsonl"), 10_000)
         .unwrap()
         .into_iter()
@@ -372,7 +372,11 @@ async fn successful_non_streaming_request_logs_terminal_usage_and_route_fields()
         .expect("pending pre-call row");
     assert_eq!(pending["request_id"], records.last().unwrap()["request_id"]);
     assert_eq!(pending["started_at"], pending["ts"]);
+    assert_eq!(pending["stream"], false);
+    assert_eq!(pending["upstream_stream"], true);
     let terminal = records.last().expect("terminal request row");
+    assert_eq!(terminal["upstream_stream"], true);
+    assert_eq!(terminal["upstream_format"], "json");
     assert_eq!(terminal["status"], "success");
     assert_eq!(terminal["deployment_id"], "a1111111");
     assert_eq!(terminal["provider"], "provider-a");

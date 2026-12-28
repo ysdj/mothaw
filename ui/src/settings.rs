@@ -7000,6 +7000,22 @@ fn row_log_detail(row: &Value, tab: &str, en: bool) -> String {
         }
     }
     if let Some(request) = &presentation {
+        if row["stream"] == false && row["upstream_stream"] == true {
+            details.push(
+                match (row["upstream_format"].as_str(), en) {
+                    (Some("sse"), true) => "Client JSON · upstream SSE",
+                    (Some("sse"), false) => "客户端非流式 · 上游返回 SSE",
+                    (Some("json"), true) => "Requested a stream · upstream returned JSON",
+                    (Some("json"), false) => "已请求流式 · 上游返回 JSON",
+                    (_, true) => "Client JSON · requested upstream stream",
+                    (_, false) => "客户端非流式 · 已向上游请求流式",
+                }
+                .into(),
+            );
+        }
+        if row["call_type"] == "count_tokens" {
+            details.push(if en { "Token count" } else { "令牌计数" }.into());
+        }
         if request.status == if en { "Not used" } else { "未采用" } {
             details.push(
                 if en {
@@ -7151,6 +7167,8 @@ fn row_log_detail(row: &Value, tab: &str, en: bool) -> String {
             "client_surface",
             "upstream_surface",
             "stream",
+            "upstream_stream",
+            "upstream_format",
             "duration_ms",
             "time_to_first_token_ms",
             "usage",
@@ -7268,6 +7286,18 @@ fn log_cell(row: &Value, field: &str, en: bool) -> String {
             }
         }
         "mode" => match row["stream"].as_bool() {
+            Some(false) if row["upstream_stream"] == true => if en {
+                "JSON→Stream"
+            } else {
+                "非流式→流式"
+            }
+            .into(),
+            Some(true) if row["upstream_stream"] == false => if en {
+                "Stream→JSON"
+            } else {
+                "流式→非流式"
+            }
+            .into(),
             Some(true) => if en { "Streaming" } else { "流式" }.into(),
             Some(false) => if en { "Non-streaming" } else { "非流式" }.into(),
             None => first_log_value(row, &["mode"]),
@@ -7412,7 +7442,7 @@ fn log_columns(tab: &str, en: bool, rows: &[&Value]) -> Vec<(&'static str, f32, 
             let mut columns = vec![
                 (label("LOCAL TIME", "本地时间"), 120., "time"),
                 (label("PROTOCOL", "协议"), 90., "protocol"),
-                (label("MODE", "模式"), 96., "mode"),
+                (label("MODE", "模式"), 122., "mode"),
                 (label("Client model", "客户端模型"), 150., "client_model"),
                 (label("Upstream model", "上游模型"), 150., "upstream_model"),
                 (label("Provider", "供应商"), 78., "provider"),
@@ -8963,6 +8993,19 @@ fn a_log_cell_is_cut_with_an_ellipsis_only_when_the_column_cannot_hold_it() {
     assert!(!roomy);
     assert_eq!(rows, 1);
     assert_eq!(character, Some('…'));
+}
+
+#[test]
+fn request_log_shows_actual_stream_dispatch() {
+    let mut row = json!({"stream":false,"status":"pending"});
+    assert_eq!(log_cell(&row, "mode", false), "非流式");
+    row["upstream_stream"] = json!(true);
+    assert_eq!(log_cell(&row, "mode", false), "非流式→流式");
+    assert_eq!(log_cell(&row, "mode", true), "JSON→Stream");
+    row["upstream_format"] = json!("json");
+    assert!(log_cell(&row, "detail", false).contains("上游返回 JSON"));
+    row["upstream_format"] = json!("sse");
+    assert!(log_cell(&row, "detail", false).contains("上游返回 SSE"));
 }
 
 #[test]

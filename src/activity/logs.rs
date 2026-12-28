@@ -1372,6 +1372,14 @@ fn mode_named_by_filter(needle: &str) -> Option<bool> {
 }
 
 fn record_matches_filter(record: &Value, needle: &str, tab: &str) -> bool {
+    if tab == "requests"
+        && matches!(
+            needle,
+            "非流式转流式" | "非流转流" | "非流式→流式" | "auto-stream"
+        )
+    {
+        return record["stream"] == false && record["upstream_stream"] == true;
+    }
     if canonical_json_text(record).to_lowercase().contains(needle) {
         return true;
     }
@@ -2835,6 +2843,8 @@ fn safe_request_record(
         "client_surface",
         "upstream_surface",
         "stream",
+        "upstream_stream",
+        "upstream_format",
         "call_type",
         "duration_ms",
         "time_to_first_token_ms",

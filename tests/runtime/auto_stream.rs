@@ -106,6 +106,18 @@ async fn stream_upstream_only_and_return_one_complete_json_object() {
                     .contains("application/json")
             );
             let body: Value = result.json().await.unwrap();
+            let rows = super::logs::request_records(&server);
+            let row = rows.last().unwrap();
+            assert_eq!(row["status"], "success", "{path}");
+            assert_eq!(row["stream"], false, "{path}");
+            assert_eq!(row["upstream_stream"], enabled, "{path}");
+            assert_eq!(row["upstream_format"], if enabled { "sse" } else { "json" });
+            if enabled && path == "messages" {
+                assert!(row["time_to_first_token_ms"].is_number());
+                assert!(rows.iter().any(|r| r["request_id"] == row["request_id"]
+                    && r["status"] == "stream"
+                    && r["upstream_format"] == "sse"));
+            }
             if !enabled {
                 assert_eq!(body["id"], "whole");
                 continue;

@@ -50,13 +50,14 @@ impl Spec {
     pub(super) fn new(
         body: &Value,
         model: &str,
-        _path: &str,
+        path: &str,
         client_wire: Wire,
         streaming: bool,
     ) -> Self {
         let client_surface = surface(client_wire);
         let call_type = match client_wire {
             Wire::Responses => "aresponses",
+            Wire::Messages if path.ends_with("/count_tokens") => "count_tokens",
             Wire::Messages => "amessages",
             Wire::Chat => "acompletion",
             Wire::Images => "aimage_generation",
@@ -177,6 +178,8 @@ struct Selected {
 
 struct State {
     selected: Option<Selected>,
+    upstream_stream: Option<bool>,
+    upstream_format: Option<&'static str>,
     attempt_started: Instant,
     attempt_started_wall: String,
     progress_written: bool,
@@ -187,23 +190,31 @@ struct State {
     last_usage: Option<Value>,
 }
 
-#[derive(Clone)]
 pub(super) struct Attempt {
     app: Shared,
     spec: Spec,
-    state: Arc<Mutex<State>>,
+    state: Mutex<State>,
 }
 
 #[derive(Clone)]
-pub(super) struct AttemptExtension(pub(super) Attempt);
+pub(super) struct AttemptExtension(pub(super) Arc<Attempt>);
+
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        // A cancelled dispatch never reaches the client response guard.
+        self.abort("dispatch_cancelled");
+    }
+}
 
 impl Attempt {
-    pub(super) fn new(app: Shared, spec: Spec) -> Self {
-        Self {
+    pub(super) fn new(app: Shared, spec: Spec) -> Arc<Self> {
+        Arc::new(Self {
             app,
             spec,
-            state: Arc::new(Mutex::new(State {
+            state: Mutex::new(State {
                 selected: None,
+                upstream_stream: None,
+                upstream_format: None,
                 attempt_started: Instant::now(),
                 attempt_started_wall: now_iso(),
                 progress_written: false,
@@ -212,8 +223,8 @@ impl Attempt {
                 sse_buffer: String::new(),
                 saw_output: false,
                 last_usage: None,
-            })),
-        }
+            }),
+        })
     }
 
     pub(super) fn select(&self, route: &Route, wire: Wire) {
@@ -274,22 +285,54 @@ impl Attempt {
             deployment_order: json!(order),
             upstream_surface: surface(wire),
         };
-        let started_wall = now_iso();
-        let record = {
+        self.finish("failure", Some(json!({"reason":"route_switched"})));
+        {
             let mut state = self.state.lock().unwrap();
             state.selected = Some(selected);
+            state.upstream_stream = None;
+            state.upstream_format = None;
             state.attempt_started = Instant::now();
-            state.attempt_started_wall = started_wall.clone();
+            state.attempt_started_wall = now_iso();
             state.progress_written = false;
             state.terminal_written = false;
             state.first_output = None;
             state.sse_buffer.clear();
             state.saw_output = false;
             state.last_usage = None;
+        }
+    }
+
+    pub(super) fn sending(&self, upstream_stream: bool) {
+        let record = {
+            let mut state = self.state.lock().unwrap();
+            state.upstream_stream = Some(upstream_stream);
+            state.upstream_format = None;
+            state.first_output = None;
+            state.progress_written = false;
             let mut record = self.record(&state, "pending");
             let object = record.as_object_mut().unwrap();
-            object.insert("ts".into(), json!(started_wall.clone()));
-            object.insert("started_at".into(), json!(started_wall));
+            object.insert("ts".into(), json!(state.attempt_started_wall));
+            object.insert("started_at".into(), json!(state.attempt_started_wall));
+            record
+        };
+        self.app.activity.record("requests", record);
+    }
+
+    pub(super) fn response_format(&self, format: &'static str) {
+        self.state.lock().unwrap().upstream_format = Some(format);
+    }
+
+    pub(super) fn collecting(&self) {
+        let record = {
+            let mut state = self.state.lock().unwrap();
+            if state.terminal_written || state.progress_written {
+                return;
+            }
+            state.progress_written = true;
+            state.first_output = Some((Instant::now(), now_iso()));
+            let mut record = self.record(&state, "stream");
+            record["ts"] = json!(now_iso());
+            record["heartbeat"] = json!(true);
             record
         };
         self.app.activity.record("requests", record);
@@ -304,6 +347,12 @@ impl Attempt {
         record.insert("client_surface".into(), json!(self.spec.client_surface));
         record.insert("upstream_surface".into(), json!(self.spec.client_surface));
         record.insert("stream".into(), json!(self.spec.stream));
+        if let Some(stream) = state.upstream_stream {
+            record.insert("upstream_stream".into(), json!(stream));
+        }
+        if let Some(format) = state.upstream_format {
+            record.insert("upstream_format".into(), json!(format));
+        }
         record.insert("status".into(), json!(status));
         if !self.spec.session.as_object().is_some_and(Map::is_empty) {
             record.insert("session".into(), self.spec.session.clone());
@@ -502,6 +551,13 @@ impl Attempt {
 
     fn frame_is_meaningful(&self, event: &Value) -> bool {
         if let Some(kind) = event.get("type").and_then(Value::as_str) {
+            if kind == "content_block_delta" {
+                return ["text", "thinking", "partial_json"].iter().any(|field| {
+                    event["delta"][*field]
+                        .as_str()
+                        .is_some_and(|part| !part.is_empty())
+                });
+            }
             if kind.ends_with(".delta") {
                 for key in ["delta", "text", "partial_json"] {
                     if event
@@ -808,7 +864,7 @@ fn response_types(value: &Value) -> Option<Value> {
     (!types.is_empty()).then(|| json!(types))
 }
 
-pub(super) fn attach(response: Response, attempt: Attempt) -> Response {
+pub(super) fn attach(response: Response, attempt: Arc<Attempt>) -> Response {
     let mut response = response;
     response.extensions_mut().insert(AttemptExtension(attempt));
     response
@@ -922,7 +978,7 @@ pub(super) async fn finalize_response(response: Response) -> Response {
 }
 
 struct StreamGuard {
-    attempt: Attempt,
+    attempt: Arc<Attempt>,
 }
 
 impl Drop for StreamGuard {
