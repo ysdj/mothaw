@@ -7158,7 +7158,7 @@ async fn serve_inner(
         && !media
         && !native_operation
         && !search
-        && !crate::affinity::has_prompt_cache_key(&client_body)
+        && hedge::cache_allows_race(&name, client_wire, &client_body)
         && client_wire != Wire::Images
         && !client_body["litellm_metadata"]["_young_router_head_hedge_attempt"]
             .as_bool()

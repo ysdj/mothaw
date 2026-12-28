@@ -147,7 +147,7 @@ pub(super) fn forget_too_large(settings: &Runtime, session: Option<&str>, model_
         crate::runtime_store::state::forget_replay_too_large(&replay_state_path(settings), &key);
 }
 
-fn value_has_encrypted_content(value: &Value) -> bool {
+pub(super) fn value_has_encrypted_content(value: &Value) -> bool {
     match value {
         Value::Object(fields) => {
             fields

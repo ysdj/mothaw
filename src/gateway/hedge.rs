@@ -56,6 +56,22 @@ fn image_request(body: &Value) -> bool {
         .any(|marker| model.contains(marker))
 }
 
+pub(super) fn cache_allows_race(name: &str, wire: super::Wire, body: &Value) -> bool {
+    if !crate::affinity::has_prompt_cache_key(body) {
+        return true;
+    }
+    // A self-contained DeepSeek replay can race while the primary keeps cache affinity.
+    name == "deepseek-v4.1-flash"
+        && wire == super::Wire::Responses
+        && body["previous_response_id"].is_null()
+        && body["conversation"].is_null()
+        && body["input"].as_array().is_some_and(|items| {
+            !items.iter().any(|item| {
+                item["type"] == "item_reference" || super::replay::value_has_encrypted_content(item)
+            })
+        })
+}
+
 pub(super) fn delay(
     settings: &crate::runtime::Runtime,
     body: &mut Value,
@@ -116,6 +132,29 @@ impl Claims {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn cached_deepseek_hedge_requires_a_self_contained_replay() {
+        use super::super::Wire;
+        let model = "deepseek-v4.1-flash";
+        let mut body = json!({"prompt_cache_key":"session", "input":[
+            {"type":"function_call_output","call_id":"call_a","output":"ok"}
+        ]});
+        assert!(cache_allows_race(model, Wire::Responses, &body));
+        assert!(!cache_allows_race("other", Wire::Responses, &body));
+        for key in ["previous_response_id", "conversation"] {
+            body[key] = json!("upstream");
+            assert!(!cache_allows_race(model, Wire::Responses, &body));
+            body.as_object_mut().unwrap().remove(key);
+        }
+        for item in [
+            json!({"type":"reasoning","encrypted_content":"opaque"}),
+            json!({"type":"item_reference","id":"item_a"}),
+        ] {
+            body["input"][0] = item;
+            assert!(!cache_allows_race(model, Wire::Responses, &body));
+        }
+    }
 
     #[test]
     fn hedge_skips_pinned_and_image_turns_without_excluding_vision_input() {
