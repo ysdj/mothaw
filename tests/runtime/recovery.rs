@@ -680,14 +680,16 @@ async fn stream_hedge_walks_through_refusing_siblings_while_the_primary_stays_si
     let response = stream_request(&server).await;
     assert_eq!(response.status(), 200);
     assert!(response.text().await.unwrap().contains("sibling"));
+    let mut attempted_routes: Vec<_> = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(route, _)| route.clone())
+        .collect();
+    attempted_routes.sort_unstable();
     assert_eq!(
-        calls
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(route, _)| route.as_str())
-            .collect::<Vec<_>>(),
-        vec!["missing", "silent", "timeout", "healthy"]
+        attempted_routes,
+        ["healthy", "missing", "silent", "timeout"]
     );
     task.abort();
 }

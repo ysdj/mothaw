@@ -702,7 +702,9 @@ impl Config {
                 if !model.vision_known {
                     model.vision = true;
                     model.vision_known = true;
-                    model.input_modalities = Some(normalized_vision_modalities(true));
+                }
+                if model.input_modalities.is_none() {
+                    model.input_modalities = Some(normalized_vision_modalities(model.vision));
                 }
                 if model.default_effort.is_none() {
                     model.default_effort = Some("medium".into());
@@ -1468,10 +1470,10 @@ impl Config {
                     } else if !preserve_codex_order && row["context_window"].is_number() {
                         row["effective_context_window_percent"] = json!(95);
                     }
-                    if !preserve_codex_order && let Some(value) = &m.input_modalities {
+                    if let Some(value) = &m.input_modalities {
                         row["input_modalities"] = json!(value);
                     }
-                    if !preserve_codex_order && name.eq_ignore_ascii_case("gpt-6.3-astra") {
+                    if name.eq_ignore_ascii_case("gpt-6.3-astra") {
                         row["input_modalities"] = json!(["text", "image", "audio"]);
                     }
                     if let Some(value) = &m.output_modalities {
@@ -2525,6 +2527,45 @@ model_list:
         let native_order = config.listing("/codex/models", true, false);
         assert_eq!(native_order["models"][0]["slug"], "alpha-model");
         assert_eq!(native_order["models"][1]["slug"], "zeta-model");
+    }
+
+    #[test]
+    fn versioned_codex_listing_preserves_image_modalities() {
+        let raw = r#"
+general_settings: {master_key: sk-router}
+providers:
+  relay:
+    api_base: https://relay.example/v1
+    api_keys: [{name: primary, value: sk-upstream}]
+model_list:
+  - model_name: gpt-6.3-astra
+    litellm_params: {model: openai/gpt-6.3-astra, order: 1}
+    model_info: {provider: relay, api_key_name: primary}
+  - model_name: gpt-6.3-astra(pro)
+    litellm_params: {model: openai/gpt-6.3-astra, order: 2}
+    model_info: {provider: relay, api_key_name: primary, supports_vision: true}
+  - model_name: gpt-6.3-astra(text)
+    litellm_params: {model: openai/gpt-6.3-astra, order: 3}
+    model_info: {provider: relay, api_key_name: primary, supports_vision: false}
+"#;
+        let config = Config::parse(raw).unwrap();
+        let listing = config.listing_versioned_codex("/codex/models");
+        let rows = listing["models"].as_array().unwrap();
+        let base = rows
+            .iter()
+            .find(|row| row["slug"] == "gpt-6.3-astra")
+            .unwrap();
+        let pro = rows
+            .iter()
+            .find(|row| row["slug"] == "gpt-6.3-astra(pro)")
+            .unwrap();
+        let text = rows
+            .iter()
+            .find(|row| row["slug"] == "gpt-6.3-astra(text)")
+            .unwrap();
+        assert_eq!(base["input_modalities"], json!(["text", "image", "audio"]));
+        assert_eq!(pro["input_modalities"], json!(["text", "image"]));
+        assert_eq!(text["input_modalities"], json!(["text"]));
     }
 
     #[test]

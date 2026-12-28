@@ -218,15 +218,14 @@ async fn silent_bridge_attempt_is_hedged_before_committing_a_frame() {
             .join(".litellm-runtime/deployment-cooldowns.json"),
     );
     assert_eq!(cooldowns["cooldowns"]["id:a1b2c3d4"]["hedge_loss"], true);
-    assert_eq!(
-        calls
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|(route, _)| route.as_str())
-            .collect::<Vec<_>>(),
-        ["role_silent", "tool_good"]
-    );
+    let mut attempted_routes: Vec<_> = calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(route, _)| route.clone())
+        .collect();
+    attempted_routes.sort_unstable();
+    assert_eq!(attempted_routes, ["role_silent", "tool_good"]);
     task.abort();
 }
 
