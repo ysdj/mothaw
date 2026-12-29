@@ -664,6 +664,9 @@ async fn speed_buffered_flush_reports_a_burst_without_a_rate() {
         "general_settings: {{master_key: client}}\nmodel_list:\n - model_name: Foo\n   litellm_params: {{model: openai/test,api_key: fixture,api_base: http://{addr}}}\n   model_info: {{provider: demo,id: a1b2c3d4,upstream_url_surface: openai/chat}}\n"
     ));
     let cookie = server.login_cookie().await;
+    server
+        .apply_runtime_setting("YOUNG_ROUTER_SPEED_TEST_WINDOW_SECONDS", "7.5")
+        .await;
     let reply = tokio::time::timeout(
         Duration::from_secs(4),
         server.ipc(
@@ -675,6 +678,7 @@ async fn speed_buffered_flush_reports_a_burst_without_a_rate() {
     .await
     .unwrap();
     let speed = &reply["result"]["speed_test"];
+    assert_eq!(speed["window_seconds"], 7.5);
     assert_eq!(speed["status"], "ok", "{reply}");
     assert!(speed["output_token_count_per_second"].is_null(), "{speed}");
     assert_eq!(speed["output_token_count"], 1000);

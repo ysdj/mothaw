@@ -72,7 +72,7 @@ async fn core_http_methods_and_unsupported_responses_match_original() {
             let headers = response.headers().clone();
             let body = response.text().await.unwrap();
             assert_eq!(status, 501, "{method} {path}");
-            assert_eq!(headers["server"], "YoungRouterCore/1", "{method} {path}");
+            assert!(!headers.contains_key("server"));
             assert_eq!(
                 headers["content-type"], "text/html;charset=utf-8",
                 "{method} {path}"
@@ -91,7 +91,7 @@ async fn core_http_methods_and_unsupported_responses_match_original() {
             .await
             .unwrap();
         assert_eq!(head.status(), 501, "HEAD {path}");
-        assert_eq!(head.headers()["server"], "YoungRouterCore/1", "HEAD {path}");
+        assert!(!head.headers().contains_key("server"));
         assert!(!head.headers().contains_key("allow"), "HEAD {path}");
         assert_eq!(
             head.headers()["content-length"],
@@ -109,11 +109,7 @@ async fn core_http_methods_and_unsupported_responses_match_original() {
             .await
             .unwrap();
         assert_eq!(response.status(), 404, "GET {path}");
-        assert_eq!(
-            response.headers()["server"],
-            "YoungRouterCore/1",
-            "GET {path}"
-        );
+        assert!(!response.headers().contains_key("server"));
         assert!(!response.headers().contains_key("allow"), "GET {path}");
         assert_eq!(
             response.headers()["content-type"],
@@ -140,6 +136,102 @@ async fn core_http_methods_and_unsupported_responses_match_original() {
 }
 
 #[tokio::test]
+async fn web_ui_requires_a_live_session_for_product_details_and_assets() {
+    let assets = tempfile::tempdir().unwrap();
+    let files = ["young_router_ui.js", "young_router_ui_bg.wasm"];
+    for file in files {
+        fs::write(assets.path().join(file), "private").unwrap();
+    }
+    let server = Server::start_with_env(
+        include_str!("../../config.example.yaml"),
+        &[(
+            "YOUNG_ROUTER_WEB_ASSETS".into(),
+            assets.path().display().to_string(),
+        )],
+    );
+    let mut cookie = String::new();
+    for stage in ["anonymous", "authenticated", "logged out"] {
+        if stage == "authenticated" {
+            cookie = server.login_cookie().await;
+        } else if stage == "logged out" {
+            let logout = server
+                .http
+                .post(format!("{}/ipc/web/logout", server.base))
+                .header("cookie", &cookie)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(logout.status(), 200);
+            assert!(
+                logout.headers()["set-cookie"]
+                    .to_str()
+                    .unwrap()
+                    .starts_with("web-session=;")
+            );
+        }
+        for file in ["", files[0], files[1]] {
+            let mut request = server.http.get(format!("{}/ui/{file}", server.base));
+            if !cookie.is_empty() {
+                request = request.header("cookie", &cookie);
+            }
+            let response = request.send().await.unwrap();
+            assert!(!response.headers().contains_key("server"));
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            let status = response.status();
+            let body = response.text().await.unwrap();
+            if stage == "authenticated" {
+                assert_eq!(status, 200);
+                if file.is_empty() {
+                    assert!(body.contains("import('./young_router_ui.js')"));
+                } else {
+                    assert_eq!(body, "private");
+                }
+            } else if file.is_empty() {
+                assert_eq!(status, 200);
+                for marker in ["young", "漾", "yr-", "yr_", "ysdj", "cdncommit", ".wasm"] {
+                    assert!(!body.to_lowercase().contains(marker), "{stage}: {marker}");
+                }
+            } else {
+                assert_eq!(status, 404);
+                assert_eq!(body, CORE_NOT_FOUND);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn inline_ui_only_accepts_hex_cdn_revisions() {
+    let valid = "0123456789abcdef0123456789abcdef01234567";
+    for (value, expected) in [(valid, valid), ("</script>", ""), ("abcd", "")] {
+        let server = Server::start_with_env(
+            include_str!("../../config.example.yaml"),
+            &[("YOUNG_ROUTER_WEB_CDN_COMMIT".into(), value.into())],
+        );
+        let public = server
+            .http
+            .get(format!("{}/ui/", server.base))
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(!public.contains(valid));
+        let page = server
+            .http
+            .get(format!("{}/ui/", server.base))
+            .header("cookie", server.login_cookie().await)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(page.contains(&format!("const cdnCommit = '{expected}';")));
+    }
+}
+
+#[tokio::test]
 async fn core_routes_accept_trailing_slashes_and_ui_fallbacks_match_original() {
     let server = Server::start(include_str!("../../config.example.yaml"));
 
@@ -150,7 +242,7 @@ async fn core_routes_accept_trailing_slashes_and_ui_fallbacks_match_original() {
         .await
         .unwrap();
     assert_eq!(ui_page.status(), 200);
-    assert_eq!(ui_page.headers()["server"], "YoungRouterCore/1");
+    assert!(!ui_page.headers().contains_key("server"));
     assert_eq!(
         ui_page.headers()["content-type"],
         "text/html; charset=utf-8"
@@ -161,6 +253,22 @@ async fn core_routes_accept_trailing_slashes_and_ui_fallbacks_match_original() {
     assert_eq!(ui_page.headers()["referrer-policy"], "no-referrer");
     assert!(!ui_page.headers().contains_key("content-security-policy"));
     assert!(!ui_page.headers().contains_key("allow"));
+    let html = ui_page.text().await.unwrap();
+    assert!(html.contains("<script type=\"module\">"));
+    assert!(html.contains("<title></title>"));
+    assert!(!html.contains("<h1>"));
+    assert!(!html.contains("网页管理密钥"));
+    assert!(!html.contains("登录"));
+    assert!(html.contains("<svg viewBox="));
+    assert!(!html.contains("__YR_CDN_COMMIT__"));
+    assert!(!html.contains("bootstrap.js"));
+    let retired = server
+        .http
+        .get(format!("{}/ui/bootstrap.js", server.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retired.status(), 404);
 
     let slash_ipc = server
         .http
@@ -253,7 +361,7 @@ async fn core_routes_accept_trailing_slashes_and_ui_fallbacks_match_original() {
         .unwrap();
     assert_eq!(redirect.status(), 308);
     assert_eq!(redirect.headers()["location"], "/ui/");
-    assert_eq!(redirect.headers()["server"], "YoungRouterCore/1");
+    assert!(!redirect.headers().contains_key("server"));
     assert_eq!(redirect.headers()["cache-control"], "no-store");
     assert!(redirect.bytes().await.unwrap().is_empty());
 
@@ -269,7 +377,7 @@ async fn core_routes_accept_trailing_slashes_and_ui_fallbacks_match_original() {
             .await
             .unwrap();
         assert_eq!(response.status(), expected, "{method} /ui/unknown");
-        assert_eq!(response.headers()["server"], "YoungRouterCore/1");
+        assert!(!response.headers().contains_key("server"));
         if expected == 404 {
             assert_eq!(
                 response.headers()["content-type"],
@@ -315,7 +423,7 @@ async fn web_session_and_host_control_routes_match_original_contract() {
         .await
         .unwrap();
     assert_eq!(hello.status(), 200);
-    assert_eq!(hello.headers()["server"], "YoungRouterCore/1");
+    assert!(!hello.headers().contains_key("server"));
     assert!(hello.headers().contains_key("set-cookie"));
     assert!(!hello.headers().contains_key("x-litellm-core-session"));
     assert_eq!(
@@ -886,7 +994,7 @@ async fn web_session_store_survives_restart_and_logout_removes_its_digest() {
         resumed.headers()["set-cookie"]
             .to_str()
             .unwrap()
-            .starts_with(&format!("yr-core-session={token};"))
+            .starts_with(&format!("web-session={token};"))
     );
     assert_eq!(resumed.json::<Value>().await.unwrap()["ok"], true);
     let hello = server

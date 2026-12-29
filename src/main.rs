@@ -110,6 +110,9 @@ struct Args {
     address: IpAddr,
     #[arg(long, env = "LITELLM_PORT", default_value_t = 12390)]
     port: u16,
+    /// Where `workbuddy-export` writes the plain desktop sign-in.
+    #[arg(long)]
+    out: Option<PathBuf>,
 }
 #[derive(Clone, Copy, ValueEnum, PartialEq)]
 enum Command {
@@ -126,6 +129,7 @@ enum Command {
     WebdavProbe,
     WebdavStatus,
     ImageContextMcp,
+    WorkbuddyExport,
 }
 struct App {
     config: Arc<RwLock<Arc<Config>>>,
@@ -169,6 +173,8 @@ struct App {
     gateway_running: std::sync::atomic::AtomicBool,
     start_failure: std::sync::Mutex<Option<String>>,
     desktop_control: Option<std::sync::Arc<std::sync::atomic::AtomicU8>>,
+    #[cfg(feature = "desktop")]
+    desktop_shutdown: Arc<young_router_ui::DesktopShutdown>,
     shutdown: tokio::sync::Notify,
 }
 type Shared = Arc<App>;
@@ -458,10 +464,6 @@ fn build_router(app: Shared, local: bool) -> Router {
                 })),
             )
             .route(
-                "/ui/bootstrap.js",
-                core_methods(on(MethodFilter::GET, admin::ui_bootstrap)),
-            )
-            .route(
                 "/ui/young_router_ui.js",
                 core_methods(on(MethodFilter::GET, admin::ui_js)),
             )
@@ -717,6 +719,14 @@ impl App {
     fn current(&self) -> Arc<Config> {
         self.config.read().unwrap().clone()
     }
+
+    fn request_desktop_control(&self, action: u8) {
+        if let Some(control) = &self.desktop_control {
+            control.store(action, std::sync::atomic::Ordering::Release);
+            #[cfg(feature = "desktop")]
+            self.desktop_shutdown.wake();
+        }
+    }
 }
 #[cfg(unix)]
 const PARENT_WATCHDOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
@@ -816,6 +826,11 @@ async fn main() -> Result<()> {
         println!("{password}");
         return Ok(());
     }
+    if args.command == Command::WorkbuddyExport {
+        let out = args.out.context("workbuddy-export needs --out <file>")?;
+        println!("{}", workbuddy::export_desktop_credential(&out).await?);
+        return Ok(());
+    }
     let file = args.config.unwrap_or_else(|| root.join("config.yaml"));
     let action = match args.command {
         Command::WebdavPush => Some("push"),
@@ -890,8 +905,13 @@ async fn main() -> Result<()> {
     let affinity = affinity::Store::open(&root);
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(std::time::Duration::from_secs(15))
-        .build()?;
+        .connect_timeout(std::time::Duration::from_secs(15));
+    let client = if settings.get("LITELLM_USE_SYSTEM_PROXIES").as_deref() == Some("1") {
+        client
+    } else {
+        client.no_proxy()
+    }
+    .build()?;
     let disabled = core::read_disabled(&file).map_err(|(_, msg)| anyhow::anyhow!(msg))?;
     core::validate_disabled(disabled.as_deref()).map_err(|(_, msg)| anyhow::anyhow!(msg))?;
     let mut core = core::Core::new(raw, disabled);
@@ -953,6 +973,8 @@ async fn main() -> Result<()> {
             !root.join("service-stopped").is_file(),
         ),
         start_failure: std::sync::Mutex::new(None),
+        #[cfg(feature = "desktop")]
+        desktop_shutdown: Arc::new(young_router_ui::DesktopShutdown::default()),
         desktop_control: {
             #[cfg(feature = "desktop")]
             {
@@ -1067,9 +1089,7 @@ async fn main() -> Result<()> {
             auto_update::AutoUpdater::start(
                 app.runtime.clone(),
                 Arc::new(move || {
-                    if let Some(control) = &terminate_app.desktop_control {
-                        control.store(1, std::sync::atomic::Ordering::Release);
-                    }
+                    terminate_app.request_desktop_control(1);
                     terminate_app.shutdown.notify_waiters();
                 }),
             )

@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
+bash scripts/prune-build-cache.sh
 app=target/YoungRouter.app
 "${CARGO:-${HOME}/.cargo/bin/cargo}" run --quiet --locked --manifest-path src/upstream/check/Cargo.toml --target-dir target/upstream-check
 export YOUNG_ROUTER_UPSTREAMS_CHECKED=1
@@ -23,7 +24,8 @@ esac
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $build_number" "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Delete :YoungRouterReleaseChannel" "$app/Contents/Info.plist" >/dev/null 2>&1 || true
 /usr/libexec/PlistBuddy -c "Add :YoungRouterReleaseChannel string $release_channel" "$app/Contents/Info.plist"
-cp ui/dist/index.html ui/dist/bootstrap.js ui/dist/OFL.txt ui/dist/young_router_ui.js ui/dist/young_router_ui_bg.wasm "$app/Contents/Resources/web/"
+rm -f "$app/Contents/Resources/web/bootstrap.js" "$app/Contents/Resources/web/NotoSansSC.ttf" "$app/Contents/Resources/web/OFL.txt"
+cp ui/dist/index.html ui/dist/young_router_ui.js ui/dist/young_router_ui_bg.wasm "$app/Contents/Resources/web/"
 resources="$app/Contents/Resources"
 install -m 644 src/upstream/NOTICES.md "$resources/NOTICES.md"
 rm -f "$resources/runtime/bin/BUN_VERSION" "$resources/runtime/bin/BUN_LICENSE"

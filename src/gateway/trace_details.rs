@@ -555,14 +555,6 @@ const INTERNAL_CONTEXT_PREFIXES: [&str; 11] = [
     "<send_user_message_question_reply>",
 ];
 
-fn trace_preview_limit() -> usize {
-    std::env::var("YOUNG_ROUTER_ROUTE_TRACE_PREVIEW_CHARS")
-        .ok()
-        .and_then(|value| value.trim().parse::<isize>().ok())
-        .map(|value| value.clamp(80, 2000) as usize)
-        .unwrap_or(2000)
-}
-
 fn is_internal_context(text: &str) -> bool {
     let lowered = text.trim_start().to_lowercase();
     INTERNAL_CONTEXT_PREFIXES
@@ -603,13 +595,16 @@ fn content_text(value: &Value) -> Option<String> {
 }
 
 pub(crate) fn latest_user_block(source: &Value) -> Option<(String, bool)> {
+    user_preview(source, 2000)
+}
+
+fn user_preview(source: &Value, limit: usize) -> Option<(String, bool)> {
     match source {
         Value::String(text) => {
             let cleaned = clean_text(text, usize::MAX);
             if cleaned.is_empty() || is_internal_context(&cleaned) {
                 None
             } else {
-                let limit = trace_preview_limit();
                 let truncated = cleaned.chars().count() > limit;
                 Some((cleaned.chars().take(limit).collect(), truncated))
             }
@@ -627,7 +622,6 @@ pub(crate) fn latest_user_block(source: &Value) -> Option<(String, bool)> {
             if is_internal_context(&text) {
                 return None;
             }
-            let limit = trace_preview_limit();
             let truncated = text.chars().count() > limit;
             Some((text.chars().take(limit).collect(), truncated))
         }),
@@ -1324,10 +1318,11 @@ pub(super) fn request_summary_with_origin(
     } else {
         &Value::Null
     };
-    let (latest_user, latest_user_truncated) = latest_user_block(source_value).unwrap_or_default();
+    let preview_limit = settings.trace_preview_limit();
+    let (latest_user, latest_user_truncated) =
+        user_preview(source_value, preview_limit).unwrap_or_default();
     let tools = trace_tool_summary(body);
     let tool_types = tools["types"].clone();
-    let preview_limit = trace_preview_limit();
     let internal_context_block_count = internal_context_block_count(source_value);
     let api_base_host = reqwest::Url::parse(&route.base)
         .ok()

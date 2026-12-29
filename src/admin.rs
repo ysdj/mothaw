@@ -428,7 +428,7 @@ fn cookie(h: &HeaderMap) -> Option<&str> {
         .flat_map(|value| value.split(';'))
         .find_map(|part| {
             let (name, value) = part.trim().split_once('=')?;
-            (name == "yr-core-session" && !value.is_empty()).then_some(value.trim())
+            (name == "web-session" && !value.is_empty()).then_some(value.trim())
         })
 }
 fn session_authorization(h: &HeaderMap) -> Option<&str> {
@@ -471,10 +471,7 @@ pub async fn origin(
     if ipc {
         r.headers_mut().remove(header::ALLOW);
     }
-    r.headers_mut().insert(
-        header::SERVER,
-        HeaderValue::from_static("YoungRouterCore/1 "),
-    );
+    r.headers_mut().remove(header::SERVER);
     if r.status() != StatusCode::NOT_IMPLEMENTED {
         r.headers_mut()
             .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
@@ -700,7 +697,19 @@ pub async fn download(
     };
     transfer(app, h, p, false)
 }
-pub async fn ui() -> Response {
+pub async fn ui(State(app): State<Shared>, headers: HeaderMap) -> Response {
+    let login = include_str!("../ui/assets/index.html");
+    let page = if app.admin.auth(&headers).is_some() {
+        let revision = std::env::var("YOUNG_ROUTER_WEB_CDN_COMMIT")
+            .ok()
+            .filter(|value| value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit()))
+            .unwrap_or_default();
+        let startup =
+            include_str!("../ui/assets/authenticated.html").replace("__YR_CDN_COMMIT__", &revision);
+        Body::from(login.replace("/* authenticated */", &startup))
+    } else {
+        Body::from(login)
+    };
     (
         [
             (header::CONTENT_TYPE, "text/html; charset=utf-8"),
@@ -709,23 +718,14 @@ pub async fn ui() -> Response {
             (header::X_FRAME_OPTIONS, "DENY"),
             (header::REFERRER_POLICY, "no-referrer"),
         ],
-        include_str!("../ui/assets/index.html"),
+        page,
     )
         .into_response()
 }
-pub async fn ui_bootstrap() -> Response {
-    let script = include_str!("../ui/assets/bootstrap.js");
-    let revision = std::env::var("YOUNG_ROUTER_WEB_CDN_COMMIT")
-        .ok()
-        .filter(|value| value.len() == 40 && value.bytes().all(|b| b.is_ascii_hexdigit()))
-        .unwrap_or_default();
-    (
-        [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
-        script.replace("__YR_CDN_COMMIT__", &revision),
-    )
-        .into_response()
-}
-async fn ui_asset(app: Shared, name: &str, mime: &'static str) -> Response {
+async fn ui_asset(app: Shared, headers: HeaderMap, name: &str, mime: &'static str) -> Response {
+    if app.admin.auth(&headers).is_none() {
+        return ipc_route_not_found();
+    }
     match tokio::fs::read(app.web_assets.join(name)).await {
         Ok(bytes) => (
             [
@@ -745,11 +745,17 @@ async fn ui_asset(app: Shared, name: &str, mime: &'static str) -> Response {
             .into_response(),
     }
 }
-pub async fn ui_js(State(app): State<Shared>) -> Response {
-    ui_asset(app, "young_router_ui.js", "text/javascript; charset=utf-8").await
+pub async fn ui_js(State(app): State<Shared>, headers: HeaderMap) -> Response {
+    ui_asset(
+        app,
+        headers,
+        "young_router_ui.js",
+        "text/javascript; charset=utf-8",
+    )
+    .await
 }
-pub async fn ui_wasm(State(app): State<Shared>) -> Response {
-    ui_asset(app, "young_router_ui_bg.wasm", "application/wasm").await
+pub async fn ui_wasm(State(app): State<Shared>, headers: HeaderMap) -> Response {
+    ui_asset(app, headers, "young_router_ui_bg.wasm", "application/wasm").await
 }
 pub async fn ipc_not_found() -> Response {
     ipc_route_not_found()
@@ -836,7 +842,7 @@ fn web_cookie(headers: &HeaderMap, session: &str) -> String {
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.trim().eq_ignore_ascii_case("https"));
     format!(
-        "yr-core-session={session}; Path=/; HttpOnly; SameSite=Strict; Max-Age={WEB}{}",
+        "web-session={session}; Path=/; HttpOnly; SameSite=Strict; Max-Age={WEB}{}",
         if secure { "; Secure" } else { "" }
     )
 }
@@ -887,7 +893,7 @@ pub async fn logout(State(app): State<Shared>, headers: HeaderMap) -> Response {
     let mut r = (StatusCode::OK, Json(json!({"ok":true}))).into_response();
     r.headers_mut().insert(
         header::SET_COOKIE,
-        "yr-core-session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
+        "web-session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
             .parse()
             .unwrap(),
     );
@@ -927,9 +933,7 @@ pub async fn shutdown(
             false,
         );
     }
-    if let Some(control) = &app.desktop_control {
-        control.store(1, std::sync::atomic::Ordering::Release);
-    }
+    app.request_desktop_control(1);
     app.shutdown.notify_one();
     Json(json!({"protocol_version":1,"stopped":true})).into_response()
 }
@@ -3349,7 +3353,7 @@ mod tests {
         let mut headers = HeaderMap::new();
         headers.insert(
             header::COOKIE,
-            HeaderValue::from_str(&format!("yr-core-session={session}")).unwrap(),
+            HeaderValue::from_str(&format!("web-session={session}")).unwrap(),
         );
         assert!(
             admin

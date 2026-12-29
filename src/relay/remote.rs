@@ -846,6 +846,7 @@ pub async fn import(
 
 #[derive(Default)]
 pub struct Sessions {
+    refused: std::sync::Mutex<BTreeMap<String, std::time::Instant>>,
     locks: Mutex<BTreeMap<String, Arc<Mutex<Option<Rotation>>>>>,
     passwords: std::sync::Mutex<BTreeMap<String, login::Captured>>,
 }
@@ -855,6 +856,19 @@ struct Rotation {
     base: String,
 }
 impl Sessions {
+    fn waiting(&self, id: &str, settings: &crate::runtime::Runtime) -> bool {
+        let wait = recovery::retry_seconds(settings);
+        self.refused
+            .lock()
+            .unwrap()
+            .get(id)
+            .is_some_and(|at| at.elapsed().as_secs_f64() < wait)
+    }
+
+    fn clear_refusal(&self, id: &str) {
+        self.refused.lock().unwrap().remove(id);
+    }
+
     async fn lock(&self, id: &str) -> tokio::sync::OwnedMutexGuard<Option<Rotation>> {
         let lock = {
             let mut map = self.locks.lock().await;
@@ -884,8 +898,8 @@ const PROFILE_INVALID: Failure = (
     "relay_invalid_session_profile",
     "Relay returned an invalid session profile",
 );
-pub(crate) fn account_session_limited(account: &Value) -> bool {
-    recovery::session_limited(account)
+pub(crate) fn account_session_limited(account: &Value, settings: &crate::runtime::Runtime) -> bool {
+    recovery::session_limited(account, settings)
 }
 struct Station {
     base: String,
@@ -1813,11 +1827,17 @@ async fn refresh_account(app: &Shared, caller: Caller<'_>, p: &Value) -> Result<
                 if !caller.authorized(app) {
                     return Err(("unauthorized", "Authentication required"));
                 }
-                if recovery::session_limited(&recovered) {
+                if recovery::session_limited(&recovered, &app.settings) {
                     if let Some((_, lease)) = publication {
                         lease.release().await;
                     }
                     return Err(login::LIMIT);
+                }
+                if app.relay_sessions.waiting(id, &app.settings) {
+                    if let Some((_, lease)) = publication {
+                        lease.release().await;
+                    }
+                    return Err(recovery::RETRY);
                 }
                 let attempt = if let Some((_, lease)) = &publication {
                     match recovery::begin(lease, &recovered).await {
@@ -1842,9 +1862,9 @@ async fn refresh_account(app: &Shared, caller: Caller<'_>, p: &Value) -> Result<
                     if let Some((_, lease)) = &publication {
                         recovery::continue_attempt(lease, attempt.ok_or(IO)?).await?;
                     }
-                    next = login::password_login(
-                        &app.relay_http,
-                        &app.client,
+                    next = login::automatic_login(
+                        app,
+                        id,
                         &station.base,
                         text(&recovered["type"]),
                         text(&recovered["username"]),
@@ -1881,7 +1901,7 @@ async fn refresh_account(app: &Shared, caller: Caller<'_>, p: &Value) -> Result<
                             && (matches!(error, REJECTED | login::LIMIT)
                                 || error.0 == "relay_login_rejected")
                         {
-                            recovery::rejected(lease, at, error).await;
+                            recovery::rejected(lease, at, error, &app.settings).await;
                         }
                         if let Some((_, lease)) = publication {
                             lease.release().await;
@@ -2011,6 +2031,7 @@ async fn refresh_account(app: &Shared, caller: Caller<'_>, p: &Value) -> Result<
     a["resource_keys"] = resource_keys.clone();
     a["station_resource_names"] = station_resource_names;
     a["station_resource_groups"] = station_resource_groups;
+    app.relay_sessions.clear_refusal(id);
     a["resource_status"] = "ready".into();
     a["login_status"] = "signed_in".into();
     a["auto_login_unconfirmed"] = false.into();

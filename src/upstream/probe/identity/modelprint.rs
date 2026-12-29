@@ -485,7 +485,9 @@ pub(super) async fn run(app: &App, route: &Route, sequence: u64) -> Value {
         sequence,
         calls: AtomicUsize::new(0),
     };
-    let seconds = setting("YOUNG_ROUTER_DEGRADATION_PROBE_TIMEOUT_SECONDS", 300.);
+    let seconds = app
+        .settings
+        .seconds("YOUNG_ROUTER_DEGRADATION_PROBE_TIMEOUT_SECONDS");
     match timeout(Duration::from_secs_f64(seconds), measure(&client)).await {
         Ok(value) => value,
         Err(_) => error(&client, "timeout"),

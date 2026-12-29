@@ -847,6 +847,7 @@ async fn serve_inner(
     mut request: Request,
     body_parsed: &mut bool,
 ) -> Response {
+    let accepted_at = tokio::time::Instant::now();
     let websocket_bridge_turn = request.extensions().get::<WebsocketBridgeTurn>().is_some();
     let method = request.method().clone();
     let route_path = request.uri().path().to_string();
@@ -1345,7 +1346,10 @@ async fn serve_inner(
         if let Some(planned) = antigravity::continue_open_plan(&headers, &client_body) {
             client_body = planned;
         }
-        if let Some(trace) = codex_contract::chat_repeated_tool_loop_contract(&mut client_body) {
+        if let Some(trace) = codex_contract::chat_repeated_tool_loop_contract(
+            &mut client_body,
+            codex_contract::alternating_tool_loop_hint_enabled(&app.settings),
+        ) {
             app.activity.record("route-trace", trace);
         }
     }
@@ -1471,7 +1475,7 @@ async fn serve_inner(
         client_body = repaired;
     }
     if client_wire == Wire::Responses && operation == "responses" {
-        match codex_contract::prepare_with_trace(&mut client_body, &headers) {
+        match codex_contract::prepare_with_settings(&mut client_body, &headers, &app.settings) {
             Ok(traces) => {
                 for trace in traces {
                     app.activity.record("route-trace", trace);
@@ -1692,6 +1696,18 @@ async fn serve_inner(
     let dispatch_gemini_origin = gemini_recovery_origin.clone();
     // Claude retries a stalled stream with a non-streaming Messages request.
     let messages = operation == "messages";
+    // Claude closes a silent socket after 300s. JSON cannot send an SSE
+    // heartbeat, so share one deadline across cooldowns, attempts and reads.
+    // Leave five seconds for the client to receive the completed JSON body.
+    let claude_json_deadline = (messages
+        && !streaming
+        && (claude_code_client(&headers) || claude_desktop_client(&headers)))
+    .then(|| {
+        timers
+            .request
+            .map(|configured| accepted_at + configured.min(Duration::from_secs(295)))
+    })
+    .flatten();
     let hedge_eligible = (streaming
         || (messages && stream::heavy_replay(&client_body, app.settings.heavy_replay_threshold())))
         && (!messages
@@ -1738,6 +1754,7 @@ async fn serve_inner(
             let cfg = dispatch_cfg.clone();
             let name = dispatch_name.clone();
             let operation = dispatch_operation.clone();
+            let wait_for_messages_peer = messages && body_override.is_none();
             let mut client_body = body_override.unwrap_or_else(|| dispatch_body.clone());
             let native_gemini_followup = (internal_followup && dispatch_gemini_client.is_some())
                 .then(|| client_body.clone());
@@ -1788,7 +1805,7 @@ async fn serve_inner(
                     };
                 }
                 let request_attempt = request_log::Attempt::new(app.clone(), request_log_spec);
-                if let Some(slot) = request_log_slot.upgrade() {
+                if !sibling && let Some(slot) = request_log_slot.upgrade() {
                     *slot.lock().unwrap() = Some(request_attempt.clone());
                 }
                 let response = async {
@@ -1818,6 +1835,9 @@ async fn serve_inner(
                 let mut groups = std::collections::VecDeque::from([name]);
                 let mut visited = std::collections::HashSet::new();
                 let mut last = None;
+                let mut deferred_peers = Vec::new();
+                let mut recovery_started = None;
+                let mut balance_refused = false;
                 let mut vision_attempted = false;
                 let mut thinking_session = None;
                 let mut reasoning_replay_retried = false;
@@ -1942,19 +1962,16 @@ async fn serve_inner(
                     let unresolved_address_filtered = !unresolved_address_deployments.is_empty();
                     let after_addresses = trace_details::deployment_list(&candidates);
                     recovery::sync_all(&app.settings, &cfg.routes);
+                    let now = Instant::now();
                     let cooldown_deployments: Vec<&Route> = candidates
                         .iter()
                         .copied()
-                        .filter(|route| {
-                            route
-                                .state
-                                .lock()
-                                .unwrap()
-                                .until
-                                .is_some_and(|until| until > Instant::now())
-                        })
+                        .filter(|route| recovery::route_is_cooling(route, now))
                         .collect();
                     let cooldown_filtered = !cooldown_deployments.is_empty();
+                    if wait_for_messages_peer {
+                        deferred_peers.extend_from_slice(&cooldown_deployments);
+                    }
                     let cooldown_deployment_values = recovery::cooldown_deployment_trace_entries(
                         &cooldown_deployments,
                         Instant::now(),
@@ -2174,7 +2191,13 @@ async fn serve_inner(
                         candidates.retain(|route| !claims.contains(&route.id));
                         recovery::sync_all(&app.settings, &cfg.routes);
                         let now = Instant::now();
-                        candidates.retain(|route| !recovery::route_is_cooling(route, now));
+                        candidates.retain(|route| {
+                            let cooling = recovery::route_is_cooling(route, now);
+                            if cooling && wait_for_messages_peer {
+                                deferred_peers.push(*route);
+                            }
+                            !cooling
+                        });
                         if candidates.is_empty() {
                             break;
                         }
@@ -2231,10 +2254,11 @@ async fn serve_inner(
                             continue;
                         }
                         retrying = true;
-                        if !claims.try_claim(&route.id) {
+                        if !claims.try_claim(&route.id, sibling) {
                             drop(permit);
                             continue;
                         }
+                        balance_refused = false;
                         let route_image_only = route.image() && !image_generation_tool_request;
                         if capability_state::needs_compaction_capability_probe(route, &client_body)
                             && capability_state::compaction_status(&app, route).as_deref()
@@ -2374,7 +2398,7 @@ async fn serve_inner(
                                     "remaining_seconds":((expires_at - capability_state::unix_now()).max(0.0) * 1000.0).round() / 1000.0,
                                     "surface":state.get("surface").cloned().unwrap_or(Value::Null),
                                     "family":state.get("family").cloned().unwrap_or(Value::Null),
-                                    "request":capability_state::trace_request_summary_for_web_search(&client_body,name,route,state)
+                                    "request":capability_state::trace_request_summary_for_web_search(&client_body,name,route,state,app.settings.trace_preview_limit())
                                 }),
                             ),
                         );
@@ -3582,9 +3606,7 @@ async fn serve_inner(
                                     }
                                 })
                                 .flatten();
-                            let request_timeout = if sibling && hedge_messages && !streaming {
-                                Some(hedge::messages_sibling_limit(timers.request))
-                            } else if image_bridge {
+                            let request_timeout = if image_bridge {
                                 bridge_timeout
                             } else {
                                 timers.request
@@ -3592,9 +3614,7 @@ async fn serve_inner(
                             if let Some(timeout) = request_timeout {
                                 builder = builder.timeout(timeout);
                             }
-                            let timeout = if sibling && hedge_messages {
-                                Some(hedge::messages_sibling_limit(timers.start_limit()))
-                            } else if image_bridge {
+                            let timeout = if image_bridge {
                                 bridge_timeout
                             } else {
                                 timers.start_limit()
@@ -4096,9 +4116,13 @@ async fn serve_inner(
                                                             }),
                                                         )
                                                     }
-                                                    AntigravityFailure::IdleTimeout => {
-                                                        recovery::Policy::Recovery
-                                                    }
+                                                    AntigravityFailure::IdleTimeout => recovery::record(
+                                                        &app.settings, route, recovery::Failure::StreamIdle,
+                                                        compact, group_deployments,
+                                                        Some(&recovery::CooldownTrace {
+                                                            activity: &app.activity, body: &client_body, exception: None,
+                                                        }),
+                                                    ),
                                                     AntigravityFailure::Incomplete
                                                     | AntigravityFailure::Upstream(_)
                                                     | AntigravityFailure::Invalid(_) => {
@@ -4484,13 +4508,15 @@ async fn serve_inner(
                                             }
                                             value
                                         });
-                                        let verdict = if !search && !opening_idle_timeout {
+                                        let verdict = if !search {
                                             let group_deployments =
                                                 cfg.group_deployment_count(&route.name);
                                             Some(recovery::record(
                                                 &app.settings,
                                                 route,
-                                                if route_cut {
+                                                if opening_idle_timeout {
+                                                    recovery::Failure::StreamIdle
+                                                } else if route_cut {
                                                     recovery::Failure::RouteCut
                                                 } else {
                                                     recovery::Failure::StreamStart {
@@ -6077,6 +6103,7 @@ async fn serve_inner(
                                 } else {
                                     None
                                 };
+                                balance_refused = matches!(class, Some(recovery::Failure::Balance));
                                 if let Some(class) = class
                                     && recovery::record(
                                         &app.settings,
@@ -6409,7 +6436,21 @@ async fn serve_inner(
                                 .and_then(|v| v.to_str().ok())
                                 .unwrap_or("")
                                 .to_string();
-                            if retry && (!candidates.is_empty() || !groups.is_empty()) {
+                            if retry && balance_refused && session_affinity_applied && messages {
+                                // The failed sticky route was the only selected candidate.
+                                // Its claim excludes it when we reopen the group without affinity.
+                                deferred_peers.retain(|route| route.name != name);
+                                visited.remove(name);
+                                groups.push_front(name);
+                            }
+                            if retry && (!candidates.is_empty() || !groups.is_empty()
+                                || balance_refused && !deferred_peers.is_empty()) {
+                                if balance_refused {
+                                    request_attempt.http_failure(
+                                        status.as_u16(),
+                                        consumed_error_body.as_deref().unwrap_or_default(),
+                                    );
+                                }
                                 let body = consumed_error_body
                                     .map(Body::from)
                                     .unwrap_or_else(Body::empty);
@@ -7253,8 +7294,24 @@ async fn serve_inner(
                                 .unwrap_or_else(|_| StatusCode::BAD_GATEWAY.into_response());
                         }
                     }
-                    if !groups.is_empty() {
+                    if !groups.is_empty() || deferred_peers.is_empty() {
                         continue 'groups;
+                    }
+                    // A hedge can start before the next peer leaves cooldown.
+                    // Wait without holding a slot, then rerun all route filters.
+                    let wait_for_first_route = last.is_none()
+                        && (sibling && !claims.sibling_started() && !claims.is_empty()
+                            || !sibling && !streaming && claims.is_empty())
+                        && recovery::allows_poll(&app.settings, 503, false);
+                    if (balance_refused || wait_for_first_route)
+                        && let Some(group) = poll::wait_for_peer(
+                            &app, &cfg, &client_body, &claims, &mut deferred_peers,
+                            *recovery_started.get_or_insert_with(Instant::now),
+                        ).await
+                    {
+                        deferred_peers.retain(|route| route.name != group);
+                        visited.remove(group);
+                        groups.push_back(group);
                     }
                 }
                 let refused = audio_refused.lock().unwrap().clone();
@@ -7385,7 +7442,7 @@ async fn serve_inner(
                     // here is idempotent for recursive retries and keeps the failed
                     // first route excluded on the initial hop.
                     if !continuation {
-                        claims.try_claim(&failed_route);
+                        claims.try_claim(&failed_route, false);
                     }
                     let response =
                         dispatch_retry(claims.clone(), body_override, false, false).await;
@@ -7432,11 +7489,27 @@ async fn serve_inner(
     let deliver_model_name = name.clone();
     let dispatch = {
         let dispatch_once = dispatch_once.clone();
+        let primary_request_log_slot = request_log_slot.clone();
         async move {
             let claims = std::sync::Arc::new(hedge::Claims::default());
             let response = if let Some(delay) = hedge_delay {
                 let mut primary = Box::pin(dispatch_once(claims.clone(), None, false, false));
-                if let Ok(response) = tokio::time::timeout(delay, &mut primary).await {
+                let ready = loop {
+                    if let Ok(response) = tokio::time::timeout(delay, &mut primary).await {
+                        break Some(response);
+                    }
+                    let collecting = messages
+                        && !streaming
+                        && primary_request_log_slot
+                            .lock()
+                            .unwrap()
+                            .as_ref()
+                            .is_some_and(|attempt| attempt.collecting_within(delay));
+                    if !collecting {
+                        break None;
+                    }
+                };
+                if let Some(response) = ready {
                     response
                 } else {
                     let before = claims.snapshot();
@@ -7463,7 +7536,9 @@ async fn serve_inner(
                             }
                         }
                         response = &mut primary => {
-                            if response.status().is_success() {
+                            // A sleeping hedge has no upstream result and must not
+                            // delay or replace a terminal refusal from the primary.
+                            if response.status().is_success() || (hedge_messages && !claims.sibling_started()) {
                                 response
                             } else {
                                 sibling.await
@@ -7638,6 +7713,13 @@ async fn serve_inner(
                     })
                     .fold(f64::INFINITY, f64::min)
             });
+            // A Messages recovery owns its own upstream attempts. Close the
+            // failed opening attempt before the downstream stream is reused.
+            if client_wire == Wire::Messages
+                && let Some(attempt) = response.extensions().get::<request_log::AttemptExtension>()
+            {
+                attempt.0.http_failure(status.as_u16(), &opening_bytes);
+            }
             let recovery_started = tokio::time::Instant::now();
             let mut recovery_state_key = recovery::upsert_route_recovery_with_details(
                 &app.settings,
@@ -8118,6 +8200,12 @@ async fn serve_inner(
                             }
                         }
                     };
+                    let messages_attempt = client_wire == Wire::Messages;
+                    let probe = if messages_attempt {
+                        request_log::finalize_response(probe).await
+                    } else {
+                        probe
+                    };
                     if probe.status().is_success() {
                         // A successful response is a route-recovery attempt,
                         // not yet a delivered answer.  The original
@@ -8145,7 +8233,7 @@ async fn serve_inner(
                         let mut attempt_timeout = false;
                         let responses_attempt = client_wire == Wire::Responses;
                         loop {
-                            let deadline_open = if responses_attempt {
+                            let deadline_open = if responses_attempt || messages_attempt {
                                 !started_delivery
                             } else {
                                 !saw_chunk
@@ -8206,6 +8294,19 @@ async fn serve_inner(
                                     } else {
                                         replay::frame_json(&bytes)
                                     };
+                                    if messages_attempt && started_delivery {
+                                        if event.as_ref().is_some_and(|event| event["type"] == "error" || !event["error"].is_null()) {
+                                            recovery::clear_route_recovery(&app.settings, recovery_state_key.as_deref());
+                                            yield Ok(bytes);
+                                            return;
+                                        }
+                                        if route_recovery_native_terminal(&bytes, client_wire) {
+                                            buffered.push(bytes);
+                                            break;
+                                        }
+                                        yield Ok(bytes);
+                                        continue;
+                                    }
                                     if let Some(event) = &event
                                         && let Some(error) =
                                             streaming_recovery::stream_chunk_error(event)
@@ -8256,6 +8357,19 @@ async fn serve_inner(
                                         ) {
                                             break;
                                         }
+                                    } else if messages_attempt {
+                                        let visible = stream::visible_messages_output(&bytes);
+                                        let terminal = route_recovery_native_terminal(&bytes, client_wire);
+                                        buffered.push(bytes);
+                                        if terminal {
+                                            break;
+                                        }
+                                        if visible {
+                                            started_delivery = true;
+                                            for chunk in buffered.drain(..) {
+                                                yield Ok(chunk);
+                                            }
+                                        }
                                     } else {
                                         saw_chunk = true;
                                         buffered.push(bytes.clone());
@@ -8267,6 +8381,14 @@ async fn serve_inner(
                                     }
                                 }
                             }
+                        }
+                        if messages_attempt && started_delivery && attempt_failure.is_some() {
+                            recovery::clear_route_recovery(&app.settings, recovery_state_key.as_deref());
+                            yield Ok(stream::terminal(client_wire, json!({
+                                "type":"api_error", "code":"upstream_stream_interrupted",
+                                "message":"Upstream Messages stream ended before message_stop"
+                            }), None));
+                            return;
                         }
                         if attempt_empty {
                             app.activity.record(
@@ -8899,7 +9021,17 @@ async fn serve_inner(
         )
         .await
     } else {
-        dispatch.await
+        match with_deadline(claude_json_deadline, dispatch).await {
+            Ok(response) => response,
+            Err(_) => (
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(json!({"type":"error","error":{
+                    "type":"api_error", "code":"messages_response_timeout",
+                    "message":"Timed out waiting for a complete Messages response"
+                }})),
+            )
+                .into_response(),
+        }
     };
     if response
         .extensions()

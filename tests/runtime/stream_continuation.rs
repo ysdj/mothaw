@@ -298,28 +298,6 @@ async fn a_continuation_cut_without_a_terminal_resumes_on_a_sibling() {
     task.abort();
 }
 
-struct ContinuationEnvGuard {
-    key: &'static str,
-    previous: Option<String>,
-}
-
-impl ContinuationEnvGuard {
-    fn set(key: &'static str, value: &str) -> Self {
-        let previous = std::env::var(key).ok();
-        unsafe { std::env::set_var(key, value) };
-        Self { key, previous }
-    }
-}
-
-impl Drop for ContinuationEnvGuard {
-    fn drop(&mut self) {
-        match &self.previous {
-            Some(value) => unsafe { std::env::set_var(self.key, value) },
-            None => unsafe { std::env::remove_var(self.key) },
-        }
-    }
-}
-
 fn continuation_reasons(text: &str) -> Vec<String> {
     text.lines()
         .filter_map(|line| line.strip_prefix("data: "))
@@ -413,7 +391,6 @@ async fn rounds_splice_the_continuation_into_one_answer() {
 
 #[tokio::test]
 async fn exhausting_the_rounds_reports_an_incomplete_answer() {
-    let _guard = ContinuationEnvGuard::set("YOUNG_ROUTER_STREAM_CONTINUATION_MAX_ROUNDS", "2");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -437,6 +414,9 @@ async fn exhausting_the_rounds_reports_an_incomplete_answer() {
         "general_settings: {{master_key: client}}\nmodel_list:\n - model_name: Continue\n   litellm_params: {{model: openai/upstream-chat, api_key: k, api_base: http://{addr}}}\n   model_info: {{id: c1111111, order: 1, upstream_url_surface: openai/chat, upstream_protocol_mode: fixed}}\n"
     );
     let server = Server::start(&raw);
+    server
+        .apply_runtime_setting("YOUNG_ROUTER_STREAM_CONTINUATION_MAX_ROUNDS", "2")
+        .await;
     let response = server
         .http
         .post(format!("{}/v1/chat/completions", server.base))

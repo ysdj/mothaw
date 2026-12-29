@@ -1658,14 +1658,15 @@ impl Providers {
                 ui.set_width((content_width - 2.).max(1.));
                 ui.set_min_height(inner_height);
                 ui.set_max_height(inner_height);
+                ui.spacing_mut().item_spacing.y = 0.;
                 crate::scroll::PersistentVertical::new()
                     .id_salt(("public-speed-list", public_name))
                     .auto_shrink([false, false])
                     .max_height(inner_height)
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 0.;
+                    .show_rows(ui, PUBLIC_SPEED_ROW_HEIGHT, indices.len(), |ui, visible| {
                         ui.set_width(ui.available_width());
-                        for (position, index) in indices.iter().enumerate() {
+                        for position in visible {
+                            let index = &indices[position];
                             let (provider, model) = routes[*index];
                             let provider_id = text(&provider["id"]);
                             let model_id = text(&model["id"]);

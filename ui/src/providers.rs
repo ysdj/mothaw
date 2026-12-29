@@ -690,21 +690,13 @@ impl Providers {
         let mut restore_payload = None;
         for raw in &raw_accounts {
             let id = text(&raw["id"]).to_owned();
-            let status = text(&raw["login_status"]);
-            let observed = raw["login_observed_seconds_ago"].as_f64();
-            let recovery_needed = raw["password_saved"] == true
-                && observed.is_some()
-                && matches!(status, "signed_out" | "expired");
-            let fresh = (status == "signed_in" || (status == "signed_out" && !recovery_needed))
-                && observed.is_some_and(|seconds| seconds < recheck);
             let fingerprint = relay_probe_fingerprint(raw);
             if self.relay_checks.get(&id) != Some(&fingerprint) {
-                self.relay_checks.insert(id.clone(), fingerprint.clone());
-                if !fresh
-                    && matches!(status, "unknown" | "expired" | "signed_out")
-                    && self.relay_restore.is_none()
-                    && !self.relay.login_in_flight()
-                {
+                if let Some(status) = relay_check_status(raw, recheck) {
+                    if self.relay_restore.is_some() || self.relay.login_in_flight() {
+                        break;
+                    }
+                    self.relay_checks.insert(id, fingerprint);
                     restore_payload = Some(relay_restore_payload(raw, status));
                     break;
                 }
@@ -1761,15 +1753,33 @@ impl Providers {
                     });
                 });
                 ui.add_space(6.);
-                let custom_choices: Vec<_> = key_choices
-                    .iter()
-                    .filter(|choice| choice.kind == "independent")
-                    .collect();
-                let provided_count = key_choices
-                    .iter()
-                    .filter(|choice| choice.kind == "relay" && !choice.id.starts_with("orphan:"))
-                    .count();
-                let show_headers = !custom_choices.is_empty() && provided_count > 0;
+                enum KeyListRow<'a> {
+                    Header(String),
+                    Key(&'a projection::CredentialChoice),
+                }
+                let mut custom = Vec::new();
+                let mut grouped = std::collections::HashMap::<_, Vec<_>>::new();
+                let mut has_provided = false;
+                for choice in &key_choices {
+                    if choice.kind == "independent" {
+                        custom.push(KeyListRow::Key(choice));
+                    } else if choice.kind == "relay" {
+                        has_provided |= !choice.id.starts_with("orphan:");
+                        grouped.entry(choice.account_id.as_str()).or_default().push(KeyListRow::Key(choice));
+                    }
+                }
+                let show_headers = !custom.is_empty() && has_provided;
+                let mut key_rows = Vec::with_capacity(key_choices.len() + station_accounts.len() + 1);
+                if show_headers {
+                    key_rows.push(KeyListRow::Header(format!("{} · {}", if en { "Custom keys" } else { "自定义密钥" }, custom.len())));
+                }
+                key_rows.extend(custom);
+                for account in &station_accounts {
+                    if let Some(choices) = grouped.remove(account.id.as_str()) {
+                        key_rows.push(KeyListRow::Header(projection::account_display_name(account)));
+                        key_rows.extend(choices);
+                    }
+                }
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.;
                     let list_width = 174.;
@@ -1780,66 +1790,34 @@ impl Providers {
                         ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
                             let width = ui.available_width();
                             kit::table_header(ui, width, [(if en {"Key"} else {"密钥"}, width)]);
-                            crate::scroll::PersistentVertical::new().id_salt(("provider-key-list", self.selected_provider.as_str())).max_height(132.).show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = 0.;
-                                if show_headers {
-                                    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.), egui::Sense::hover());
-                                    ui.painter().rect_filled(rect, 0., ui.tokens().muted);
-                                    ui.painter().with_clip_rect(rect.shrink2(Vec2::new(4., 0.))).text(
-                                        rect.left_center() + Vec2::new(5., 0.),
-                                        egui::Align2::LEFT_CENTER,
-                                        format!(
-                                            "{} · {}",
-                                            if en { "Custom keys" } else { "自定义密钥" },
-                                            custom_choices.len()
-                                        ),
-                                        egui::FontId::proportional(13.),
-                                        ui.tokens().foreground,
-                                    );
-                                }
-                                for choice in &custom_choices {
-                                    let label = projection::api_key_display_name(&choice.name, en);
-                                    let response = table::key_row(ui, &label, choice.id == self.selected_key, show_headers);
-                                    if response.clicked() {
-                                        self.selected_key = choice.id.clone();
-                                    }
-                                }
-                                for account in &station_accounts {
-                                    let account_rows: Vec<_> = key_choices
-                                        .iter()
-                                        .filter(|choice| {
-                                            choice.kind == "relay"
-                                                && choice.account_id == account.id
-                                                && !choice.id.starts_with("orphan:")
-                                        })
-                                        .collect();
-                                    let orphan_rows: Vec<_> = key_choices
-                                        .iter()
-                                        .filter(|choice| {
-                                            choice.id.starts_with("orphan:")
-                                                && choice.account_id == account.id
-                                        })
-                                        .collect();
-                                    if account_rows.is_empty() && orphan_rows.is_empty() {
-                                        continue;
-                                    }
-                                    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.), egui::Sense::hover());
-                                    ui.painter().rect_filled(rect, 0., ui.tokens().muted);
-                                    ui.painter().with_clip_rect(rect.shrink2(Vec2::new(4., 0.))).text(
-                                        rect.left_center() + Vec2::new(5., 0.),
-                                        egui::Align2::LEFT_CENTER,
-                                        projection::account_display_name(account),
-                                        egui::FontId::proportional(13.),
-                                        ui.tokens().foreground,
-                                    );
-                                    for choice in account_rows.into_iter().chain(orphan_rows) {
-                                        let response = table::key_row(ui, &choice.list_label, choice.id == self.selected_key, true);
-                                        if response.clicked() {
-                                            self.selected_key = choice.id.clone();
+                            ui.spacing_mut().item_spacing.y = 0.;
+                            crate::scroll::PersistentVertical::new()
+                                .id_salt(("provider-key-list", self.selected_provider.as_str()))
+                                .max_height(132.)
+                                .show_rows(ui, TABLE_ROW_HEIGHT, key_rows.len(), |ui, visible| {
+                                    for row in &key_rows[visible] {
+                                        match row {
+                                            KeyListRow::Header(label) => {
+                                                let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), TABLE_ROW_HEIGHT), egui::Sense::hover());
+                                                ui.painter().rect_filled(rect, 0., ui.tokens().muted);
+                                                ui.painter().with_clip_rect(rect.shrink2(Vec2::new(4., 0.))).text(
+                                                    rect.left_center() + Vec2::new(5., 0.),
+                                                    egui::Align2::LEFT_CENTER,
+                                                    label,
+                                                    egui::FontId::proportional(13.),
+                                                    ui.tokens().foreground,
+                                                );
+                                            }
+                                            KeyListRow::Key(choice) => {
+                                                let indent = show_headers || choice.kind == "relay";
+                                                let response = table::key_row(ui, &choice.list_label, choice.id == self.selected_key, indent);
+                                                if response.clicked() {
+                                                    self.selected_key = choice.id.clone();
+                                                }
+                                            }
                                         }
                                     }
-                                }
-                            });
+                                });
                         });
                     });
                     ui.add_space(6.);
@@ -2083,19 +2061,26 @@ impl Providers {
                             let (empty, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 66.), egui::Sense::hover());
                         ui.painter().text(empty.center(), egui::Align2::CENTER_CENTER, if en { "No accounts connected yet" } else { "还没有连接账号" }, egui::FontId::proportional(12.), ui.tokens().muted_foreground);
                         }
-                        for cell in &relay_cells {
-                            let selected = cell.id == self.selected_account;
-                            let (rect, response) = kit::table_row(ui, TABLE_ROW_HEIGHT, selected, format!("{}, {}, {}", cell.name, cell.status, cell.balance));
-                            let ink = table::ink(ui, selected, false, cell.alert);
-                            let first = rect.left() + account_width;
-                            let second = first + status_width;
-                            table::cell(ui, &response, rect.left()+8.,first,&cell.name,ink);
-                            table::cell(ui, &response, first+8.,second,&cell.status,ink);
-                            table::cell(ui, &response, second+8.,rect.right(),&cell.balance,ink);
-                            if response.clicked() {
-                                self.selected_account.clone_from(&cell.id);
-                            }
-                        }
+                        ui.spacing_mut().item_spacing.y = 0.;
+                        crate::scroll::PersistentVertical::new()
+                            .id_salt(("relay-accounts", self.selected_provider.as_str()))
+                            .max_height(8. * TABLE_ROW_HEIGHT)
+                            .min_scrolled_height(0.)
+                            .show_rows(ui, TABLE_ROW_HEIGHT, relay_cells.len(), |ui, visible| {
+                                for cell in &relay_cells[visible] {
+                                    let selected = cell.id == self.selected_account;
+                                    let (rect, response) = kit::table_row(ui, TABLE_ROW_HEIGHT, selected, format!("{}, {}, {}", cell.name, cell.status, cell.balance));
+                                    let ink = table::ink(ui, selected, false, cell.alert);
+                                    let first = rect.left() + account_width;
+                                    let second = first + status_width;
+                                    table::cell(ui, &response, rect.left()+8.,first,&cell.name,ink);
+                                    table::cell(ui, &response, first+8.,second,&cell.status,ink);
+                                    table::cell(ui, &response, second+8.,rect.right(),&cell.balance,ink);
+                                    if response.clicked() {
+                                        self.selected_account.clone_from(&cell.id);
+                                    }
+                                }
+                            });
                         let used_height = TABLE_HEADER_HEIGHT + relay_cells.len() as f32 * TABLE_ROW_HEIGHT;
                         if relay_cells.len() < 3 && !relay_cells.is_empty() {
                             ui.allocate_exact_size(Vec2::new(ui.available_width(), (90. - used_height).max(0.)), egui::Sense::hover());
@@ -2487,22 +2472,29 @@ impl Providers {
                         (if en { "Status" } else { "状态" }, status_width),
                     ],
                 );
-                for cell in &cells {
-                    let selected = cell.reference == self.selected_auth_account;
-                    let (rect, response) = kit::table_row(
-                        ui,
-                        TABLE_ROW_HEIGHT,
-                        selected,
-                        format!("{}, {}", cell.name, cell.status),
-                    );
-                    let ink = table::ink(ui, selected, false, cell.alert);
-                    let split = rect.left() + account_width;
-                    table::cell(ui, &response, rect.left() + 8., split, &cell.name, ink);
-                    table::cell(ui, &response, split + 8., rect.right(), &cell.status, ink);
-                    if response.clicked() {
-                        self.selected_auth_account.clone_from(&cell.reference);
-                    }
-                }
+                ui.spacing_mut().item_spacing.y = 0.;
+                crate::scroll::PersistentVertical::new()
+                    .id_salt(("auth-accounts", self.selected_provider.as_str()))
+                    .max_height(8. * TABLE_ROW_HEIGHT)
+                    .min_scrolled_height(0.)
+                    .show_rows(ui, TABLE_ROW_HEIGHT, cells.len(), |ui, visible| {
+                        for cell in &cells[visible] {
+                            let selected = cell.reference == self.selected_auth_account;
+                            let (rect, response) = kit::table_row(
+                                ui,
+                                TABLE_ROW_HEIGHT,
+                                selected,
+                                format!("{}, {}", cell.name, cell.status),
+                            );
+                            let ink = table::ink(ui, selected, false, cell.alert);
+                            let split = rect.left() + account_width;
+                            table::cell(ui, &response, rect.left() + 8., split, &cell.name, ink);
+                            table::cell(ui, &response, split + 8., rect.right(), &cell.status, ink);
+                            if response.clicked() {
+                                self.selected_auth_account.clone_from(&cell.reference);
+                            }
+                        }
+                    });
                 let used_height = TABLE_HEADER_HEIGHT + cells.len() as f32 * TABLE_ROW_HEIGHT;
                 if cells.len() < 3 {
                     ui.allocate_exact_size(
@@ -4609,6 +4601,20 @@ fn relay_pending_cleanups(snapshot: &Value) -> Vec<(String, String, String)> {
         .collect()
 }
 
+fn relay_check_status(account: &Value, window: f64) -> Option<&str> {
+    let status = text(&account["login_status"]);
+    let recent = account["login_observed_seconds_ago"]
+        .as_f64()
+        .is_some_and(|age| age < window);
+    match status {
+        // Sending signed_in would import a session. Ask Core to verify its own instead.
+        "signed_in" if !recent && account["resource_status"] != "idle" => Some("unknown"),
+        "signed_out" if recent && account["password_saved"] != true => None,
+        "unknown" | "expired" | "signed_out" => Some(status),
+        _ => None,
+    }
+}
+
 fn relay_probe_fingerprint(account: &Value) -> String {
     format!(
         "{}|{}|{}|{}|{}",
@@ -4926,6 +4932,22 @@ fn display(v: &Value) -> String {
 #[cfg(test)]
 mod relay_key_panel_tests {
     use super::*;
+
+    #[test]
+    fn relay_check_window_reuses_only_settled_observations() {
+        let mut account = json!({"login_status":"signed_in", "resource_status":"ready", "login_observed_seconds_ago":5.0});
+        assert_eq!(relay_check_status(&account, 60.), None);
+        assert_eq!(relay_check_status(&account, 5.), Some("unknown"));
+        assert_eq!(relay_check_status(&account, 0.), Some("unknown"));
+        account["resource_status"] = "idle".into();
+        assert_eq!(relay_check_status(&account, 0.), None);
+        account["login_status"] = "signed_out".into();
+        assert_eq!(relay_check_status(&account, 60.), None);
+        account["password_saved"] = true.into();
+        assert_eq!(relay_check_status(&account, 60.), Some("signed_out"));
+        account["login_status"] = "expired".into();
+        assert_eq!(relay_check_status(&account, 60.), Some("expired"));
+    }
 
     #[test]
     fn group_manager_opens_on_cached_rows_before_the_refresh_returns() {

@@ -188,6 +188,7 @@ struct State {
     progress_written: bool,
     terminal_written: bool,
     first_output: Option<(Instant, String)>,
+    collecting_progress: Option<Instant>,
     sse_buffer: String,
     saw_output: bool,
     last_usage: Option<Value>,
@@ -197,6 +198,9 @@ pub(super) struct Attempt {
     app: Shared,
     spec: Spec,
     state: Mutex<State>,
+    // The attempt lives through dispatch and the last downstream body frame.
+    #[cfg(target_os = "macos")]
+    _active_message: Option<tokio::sync::watch::Receiver<()>>,
 }
 
 #[derive(Clone)]
@@ -216,6 +220,9 @@ impl Drop for Attempt {
 impl Attempt {
     pub(super) fn new(app: Shared, spec: Spec) -> Arc<Self> {
         Arc::new(Self {
+            #[cfg(target_os = "macos")]
+            _active_message: (spec.call_type == "amessages")
+                .then(|| app.service.active_messages.subscribe()),
             app,
             spec,
             state: Mutex::new(State {
@@ -230,6 +237,7 @@ impl Attempt {
                 progress_written: false,
                 terminal_written: false,
                 first_output: None,
+                collecting_progress: None,
                 sse_buffer: String::new(),
                 saw_output: false,
                 last_usage: None,
@@ -309,6 +317,7 @@ impl Attempt {
             state.progress_written = false;
             state.terminal_written = false;
             state.first_output = None;
+            state.collecting_progress = None;
             state.sse_buffer.clear();
             state.saw_output = false;
             state.last_usage = None;
@@ -324,6 +333,7 @@ impl Attempt {
             state.first_chunk = None;
             state.upstream_format = None;
             state.first_output = None;
+            state.collecting_progress = None;
             state.progress_written = false;
             let mut record = self.record(&state, "pending");
             let object = record.as_object_mut().unwrap();
@@ -349,6 +359,7 @@ impl Attempt {
     pub(super) fn collecting(&self) {
         let record = {
             let mut state = self.state.lock().unwrap();
+            state.collecting_progress = Some(Instant::now());
             if state.terminal_written || state.progress_written {
                 return;
             }
@@ -360,6 +371,14 @@ impl Attempt {
             record
         };
         self.app.activity.record("requests", record);
+    }
+
+    pub(super) fn collecting_within(&self, interval: std::time::Duration) -> bool {
+        let state = self.state.lock().unwrap();
+        !state.terminal_written
+            && state
+                .collecting_progress
+                .is_some_and(|progress| progress.elapsed() < interval)
     }
 
     fn record(&self, state: &State, status: &str) -> Value {
@@ -472,6 +491,15 @@ impl Attempt {
             object.insert("first_stream_output_at".into(), json!(wall));
         }
         record
+    }
+
+    pub(super) fn http_failure(&self, status: u16, bytes: &[u8]) {
+        let reason = super::trace_details::trace_reason(status, bytes);
+        let mut error = serde_json::from_slice::<Value>(bytes)
+            .map(|value| event_error(&value, &reason))
+            .unwrap_or_else(|_| json!({"reason":reason}));
+        error["status_code"] = json!(status);
+        self.finish("failure", Some(error));
     }
 
     fn finish(&self, status: &str, error: Option<Value>) {
@@ -648,6 +676,14 @@ impl Attempt {
     }
 
     fn stream_eof(&self) {
+        if self.spec.call_type == "amessages" {
+            // message_stop or an explicit error already settled complete streams.
+            self.finish(
+                "failure",
+                Some(json!({"reason":"native_stream_incomplete"})),
+            );
+            return;
+        }
         let write = {
             let mut state = self.state.lock().unwrap();
             if state.terminal_written || state.selected.is_none() {
@@ -992,8 +1028,8 @@ pub(super) async fn finalize_response(response: Response) -> Response {
                 }
             }
         }
-        let parsed = serde_json::from_slice::<Value>(&bytes).ok();
         if status.is_success() {
+            let parsed = serde_json::from_slice::<Value>(&bytes).ok();
             if let Some(usage) = parsed.as_ref().and_then(response_usage) {
                 attempt.state.lock().unwrap().last_usage = Some(usage);
             }
@@ -1014,13 +1050,7 @@ pub(super) async fn finalize_response(response: Response) -> Response {
                 attempt.app.activity.record("requests", record);
             }
         } else {
-            let reason = super::trace_details::trace_reason(status.as_u16(), &bytes);
-            let mut error = parsed
-                .as_ref()
-                .map(|value| event_error(value, &reason))
-                .unwrap_or_else(|| json!({"reason":reason}));
-            error["status_code"] = json!(status.as_u16());
-            attempt.finish("failure", Some(error));
+            attempt.http_failure(status.as_u16(), &bytes);
         }
         return Response::from_parts(parts, Body::from(bytes));
     }

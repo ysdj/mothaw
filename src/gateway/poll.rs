@@ -1,6 +1,10 @@
-use crate::runtime::Runtime;
+use crate::{
+    Shared,
+    config::{Config, Route},
+    runtime::Runtime,
+};
 use serde_json::Value;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX: &str = "YOUNG_ROUTER_RECOVERY_MAX_SECONDS";
 const INTERVAL: &str = "YOUNG_ROUTER_RECOVERY_INTERVAL_SECONDS";
@@ -28,4 +32,50 @@ pub(super) fn limits(settings: &Runtime, body: &Value) -> (Duration, Duration) {
         Duration::from_secs_f64(max),
         Duration::from_secs_f64(interval),
     )
+}
+
+// Only wait for peers that passed the request filters but were cooling. The
+// dispatcher will run the full selection again before sending any bytes.
+pub(super) async fn wait_for_peer<'a>(
+    app: &Shared,
+    cfg: &Config,
+    body: &Value,
+    claims: &super::hedge::Claims,
+    peers: &mut Vec<&'a Route>,
+    started: Instant,
+) -> Option<&'a str> {
+    let (limit, interval) = limits(&app.settings, body);
+    let mut logged = false;
+    loop {
+        let remaining = limit.checked_sub(started.elapsed())?;
+        let gate = crate::relay::balance::Gate::load(app);
+        peers.retain(|route| !claims.contains(&route.id) && !gate.blocks(cfg, route));
+        let now = Instant::now();
+        let (route, until) = peers
+            .iter()
+            .map(|route| {
+                (
+                    *route,
+                    super::recovery::route_cooldown_until(route, now).unwrap_or(now),
+                )
+            })
+            .min_by_key(|(_, until)| *until)?;
+        let delay = until.saturating_duration_since(now);
+        if delay.is_zero() {
+            return Some(&route.name);
+        }
+        if !logged {
+            app.activity.record(
+                "route-trace",
+                super::codex_contract::route_trace(
+                    body,
+                    "route_recovery_poll_waiting_for_cooldown",
+                    serde_json::json!({"model_group":route.name, "deployment_id":route.id,
+                    "cooldown_remaining_seconds":delay.as_secs_f64()}),
+                ),
+            );
+            logged = true;
+        }
+        tokio::time::sleep(delay.min(interval).min(remaining)).await;
+    }
 }

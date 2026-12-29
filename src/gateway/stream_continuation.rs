@@ -49,7 +49,6 @@ impl Drop for RecoveryRegistration<'_> {
 pub(super) const CONTINUATION_INSTRUCTION: &str = "Your previous answer was cut off because it reached the output limit. Continue it from exactly where it stopped. Do not repeat any text that was already written, do not restate the question, and do not add a preamble. Resume in the middle of the sentence if that is where it stopped.";
 const STREAM_CONTINUATION_ENV: &str = "YOUNG_ROUTER_STREAM_CONTINUATION_ENABLED";
 const MAX_CONTINUATION_ROUNDS_ENV: &str = "YOUNG_ROUTER_STREAM_CONTINUATION_MAX_ROUNDS";
-const MAX_CONTINUATION_ROUNDS_DEFAULT: usize = 8;
 const ROUTE_CEILING_SHORTFALL_TOKENS: u64 = 256;
 const ROUTE_RECOVERY_ROUTER_COOLDOWN_WAITS: u64 = 2;
 const SINGLE_ROUTE_EMPTY_POOL_ROUNDS: u64 = 2;
@@ -81,16 +80,8 @@ const CONTINUATION_REQUEST_KEYS: &[&str] = &[
     "generationConfig",
 ];
 
-pub(super) fn max_continuation_rounds() -> usize {
-    let value = std::env::var(MAX_CONTINUATION_ROUNDS_ENV).unwrap_or_default();
-    let value = value.trim();
-    if value.is_empty() {
-        return MAX_CONTINUATION_ROUNDS_DEFAULT;
-    }
-    value
-        .parse::<isize>()
-        .map(|n| n.max(0) as usize)
-        .unwrap_or(MAX_CONTINUATION_ROUNDS_DEFAULT)
+pub(super) fn max_continuation_rounds(app: &crate::Shared) -> usize {
+    app.settings.count(MAX_CONTINUATION_ROUNDS_ENV)
 }
 
 pub(super) fn text_has_visible_content(value: &str) -> bool {
@@ -277,7 +268,8 @@ pub(super) fn native_stream_usage_is_implicit_output_limit(
     stopped_at_routes_own_ceiling(request_data, Some(output_tokens))
 }
 
-pub(super) fn continuation_is_decided_by_engine(
+fn continuation_is_decided_by_engine(
+    app: &crate::Shared,
     request_data: &Value,
     wire: Wire,
     answered_output_tokens: Option<u64>,
@@ -289,12 +281,7 @@ pub(super) fn continuation_is_decided_by_engine(
     if answer_concluded_its_structure(delivered_text) {
         return false;
     }
-    if std::env::var(STREAM_CONTINUATION_ENV).is_ok_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "yes" | "on"
-        )
-    }) {
+    if app.settings.get(STREAM_CONTINUATION_ENV).as_deref() == Some("1") {
         return true;
     }
     stopped_at_routes_own_ceiling(request_data, answered_output_tokens)
@@ -309,6 +296,7 @@ pub(super) fn continuation_decision_with_declined_trace(
     delivered_text: &str,
 ) -> bool {
     let decided = continuation_is_decided_by_engine(
+        app,
         request_data,
         wire,
         answered_output_tokens,
@@ -2509,7 +2497,7 @@ pub(super) async fn continue_after_ceiling_messages(
     let mut visible_text_seen = text_has_visible_content(delivered_text);
     let mut next_anthropic_index = anthropic_index_offset as u64;
     let mut cumulative_output_tokens = answered_output_tokens;
-    let max_rounds = max_continuation_rounds();
+    let max_rounds = max_continuation_rounds(app);
     let mut continuation_error: Option<String> = None;
     let mut round_number = 1usize;
     let mut state = ContinuationRouteState::new(route_id, request, app);
@@ -2737,6 +2725,13 @@ pub(super) async fn continue_after_ceiling_messages(
                     "exception": exception_detail,
                 }),
             );
+            if matches!(read_failure, Some(("stream_idle_timeout", _)))
+                && super::recovery::record_idle_timeout(app, &state.active_route_id, request, false)
+                    .is_error()
+            {
+                continuation_error = Some(INCOMPLETE_STREAM_ERROR.to_owned());
+                break 'rounds;
+            }
             if route_recovery_poll {
                 record_continuation_trace(
                     app,
@@ -2919,7 +2914,7 @@ pub(super) async fn continue_after_ceiling(
                 .map(|value| ((*key).to_owned(), value.clone()))
         })
         .collect();
-    let max_rounds = max_continuation_rounds();
+    let max_rounds = max_continuation_rounds(app);
     let mut seen_text = delivered_text.to_owned();
     let mut visible_text_seen = text_has_visible_content(delivered_text);
     let mut round_number = 1usize;
@@ -3136,6 +3131,13 @@ pub(super) async fn continue_after_ceiling(
                     "exception": exception_detail,
                 }),
             );
+            if matches!(read_failure, Some(("stream_idle_timeout", _)))
+                && super::recovery::record_idle_timeout(app, &state.active_route_id, request, false)
+                    .is_error()
+            {
+                continuation_error = Some(INCOMPLETE_STREAM_ERROR.to_owned());
+                break 'rounds;
+            }
             if route_recovery_poll {
                 record_continuation_trace(
                     app,

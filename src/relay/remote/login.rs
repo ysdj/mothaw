@@ -44,6 +44,27 @@ fn refusal_names_email_field(status: u16, body: &[u8]) -> bool {
         })
 }
 
+pub(super) async fn automatic_login(
+    app: &Shared,
+    id: &str,
+    base: &str,
+    kind: &str,
+    username: &str,
+    password: &str,
+) -> Result<Value, Failure> {
+    let result = password_login(&app.relay_http, &app.client, base, kind, username, password).await;
+    if matches!(result, Err(DENIED | EMAIL_REQUIRED)) {
+        app.relay_sessions
+            .refused
+            .lock()
+            .unwrap()
+            .insert(id.to_owned(), std::time::Instant::now());
+    } else if result.is_ok() {
+        app.relay_sessions.clear_refusal(id);
+    }
+    result
+}
+
 pub(super) async fn password_login(
     http: &RelayHttp,
     client: &Client,
@@ -248,9 +269,14 @@ async fn relogin_saved_password_inner(app: &Shared, account_id: &str) -> Result<
                     .find(|station| station["id"] == original["station_id"])
                     .and_then(|station| station["origin"].as_str())
                     .unwrap_or_else(|| original["origin"].as_str().unwrap_or_default());
-                let answer = password_login(
-                    &app.relay_http,
-                    &app.client,
+                if recovery::session_limited(&original, &app.settings)
+                    || app.relay_sessions.waiting(account_id, &app.settings)
+                {
+                    return Ok(false);
+                }
+                let answer = automatic_login(
+                    app,
+                    account_id,
                     &origin(&json!(origin_value))?,
                     text(&original["type"]),
                     text(&original["username"]),
@@ -269,6 +295,10 @@ async fn relogin_saved_password_inner(app: &Shared, account_id: &str) -> Result<
                         used_password = true;
                         values = Some(answer);
                         session
+                    }
+                    Err(LIMIT) => {
+                        save_session_limit(app, &baseline, &mut doc, index)?;
+                        return Ok(false);
                     }
                     Err(_) => return Ok(false),
                 }
@@ -705,6 +735,9 @@ async fn update_inner(
             core.rev += 1;
             app.activity.publish(core.rev, "relay.login");
         }
+    }
+    if op == "login" || result["login_status"] == "signed_in" {
+        app.relay_sessions.clear_refusal(aid);
     }
     if op == "login" {
         *session_lock = None;

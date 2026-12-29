@@ -20,7 +20,9 @@ fn failure(message: &str) -> Value {
 }
 
 fn invalid() -> Value {
-    failure("Invalid or incomplete upstream stream")
+    let mut error = failure("Invalid or incomplete upstream stream");
+    error["error"]["code"] = json!("upstream_stream_interrupted");
+    error
 }
 
 fn append(target: &mut Value, value: &Value) -> Result<(), Value> {

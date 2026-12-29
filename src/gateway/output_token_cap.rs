@@ -6,22 +6,12 @@ const ALL_BUDGET_KEYS: [&str; 3] = ["max_output_tokens", "max_completion_tokens"
 const OPTIONAL_BUDGET_KEYS: [&str; 2] = ["max_output_tokens", "max_completion_tokens"];
 const CONTEXT_SIZED_BUDGET: f64 = 65_536.0;
 const TTL_ENV: &str = "YOUNG_ROUTER_REASONING_COMPAT_TTL_SECONDS";
-const DEFAULT_TTL_SECONDS: f64 = 1800.0;
 
 fn now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs_f64()
-}
-
-fn ttl_seconds() -> f64 {
-    std::env::var(TTL_ENV)
-        .ok()
-        .and_then(|value| value.trim().parse::<f64>().ok())
-        .filter(|value| value.is_finite())
-        .map(|value| value.max(0.0))
-        .unwrap_or(DEFAULT_TTL_SECONDS)
 }
 
 fn budget_number(value: &Value) -> Option<f64> {
@@ -144,7 +134,7 @@ fn state_key(route_id: &str) -> String {
 }
 
 pub(super) fn learned_cap(app: &Shared, route: &Route) -> Option<i64> {
-    if ttl_seconds() <= 0.0 {
+    if app.settings.seconds(TTL_ENV) <= 0.0 {
         return None;
     }
     crate::runtime_store::state::output_token_cap(&state_path(app), &state_key(&route.id), now())
@@ -153,7 +143,7 @@ pub(super) fn learned_cap(app: &Shared, route: &Route) -> Option<i64> {
 }
 
 pub(super) fn remember_cap(app: &Shared, route: &Route, cap: i64) {
-    let ttl = ttl_seconds();
+    let ttl = app.settings.seconds(TTL_ENV);
     let _ = crate::runtime_store::state::record_output_token_cap(
         &state_path(app),
         &state_key(&route.id),

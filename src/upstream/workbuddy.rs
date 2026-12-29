@@ -478,6 +478,44 @@ fn display_name(provider: &str) -> &'static str {
     }
 }
 
+/// Write the desktop sign-in as a plain document for a gateway host: the file
+/// the app itself reads, with every sealed field opened and every other key
+/// preserved verbatim. The file is 0600; the answer names the source, the
+/// login domain, a masked account and the expiry, and nothing secret.
+pub async fn export_desktop_credential(out: &Path) -> Result<Value> {
+    let (source, text, credential) = auth::export_plain(false).await?;
+    let directory = out
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    // A temporary file beside the target is 0600 and lands atomically.
+    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+    std::io::Write::write_all(&mut temporary, text.as_bytes())?;
+    temporary.persist(out)?;
+    let expires_at = chrono::DateTime::from_timestamp_millis(credential.expires_at_ms as i64);
+    let mut account: String = credential
+        .nickname
+        .unwrap_or_default()
+        .chars()
+        .take(2)
+        .collect();
+    if !account.is_empty() {
+        account.push('…');
+    }
+    Ok(json!({
+        "out": out.display().to_string(),
+        "source": source.display().to_string(),
+        "domain": credential.domain,
+        "account": account,
+        "expires_at": expires_at.map(|at| at.to_rfc3339()),
+        "expired": expires_at.is_some_and(|at| at <= chrono::Utc::now()),
+    }))
+}
+
+/// Serializes the tests that point the desktop scan at their own files.
+#[cfg(test)]
+pub(super) static AUTH_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[derive(Default)]
 struct Cache {
     status_cache: Option<(Instant, Value)>,

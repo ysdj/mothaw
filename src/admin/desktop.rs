@@ -18,7 +18,7 @@ pub async fn handle(
     if app.admin.auth(&headers).is_none() {
         return super::ipc_unauthorized();
     };
-    let Some(control) = &app.desktop_control else {
+    if app.desktop_control.is_none() {
         return super::ipc_error(
             StatusCode::NOT_IMPLEMENTED,
             "invalid",
@@ -26,7 +26,7 @@ pub async fn handle(
             INVALID.1,
             false,
         );
-    };
-    control.store(action, std::sync::atomic::Ordering::Release);
+    }
+    app.request_desktop_control(action);
     Json(json!({"protocol_version":1,"accepted":true,"action":operation})).into_response()
 }

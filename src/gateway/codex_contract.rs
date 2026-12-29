@@ -1373,16 +1373,11 @@ fn loop_evidence_items(
     }
 }
 
-fn alternating_tool_loop_hint_enabled() -> bool {
-    match std::env::var("YOUNG_ROUTER_ALTERNATING_TOOL_LOOP_HINT_ENABLED") {
-        Ok(value) => match value.trim().to_ascii_lowercase().as_str() {
-            "" => true,
-            "1" | "true" | "yes" | "on" => true,
-            "0" | "false" | "no" | "off" => false,
-            _ => true,
-        },
-        Err(_) => true,
-    }
+pub(super) fn alternating_tool_loop_hint_enabled(settings: &crate::runtime::Runtime) -> bool {
+    settings
+        .get("YOUNG_ROUTER_ALTERNATING_TOOL_LOOP_HINT_ENABLED")
+        .as_deref()
+        == Some("1")
 }
 
 fn codex_tool_choice_name(choice: &Value) -> Option<String> {
@@ -1898,6 +1893,7 @@ fn repeated_tool_loop_contract(
     body: &mut Value,
     headers: &HeaderMap,
     codex_evidence: bool,
+    detect_alternating: bool,
 ) -> Option<Value> {
     if body.get("input").is_none()
         && body
@@ -1905,7 +1901,7 @@ fn repeated_tool_loop_contract(
             .and_then(Value::as_array)
             .is_some_and(|messages| !messages.is_empty())
     {
-        return chat_repeated_tool_loop_contract(body);
+        return chat_repeated_tool_loop_contract(body, detect_alternating);
     }
     if body
         .get("input")
@@ -1916,7 +1912,6 @@ fn repeated_tool_loop_contract(
     }
     let compaction = super::audio::is_codex_compaction(headers, body);
     let codex_client = codex_evidence && !compaction;
-    let detect_alternating = alternating_tool_loop_hint_enabled();
     if !codex_client && (!detect_alternating || compaction) {
         return None;
     }
@@ -2316,7 +2311,10 @@ fn with_chat_loop_checkpoint(body: &mut Value, checkpoint: &str) {
     }
 }
 
-pub(super) fn chat_repeated_tool_loop_contract(body: &mut Value) -> Option<Value> {
+pub(super) fn chat_repeated_tool_loop_contract(
+    body: &mut Value,
+    detect_alternating: bool,
+) -> Option<Value> {
     let messages = body["messages"].as_array()?.clone();
     if chat_loop_recovery_marked(body) || chat_loop_checkpoint_present(&messages) {
         return None;
@@ -2345,7 +2343,7 @@ pub(super) fn chat_repeated_tool_loop_contract(body: &mut Value) -> Option<Value
         return None;
     }
     let evidence_body = json!({"input": projected, "messages": messages});
-    let evidence = loop_evidence_with(&evidence_body, alternating_tool_loop_hint_enabled(), false);
+    let evidence = loop_evidence_with(&evidence_body, detect_alternating, false);
     let failure_count = chat_tool_loop_failure_count(&messages);
     let reason = if failure_count >= 2 {
         "chat_patch_context_failure"
@@ -2838,14 +2836,34 @@ pub(super) fn route_trace(body: &Value, event: &str, fields: Value) -> Value {
 /// Returns a terminal failure when repeated lifecycle calls exhausted their
 /// recovery checkpoint. Otherwise the body carries both the upstream barrier
 /// and the metadata the response half uses to enforce that same demand.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn prepare(body: &mut Value, headers: &HeaderMap) -> Result<(), Failure> {
     prepare_with_trace(body, headers).map(|_| ())
 }
 
-pub(super) fn prepare_with_trace(
+pub(super) fn prepare_with_settings(
     body: &mut Value,
     headers: &HeaderMap,
+    settings: &crate::runtime::Runtime,
+) -> Result<Vec<Value>, Failure> {
+    prepare_turn(
+        body,
+        headers,
+        settings.get(CLEANUP_ENV).as_deref() == Some("1"),
+        alternating_tool_loop_hint_enabled(settings),
+    )
+}
+
+#[cfg(test)]
+fn prepare_with_trace(body: &mut Value, headers: &HeaderMap) -> Result<Vec<Value>, Failure> {
+    prepare_turn(body, headers, true, true)
+}
+
+fn prepare_turn(
+    body: &mut Value,
+    headers: &HeaderMap,
+    cleanup_enabled: bool,
+    detect_alternating: bool,
 ) -> Result<Vec<Value>, Failure> {
     let mut traces = Vec::new();
     if let Some(removed) = super::historical_reasoning_note::remove_replayed_notes(body) {
@@ -2858,12 +2876,6 @@ pub(super) fn prepare_with_trace(
     // Compaction replays lifecycle history to summarize it, not to run tools.
     let codex_turn =
         has_codex_evidence(body, headers) && !super::audio::is_codex_compaction(headers, body);
-    let cleanup_enabled = std::env::var(CLEANUP_ENV).map_or(true, |value| {
-        !matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "0" | "false" | "off" | "no" | "disabled"
-        )
-    });
     if cleanup_enabled {
         with_descendant_cleanup_barrier(body, codex_turn);
     }
@@ -2888,7 +2900,8 @@ pub(super) fn prepare_with_trace(
             });
         }
     }
-    if let Some(trace) = repeated_tool_loop_contract(body, headers, codex_turn) {
+    if let Some(trace) = repeated_tool_loop_contract(body, headers, codex_turn, detect_alternating)
+    {
         traces.push(trace);
     }
     if codex_turn {
@@ -4254,7 +4267,8 @@ mod tests {
                 "injected_choice":"list_agents"
             }
         });
-        let trace = repeated_tool_loop_contract(&mut request, &HeaderMap::new(), true).unwrap();
+        let trace =
+            repeated_tool_loop_contract(&mut request, &HeaderMap::new(), true, true).unwrap();
         assert_eq!(trace["recovery_reason"], "descendant_lifecycle_tool_loop");
         let mut plain = as_root(root_request());
         for index in 0..5 {
@@ -4267,7 +4281,7 @@ mod tests {
             );
         }
         plain["tool_choice"] = json!({"type":"function","name":"list_agents"});
-        assert!(repeated_tool_loop_contract(&mut plain, &HeaderMap::new(), true).is_none());
+        assert!(repeated_tool_loop_contract(&mut plain, &HeaderMap::new(), true, true).is_none());
     }
 
     #[test]
@@ -4299,7 +4313,7 @@ mod tests {
         for key in chat_loop_recovery_keys(&body) {
             chat_loop_memory().lock().unwrap().remove(&key);
         }
-        let trace = chat_repeated_tool_loop_contract(&mut body).unwrap();
+        let trace = chat_repeated_tool_loop_contract(&mut body, true).unwrap();
         assert_eq!(trace["event"], "chat_tool_loop_recovery");
         assert_eq!(trace["recovery_reason"], "chat_patch_context_failure");
         assert!(
@@ -4313,7 +4327,7 @@ mod tests {
             body["litellm_metadata"]["codex_chat_tool_loop_recovery"],
             true
         );
-        assert!(chat_repeated_tool_loop_contract(&mut body).is_none());
+        assert!(chat_repeated_tool_loop_contract(&mut body, true).is_none());
     }
 
     #[test]

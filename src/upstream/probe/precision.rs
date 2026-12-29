@@ -221,12 +221,14 @@ async fn measure(run: &Run<'_>, reference: Option<&Value>) -> Value {
     let (n, seconds) = if reference.is_some() {
         (
             CELLS.len(),
-            setting("YOUNG_ROUTER_DEGRADATION_PROBE_TIMEOUT_SECONDS", 300.),
+            run.app
+                .settings
+                .seconds("YOUNG_ROUTER_DEGRADATION_PROBE_TIMEOUT_SECONDS"),
         )
     } else {
         (
             BASELINE_CELLS,
-            setting("YOUNG_ROUTER_LFD_TIMEOUT_SECONDS", BUDGET),
+            run.app.settings.seconds("YOUNG_ROUTER_LFD_TIMEOUT_SECONDS"),
         )
     };
     let start = Instant::now();

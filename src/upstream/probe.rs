@@ -15,15 +15,6 @@ mod identity;
 mod matrix;
 use crate::{config::Route, wire::Wire};
 
-fn setting(name: &str, default: f64) -> f64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|s| s.trim().parse::<f64>().ok())
-        .filter(|v| v.is_finite())
-        .unwrap_or(default)
-        .clamp(1., 86400.)
-}
-
 fn request(app: &App, route: &Route, wire: Wire, body: &Value) -> reqwest::RequestBuilder {
     let request = app.client.post(wire.endpoint(&route.base)).json(body);
     if wire == Wire::Messages {

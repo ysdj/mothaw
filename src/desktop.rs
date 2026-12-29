@@ -17,7 +17,7 @@ pub fn open(
     restart_args: Vec<OsString>,
     app: crate::Shared,
 ) -> Result<()> {
-    let finished = Arc::new(young_router_ui::DesktopShutdown::default());
+    let finished = app.desktop_shutdown.clone();
     let finish_signal = finished.clone();
     let abort = worker.abort_handle();
     let watcher = tokio::spawn(async move {

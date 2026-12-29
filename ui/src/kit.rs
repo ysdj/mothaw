@@ -264,15 +264,17 @@ pub(crate) fn text_field(
     invalid: bool,
     secret: bool,
 ) -> Response {
-    ui.add(
+    let mut response = ui.add(
         Input::new(value)
             .id_salt(id)
-            .max_width(width)
+            .max_width(width.max(38.))
             .enabled(enabled)
             .invalid(invalid)
             .password(secret)
             .hint(hint.to_owned()),
-    )
+    );
+    crate::form::edit_menu(ui, &mut response, value, secret, false);
+    response
 }
 
 /// Keep the clear affordance in a reserved slot so text and sibling buttons stay put.
@@ -511,7 +513,11 @@ pub(crate) fn link(ui: &mut Ui, label: &str, enabled: bool) -> Response {
 }
 
 pub(crate) fn table_frame<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
-    surface(ui, shadcn_egui::style::Rung::Md, add)
+    surface(ui, shadcn_egui::style::Rung::Md, |ui| {
+        // Scroll areas normally leave room for shadows. Rows must stop at the bezel.
+        ui.visuals_mut().clip_rect_margin = 0.;
+        add(ui)
+    })
 }
 
 /// Shared header for fixed and resizable tables. A clipped cell never paints over its neighbour.
@@ -595,6 +601,31 @@ pub(crate) fn row_background(ui: &Ui, response: &Response, selected: bool, group
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn field_background_is_painted_before_text() {
+        let ctx = Context::default();
+        crate::install_style(&ctx);
+        let mut value = String::from("visible field value");
+        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            text_field(ui, "paint-order", &mut value, 200., true, "", false, false);
+        });
+        let (text_index, text_rect) = output
+            .shapes
+            .iter()
+            .enumerate()
+            .find_map(|(index, shape)| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == value => {
+                    Some((index, text.galley.rect.translate(text.pos.to_vec2())))
+                }
+                _ => None,
+            })
+            .expect("field text");
+        assert!(output.shapes[text_index + 1..].iter().all(|shape| {
+            !matches!(&shape.shape, egui::Shape::Rect(rect) if rect.fill.a() == 255 && rect.rect.contains(text_rect.center()))
+        }), "field background must not cover its text");
+    }
+
     #[test]
     fn filter_escape_clears_and_retains_focus_without_moving_the_next_control() {
         let ctx = Context::default();

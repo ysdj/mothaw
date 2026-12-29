@@ -41,6 +41,7 @@ pub(crate) struct RelayResponse {
 
 #[derive(Clone)]
 pub(crate) struct RelayHttp {
+    pub(crate) opened_at: chrono::DateTime<chrono::Utc>,
     inner: Arc<Inner>,
 }
 
@@ -92,6 +93,7 @@ fn read_journal(path: &Path) -> Result<Option<Value>, super::Failure> {
 impl RelayHttp {
     pub(crate) fn open(config: &Path) -> Result<Self, super::Failure> {
         let this = Self {
+            opened_at: chrono::Utc::now(),
             inner: Arc::new(Inner {
                 journal: journal_path(config),
                 state: Mutex::new(State::default()),
@@ -523,6 +525,7 @@ fn retry_after_seconds(payload: Option<&Value>, headers: &HeaderMap) -> f64 {
 #[cfg(test)]
 pub(super) fn test_http(journal: &Path, interval: (f64, f64)) -> RelayHttp {
     RelayHttp {
+        opened_at: chrono::Utc::now(),
         inner: Arc::new(Inner {
             journal: journal.to_path_buf(),
             state: Mutex::new(State::default()),

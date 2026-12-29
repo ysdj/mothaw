@@ -70,38 +70,15 @@ struct RewriteOptions {
 
 impl RewriteOptions {
     fn from_settings(settings: &crate::runtime::Runtime) -> Self {
-        fn value(settings: &crate::runtime::Runtime, name: &str) -> Option<String> {
-            settings.get(name).or_else(|| {
-                std::env::var(name)
-                    .ok()
-                    .filter(|value| !value.trim().is_empty())
-            })
-        }
-        fn non_negative(settings: &crate::runtime::Runtime, name: &str, default: usize) -> usize {
-            value(settings, name)
-                .and_then(|value| value.trim().parse::<i64>().ok())
-                .filter(|value| *value >= 0)
-                .map_or(default, |value| value as usize)
-        }
         Self {
-            visible_pictures: non_negative(
-                settings,
-                "YOUNG_ROUTER_CODEX_IMAGE_CONTEXT_VISIBLE_PICTURES",
-                24,
-            ),
-            visible_tokens: non_negative(
-                settings,
-                "YOUNG_ROUTER_CODEX_IMAGE_CONTEXT_VISIBLE_TOKENS",
-                30_000,
-            ),
-            inside_turn: value(settings, "YOUNG_ROUTER_CODEX_IMAGE_CONTEXT_INSIDE_TURN")
-                .is_none_or(|value| !value.trim().eq_ignore_ascii_case("history")),
-            keep_recent: non_negative(settings, "YOUNG_ROUTER_CODEX_IMAGE_CONTEXT_KEEP_RECENT", 0),
-            min_bytes: non_negative(
-                settings,
-                "YOUNG_ROUTER_CODEX_IMAGE_CONTEXT_MIN_BYTES",
-                64 * 1024,
-            ),
+            visible_pictures: settings.count("YOUNG_ROUTER_CODEX_IMAGE_CONTEXT_VISIBLE_PICTURES"),
+            visible_tokens: settings.count("YOUNG_ROUTER_CODEX_IMAGE_CONTEXT_VISIBLE_TOKENS"),
+            inside_turn: settings
+                .get("YOUNG_ROUTER_CODEX_IMAGE_CONTEXT_INSIDE_TURN")
+                .as_deref()
+                == Some("turn"),
+            keep_recent: settings.count("YOUNG_ROUTER_CODEX_IMAGE_CONTEXT_KEEP_RECENT"),
+            min_bytes: settings.count("YOUNG_ROUTER_CODEX_IMAGE_CONTEXT_MIN_BYTES"),
             forced: false,
         }
     }
@@ -3535,9 +3512,15 @@ mod tests {
             newest.clone()
         ]});
 
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("runtime-settings.env"), "YOUNG_ROUTER_CODEX_IMAGE_CONTEXT_VISIBLE_PICTURES=1\nYOUNG_ROUTER_CODEX_IMAGE_CONTEXT_VISIBLE_TOKENS=100\nYOUNG_ROUTER_CODEX_IMAGE_CONTEXT_MIN_BYTES=0\n").unwrap();
+        let runtime = crate::runtime::Runtime::open(root.path()).unwrap();
+        let options = RewriteOptions::from_settings(&runtime);
+        assert_eq!(options.visible_tokens, 100);
+        assert_eq!(options.visible_pictures, 1);
         assert!(rewrite_response(
             &mut body,
-            options(1, 30_000),
+            options,
             true,
             &ImageSelection::default()
         ));

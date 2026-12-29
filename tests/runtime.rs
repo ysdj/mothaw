@@ -335,6 +335,25 @@ impl Server {
             .await
             .unwrap()
     }
+    async fn apply_runtime_setting(&self, key: &str, value: &str) {
+        let cookie = self.login_cookie().await;
+        let initial = self.ipc(&cookie, "snapshot", json!({})).await;
+        let staged = self.ipc(&cookie, "dispatch", json!({
+            "revision": initial["result"]["snapshot"]["revision"],
+            "action": {"domain":"runtime", "type":"set_setting", "payload":{ "key":key, "value":value }}
+        })).await;
+        assert_eq!(staged["ok"], true);
+        let applied = self
+            .ipc(
+                &cookie,
+                "apply",
+                json!({
+                    "domain":"runtime", "revision":staged["result"]["revision"]
+                }),
+            )
+            .await;
+        assert_eq!(applied["ok"], true);
+    }
     async fn catalog(&self) -> Value {
         self.http
             .get(format!("{}/v1/models", self.base))
@@ -416,7 +435,7 @@ async fn failover_and_surface_memory() {
             .http
             .post(format!("{}/v1/responses", s.base))
             .bearer_auth("client")
-            .header("cookie", "yr-core-session=private")
+            .header("cookie", "web-session=private")
             .header("x-test", "unchanged")
             .json(&json!({"model":"Test","input":"hello"}))
             .send()
@@ -7918,7 +7937,11 @@ async fn local_relay_session_limit_survives_restart_and_clears_on_success() {
         let hits = hits.clone();
         async move {
             if uri.path() == "/api/v1/auth/login" {
-                if hits.fetch_add(1, SeqCst) == 0 {
+                let n = hits.fetch_add(1, SeqCst);
+                if n == 1 {
+                    return StatusCode::UNAUTHORIZED.into_response();
+                }
+                if n == 0 {
                     return (
                         StatusCode::CONFLICT,
                         Json(json!({"code":"AUTH_SESSION_LIMIT"})),
@@ -7950,10 +7973,13 @@ async fn local_relay_session_limit_survives_restart_and_clears_on_success() {
     let doc = json!({"version":3,"stations":[{"id":"s","origin":origin,"type":"sub2api"}],"accounts":[{"id":"a","station_id":"s","label":"Fixture","type":"sub2api","username":"demo","user_id":7,"remember_password":true,"password":"fixture","session":{"access_token":"expired"}}]});
     fs::write(&file, doc.to_string()).unwrap();
     async fn refresh(s: &Server) -> Value {
+        let cookie = s.login_cookie().await;
+        let snap = s.ipc(&cookie, "snapshot", json!({})).await;
+        let revision = &snap["result"]["snapshot"]["revision"];
         s.http
             .post(format!("{}/ipc/host/relay/resources", s.base))
-            .header("cookie", s.login_cookie().await)
-            .json(&json!({"account_id":"a","revision":0}))
+            .header("cookie", cookie)
+            .json(&json!({"account_id":"a","revision":revision}))
             .send()
             .await
             .unwrap()
@@ -7965,7 +7991,7 @@ async fn local_relay_session_limit_survives_restart_and_clears_on_success() {
         refresh(&server).await["error"]["code"],
         "relay_session_limit"
     );
-    let mut saved: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    let saved: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
     assert!(saved["accounts"][0]["session_limit_at"].is_string());
     server.child.kill().unwrap();
     server.child.wait().unwrap();
@@ -7976,11 +8002,48 @@ async fn local_relay_session_limit_survives_restart_and_clears_on_success() {
         "relay_session_limit"
     );
     assert_eq!(posts.load(SeqCst), 1);
+    server
+        .apply_runtime_setting("YOUNG_ROUTER_RELAY_SESSION_RECHECK_SECONDS", "12.5")
+        .await;
+    let snap = server
+        .ipc(&server.login_cookie().await, "snapshot", json!({}))
+        .await;
+    assert_eq!(
+        snap["result"]["snapshot"]["domains"]["relay_accounts"]["session_recheck_seconds"],
+        12.5
+    );
+    server
+        .apply_runtime_setting("YOUNG_ROUTER_RELAY_SESSION_LIMIT_BACKOFF_SECONDS", "0")
+        .await;
+    assert_eq!(
+        refresh(&server).await["error"]["code"],
+        "relay_session_limit"
+    );
+    assert_eq!(posts.load(SeqCst), 1);
+    server
+        .apply_runtime_setting("YOUNG_ROUTER_RELAY_LOGIN_BACKOFF_SECONDS", "0")
+        .await;
+    assert_eq!(
+        refresh(&server).await["error"]["code"],
+        "relay_login_rejected"
+    );
+    server
+        .apply_runtime_setting("YOUNG_ROUTER_RELAY_LOGIN_BACKOFF_SECONDS", "60")
+        .await;
+    let mut saved = saved;
     saved["accounts"][0]["session_limit_at"] = "2020-01-01T00:00:00Z".into();
     fs::write(&file, saved.to_string()).unwrap();
+    assert_eq!(
+        refresh(&server).await["error"]["code"],
+        "relay_login_backoff"
+    );
+    assert_eq!(posts.load(SeqCst), 2);
+    server
+        .apply_runtime_setting("YOUNG_ROUTER_RELAY_LOGIN_BACKOFF_SECONDS", "0")
+        .await;
     let result = refresh(&server).await;
     assert_eq!(result["resource_status"], "ready", "{result}");
-    assert_eq!(posts.load(SeqCst), 2);
+    assert_eq!(posts.load(SeqCst), 3);
     let saved: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
     assert_eq!(saved["accounts"][0]["session_limit_at"], "");
     assert_eq!(saved["accounts"][0]["session"]["access_token"], "fresh");

@@ -300,11 +300,11 @@ impl ApiKeyCreateDialog {
                                                     .size(crate::UI_FONT_SIZE)
                                                     .color(tokens.muted_foreground),
                                             ));
-                                            let response = dialog_input(
+                                            let response = crate::settings::native_text_field(
                                                 ui,
+                                                "provider-api-key-create-name",
                                                 &mut self.name,
                                                 control_width,
-                                                "provider-api-key-create-name",
                                                 !busy,
                                                 name_hint,
                                             );
@@ -580,60 +580,6 @@ fn dialog_button(ui: &mut egui::Ui, label: &str, primary: bool, enabled: bool) -
             crate::providers::NativeButtonKind::Secondary
         },
     )
-}
-
-fn dialog_input(
-    ui: &mut egui::Ui,
-    value: &mut String,
-    width: f32,
-    id_salt: &str,
-    enabled: bool,
-    hint: &str,
-) -> egui::Response {
-    let tokens = ui.tokens();
-    let inner_width = (width - 18.).max(20.);
-    let result = egui::Frame::NONE
-        .fill(tokens.background)
-        .stroke(Stroke::new(1_f32, tokens.input))
-        .corner_radius(5.)
-        .inner_margin(Margin::symmetric(8, 0))
-        .show(ui, |ui| {
-            ui.set_min_width(inner_width);
-            ui.set_max_width(inner_width);
-            let edit = egui::TextEdit::singleline(value)
-                .frame(egui::Frame::NONE)
-                .margin(Margin::same(0))
-                .text_color(tokens.foreground)
-                .font(egui::TextStyle::Body)
-                .vertical_align(egui::Align::Center)
-                .hint_text(RichText::new(hint).color(tokens.muted_foreground))
-                .id_salt(id_salt);
-            ui.add_enabled_ui(enabled, |ui| {
-                ui.add_sized(Vec2::new(inner_width, 26.), edit)
-            })
-            .inner
-        });
-    let border = if result.inner.has_focus() {
-        tokens.ring
-    } else if result.inner.hovered() {
-        tokens.ring
-    } else {
-        tokens.input
-    };
-    ui.painter().rect_stroke(
-        result.response.rect,
-        5.,
-        Stroke::new(
-            if result.inner.has_focus() {
-                2_f32
-            } else {
-                1_f32
-            },
-            border,
-        ),
-        egui::StrokeKind::Inside,
-    );
-    result.inner
 }
 
 fn preview_row(ui: &mut egui::Ui, label: &str, value: &str) {

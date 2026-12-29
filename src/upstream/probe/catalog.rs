@@ -451,23 +451,15 @@ async fn read_missing_task(response: &mut reqwest::Response) -> bool {
 }
 
 async fn read_once(
+    client: &reqwest::Client,
     config: &Path,
     endpoint: &str,
     auth: &CatalogAuth,
     headers: &[(&str, &str)],
 ) -> Outcome {
-    let client = match reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy()
-        .connect_timeout(MODEL_LIST_TIMEOUT)
-        .timeout(MODEL_LIST_TIMEOUT)
-        .build()
-    {
-        Ok(client) => client,
-        Err(_) => return failure("The provider model endpoint is unavailable", false),
-    };
     let mut request = client
         .get(endpoint)
+        .timeout(MODEL_LIST_TIMEOUT)
         .header("Accept", "application/json")
         .header("Accept-Language", BROWSER_ACCEPT_LANGUAGE)
         .header("User-Agent", crate::gateway::browser_user_agent());
@@ -744,7 +736,14 @@ pub(super) async fn fetch_with_headers(
             ));
         }
     };
-    let outcome = read_once(&app.file, &target.endpoint, &target.auth, headers).await;
+    let outcome = read_once(
+        &app.client,
+        &app.file,
+        &target.endpoint,
+        &target.auth,
+        headers,
+    )
+    .await;
     remember_listing_generators(
         &app.file,
         &outcome.listing.video_models,
@@ -828,7 +827,7 @@ pub(super) async fn fetch_pending(app: &App, pending: &Value) -> Result<Value, F
             ));
         }
     };
-    let outcome = read_once(&app.file, &target.endpoint, &target.auth, &[]).await;
+    let outcome = read_once(&app.client, &app.file, &target.endpoint, &target.auth, &[]).await;
     remember_listing_generators(
         &app.file,
         &outcome.listing.video_models,
@@ -1288,6 +1287,7 @@ mod task_reference_tests {
             tokio::time::sleep(Duration::from_millis(250)).await;
         });
         let outcome = read_once(
+            &reqwest::Client::builder().no_proxy().build().unwrap(),
             Path::new("unused-router.yaml"),
             &format!("http://{address}/v1/models"),
             &CatalogAuth::None,

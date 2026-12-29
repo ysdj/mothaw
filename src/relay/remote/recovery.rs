@@ -10,7 +10,7 @@ pub(super) const WAITING: Failure = (
     "relay_login_waiting",
     "Waiting for another device to publish the relay session",
 );
-const RETRY: Failure = (
+pub(super) const RETRY: Failure = (
     "relay_login_backoff",
     "The station recently rejected session recovery; try again later",
 );
@@ -210,18 +210,24 @@ pub(super) fn issued(account: &Value) -> Option<DateTime<Utc>> {
     stamp(&account["session_issued_at"])
 }
 
-fn limit_seconds() -> i64 {
-    std::env::var("YOUNG_ROUTER_RELAY_SESSION_LIMIT_BACKOFF_SECONDS")
-        .ok()
-        .and_then(|s| s.parse::<f64>().ok())
-        .filter(|n| n.is_finite() && *n >= 0.)
-        .map_or(21600, |n| n.ceil() as i64)
+pub(super) fn retry_seconds(settings: &crate::runtime::Runtime) -> f64 {
+    settings.seconds("YOUNG_ROUTER_RELAY_LOGIN_BACKOFF_SECONDS")
 }
 
-pub(super) fn session_limited(account: &Value) -> bool {
+fn limit_seconds(settings: &crate::runtime::Runtime) -> f64 {
+    let limit = settings.seconds("YOUNG_ROUTER_RELAY_SESSION_LIMIT_BACKOFF_SECONDS");
+    if limit == 0.0 {
+        retry_seconds(settings)
+    } else {
+        limit
+    }
+}
+
+pub(super) fn session_limited(account: &Value, settings: &crate::runtime::Runtime) -> bool {
     stamp(&account["session_limit_at"]).is_some_and(|at| {
         issued(account).is_none_or(|issued| issued <= at)
-            && at.timestamp().saturating_add(limit_seconds()) > Utc::now().timestamp()
+            && Utc::now().signed_duration_since(at)
+                < chrono::Duration::microseconds((limit_seconds(settings) * 1e6) as i64)
     })
 }
 
@@ -230,7 +236,7 @@ pub(super) async fn begin(lease: &Lease, current: &Value) -> Result<DateTime<Utc
     if let Some(record) = lease.attempt().await.map_err(|_| UNAVAILABLE)?
         && record
             .retry_at
-            .min(record.at.timestamp().saturating_add(21600))
+            .min(record.at.timestamp().saturating_add(86400))
             > now.timestamp()
         && issued(current).is_none_or(|issued| issued <= record.at)
     {
@@ -252,17 +258,22 @@ pub(super) async fn begin(lease: &Lease, current: &Value) -> Result<DateTime<Utc
     Ok(at)
 }
 
-pub(super) async fn rejected(lease: &Lease, at: DateTime<Utc>, failure: Failure) {
+pub(super) async fn rejected(
+    lease: &Lease,
+    at: DateTime<Utc>,
+    failure: Failure,
+    settings: &crate::runtime::Runtime,
+) {
     let (state, seconds) = if failure == login::LIMIT {
-        (AttemptState::SessionLimit, limit_seconds())
+        (AttemptState::SessionLimit, limit_seconds(settings))
     } else {
-        (AttemptState::Retry, 60)
+        (AttemptState::Retry, retry_seconds(settings))
     };
     let _ = lease
         .record(&Attempt {
             at,
             state,
-            retry_at: Utc::now().timestamp().saturating_add(seconds),
+            retry_at: Utc::now().timestamp().saturating_add(seconds.ceil() as i64),
         })
         .await;
 }

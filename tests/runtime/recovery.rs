@@ -430,11 +430,425 @@ async fn stream_hedge_races_a_slow_primary_with_separate_credentials_and_charges
     task.abort();
 }
 
+async fn messages_balance_fixture(
+    settings: &str,
+) -> (Server, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upstream = Router::new().fallback(move |uri: Uri, Json(body): Json<Value>| {
+        let seen = seen.clone();
+        async move {
+            let route = uri.path().split('/').nth(1).unwrap();
+            seen.lock().unwrap().push(route.to_owned());
+            if route == "empty" && body["max_tokens"] == 3 {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            } else if route == "empty" && body["max_tokens"] == 5 {
+                return (StatusCode::SERVICE_UNAVAILABLE, "No available accounts").into_response();
+            } else if route == "empty" && body["max_tokens"] == 6 {
+                return (StatusCode::GATEWAY_TIMEOUT, "Upstream stream timeout").into_response();
+            } else if route == "empty" && body["max_tokens"] == 7 {
+                return ([("content-type", "text/event-stream")], concat!(
+                    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"type\":\"message\",\"content\":[]}}\n\n",
+                )).into_response();
+            } else if route == "empty" && body["max_tokens"] == 4 {
+                tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+                return (StatusCode::BAD_REQUEST, Json(json!({"error":{
+                    "type":"invalid_request_error", "message":"invalid request"
+                }}))).into_response();
+            } else if route == "empty" && body["max_tokens"] != 2 {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"code":"INSUFFICIENT_BALANCE","message":"Insufficient account balance"})),
+                ).into_response();
+            }
+            if body["max_tokens"] == 1 {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            if body["messages"][1]["content"][0]["signature"] != "signed" {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+            if body["stream"] == true {
+                return ([("content-type", "text/event-stream")], concat!(
+                    "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"peer\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+                    "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n",
+                    "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                    "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+                    "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                )).into_response();
+            }
+            Json(json!({"id":"peer","type":"message","role":"assistant",
+                "content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn"})).into_response()
+        }
+    });
+    let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let routes: Vec<_> = [("empty", "a1b2c3d4"), ("peer", "b1b2c3d4")].into_iter()
+        .enumerate().map(|(order, (route, id))| json!({
+            "model_name":"claude-opus-5-6",
+            "litellm_params":{"model":"anthropic/claude-opus-5-6","api_key":"k",
+                "api_base":format!("http://{addr}/{route}"),"order":order},
+            "model_info":{"id":id,"upstream_url_surface":"anthropic","upstream_protocol_mode":"fixed"}
+        })).collect();
+    fs::write(
+        dir.path().join("router.yaml"),
+        json!({
+            "general_settings":{"master_key":"client"},"model_list":routes
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("runtime-settings.env"),
+        format!(
+            "YOUNG_ROUTER_DEPLOYMENT_COOLDOWN_FAILURES=1\n\
+             YOUNG_ROUTER_DEPLOYMENT_COOLDOWN_SECONDS=0.6\n\
+             YOUNG_ROUTER_RECOVERY_INTERVAL_SECONDS=0.02\n\
+             YOUNG_ROUTER_RECOVERY_MAX_SECONDS=3\n{settings}"
+        ),
+    )
+    .unwrap();
+    (Server::launch(dir), calls, task)
+}
+
+fn signed_messages(stream: bool) -> Value {
+    json!({"model":"claude-opus-5-6","max_tokens":32,"stream":stream,"messages":[
+        {"role":"user","content":"hi"},
+        {"role":"assistant","content":[{"type":"thinking","thinking":"test","signature":"signed"}]},
+        {"role":"user","content":"continue"}
+    ]})
+}
+
+async fn post_messages(server: &Server, body: Value) -> reqwest::Response {
+    server
+        .http
+        .post(format!("{}/v1/messages", server.base))
+        .bearer_auth("client")
+        .json(&body)
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn messages_balance_403_advances_without_signature_replay() {
+    let (server, calls, task) = messages_balance_fixture("").await;
+    let response = post_messages(&server, signed_messages(false)).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.json::<Value>().await.unwrap()["id"], "peer");
+    assert_eq!(*calls.lock().unwrap(), ["empty", "peer"]);
+    let records = super::logs::request_records(&server);
+    let failed = records
+        .iter()
+        .find(|row| row["status"] == "failure")
+        .unwrap();
+    assert_eq!(failed["deployment_id"], "a1b2c3d4");
+    assert_eq!(failed["error"]["status_code"], 403);
+    assert!(
+        records
+            .iter()
+            .any(|row| row["request_id"] == failed["request_id"]
+                && row["deployment_id"] == "b1b2c3d4"
+                && row["status"] == "success")
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn messages_balance_403_releases_a_sticky_route_on_the_same_request() {
+    let (server, calls, task) =
+        messages_balance_fixture("YOUNG_ROUTER_SESSION_DEPLOYMENT_AFFINITY=1\n").await;
+    let mut body = signed_messages(false);
+    body["metadata"] = json!({"session_id":"balance-switch"});
+    body["max_tokens"] = json!(2);
+    assert_eq!(post_messages(&server, body.clone()).await.status(), 200);
+    body["max_tokens"] = json!(32);
+    assert_eq!(post_messages(&server, body).await.status(), 200);
+    assert_eq!(*calls.lock().unwrap(), ["empty", "empty", "peer"]);
+    let log = fs::read_to_string(server.dir.path().join("server.log")).unwrap();
+    assert!(log.contains("\"session_affinity_applied\":true"));
+    task.abort();
+}
+
+async fn cool_messages_peer(server: &Server) {
+    let preflight = json!({"model":"claude-opus-5-6","max_tokens":1,
+        "_excluded_deployment_ids":["a1b2c3d4"],"messages":[{"role":"user","content":"hi"}]});
+    assert_eq!(post_messages(server, preflight).await.status(), 503);
+}
+
+#[tokio::test]
+async fn messages_capacity_and_timeout_preserve_the_signed_cache_prefix() {
+    for max_tokens in [5, 6] {
+        let (server, calls, task) = messages_balance_fixture("").await;
+        let mut request = signed_messages(false);
+        request["max_tokens"] = json!(max_tokens);
+        request["messages"][0]["content"] = json!([{
+            "type":"text", "text":"history", "cache_control":{"type":"ephemeral"}
+        }]);
+        let response = post_messages(&server, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.json::<Value>().await.unwrap()["id"], "peer");
+        assert_eq!(*calls.lock().unwrap(), ["empty", "peer"]);
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn messages_interrupted_collection_preserves_the_signed_cache_prefix() {
+    let (server, calls, task) =
+        messages_balance_fixture("YOUNG_ROUTER_AUTO_STREAM_NON_STREAMING=1\n").await;
+    let mut request = signed_messages(false);
+    request["max_tokens"] = json!(7);
+    request["messages"][0]["content"] = json!([{
+        "type":"text", "text":"history", "cache_control":{"type":"ephemeral"}
+    }]);
+    let response = post_messages(&server, request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.json::<Value>().await.unwrap()["id"], "peer");
+    assert_eq!(*calls.lock().unwrap(), ["empty", "peer"]);
+    let log = fs::read_to_string(server.dir.path().join("server.log")).unwrap();
+    assert!(!log.contains("thinking_signature_replay_start"));
+    task.abort();
+}
+
+#[tokio::test]
+async fn messages_hedge_rechecks_a_peer_that_recovers_while_the_primary_is_pending() {
+    for stream in [true, false] {
+        let (server, calls, task) = messages_balance_fixture(concat!(
+            "YOUNG_ROUTER_STREAM_HEDGE_DELAY_SECONDS=0.05\n",
+            "YOUNG_ROUTER_HEAVY_REPLAY_STREAM_START_THRESHOLD_BYTES=64\n",
+        ))
+        .await;
+        cool_messages_peer(&server).await;
+        let mut request = signed_messages(stream);
+        request["max_tokens"] = json!(3);
+        let response = post_messages(&server, request).await;
+        assert_eq!(response.status(), 200);
+        if stream {
+            let events = response.text().await.unwrap();
+            assert_eq!(events.matches("event: message_start").count(), 1);
+            assert_eq!(events.matches("event: message_stop").count(), 1);
+            assert!(!events.contains("event: error"));
+        } else {
+            assert_eq!(
+                response.json::<Value>().await.unwrap()["stop_reason"],
+                "end_turn"
+            );
+        }
+        assert_eq!(*calls.lock().unwrap(), ["peer", "empty", "peer"]);
+        let rows = super::logs::request_records(&server);
+        assert!(
+            rows.iter()
+                .any(|row| row["status"] == "success" && row["deployment_id"] == "b1b2c3d4")
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row["status"] == "aborted" && row["deployment_id"] == "a1b2c3d4")
+        );
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn messages_hedge_does_not_mask_a_refusal_while_waiting_for_cooldown() {
+    let (server, calls, task) = messages_balance_fixture(concat!(
+        "YOUNG_ROUTER_STREAM_HEDGE_DELAY_SECONDS=0.03\n",
+        "YOUNG_ROUTER_HEAVY_REPLAY_STREAM_START_THRESHOLD_BYTES=64\n",
+    ))
+    .await;
+    cool_messages_peer(&server).await;
+    let request = json!({"model":"claude-opus-5-6", "max_tokens":4, "stream":false,
+        "messages":[{"role":"user","content":"x".repeat(128)}]});
+    let response = post_messages(&server, request).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = response.json::<Value>().await.unwrap();
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert_eq!(*calls.lock().unwrap(), ["peer", "empty"]);
+    task.abort();
+}
+
+#[tokio::test]
+async fn claude_json_deadline_includes_the_wait_for_a_cooling_deployment() {
+    let (server, calls, task) =
+        messages_balance_fixture("YOUNG_ROUTER_REQUEST_TIMEOUT_SECONDS=0.3\n").await;
+    cool_messages_peer(&server).await;
+    let mut request = signed_messages(false);
+    request["_excluded_deployment_ids"] = json!(["a1b2c3d4"]);
+    let send = |agent| {
+        server
+            .http
+            .post(format!("{}/v1/messages", server.base))
+            .bearer_auth("client")
+            .header("user-agent", agent)
+            .json(&request)
+            .send()
+    };
+    let response = send("claude-cli/2.1").await.unwrap();
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    let envelope = response.json::<Value>().await.unwrap();
+    assert_eq!(envelope["type"], "error");
+    assert_eq!(envelope["error"]["code"], "messages_response_timeout");
+    assert_eq!(*calls.lock().unwrap(), ["peer"]);
+    assert_eq!(send("other").await.unwrap().status(), StatusCode::OK);
+    assert_eq!(*calls.lock().unwrap(), ["peer", "peer"]);
+    task.abort();
+}
+
+#[tokio::test]
+async fn messages_balance_403_waits_for_an_untried_cooling_peer() {
+    for stream in [false, true] {
+        let (server, calls, task) = messages_balance_fixture("").await;
+        cool_messages_peer(&server).await;
+        let response = post_messages(&server, signed_messages(stream)).await;
+        assert_eq!(response.status(), 200, "stream={stream}");
+        if stream {
+            let events = response.text().await.unwrap();
+            assert!(events.contains("\"id\":\"peer\""));
+            assert!(events.contains("event: message_stop"));
+            assert!(!events.contains("event: error"));
+        } else {
+            let body = response.json::<Value>().await.unwrap();
+            assert_eq!(body["id"], "peer");
+            assert_eq!(body["stop_reason"], "end_turn");
+        }
+        assert_eq!(*calls.lock().unwrap(), ["peer", "empty", "peer"]);
+        let log = fs::read_to_string(server.dir.path().join("server.log")).unwrap();
+        assert!(log.contains("route_recovery_poll_waiting_for_cooldown"));
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn messages_balance_403_respects_disabled_recovery_and_json_can_wait_out_a_cold_pool() {
+    let (server, calls, task) = messages_balance_fixture("").await;
+    cool_messages_peer(&server).await;
+    let mut disabled = signed_messages(false);
+    disabled["litellm_metadata"] = json!({"route_recovery_max_seconds":0});
+    let response = post_messages(&server, disabled).await;
+    assert_eq!(response.status(), 403);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["code"],
+        "INSUFFICIENT_BALANCE"
+    );
+    assert_eq!(*calls.lock().unwrap(), ["peer", "empty"]);
+    let mut body = signed_messages(false);
+    body["_excluded_deployment_ids"] = json!(["a1b2c3d4"]);
+    let response = post_messages(&server, body).await;
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.json::<Value>().await.unwrap()["id"], "peer");
+    assert_eq!(*calls.lock().unwrap(), ["peer", "empty", "peer"]);
+    task.abort();
+}
+
+#[tokio::test]
+async fn messages_balance_403_preserves_the_refusal_without_an_eligible_peer() {
+    for settings in ["", "YOUNG_ROUTER_RECOVERY_POLICY_BALANCE=error\n"] {
+        let (server, calls, task) = messages_balance_fixture(settings).await;
+        let mut body = signed_messages(false);
+        if settings.is_empty() {
+            body["_excluded_deployment_ids"] = json!(["b1b2c3d4"]);
+        }
+        let response = post_messages(&server, body).await;
+        assert_eq!(response.status(), 403);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["code"],
+            "INSUFFICIENT_BALANCE"
+        );
+        assert_eq!(*calls.lock().unwrap(), ["empty"]);
+        task.abort();
+    }
+}
+
 #[tokio::test]
 async fn heavy_messages_hedge_waits_for_content_and_complete_json() {
     for auto_stream in [true, false] {
         verify_heavy_messages_hedge(auto_stream).await;
     }
+}
+
+#[tokio::test]
+async fn messages_hedge_keeps_a_sibling_that_needs_over_sixty_seconds() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upstream = Router::new().fallback(|uri: Uri, Json(body): Json<Value>| async move {
+        let route = uri.path().split('/').nth(1).unwrap().to_owned();
+        assert_eq!(body["stream"], true);
+        let events = async_stream::stream! {
+            yield Ok::<_, std::convert::Infallible>(format!("event: message_start\ndata: {}\n\n", json!({
+                "type":"message_start", "message":{"id":route,"type":"message","role":"assistant","content":[]}
+            })));
+            tokio::time::sleep(std::time::Duration::from_secs(if route == "slow" { 70 } else { 62 })).await;
+            for event in [
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":route}}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+                json!({"type":"message_stop"}),
+            ] {
+                yield Ok(format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap()));
+            }
+        };
+        Response::builder().header("content-type", "text/event-stream")
+            .body(Body::from_stream(events)).unwrap()
+    });
+    let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("router.yaml"), format!(concat!(
+        "general_settings: {{master_key: client}}\nmodel_list:\n",
+        "  - model_name: claude-opus-5-6\n",
+        "    litellm_params: {{model: anthropic/claude-opus-5-6, api_key: a, api_base: http://{addr}/slow, order: 0}}\n",
+        "    model_info: {{id: a1b2c3d4, upstream_url_surface: anthropic, upstream_protocol_mode: fixed}}\n",
+        "  - model_name: claude-opus-5-6\n",
+        "    litellm_params: {{model: anthropic/claude-opus-5-6, api_key: b, api_base: http://{addr}/fast, order: 1}}\n",
+        "    model_info: {{id: b1b2c3d4, upstream_url_surface: anthropic, upstream_protocol_mode: fixed}}\n",
+    ), addr=addr)).unwrap();
+    fs::write(
+        dir.path().join("runtime-settings.env"),
+        concat!(
+            "YOUNG_ROUTER_STREAM_HEDGE_DELAY_SECONDS=0.05\n",
+            "YOUNG_ROUTER_HEAVY_REPLAY_STREAM_START_THRESHOLD_BYTES=64\n",
+            "YOUNG_ROUTER_HEAVY_REPLAY_STREAM_START_TIMEOUT_SECONDS=90\n",
+            "YOUNG_ROUTER_STREAM_START_TIMEOUT_SECONDS=90\n",
+            "YOUNG_ROUTER_REQUEST_TIMEOUT_SECONDS=90\n",
+            "YOUNG_ROUTER_AUTO_STREAM_NON_STREAMING=1\n",
+        ),
+    )
+    .unwrap();
+    let server = Server::launch(dir);
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(100))
+        .build()
+        .unwrap();
+    futures_util::future::join_all([false, true].map(|stream| {
+        let http = &http;
+        let server = &server;
+        async move {
+            let response = http
+                .post(format!("{}/v1/messages", server.base))
+                .bearer_auth("client")
+                .json(&json!({
+                    "model":"claude-opus-5-6", "max_tokens":32, "stream":stream,
+                    "messages":[{"role":"user","content":"x".repeat(128)}]
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let text = response.text().await.unwrap();
+            if stream {
+                assert!(text.contains("fast"), "{text}");
+                assert!(!text.contains("slow"), "{text}");
+                assert_eq!(text.matches("event: message_stop").count(), 1);
+            } else {
+                let body: Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(body["id"], "fast");
+                assert_eq!(body["stop_reason"], "end_turn");
+            }
+        }
+    }))
+    .await;
+    task.abort();
 }
 
 async fn verify_heavy_messages_hedge(auto_stream: bool) {
@@ -460,7 +874,17 @@ async fn verify_heavy_messages_hedge(auto_stream: bool) {
                         yield Ok(format!("event: content_block_delta\ndata: {}\n\n", json!({
                             "type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":""}
                         })));
-                        if route == "slow" {
+                        if route == "slow" && matches!(body["max_tokens"].as_u64(), Some(106 | 107)) {
+                            for _ in 0..10 {
+                                yield Ok(format!("event: content_block_delta\ndata: {}\n\n", json!({
+                                    "type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"."}
+                                })));
+                                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                            }
+                            if body["max_tokens"] == 107 {
+                                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                            }
+                        } else if route == "slow" {
                             let wait = if body["max_tokens"] == 100 { 2000 } else { 300 };
                             tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
                         } else if body["max_tokens"] == 101 {
@@ -533,9 +957,14 @@ async fn verify_heavy_messages_hedge(auto_stream: bool) {
         (false, 104, 16384, "slow"),
         (false, 101, 16384, "slow"),
         (false, 100, 16384, "fast"),
+        (false, 106, 16384, "..........slow"),
+        (false, 107, 16384, "fast"),
         (true, 105, 16384, "slow"),
         (true, 100, 16384, "fast"),
     ] {
+        if !auto_stream && matches!(max_tokens, 106 | 107) {
+            continue;
+        }
         calls.lock().unwrap().clear();
         let started = std::time::Instant::now();
         let mut request = json!({
@@ -573,7 +1002,7 @@ async fn verify_heavy_messages_hedge(auto_stream: bool) {
                 "unfinished attempt for stream={stream}, auto_stream={auto_stream}"
             );
         }
-        if size == 5 || matches!(max_tokens, 103 | 104) {
+        if size == 5 || matches!(max_tokens, 103 | 104 | 106) {
             assert_eq!(*calls.lock().unwrap(), ["slow"]);
         } else {
             assert_eq!(*calls.lock().unwrap(), ["slow", "fast"]);
@@ -698,6 +1127,7 @@ async fn a_single_route_timeout_reopens_without_serving_a_router_delay() {
     fs::write(
         dir.path().join("runtime-settings.env"),
         concat!(
+            "YOUNG_ROUTER_STREAM_HEDGE_ENABLED=0\n",
             "YOUNG_ROUTER_STREAM_START_TIMEOUT_SECONDS=0.08\n",
             "YOUNG_ROUTER_REQUEST_TIMEOUT_SECONDS=1\n",
             "YOUNG_ROUTER_STREAM_KEEPALIVE_INTERVAL_SECONDS=0\n",
@@ -723,6 +1153,7 @@ async fn a_stream_start_timeout_still_parks_a_route_with_a_configured_sibling() 
         calls.clone(),
         &[("headers", "sk-primary"), ("healthy", "sk-sibling")],
         concat!(
+            "YOUNG_ROUTER_STREAM_HEDGE_ENABLED=0\n",
             "YOUNG_ROUTER_STREAM_START_TIMEOUT_SECONDS=0.08\n",
             "YOUNG_ROUTER_REQUEST_TIMEOUT_SECONDS=1\n",
             "YOUNG_ROUTER_STREAM_KEEPALIVE_INTERVAL_SECONDS=0\n",
@@ -2913,6 +3344,108 @@ async fn route_recovery_poll_traces_body_size_rejected_and_returns_the_original_
         "{log}"
     );
     upstream.abort();
+}
+
+#[tokio::test]
+async fn messages_recovery_streams_before_stop_and_never_replays_delivered_content() {
+    for ending in ["stop", "error", "eof"] {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let release = Arc::new(tokio::sync::Notify::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = (calls.clone(), release.clone());
+        let app = Router::new().fallback(move || {
+            let (calls, release) = state.clone();
+            async move {
+                if calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                let events = async_stream::stream! {
+                    yield Ok::<_, std::convert::Infallible>(concat!(
+                        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_recovered\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}\n\n",
+                        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"first\"}}\n\n",
+                    ));
+                    release.notified().await;
+                    if ending == "stop" {
+                        yield Ok(concat!(
+                            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+                            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                        ));
+                    } else if ending == "error" {
+                        yield Ok("event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"fixture_busy\"}}\n\n");
+                    }
+                };
+                ([("content-type", "text/event-stream")], Body::from_stream(events)).into_response()
+            }
+        });
+        let upstream = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("router.yaml"), format!(
+            "general_settings: {{master_key: client}}\nmodel_list:\n  - model_name: claude-opus-5-6\n    litellm_params: {{model: anthropic/claude-opus-5-6, api_key: k, api_base: http://{addr}}}\n    model_info: {{id: a1b2c3d4, upstream_url_surface: anthropic, upstream_protocol_mode: fixed}}\n"
+        )).unwrap();
+        fs::write(
+            dir.path().join("runtime-settings.env"),
+            concat!(
+                "YOUNG_ROUTER_DEPLOYMENT_COOLDOWN_FAILURES=1\n",
+                "YOUNG_ROUTER_DEPLOYMENT_COOLDOWN_SECONDS=0.1\n",
+                "YOUNG_ROUTER_RECOVERY_MAX_SECONDS=4\n",
+                "YOUNG_ROUTER_RECOVERY_INTERVAL_SECONDS=0.02\n",
+                "YOUNG_ROUTER_STREAM_KEEPALIVE_INTERVAL_SECONDS=0.03\n",
+            ),
+        )
+        .unwrap();
+        let server = Server::launch(dir);
+        let request = json!({"model":"claude-opus-5-6","stream":true,"max_tokens":32,
+            "messages":[{"role":"user","content":"hi"}]});
+        let mut response = post_messages(&server, request).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = Vec::new();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !String::from_utf8_lossy(&body).contains("text_delta") {
+                body.extend_from_slice(&response.chunk().await.unwrap().unwrap());
+            }
+        })
+        .await
+        .expect("recovery held the first delta until message_stop");
+        release.notify_one();
+        body.extend_from_slice(&response.bytes().await.unwrap());
+        let events = std::str::from_utf8(&body).unwrap();
+        assert_eq!(events.matches("event: message_start").count(), 1);
+        assert_eq!(events.matches("event: content_block_delta").count(), 1);
+        assert_eq!(
+            events.matches("event: message_stop").count(),
+            usize::from(ending == "stop")
+        );
+        assert_eq!(
+            events.matches("event: error").count(),
+            usize::from(ending != "stop")
+        );
+        if ending == "error" {
+            assert!(events.contains("fixture_busy"));
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::Relaxed), 2);
+        let outcomes: Vec<_> = super::logs::request_records(&server)
+            .into_iter()
+            .filter_map(|row| match row["status"].as_str()? {
+                "success" | "failure" | "aborted" => Some(row["status"].clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            outcomes,
+            [
+                "failure",
+                if ending == "stop" {
+                    "success"
+                } else {
+                    "failure"
+                }
+            ]
+        );
+        upstream.abort();
+    }
 }
 
 #[tokio::test]

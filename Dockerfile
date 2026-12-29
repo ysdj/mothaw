@@ -19,7 +19,7 @@ RUN rustup target add wasm32-unknown-unknown
 RUN cargo install --locked --version 0.2.130 wasm-bindgen-cli
 COPY build.rs ./
 COPY ui ./ui
-COPY scripts/build-web.sh ./scripts/build-web.sh
+COPY scripts/build-web.sh scripts/prune-build-cache.sh ./scripts/
 COPY --from=upstream-build /src/src/upstream/versions.json ./src/upstream/versions.json
 ENV YOUNG_ROUTER_UPSTREAMS_CHECKED=1
 RUN --mount=type=cache,target=/src/ui/target --mount=type=cache,target=/usr/local/cargo/registry sh scripts/build-web.sh
@@ -28,7 +28,7 @@ FROM base AS core-build
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY ui/Cargo.toml ui/Cargo.toml
 COPY ui/src/lib.rs ui/src/lib.rs
-COPY ui/assets/index.html ui/assets/bootstrap.js ui/assets/
+COPY ui/assets/index.html ui/assets/authenticated.html ui/assets/
 COPY resources ./resources
 COPY src ./src
 COPY --from=upstream-build /src/src/upstream ./src/upstream

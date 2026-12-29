@@ -744,7 +744,7 @@ async fn sigterm_drains_messages_before_and_after_first_output() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn desktop_update_interrupts_messages_before_and_after_first_output() {
+async fn desktop_update_drains_messages_before_and_after_first_output() {
     exercise_messages_shutdown(true).await;
 }
 
@@ -835,18 +835,15 @@ model_list:
             .unwrap();
         assert_eq!(sender.read_u8().await.unwrap(), b'L');
         drop(sender);
-        // Both upstream responses remain blocked until the old gateway exits.
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while server.child.try_wait().unwrap().is_none() {
-                tokio::time::sleep(Duration::from_millis(25)).await;
-            }
-            assert!(streaming.bytes().await.is_err());
-            assert!(second.await.unwrap().is_err());
-        })
-        .await
-        .expect("desktop update waited for active streams");
-        upstream.abort();
-        return;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let live = server
+            .http
+            .get(format!("{}/health/readiness", server.proxy_base))
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(live.status(), 200);
     } else {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

@@ -959,7 +959,7 @@ fn draw_search_field(
         Vec2::new((rect.width() - 38.).max(10.), rect.height() - 6.),
     );
     let mut changed = false;
-    let response = ui
+    let mut response = ui
         .scope_builder(
             egui::UiBuilder::new()
                 .max_rect(edit_rect)
@@ -978,6 +978,7 @@ fn draw_search_field(
             },
         )
         .inner;
+    crate::form::edit_menu(ui, &mut response, query, false, false);
     if response.changed() {
         changed = true;
     }

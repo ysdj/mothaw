@@ -13,11 +13,8 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const COMPACTION_TTL_ENV: &str = "YOUNG_ROUTER_CODEX_COMPACTION_CAPABILITY_TTL_SECONDS";
-const COMPACTION_DEFAULT_TTL: f64 = 1800.0;
 const IMAGE_TOOL_TTL_ENV: &str = "YOUNG_ROUTER_IMAGE_TOOL_UNSUPPORTED_TTL_SECONDS";
-const IMAGE_TOOL_DEFAULT_TTL: f64 = 600.0;
 const WEB_SEARCH_TTL_ENV: &str = "YOUNG_ROUTER_WEB_SEARCH_UNSUPPORTED_TTL_SECONDS";
-const WEB_SEARCH_DEFAULT_TTL: f64 = 600.0;
 const COMPACTION_PROBE_KEY: &str = "young_router_codex_compaction_capability_probe";
 
 const HOSTED_WEB_SEARCH_TYPES: [&str; 2] = ["web_search", "web_search_preview"];
@@ -36,20 +33,6 @@ fn now() -> f64 {
 
 pub(super) fn unix_now() -> f64 {
     now()
-}
-
-fn ttl_seconds(name: &str, default: f64) -> f64 {
-    let raw = std::env::var(name).unwrap_or_default();
-    let value = raw.trim();
-    if value.is_empty() {
-        return default;
-    }
-    value
-        .parse::<f64>()
-        .ok()
-        .filter(|parsed| parsed.is_finite())
-        .map(|parsed| parsed.max(0.0))
-        .unwrap_or(default)
 }
 
 pub(super) fn state_path(app: &Shared) -> PathBuf {
@@ -177,7 +160,7 @@ pub(super) fn compaction_cache_key(route: &Route) -> Option<String> {
 }
 
 pub(super) fn compaction_status(app: &Shared, route: &Route) -> Option<String> {
-    if ttl_seconds(COMPACTION_TTL_ENV, COMPACTION_DEFAULT_TTL) <= 0.0 {
+    if app.settings.seconds(COMPACTION_TTL_ENV) <= 0.0 {
         return None;
     }
     let key = compaction_cache_key(route)?;
@@ -208,7 +191,7 @@ pub(super) async fn ensure_compaction_capability(
     account_id: Option<&str>,
     body: &Value,
 ) -> String {
-    let ttl = ttl_seconds(COMPACTION_TTL_ENV, COMPACTION_DEFAULT_TTL);
+    let ttl = app.settings.seconds(COMPACTION_TTL_ENV);
     let Some(key) = compaction_cache_key(route) else {
         return probe_compaction_capability(app, route, model, route_key, account_id)
             .await
@@ -303,7 +286,7 @@ pub(super) async fn ensure_compaction_capability(
 }
 
 pub(super) fn remember_compaction_status(app: &Shared, route: &Route, status: &str) -> bool {
-    let ttl = ttl_seconds(COMPACTION_TTL_ENV, COMPACTION_DEFAULT_TTL);
+    let ttl = app.settings.seconds(COMPACTION_TTL_ENV);
     if ttl <= 0.0 || !matches!(status, "supported" | "unsupported") {
         return false;
     }
@@ -539,7 +522,7 @@ pub(super) fn request_has_image_generation_tool(body: &Value) -> bool {
 }
 
 pub(super) fn image_tool_blocked_state(app: &Shared, route: &Route) -> Option<Value> {
-    if ttl_seconds(IMAGE_TOOL_TTL_ENV, IMAGE_TOOL_DEFAULT_TTL) <= 0.0 {
+    if app.settings.seconds(IMAGE_TOOL_TTL_ENV) <= 0.0 {
         return None;
     }
     let Some(key) = deployment_key(route) else {
@@ -686,7 +669,7 @@ pub(super) fn remember_image_tool_unsupported_parts(
     deployment_id: &str,
     route_key: &Value,
 ) -> Option<Value> {
-    let ttl = ttl_seconds(IMAGE_TOOL_TTL_ENV, IMAGE_TOOL_DEFAULT_TTL);
+    let ttl = app.settings.seconds(IMAGE_TOOL_TTL_ENV);
     if ttl <= 0.0 {
         return None;
     }
@@ -888,9 +871,7 @@ pub(super) fn web_search_unsupported_cached(
     body: &Value,
     wire: Wire,
 ) -> Option<Value> {
-    if ttl_seconds(WEB_SEARCH_TTL_ENV, WEB_SEARCH_DEFAULT_TTL) <= 0.0
-        || !request_has_web_search(body)
-    {
+    if app.settings.seconds(WEB_SEARCH_TTL_ENV) <= 0.0 || !request_has_web_search(body) {
         return None;
     }
     let Some(key) = web_search_cache_key(route, body, wire) else {
@@ -907,7 +888,7 @@ pub(super) fn remember_web_search_tool_unsupported(
     body: &Value,
     wire: Wire,
 ) -> Option<Value> {
-    let ttl = ttl_seconds(WEB_SEARCH_TTL_ENV, WEB_SEARCH_DEFAULT_TTL);
+    let ttl = app.settings.seconds(WEB_SEARCH_TTL_ENV);
     if ttl <= 0.0 || !request_has_web_search(body) {
         return None;
     }
@@ -953,14 +934,6 @@ fn trace_text_content(value: &Value) -> String {
     }
 }
 
-fn trace_preview_limit() -> usize {
-    std::env::var("YOUNG_ROUTER_ROUTE_TRACE_PREVIEW_CHARS")
-        .ok()
-        .and_then(|value| value.trim().parse::<isize>().ok())
-        .map(|value| value.clamp(80, 2000) as usize)
-        .unwrap_or(2000)
-}
-
 /// A compact form of the original trace request summary attached to the
 /// web-search cache-hit trace. It keeps the request context fields used by
 /// route-trace consumers without copying prompts or tool schemas unfiltered.
@@ -969,6 +942,7 @@ pub(super) fn trace_request_summary_for_web_search(
     model_group: &str,
     route: &Route,
     state: &Value,
+    limit: usize,
 ) -> Value {
     let input = body.get("input").or_else(|| body.get("messages"));
     let source = if body.get("input").is_some() {
@@ -994,7 +968,6 @@ pub(super) fn trace_request_summary_for_web_search(
                 .filter(|text| !text.is_empty())
         })
         .unwrap_or_default();
-    let limit = trace_preview_limit();
     let truncated = latest_user.chars().count() > limit;
     let latest_user = latest_user.chars().take(limit).collect::<String>();
     let tools = body.get("tools").cloned().unwrap_or(Value::Null);

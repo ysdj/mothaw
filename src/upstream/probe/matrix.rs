@@ -48,10 +48,10 @@ pub(super) async fn media(app: &App, route: &Route) -> Value {
                 .get(&url)
                 .header("X-Card-Key", &route.key)
                 .header("Accept", "application/json")
-                .timeout(Duration::from_secs_f64(setting(
-                    "YOUNG_ROUTER_MODEL_PROBE_TIMEOUT_SECONDS",
-                    120.,
-                )))
+                .timeout(Duration::from_secs_f64(
+                    app.settings
+                        .seconds("YOUNG_ROUTER_MODEL_PROBE_TIMEOUT_SECONDS"),
+                ))
                 .send()
                 .await
             {
@@ -122,10 +122,10 @@ pub(super) async fn media(app: &App, route: &Route) -> Value {
                 .post(&url)
                 .bearer_auth(&route.key)
                 .json(&body)
-                .timeout(Duration::from_secs_f64(setting(
-                    "YOUNG_ROUTER_MODEL_PROBE_TIMEOUT_SECONDS",
-                    120.,
-                )))
+                .timeout(Duration::from_secs_f64(
+                    app.settings
+                        .seconds("YOUNG_ROUTER_MODEL_PROBE_TIMEOUT_SECONDS"),
+                ))
                 .send()
                 .await;
             let mut response = match response {
@@ -253,10 +253,10 @@ async fn ask(app: &App, route: &Route, wire: Wire) -> Value {
         "invalid_config"
     } else {
         match request(app, route, wire, &body)
-            .timeout(Duration::from_secs_f64(setting(
-                "YOUNG_ROUTER_MODEL_PROBE_TIMEOUT_SECONDS",
-                120.,
-            )))
+            .timeout(Duration::from_secs_f64(
+                app.settings
+                    .seconds("YOUNG_ROUTER_MODEL_PROBE_TIMEOUT_SECONDS"),
+            ))
             .send()
             .await
         {

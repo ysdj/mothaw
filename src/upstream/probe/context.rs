@@ -95,8 +95,10 @@ pub(super) async fn run(app: &App, route: &Route, declared: Option<u64>) -> Valu
         reading["detail"] = "The route has no credential or upstream name to ask".into();
     } else {
         let started = std::time::Instant::now();
-        let timeout =
-            Duration::from_secs_f64(setting("YOUNG_ROUTER_CONTEXT_PROBE_TIMEOUT_SECONDS", 600.));
+        let timeout = Duration::from_secs_f64(
+            app.settings
+                .seconds("YOUNG_ROUTER_CONTEXT_PROBE_TIMEOUT_SECONDS"),
+        );
         let mut accepted = 0;
         let mut rejected = None;
         let mut cause = "";

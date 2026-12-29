@@ -69,7 +69,7 @@ fn foreign_listener(healthy: bool) -> (u16, ForeignListener) {
 // captured before that internal refresh remains valid for this call.
 #[tokio::test]
 async fn runtime_apply_refreshes_clean_external_file_without_staling_its_revision() {
-    let server = Server::start(CONFIG);
+    let server = Server::start_with_env(CONFIG, &[("YOUNG_ROUTER_STANDBY".into(), "1".into())]);
     let cookie = server.login_cookie().await;
     let snapshot = server.ipc(&cookie, "snapshot", json!({})).await;
     let revision = snapshot["result"]["snapshot"]["revision"].as_u64().unwrap();

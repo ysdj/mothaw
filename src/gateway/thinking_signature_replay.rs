@@ -122,7 +122,15 @@ fn context_size_error(text: &str) -> bool {
 }
 
 pub(super) fn retry_is_worth_it(status: u16, text: &str) -> bool {
-    if status == 413 || status == 429 {
+    if matches!(status, 401 | 402 | 403 | 408 | 413 | 429 | 504) {
+        return false;
+    }
+    if serde_json::from_str::<Value>(text).is_ok_and(|body| {
+        matches!(
+            body["error"]["code"].as_str(),
+            Some("upstream_stream_interrupted")
+        )
+    }) {
         return false;
     }
     if context_size_error(text) {
@@ -132,12 +140,11 @@ pub(super) fn retry_is_worth_it(status: u16, text: &str) -> bool {
         return false;
     }
     let lower = text.to_ascii_lowercase();
-    if lower.contains("route concurrency limit reached")
-        || lower.contains("model concurrency limit reached")
-    {
-        return false;
-    }
-    true
+    !super::trace_classifier::balance_error(&lower)
+        && !super::trace_classifier::model_concurrency_limit(&lower)
+        && !super::trace_classifier::upstream_relay_capacity(&lower)
+        && !super::trace_classifier::upstream_queue_wait(&lower)
+        && !super::trace_classifier::upstream_network_connectivity(&lower)
 }
 
 pub(super) fn state_path(app: &Shared) -> std::path::PathBuf {
@@ -222,11 +229,22 @@ mod tests {
             "Upstream request failed after retries"
         ));
         assert!(!retry_is_worth_it(429, "rate limited"));
+        assert!(!retry_is_worth_it(403, "Insufficient account balance"));
+        assert!(!retry_is_worth_it(402, "Payment Required"));
+        assert!(!retry_is_worth_it(400, "INSUFFICIENT_BALANCE"));
         assert!(!retry_is_worth_it(400, "maximum context length exceeded"));
         assert!(!retry_is_worth_it(
             400,
             "content[].thinking must be passed back"
         ));
         assert!(!retry_is_worth_it(413, "request entity too large"));
+        assert!(!retry_is_worth_it(503, "No available accounts"));
+        assert!(!retry_is_worth_it(503, "upstream queued"));
+        assert!(!retry_is_worth_it(504, "Upstream stream timeout"));
+        assert!(!retry_is_worth_it(502, "connection reset"));
+        assert!(!retry_is_worth_it(
+            502,
+            r#"{"error":{"type":"api_error","code":"upstream_stream_interrupted","message":"Invalid or incomplete upstream stream"}}"#
+        ));
     }
 }

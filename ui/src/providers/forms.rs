@@ -93,8 +93,9 @@ impl Editor {
 }
 
 fn field(ui: &mut egui::Ui, label: &str, value: &mut String, hint: &str) {
-    ui.label(label);
-    crate::settings::native_text_field(ui, label, value, ui.available_width(), true, hint);
+    crate::form::field(ui, label, false, |ui| {
+        crate::settings::native_text_field(ui, label, value, ui.available_width(), true, hint);
+    });
 }
 
 pub(super) struct PublicEditor {

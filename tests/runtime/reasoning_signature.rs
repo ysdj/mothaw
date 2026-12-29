@@ -445,6 +445,7 @@ async fn an_agent_message_shape_refusal_retries_as_a_user_message() {
     let server = Server::start_with_env(
         &raw,
         &[
+            ("LITELLM_USE_SYSTEM_PROXIES".into(), "1".into()),
             ("HTTP_PROXY".into(), format!("http://{addr}")),
             ("http_proxy".into(), format!("http://{addr}")),
             ("NO_PROXY".into(), "127.0.0.1,localhost".into()),
@@ -568,6 +569,7 @@ async fn agent_message_bridge_exhaustion_advances_to_a_fallback_group() {
     let server = Server::start_with_env(
         &raw,
         &[
+            ("LITELLM_USE_SYSTEM_PROXIES".into(), "1".into()),
             ("HTTP_PROXY".into(), format!("http://{addr}")),
             ("http_proxy".into(), format!("http://{addr}")),
             ("NO_PROXY".into(), "127.0.0.1,localhost".into()),

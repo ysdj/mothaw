@@ -1,6 +1,6 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use eframe::egui::{self, ViewportCommand};
-use std::time::Duration;
+use std::sync::mpsc;
 #[cfg(target_os = "macos")]
 use tray_icon::menu::{
     AboutMetadata, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu,
@@ -30,6 +30,8 @@ fn icon() -> Result<Icon, String> {
 
 pub(crate) struct Tray {
     icon: TrayIcon,
+    icon_events: mpsc::Receiver<TrayIconEvent>,
+    menu_events: mpsc::Receiver<MenuEvent>,
     #[cfg(any(target_os = "macos", target_os = "windows"))]
     actions: Vec<(String, MenuItem)>,
     #[cfg(target_os = "macos")]
@@ -58,8 +60,28 @@ impl Tray {
         ctx.send_viewport_cmd(ViewportCommand::Close);
     }
 
-    pub fn new(english: bool) -> Result<Self, String> {
+    pub fn new(ctx: &egui::Context, english: bool) -> Result<Self, String> {
         let icon = icon()?;
+        let (icon_tx, icon_events) = mpsc::channel();
+        let icon_ctx = ctx.clone();
+        TrayIconEvent::set_event_handler(Some(move |event| {
+            if matches!(
+                event,
+                TrayIconEvent::Click {
+                    button_state: MouseButtonState::Up,
+                    ..
+                }
+            ) {
+                let _ = icon_tx.send(event);
+                icon_ctx.request_repaint();
+            }
+        }));
+        let (menu_tx, menu_events) = mpsc::channel();
+        let menu_ctx = ctx.clone();
+        MenuEvent::set_event_handler(Some(move |event| {
+            let _ = menu_tx.send(event);
+            menu_ctx.request_repaint();
+        }));
         #[cfg(target_os = "macos")]
         {
             let label = |en, zh| if english { en } else { zh };
@@ -262,6 +284,8 @@ impl Tray {
                 .map_err(|error| error.to_string())?;
             return Ok(Self {
                 icon: tray,
+                icon_events,
+                menu_events,
                 actions: vec![
                     ("open-codex-settings".into(), preferences),
                     ("open-data-management".into(), data),
@@ -339,6 +363,8 @@ impl Tray {
                 .map_err(|error| error.to_string())?;
             Ok(Self {
                 icon: tray,
+                icon_events,
+                menu_events,
                 actions,
                 quit,
                 english,
@@ -362,7 +388,7 @@ impl Tray {
     }
 
     pub fn update(&mut self, ctx: &egui::Context) {
-        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+        while let Ok(event) = self.icon_events.try_recv() {
             if event.id() != self.icon.id() {
                 continue;
             }
@@ -379,7 +405,7 @@ impl Tray {
             }
         }
         #[cfg(target_os = "macos")]
-        while let Ok(event) = MenuEvent::receiver().try_recv() {
+        while let Ok(event) = self.menu_events.try_recv() {
             let Some((action, _)) = self.actions.iter().find(|(_, item)| event.id == *item.id())
             else {
                 continue;
@@ -393,7 +419,7 @@ impl Tray {
             }
         }
         #[cfg(target_os = "windows")]
-        while let Ok(event) = MenuEvent::receiver().try_recv() {
+        while let Ok(event) = self.menu_events.try_recv() {
             if event.id == *self.quit.id() {
                 self.quit(ctx);
                 continue;
@@ -416,7 +442,6 @@ impl Tray {
             #[cfg(target_os = "macos")]
             crate::set_activation_policy(false);
         }
-        ctx.request_repaint_after(Duration::from_millis(250));
     }
 
     pub fn set_language(&mut self, english: bool) {

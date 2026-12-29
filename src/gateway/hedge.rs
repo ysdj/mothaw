@@ -56,11 +56,6 @@ fn image_request(body: &Value) -> bool {
         .any(|marker| model.contains(marker))
 }
 
-pub(super) fn messages_sibling_limit(limit: Option<Duration>) -> Duration {
-    let cap = Duration::from_secs(60);
-    limit.unwrap_or(cap).min(cap)
-}
-
 pub(super) fn complete_message(bytes: &[u8]) -> bool {
     serde_json::from_slice::<Value>(bytes).is_ok_and(|value| {
         value["type"] == "message"
@@ -137,6 +132,7 @@ pub(super) fn delay(
 struct ClaimedRoutes {
     ids: HashSet<String>,
     order: Vec<String>,
+    sibling_started: bool,
 }
 
 #[derive(Default)]
@@ -145,13 +141,22 @@ pub(super) struct Claims {
 }
 
 impl Claims {
-    pub fn try_claim(&self, id: &str) -> bool {
+    pub fn try_claim(&self, id: &str, sibling: bool) -> bool {
         let mut routes = self.routes.lock().unwrap();
         if !routes.ids.insert(id.to_owned()) {
             return false;
         }
         routes.order.push(id.to_owned());
+        routes.sibling_started |= sibling;
         true
+    }
+
+    pub fn sibling_started(&self) -> bool {
+        self.routes.lock().unwrap().sibling_started
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.routes.lock().unwrap().ids.is_empty()
     }
 
     pub fn contains(&self, id: &str) -> bool {

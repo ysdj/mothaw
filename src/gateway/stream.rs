@@ -584,6 +584,7 @@ pub(super) async fn deliver(
     let Some(interval) = timers.keepalive else {
         return dispatch.await;
     };
+    let dispatch_started = Instant::now();
     let mut dispatch = Box::pin(dispatch);
     let ready = tokio::time::timeout(interval, &mut dispatch).await.ok();
     if let Some(response) = &ready
@@ -617,7 +618,7 @@ pub(super) async fn deliver(
     let no_progress = timers.no_progress;
     let stream = async_stream::stream! {
         let mut sequence=0;
-        let mut last_progress=started;
+        let mut last_progress=if wire == Wire::Messages { dispatch_started } else { started };
         let mut network_wait=false;
         let body=if let Some(body)=ready_body {body} else {
             loop {
@@ -641,12 +642,24 @@ pub(super) async fn deliver(
                 }
             }
         };
-        last_progress=Instant::now();
+        if wire != Wire::Messages { last_progress=Instant::now(); }
         let mut chunks=body.into_data_stream();
-        loop {match tokio::time::timeout(interval,chunks.next()).await {
+        loop {
+            // Recovery comments can arrive more frequently than the heartbeat.
+            // They must not extend the Messages no-progress deadline.
+            let mut wait = interval;
+            if wire == Wire::Messages && let Some(budget) = no_progress {
+                let remaining = budget.saturating_sub(last_progress.elapsed());
+                if remaining.is_zero() {
+                    yield Ok(terminal(wire,json!({"type":"api_error","code":"upstream_stream_idle_timeout","message":"Upstream stream idle timeout"}),None));
+                    return;
+                }
+                wait = wait.min(remaining);
+            }
+            match tokio::time::timeout(wait,chunks.next()).await {
             Ok(Some(chunk))=>{
                 if let Ok(bytes)=&chunk {
-                    let neutral=progress_neutral(bytes);
+                    let neutral=progress_neutral(bytes) || (wire == Wire::Messages && super::hedge::messages_opening(bytes));
                     if chunk_sets_network_wait(bytes) {network_wait=true;}
                     else if !neutral {network_wait=false;}
                     if !neutral {last_progress=Instant::now();}
@@ -893,7 +906,7 @@ fn observe_answer(frame: &[u8], saw_answer: &mut bool) {
     }
 }
 
-fn visible_messages_output(frame: &[u8]) -> bool {
+pub(super) fn visible_messages_output(frame: &[u8]) -> bool {
     let Some(event) = super::replay::frame_json(frame) else {
         return false;
     };
@@ -1831,7 +1844,11 @@ impl Delivery {
                                 );
                             }
                             if !pre_output && wire != Wire::Responses && rejection.is_none() {
-                                yield Err(io::Error::other(chunk_error.text));
+                                if raw_messages_chunks && chunk_event["type"] == "error" {
+                                    yield Ok(Bytes::copy_from_slice(&pending[start..next]));
+                                } else {
+                                    yield Err(io::Error::other(chunk_error.text));
+                                }
                                 return;
                             }
                             let poll_attempt = ["litellm_metadata", "metadata"]
@@ -2121,7 +2138,7 @@ impl Delivery {
                         if continuation_limited
                             && client_wire == Wire::Chat
                             && !stream_continuation::request_is_continuation_round(&web_search_request)
-                            && stream_continuation::max_continuation_rounds() > 0
+                            && stream_continuation::max_continuation_rounds(&app) > 0
                             && let Some(ceiling_chunk) = continuation_value.as_ref()
                         {
                             // Withhold the ceiling frame until the stream ends:
@@ -2160,7 +2177,7 @@ impl Delivery {
                             && wire == Wire::Messages
                             && client_wire == Wire::Messages
                             && !stream_continuation::request_is_continuation_round(&web_search_request)
-                            && stream_continuation::max_continuation_rounds() > 0
+                            && stream_continuation::max_continuation_rounds(&app) > 0
                             && let Some(ceiling_chunk) = continuation_value.as_ref()
                         {
                             if let Some(tokens) =
@@ -2184,7 +2201,7 @@ impl Delivery {
                                 wire,
                             )
                             && !stream_continuation::request_is_continuation_round(&web_search_request)
-                            && stream_continuation::max_continuation_rounds() > 0
+                            && stream_continuation::max_continuation_rounds(&app) > 0
                             && stream_continuation::continuation_decision_with_declined_trace(
                                 &app,
                                 &trace_context,
@@ -2460,7 +2477,16 @@ impl Delivery {
                         "upstream_stream_read_error",
                         "Upstream stream read error",
                     ),
-                    Ok(Err(e))=>{yield Err(io::Error::other(e));return;}
+                    // Keep transport failures on the protocol surface.  Returning an
+                    // `io::Error` here closes an otherwise valid SSE response after
+                    // visible output, so clients report a malformed or interrupted
+                    // request instead of receiving the terminal failure event.
+                    // The retry path below still handles this reason before any
+                    // visible frame is delivered.
+                    Ok(Err(_)) => (
+                        "upstream_stream_read_error",
+                        "Upstream stream read error",
+                    ),
                 };
                 let image_generation_cfg = app.config.read().unwrap().clone();
                 let mut image_generation_failure_request = web_search_request.clone();
@@ -2474,6 +2500,8 @@ impl Delivery {
                 ) || super::image_generation::image_generation_tool_exhausted_for_request(
                     &image_generation_failure_request,
                 );
+                let idle_error = code == "upstream_stream_idle_timeout"
+                    && super::recovery::record_idle_timeout(&app, &route_id, &web_search_request, compact).is_error();
                 // Original streaming-error fallback: a route that returned
                 // headers but failed before sending any observable response
                 // frame does not own the turn.  Re-enter the same candidate
@@ -2484,6 +2512,7 @@ impl Delivery {
                     && !saw_reasoning
                     && !saw_answer
                     && !visible_chat
+                    && !idle_error
                     && super::streaming_error_fallback::is_retryable_reason(code)
                     && let Some(retry) = streaming_retry.as_ref()
                 {
@@ -2619,7 +2648,7 @@ impl Delivery {
                     && client_wire == wire
                     && matches!(wire, Wire::Chat | Wire::Messages)
                     && !stream_continuation::request_is_continuation_round(&web_search_request)
-                    && stream_continuation::max_continuation_rounds() > 0
+                    && stream_continuation::max_continuation_rounds(&app) > 0
                     && stream_continuation::continuation_decision_with_declined_trace(
                         &app,
                         &trace_context,
@@ -3201,6 +3230,37 @@ impl Delivery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn messages_recovery_keepalives_cannot_postpone_the_no_progress_deadline() {
+        let timers = Timers {
+            keepalive: Some(Duration::from_millis(50)),
+            no_progress: Some(Duration::from_millis(120)),
+            ..Timers::default()
+        };
+        let response = deliver(timers, Wire::Messages, None, "model", async {
+            let chunks = async_stream::stream! {
+                loop {
+                    yield Ok::<_, io::Error>(Bytes::from_static(b": young_router route_recovery phase=attempt attempt=1\n\n"));
+                    yield Ok(Bytes::from_static(b"event: ping\ndata: {\"type\":\"ping\"}\n\n"));
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            ([("content-type", "text/event-stream")], Body::from_stream(chunks)).into_response()
+        })
+        .await;
+        let raw = tokio::time::timeout(
+            Duration::from_secs(2),
+            axum::body::to_bytes(response.into_body(), 1024 * 1024),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let events = std::str::from_utf8(&raw).unwrap();
+        assert!(events.contains("event: ping"));
+        assert_eq!(events.matches("event: error").count(), 1);
+        assert!(events.contains("upstream_stream_idle_timeout"));
+    }
 
     #[test]
     fn rejects_relay_timeout_identifiers_and_messages_but_not_quotes() {

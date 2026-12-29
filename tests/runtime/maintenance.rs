@@ -12,6 +12,63 @@ use std::{
     time::Duration,
 };
 
+#[tokio::test]
+async fn runtime_system_proxy_switch_controls_upstream_after_restart() {
+    async fn endpoint(marker: &'static str) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router = Router::new().fallback(move || async move {
+            Json(json!({"id":"test","object":"chat.completion","model":"Demo","choices":[{"index":0,"message":{"role":"assistant","content":marker},"finish_reason":"stop"}]}))
+        });
+        (
+            format!("http://{addr}"),
+            tokio::spawn(async move { axum::serve(listener, router).await.unwrap() }),
+        )
+    }
+    let (direct, upstream) = endpoint("direct").await;
+    let (proxy, forwarder) = endpoint("proxy").await;
+    let env = [
+        ("http_proxy".into(), proxy.clone()),
+        ("HTTP_PROXY".into(), proxy),
+        ("no_proxy".into(), String::new()),
+        ("NO_PROXY".into(), String::new()),
+    ];
+    let mut server = Server::start_with_env(
+        &format!(
+            "general_settings: {{master_key: client}}\nmodel_list:\n - model_name: Demo\n   litellm_params: {{model: openai/demo, api_key: fixture, api_base: {direct}/v1}}\n   model_info: {{id: a1234567, upstream_url_surface: openai/chat, upstream_protocol_mode: fixed}}\n"
+        ),
+        &env,
+    );
+    server
+        .apply_runtime_setting("YOUNG_ROUTER_AUTO_STREAM_NON_STREAMING", "0")
+        .await;
+    async fn route(server: &Server) -> Value {
+        let result = server
+            .http
+            .post(format!("{}/v1/chat/completions", server.base))
+            .bearer_auth("client")
+            .json(&json!({"model":"Demo","messages":[{"role":"user","content":"test"}]}))
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        result["choices"][0]["message"]["content"].clone()
+    }
+    assert_eq!(route(&server).await, "direct");
+    server
+        .apply_runtime_setting("LITELLM_USE_SYSTEM_PROXIES", "1")
+        .await;
+    server.child.kill().unwrap();
+    server.child.wait().unwrap();
+    let dir = std::mem::replace(&mut server.dir, tempfile::tempdir().unwrap());
+    let server = Server::launch_with(dir, "300", &env);
+    assert_eq!(route(&server).await, "proxy");
+    upstream.abort();
+    forwarder.abort();
+}
+
 async fn stage_runtime_secret(
     server: &Server,
     cookie: &str,
@@ -536,10 +593,13 @@ async fn runtime_schema_round_trip_redaction_and_disk_conflict() {
         .find(|field| field["key"] == AUTO_STREAM)
         .unwrap();
     assert_eq!(toggle["kind"], "toggle");
-    assert_eq!(toggle["label_zh"], "非流式转流式");
+    assert_eq!(toggle["label_zh"], "自动使用上游流式响应");
+    assert_eq!(toggle["category_zh"], "流式与续写");
     assert_eq!(toggle["default"], "1");
     assert_eq!(toggle["value"], "1");
     for invalid in [
+        json!({"YOUNG_ROUTER_SPEED_TEST_WINDOW_SECONDS":"8.1"}),
+        json!({"YOUNG_ROUTER_CODEX_IMAGE_CONTEXT_VISIBLE_PICTURES":"-1"}),
         json!({(LOG):"0.2"}),
         json!({(LOG):"NaN"}),
         json!({(POLICY):"wrong"}),

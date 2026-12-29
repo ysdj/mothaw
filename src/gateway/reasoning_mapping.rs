@@ -6,7 +6,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const UNSPECIFIED_REASONING_EFFORTS: [&str; 2] = ["disabled", "persistent"];
 const REASONING_COMPAT_TTL_ENV: &str = "YOUNG_ROUTER_REASONING_COMPAT_TTL_SECONDS";
-const REASONING_COMPAT_DEFAULT_TTL_SECONDS: f64 = 1800.0;
 const GOOGLE_THINKING_CONFIG_MODE: &str = "google_thinking_level";
 const REASONING_STRIP_MODE: &str = "strip";
 const GOOGLE_THINKING_LEVELS: [&str; 5] = ["minimal", "low", "medium", "high", "xhigh"];
@@ -495,20 +494,6 @@ fn now() -> f64 {
         .as_secs_f64()
 }
 
-fn compat_ttl_seconds() -> f64 {
-    let raw = std::env::var(REASONING_COMPAT_TTL_ENV).unwrap_or_default();
-    let value = raw.trim();
-    if value.is_empty() {
-        return REASONING_COMPAT_DEFAULT_TTL_SECONDS;
-    }
-    value
-        .parse::<f64>()
-        .ok()
-        .filter(|parsed| parsed.is_finite())
-        .map(|parsed| parsed.max(0.0))
-        .unwrap_or(REASONING_COMPAT_DEFAULT_TTL_SECONDS)
-}
-
 fn compat_state_path(app: &Shared) -> PathBuf {
     crate::runtime_store::state::deployment_cooldown_path()
         .unwrap_or_else(|| app.runtime.join("deployment-cooldowns.json"))
@@ -529,7 +514,7 @@ pub(super) fn cached_reasoning_parameters_compat(
     app: &Shared,
     route: &Route,
 ) -> Option<CachedReasoningCompat> {
-    if compat_ttl_seconds() <= 0.0 {
+    if app.settings.seconds(REASONING_COMPAT_TTL_ENV) <= 0.0 {
         return None;
     }
     let cache_key = compat_cache_key(route)?;
@@ -563,7 +548,7 @@ pub(super) fn record_reasoning_parameters_compat(
     upstream_model: &str,
 ) -> Option<RecordedReasoningCompat> {
     let cache_key = compat_cache_key(route)?;
-    let ttl_seconds = compat_ttl_seconds();
+    let ttl_seconds = app.settings.seconds(REASONING_COMPAT_TTL_ENV);
     let observed_at = now();
     let expires_at = if ttl_seconds > 0.0 {
         observed_at + ttl_seconds

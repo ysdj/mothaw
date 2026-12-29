@@ -19,7 +19,7 @@ is also local. LiteLLM model metadata is data rather than an executable plugin.
 
 ## Release checks
 
-Run `python3 scripts/check_upstream_versions.py` from the repository root.
+Run `cargo run --locked --manifest-path src/upstream/check/Cargo.toml --target-dir target/upstream-check` from the repository root.
 The development loop, web and packaging scripts check on every invocation.
 Direct Cargo builds check when the package is rebuilt. It reads
 npm metadata, stable Git tags and the untagged detector's package version.

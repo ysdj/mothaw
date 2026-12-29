@@ -276,7 +276,9 @@ fn payload(wire: Wire, model: &str, account_backed: bool) -> Value {
 }
 
 pub(super) async fn run(app: &App, route: &Route) -> Value {
-    let window = setting("YOUNG_ROUTER_SPEED_TEST_WINDOW_SECONDS", 6.).clamp(5., 8.);
+    let window = app
+        .settings
+        .seconds("YOUNG_ROUTER_SPEED_TEST_WINDOW_SECONDS");
     let surface = match route.wire {
         _ if route.image() || route.video() || route.audio => "",
         Wire::Chat => "openai/chat",
@@ -321,8 +323,10 @@ pub(super) async fn run(app: &App, route: &Route) -> Value {
         json!({"url":endpoint,"method":"POST","body":body,"headers":headers});
 
     let start = Instant::now();
-    let wait_budget =
-        Duration::from_secs_f64(setting("YOUNG_ROUTER_MODEL_PROBE_TIMEOUT_SECONDS", 120.));
+    let wait_budget = Duration::from_secs_f64(
+        app.settings
+            .seconds("YOUNG_ROUTER_MODEL_PROBE_TIMEOUT_SECONDS"),
+    );
     let mut deadline = start + wait_budget;
     let mut reading = Reading::default();
     while reading.rounds < 32 && Instant::now() < deadline {

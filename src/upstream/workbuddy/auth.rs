@@ -3,9 +3,10 @@
 //! encrypted fields opened with the key the installed app hands out, and the
 //! freshest credential for this region selected per account.
 //!
-//! An explicit API key (env, or the gateway profile's mounted key file) still
-//! wins; the desktop scan is what serves a machine where the user signed in
-//! through the WorkBuddy app and never configured a key.
+//! An explicit API key (env) still wins; the desktop scan is what serves a
+//! machine where the user signed in through the WorkBuddy app and never
+//! configured a key. `WORKBUDDY_AUTH_FILE` points the scan at one file, which
+//! is how a gateway host without the app reads an exported sign-in.
 use super::*;
 use aes_gcm::{Aes256Gcm, KeyInit, aead::Aead};
 use base64::Engine;
@@ -15,7 +16,6 @@ const LIVE_FILENAMES: [&str; 2] = ["workbuddy-desktop.info", "workbuddy-desktop-
 
 pub(super) enum Source {
     Api(String),
-    Mounted(PathBuf, String),
     Desktop { global: bool },
 }
 
@@ -31,13 +31,6 @@ pub(super) struct DesktopCredential {
 
 impl Source {
     pub fn load(stem: &str) -> Self {
-        if crate::config::gateway_profile() {
-            let path = std::env::var_os("WORKBUDDY_AUTH_FILE")
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("/data/workbuddy/auth/workbuddy-desktop.info"));
-            return Self::Mounted(path, format!("{stem}_KEY"));
-        }
         let key = std::env::var(format!("{stem}_KEY")).unwrap_or_default();
         if !key.trim().is_empty() {
             return Self::Api(key);
@@ -50,34 +43,6 @@ impl Source {
     pub async fn state(&self) -> Result<Option<String>, &'static str> {
         let key = match self {
             Self::Api(key) => key.trim().to_owned(),
-            Self::Mounted(path, name) => {
-                let bytes = tokio::fs::read(path).await.map_err(|error| {
-                    if error.kind() == std::io::ErrorKind::NotFound {
-                        "auth_file_missing"
-                    } else {
-                        "auth_file_unreadable"
-                    }
-                })?;
-                let raw = std::str::from_utf8(&bytes).map_err(|_| "unsupported_auth_file")?;
-                let mut selected = None;
-                for line in raw
-                    .lines()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty() && !s.starts_with('#'))
-                {
-                    let (field, value) = line.split_once('=').ok_or("unsupported_auth_file")?;
-                    if !matches!(
-                        field.trim(),
-                        "YOUNG_ROUTER_WORKBUDDY_KEY" | "YOUNG_ROUTER_WORKBUDDY_GLOBAL_KEY"
-                    ) {
-                        return Err("unsupported_auth_file");
-                    }
-                    if field.trim() == name {
-                        selected = Some(value.trim().trim_matches(['"', '\'']).to_owned());
-                    }
-                }
-                selected.unwrap_or_default()
-            }
             Self::Desktop { global } => {
                 return Ok(desktop_credential(*global)
                     .await
@@ -124,6 +89,8 @@ fn auth_dirs() -> Vec<PathBuf> {
 fn candidate_files() -> Vec<PathBuf> {
     let mut files = Vec::new();
     if let Some(explicit) = std::env::var_os("WORKBUDDY_AUTH_FILE").filter(|s| !s.is_empty()) {
+        // An explicit path pins the directory: the backups beside it are still
+        // scanned, as the library does.
         let path = PathBuf::from(explicit);
         files.push(path.clone());
         files.extend(backups_beside(&path));
@@ -242,6 +209,12 @@ async fn at_rest_key() -> Option<[u8; 32]> {
     let key = fetch_at_rest_key().await;
     *cache = Some((Instant::now(), key));
     key
+}
+
+/// Drop the cached key after an envelope key-id mismatch, so the next read
+/// asks the app again.
+async fn clear_at_rest_key() {
+    *AT_REST_KEY.lock().await = None;
 }
 
 async fn fetch_at_rest_key() -> Option<[u8; 32]> {
@@ -376,6 +349,31 @@ fn has_encrypted_fields(document: &Value) -> bool {
     .any(is_encrypted_wrapper)
 }
 
+/// The key id the first encrypted token field was sealed with, when readable.
+/// A mismatch with the cached key says the app rotated its key, not that the
+/// file is corrupt.
+fn encrypted_credential_key_id(document: &Value) -> Option<String> {
+    let auth = document
+        .get("auth")
+        .filter(|value| value.is_object())
+        .unwrap_or(document);
+    ["accessToken", "refreshToken"]
+        .into_iter()
+        .find_map(|field| {
+            let envelope = auth
+                .get(field)
+                .filter(|value| is_encrypted_wrapper(value))?
+                .get("envelope")?
+                .as_str()?;
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(envelope)
+                .ok()?;
+            serde_json::from_slice::<Value>(&decoded).ok()?["keyId"]
+                .as_str()
+                .map(str::to_owned)
+        })
+}
+
 struct ParsedAuth {
     credential: DesktopCredential,
     last_refresh_ms: Option<f64>,
@@ -447,20 +445,42 @@ fn is_fresher(candidate: &ParsedAuth, incumbent: &ParsedAuth) -> bool {
 /// files. An expired token still answers (the upstream's 401 is the
 /// informative result); a machine with no sign-in answers None.
 async fn desktop_credential(global: bool) -> Option<DesktopCredential> {
+    best_desktop_auth(global)
+        .await
+        .map(|(_, _, parsed)| parsed.credential)
+}
+
+/// The freshest credential for one region together with the file it came from
+/// and that file's document.
+async fn best_desktop_auth(global: bool) -> Option<(PathBuf, Value, ParsedAuth)> {
     let mut key = None;
-    let mut best: Option<ParsedAuth> = None;
+    let mut best: Option<(PathBuf, Value, ParsedAuth)> = None;
     for path in candidate_files() {
         let Ok(text) = tokio::fs::read_to_string(&path).await else {
             continue;
         };
+        // One unreadable candidate never hides the others: each file is
+        // probed on its own, as the library does.
+        let Ok(document) = serde_json::from_str::<Value>(&text) else {
+            continue;
+        };
         let mut parsed = parse_auth(&text, &path, None);
-        if parsed.is_none() {
-            let document: Value = serde_json::from_str(&text).ok()?;
-            if has_encrypted_fields(&document) {
-                if key.is_none() {
-                    key = at_rest_key().await;
+        if parsed.is_none() && has_encrypted_fields(&document) {
+            if key.is_none() {
+                key = at_rest_key().await;
+            }
+            parsed = parse_auth(&text, &path, key.as_ref());
+            if parsed.is_none()
+                && let Some(cached) = key
+                && let Some(envelope) = encrypted_credential_key_id(&document)
+                && envelope != key_id(&cached)
+            {
+                // The app rotated its key since this process cached one.
+                clear_at_rest_key().await;
+                key = at_rest_key().await;
+                if key != Some(cached) {
+                    parsed = parse_auth(&text, &path, key.as_ref());
                 }
-                parsed = parse_auth(&text, &path, key.as_ref());
             }
         }
         let Some(parsed) = parsed else {
@@ -471,12 +491,56 @@ async fn desktop_credential(global: bool) -> Option<DesktopCredential> {
         }
         if best
             .as_ref()
-            .is_none_or(|incumbent| is_fresher(&parsed, incumbent))
+            .is_none_or(|(_, _, incumbent)| is_fresher(&parsed, incumbent))
         {
-            best = Some(parsed);
+            best = Some((path, document, parsed));
         }
     }
-    best.map(|parsed| parsed.credential)
+    best
+}
+
+/// The desktop sign-in as a plain document for a gateway host: the winning
+/// file with every sealed field opened and every other key preserved verbatim,
+/// so a host without the app reads exactly the numbers this machine reads.
+pub(super) async fn export_plain(global: bool) -> Result<(PathBuf, String, DesktopCredential)> {
+    let (path, mut document, _) = best_desktop_auth(global)
+        .await
+        .context("no WorkBuddy desktop sign-in was found for this region")?;
+    open_document(&mut document, at_rest_key().await.as_ref())?;
+    let text = format!("{}\n", serde_json::to_string_pretty(&document)?);
+    // Read the export back the way the host will: with no key at all.
+    let plain = parse_auth(&text, &path, None)
+        .context("the exported document carries no readable access token")?;
+    anyhow::ensure!(
+        !text.contains("$wbEncrypted"),
+        "the exported document still carries sealed fields"
+    );
+    Ok((path, text, plain.credential))
+}
+
+/// Open every sealed field in a document, leaving every other value as it is.
+fn open_document(value: &mut Value, key: Option<&[u8; 32]>) -> Result<()> {
+    if is_encrypted_wrapper(value) {
+        let key = key.context("the app did not hand out its at-rest key")?;
+        let opened = open_field(value, key)
+            .context("a sealed field could not be opened with the app's key")?;
+        *value = Value::String(opened);
+        return Ok(());
+    }
+    match value {
+        Value::Object(fields) => {
+            for field in fields.values_mut() {
+                open_document(field, key)?;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                open_document(item, key)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 pub(super) async fn open_app(provider: &str) -> Value {
@@ -594,5 +658,99 @@ mod tests {
         expected.extend(b"9127dea1b44020a7");
         expected.extend([2, 0, 0]);
         assert_eq!(aad, expected);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_rotated_key_is_read_again_and_the_export_opens_every_field() {
+        use aes_gcm::aead::Payload;
+        use std::os::unix::fs::PermissionsExt;
+
+        fn seal(plain: &str, secret: &str) -> Value {
+            let key: [u8; 32] = Sha256::digest(secret.as_bytes()).into();
+            let id = key_id(&key);
+            let nonce = [7u8; 12];
+            let sealed = Aes256Gcm::new((&key).into())
+                .encrypt(
+                    aes_gcm::Nonce::from_slice(&nonce),
+                    Payload {
+                        msg: plain.as_bytes(),
+                        aad: &field_aad(&id, 1),
+                    },
+                )
+                .unwrap();
+            let (ciphertext, tag) = sealed.split_at(sealed.len() - 16);
+            let b64 = base64::engine::general_purpose::STANDARD;
+            json!({"$wbEncrypted": 1, "envelope": b64.encode(json!({
+                "suite": 1, "keyId": id,
+                "nonce": b64.encode(nonce), "authTag": b64.encode(tag), "ciphertext": b64.encode(ciphertext)
+            }).to_string())})
+        }
+
+        let _guard = crate::workbuddy::AUTH_ENV
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        clear_at_rest_key().await;
+        let directory = tempfile::tempdir().unwrap();
+        // The fake app hands out the stale key once and the rotated one after.
+        let app = directory.path().join("app");
+        std::fs::write(
+            &app,
+            format!(
+                "#!/bin/sh\n\
+                 state=\"$YR_KEY_STATE/calls\"\n\
+                 count=$(cat \"$state\" 2>/dev/null || echo 0)\n\
+                 count=$((count + 1))\n\
+                 echo \"$count\" > \"$state\"\n\
+                 if [ \"$count\" -le 1 ]; then printf '%s' '{stale}'; else printf '%s' '{rotated}'; fi\n",
+                stale = json!({"atRestSecretKey": "stale-key"}).to_string(),
+                rotated = json!({"atRestSecretKey": "rotated-key"}).to_string(),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&app, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let file = directory.path().join("workbuddy-desktop.info");
+        std::fs::write(
+            &file,
+            json!({
+                "auth": {
+                    "accessToken": seal("token-1", "rotated-key"),
+                    "refreshToken": seal("refresh-1", "rotated-key"),
+                    "domain": "www.codebuddy.cn",
+                    "expiresAt": 1_800_000_000_000_u64,
+                    "lastRefreshTime": 1_798_500_000_000_u64
+                },
+                "account": {"nickname": seal("Example", "rotated-key"), "uid": "u-1", "enterpriseId": "e-1"}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        unsafe {
+            std::env::set_var("WORKBUDDY_AUTH_FILE", &file);
+            std::env::set_var("WORKBUDDY_APP_EXECUTABLE", &app);
+            std::env::set_var("YR_KEY_STATE", directory.path());
+        }
+        let credential = desktop_credential(false)
+            .await
+            .expect("the rotated key opens the credential");
+        let (_, text, exported) = export_plain(false).await.unwrap();
+        unsafe {
+            std::env::remove_var("WORKBUDDY_AUTH_FILE");
+            std::env::remove_var("WORKBUDDY_APP_EXECUTABLE");
+            std::env::remove_var("YR_KEY_STATE");
+        }
+        clear_at_rest_key().await;
+        assert_eq!(credential.access_token, "token-1");
+        assert_eq!(credential.nickname.as_deref(), Some("Example"));
+        assert_eq!(exported.access_token, "token-1");
+        assert!(!text.contains("$wbEncrypted"));
+        let reopened: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(reopened["auth"]["refreshToken"], "refresh-1");
+        assert_eq!(reopened["account"]["nickname"], "Example");
+        assert_eq!(reopened["auth"]["expiresAt"], json!(1_800_000_000_000_u64));
+        assert_eq!(
+            reopened["auth"]["lastRefreshTime"],
+            json!(1_798_500_000_000_u64)
+        );
     }
 }

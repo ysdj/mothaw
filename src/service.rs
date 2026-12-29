@@ -24,6 +24,9 @@ const PORT_UNIDENTIFIED: Failure = (
     "The process listening on the local port could not be identified",
 );
 const STOP_WAIT: Duration = Duration::from_secs(2);
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(300);
+#[cfg(target_os = "macos")]
+const HANDOFF_DRAIN: Duration = Duration::from_secs(15);
 const RECLAIM_GRACE: Duration = Duration::from_millis(2500);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 pub(crate) const SUPERVISION_INTERVAL: Duration = Duration::from_secs(15);
@@ -152,6 +155,7 @@ impl axum::serve::Listener for TrackedListener {
 struct GatewayListener {
     task: tokio::task::JoinHandle<()>,
     drain: tokio::sync::oneshot::Sender<()>,
+    drain_timeout: Duration,
     #[cfg(target_os = "macos")]
     socket: std::sync::Arc<tokio::net::TcpListener>,
     done: mpsc::Receiver<()>,
@@ -162,7 +166,7 @@ struct GatewayListener {
 impl GatewayListener {
     async fn finish(mut self) {
         let _ = self.drain.send(());
-        if tokio::time::timeout(Duration::from_secs(300), &mut self.task)
+        if tokio::time::timeout(self.drain_timeout, &mut self.task)
             .await
             .is_err()
         {
@@ -271,6 +275,8 @@ pub(crate) struct Runtime {
     state: Mutex<State>,
     supervision: Mutex<Supervision>,
     transition: Mutex<()>,
+    #[cfg(target_os = "macos")]
+    pub(crate) active_messages: tokio::sync::watch::Sender<()>,
 }
 
 impl Runtime {
@@ -284,6 +290,8 @@ impl Runtime {
             }),
             supervision: Mutex::default(),
             transition: Mutex::new(()),
+            #[cfg(target_os = "macos")]
+            active_messages: tokio::sync::watch::Sender::new(()),
         }
     }
 
@@ -516,10 +524,12 @@ impl Runtime {
             eprintln!("Could not pass the gateway listener to dev-loop: {err}");
             return;
         }
-        // dev-loop owns the listening socket now. Disconnect accepted streams
-        // so clients can reconnect to the replacement immediately.
-        if let Some(listener) = self.take_listener() {
-            listener.stop();
+        // Keep accepting requests while Messages bodies finish. Only the final
+        // shutdown queues new connections on the shared listening socket.
+        let _ = tokio::time::timeout(DRAIN_TIMEOUT - HANDOFF_DRAIN, self.active_messages.closed())
+            .await;
+        if let Some(listener) = self.state.lock().unwrap().listener.as_mut() {
+            listener.drain_timeout = HANDOFF_DRAIN;
         }
     }
 
@@ -771,6 +781,7 @@ fn spawn_listener(app: &Shared, listener: tokio::net::TcpListener) -> io::Result
     Ok(GatewayListener {
         task,
         drain,
+        drain_timeout: DRAIN_TIMEOUT,
         #[cfg(target_os = "macos")]
         socket: listener,
         done,

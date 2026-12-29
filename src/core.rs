@@ -2398,6 +2398,7 @@ impl Core {
             revision,
             Some(&projected),
             Some(&app.relay_http),
+            &app.settings,
         )?;
         result["snapshot"]["disk"] = disk;
         result["snapshot"] = snapshot_contract(result["snapshot"].take());
@@ -3215,6 +3216,7 @@ impl Core {
                         self.rev,
                         Some(&config),
                         Some(&app.relay_http),
+                        &app.settings,
                     ) {
                         self.relay = relay_before;
                         return Err(error);
@@ -4109,6 +4111,7 @@ impl Core {
                 self.rev,
                 None,
                 Some(&app.relay_http),
+                &app.settings,
             )?;
         }
         if matches!(method, "snapshot" | "staged") {

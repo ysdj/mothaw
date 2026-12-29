@@ -121,7 +121,39 @@ fn environment(key: &str) -> Option<String> {
         STREAM => std::env::var(STREAM)
             .or_else(|_| std::env::var("YOUNG_ROUTER_FIRST_FRAME_TIMEOUT_SECONDS"))
             .ok(),
-        REQUEST
+        "YOUNG_ROUTER_CODEX_IMAGE_CONTEXT_VISIBLE_PICTURES"
+        | "YOUNG_ROUTER_CODEX_IMAGE_CONTEXT_VISIBLE_TOKENS" => {
+            spec(key).ok()?.normalize(&std::env::var(key).ok()?).ok()
+        }
+        "YOUNG_ROUTER_CODEX_DESCENDANT_CLEANUP" => {
+            let raw = std::env::var(key).ok()?;
+            if raw.trim().eq_ignore_ascii_case("disabled") {
+                return Some("0".into());
+            }
+            spec(key).ok()?.normalize(&raw).ok()
+        }
+        "YOUNG_ROUTER_ROUTE_TRACE_PREVIEW_CHARS"
+        | "YOUNG_ROUTER_ALTERNATING_TOOL_LOOP_HINT_ENABLED"
+        | "YOUNG_ROUTER_MODEL_PROBE_TIMEOUT_SECONDS"
+        | "YOUNG_ROUTER_CONTEXT_PROBE_TIMEOUT_SECONDS"
+        | "YOUNG_ROUTER_DEGRADATION_PROBE_TIMEOUT_SECONDS"
+        | "YOUNG_ROUTER_LFD_TIMEOUT_SECONDS"
+        | "YOUNG_ROUTER_SPEED_TEST_WINDOW_SECONDS"
+        | "YOUNG_ROUTER_CODEX_COMPACTION_CAPABILITY_TTL_SECONDS"
+        | "YOUNG_ROUTER_IMAGE_TOOL_UNSUPPORTED_TTL_SECONDS"
+        | "YOUNG_ROUTER_WEB_SEARCH_UNSUPPORTED_TTL_SECONDS"
+        | "YOUNG_ROUTER_REASONING_COMPAT_TTL_SECONDS"
+        | "YOUNG_ROUTER_STREAM_CONTINUATION_MAX_ROUNDS"
+        | "YOUNG_ROUTER_STREAM_CONTINUATION_ENABLED" => {
+            let raw = std::env::var(key).ok()?;
+            spec(key).ok()?.environment_value(&raw)
+        }
+        "LITELLM_USE_SYSTEM_PROXIES"
+        | "YOUNG_ROUTER_RELAY_SESSION_LIMIT_BACKOFF_SECONDS"
+        | "YOUNG_ROUTER_RELAY_LOGIN_BACKOFF_SECONDS"
+        | "YOUNG_ROUTER_RELAY_SESSION_RECHECK_SECONDS"
+        | "YOUNG_ROUTER_RECOVERY_POLICY_STREAM_IDLE_TIMEOUT"
+        | REQUEST
         | SEARCH
         | CONCURRENCY
         | HEAVY_START
@@ -179,31 +211,8 @@ fn parse_with_environment(
     }
     let mut values = DEFAULTS.clone();
     if !strict && include_environment {
-        for key in [
-            REQUEST,
-            STREAM,
-            SEARCH,
-            CONCURRENCY,
-            HEAVY_START,
-            HEAVY_BYTES,
-            COMPACTION_START,
-            STALL,
-            KEEPALIVE,
-            AUTO_STREAM_NON_STREAMING,
-            "YOUNG_ROUTER_WEBSOCKET_MAX_FRAME_BYTES",
-            INTERVAL_KEYS[0],
-            INTERVAL_KEYS[1],
-            "YOUNG_ROUTER_PROTOCOL_FALLBACK_TTL_SECONDS",
-            "YOUNG_ROUTER_SESSION_DEPLOYMENT_AFFINITY",
-            "YOUNG_ROUTER_STREAM_HEDGE_ENABLED",
-            "YOUNG_ROUTER_STREAM_HEDGE_DELAY_SECONDS",
-            "YOUNG_ROUTER_RECOVERY_MAX_SECONDS",
-            "YOUNG_ROUTER_RECOVERY_INTERVAL_SECONDS",
-            "YOUNG_ROUTER_SAME_DEPLOYMENT_RETRIES",
-            "YOUNG_ROUTER_DEPLOYMENT_COOLDOWN_FAILURES",
-            "YOUNG_ROUTER_DEPLOYMENT_COOLDOWN_SECONDS",
-            "YOUNG_ROUTER_HEAD_HEDGE_ABANDONED_FAILURES",
-        ] {
+        for entry in SCHEMA.iter() {
+            let key = entry.key.as_str();
             if !updates.contains_key(key)
                 && let Some(value) = environment(key)
             {
@@ -213,11 +222,11 @@ fn parse_with_environment(
                     // accepts only integral values.  Keep a non-integral
                     // process override for the stream budget without making
                     // it a file setting or failing startup.
-                    if let Ok(normalized) = spec(key)?.normalize(&value) {
+                    if let Ok(normalized) = entry.normalize(&value) {
                         values.insert(key, normalized);
                     }
                 } else {
-                    values.insert(key, spec(key)?.normalize(&value)?);
+                    values.insert(key, entry.normalize(&value)?);
                 }
             }
         }
@@ -321,7 +330,13 @@ impl Runtime {
     pub(crate) fn directory(&self) -> &Path {
         self.path.parent().unwrap_or_else(|| Path::new("."))
     }
-    fn seconds(&self, key: &str) -> f64 {
+    pub(crate) fn count(&self, key: &str) -> usize {
+        self.get(key).unwrap().parse().unwrap()
+    }
+    pub(crate) fn trace_preview_limit(&self) -> usize {
+        self.count("YOUNG_ROUTER_ROUTE_TRACE_PREVIEW_CHARS")
+    }
+    pub(crate) fn seconds(&self, key: &str) -> f64 {
         self.get(key).unwrap().parse().unwrap()
     }
     pub fn interval(&self, index: usize) -> Duration {
@@ -408,6 +423,13 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schema_defaults_pass_setting_validation() {
+        for entry in SCHEMA.iter() {
+            assert!(entry.normalize(&entry.default).is_ok(), "{}", entry.key);
+        }
+    }
 
     #[test]
     fn heavy_replay_threshold_environment_parsing_matches_the_original() {

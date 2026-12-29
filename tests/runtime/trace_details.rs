@@ -147,6 +147,9 @@ async fn deployment_failover_trace_carries_original_exception_and_request_summar
         "general_settings: {{master_key: client}}\nmodel_list:\n - model_name: TraceFailover\n   litellm_params: {{model: openai/trace-upstream-one, api_key: k, api_base: http://{addr}}}\n   model_info: {{id: a1b2c3d4, order: 1, upstream_url_surface: openai/responses, upstream_protocol_mode: fixed}}\n - model_name: TraceFailover\n   litellm_params: {{model: openai/trace-upstream-two, api_key: k, api_base: http://{addr}}}\n   model_info: {{id: b2c3d4e5, order: 2, upstream_url_surface: openai/responses, upstream_protocol_mode: fixed}}\n"
     );
     let server = Server::start(&raw);
+    server
+        .apply_runtime_setting("YOUNG_ROUTER_ROUTE_TRACE_PREVIEW_CHARS", "80")
+        .await;
     let response = server
         .http
         .post(format!("{}/v1/responses", server.base))
@@ -155,7 +158,7 @@ async fn deployment_failover_trace_carries_original_exception_and_request_summar
             "model":"TraceFailover",
             "request_id":"req-trace-detail",
             "metadata":{"session_id":"session-trace-detail","responses_chat_bridge_attempted":true},
-            "input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"hello trace detail"}]}],
+            "input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"测".repeat(90)}]}],
             "tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}],
             "reasoning":{"effort":"high"}
         }))
@@ -198,9 +201,10 @@ async fn deployment_failover_trace_carries_original_exception_and_request_summar
     assert_eq!(request["model_group"], "TraceFailover");
     assert_eq!(request["deployment_id"], "a1b2c3d4");
     assert_eq!(request["preview"]["source"], "input");
-    assert_eq!(request["preview"]["latest_user"], "hello trace detail");
+    assert_eq!(request["preview"]["latest_user"], "测".repeat(80));
     assert_eq!(request["preview"]["scan_direction"], "tail");
-    assert_eq!(request["preview"]["preview_limit"], 2000);
+    assert_eq!(request["preview"]["preview_limit"], 80);
+    assert_eq!(request["preview"]["latest_user_truncated"], true);
     assert_eq!(request["preview"]["internal_context_block_count"], 0);
     assert_eq!(request["preview"]["tool_types"], json!(["function"]));
     assert_eq!(request["tools"]["count"], 1);
@@ -237,9 +241,9 @@ async fn deployment_failover_trace_carries_original_exception_and_request_summar
         request["input_shape"]["content_part_type_counts"]["input_text"],
         1
     );
-    assert_eq!(request["input_shape"]["total_text_len"], 28);
-    assert_eq!(request["input_shape"]["longest_text_len"], 28);
-    assert_eq!(request["input_shape"]["p95_text_len"], 28);
+    assert_eq!(request["input_shape"]["total_text_len"], 100);
+    assert_eq!(request["input_shape"]["longest_text_len"], 100);
+    assert_eq!(request["input_shape"]["p95_text_len"], 100);
     assert_eq!(request["input_shape"]["inline_image_count"], 0);
     assert_eq!(
         request["input_shape"]["sample_items"]
@@ -280,10 +284,7 @@ async fn deployment_failover_trace_carries_original_exception_and_request_summar
     assert_eq!(filtered["deployment_cooldown_filtered"], false);
     assert_eq!(filtered["deployment_cooldown_deployments"], json!([]));
     assert_eq!(filtered["request"]["model"], "TraceFailover");
-    assert_eq!(
-        filtered["request_preview"]["latest_user"],
-        "hello trace detail"
-    );
+    assert_eq!(filtered["request_preview"]["latest_user"], "测".repeat(80));
     assert_eq!(filtered["request"]["input_shape"]["item_count"], 1);
     task.abort();
 }

@@ -1631,12 +1631,8 @@ fn cache_file_mtime_ns(path: &Path) -> Option<u128> {
 
 type ListingRegistryKey = (PathBuf, PathBuf, PathBuf, Option<u128>);
 
-/// The original proxy's ``_reasoning_registry`` memo: one context registry per
-/// (runtime config, runtime settings, cache path) generation, keyed by the
-/// cache file's mtime.  A cache write moves the mtime and gets a fresh
-/// registry; a rewrite that leaves the mtime where it was keeps the registry
-/// held in hand (whose own ``sync_cache`` still compares inode, mtime and
-/// size).
+/// Keep the current cache generation for each runtime. In-flight readers may
+/// finish using an older registry after a cache write replaces it.
 static LISTING_REGISTRIES: LazyLock<Mutex<HashMap<ListingRegistryKey, Arc<Mutex<Registry>>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
@@ -1655,6 +1651,9 @@ fn shared_listing_registry(config: &Path) -> Arc<Mutex<Registry>> {
     // Cache parsing can be expensive. Only publish the completed registry under the map lock.
     let registry = Arc::new(Mutex::new(Registry::load(config)));
     let mut registries = LISTING_REGISTRIES.lock().unwrap();
+    registries.retain(|existing, _| {
+        existing.0 != key.0 || existing.1 != key.1 || existing.2 != key.2 || existing.3 == key.3
+    });
     registries.entry(key).or_insert(registry).clone()
 }
 
@@ -4660,6 +4659,45 @@ mod tests {
         assert_eq!(
             refresh_model_contexts(config).await,
             Err("Model context refresh is unavailable".into())
+        );
+    }
+
+    #[test]
+    fn listing_registry_releases_previous_cache_generations() {
+        let directory = tempfile::tempdir().unwrap();
+        let config = directory.path().join("config.yaml");
+        let cache = runtime_root(&config).join(CACHE_FILE);
+        fs::write(&config, "model_list: []\n").unwrap();
+        fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        fs::write(&cache, "{\"records\":{}}").unwrap();
+        let first_mtime = fs::metadata(&cache).unwrap().modified().unwrap();
+        let mut previous = shared_listing_registry(&config);
+        for generation in 1..=16 {
+            fs::File::options()
+                .write(true)
+                .open(&cache)
+                .unwrap()
+                .set_times(
+                    fs::FileTimes::new()
+                        .set_modified(first_mtime + Duration::from_secs(generation)),
+                )
+                .unwrap();
+            let current = shared_listing_registry(&config);
+            assert!(!Arc::ptr_eq(&previous, &current));
+            assert_eq!(Arc::strong_count(&previous), 1);
+            let old = Arc::downgrade(&previous);
+            previous = current;
+            assert!(old.upgrade().is_none());
+        }
+        assert!(Arc::ptr_eq(&previous, &shared_listing_registry(&config)));
+        assert_eq!(
+            LISTING_REGISTRIES
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|key| key.0 == config)
+                .count(),
+            1
         );
     }
 

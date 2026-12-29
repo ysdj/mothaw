@@ -59,25 +59,32 @@ async fn pre_output_stream_idle_timeout_retries_the_next_route() {
         "general_settings: {{master_key: client}}\nmodel_list:\n - model_name: Fallback\n   litellm_params: {{model: openai/upstream-one, api_key: k, api_base: http://{addr}}}\n   model_info: {{id: a1111111, order: 1, upstream_url_surface: openai/responses, upstream_protocol_mode: fixed}}\n - model_name: Fallback\n   litellm_params: {{model: openai/upstream-two, api_key: k, api_base: http://{addr}}}\n   model_info: {{id: b2222222, order: 2, upstream_url_surface: openai/responses, upstream_protocol_mode: fixed}}\n"
     );
     let server = Server::start(&raw);
-    let response = server
-        .http
-        .post(format!("{}/v1/responses", server.base))
-        .bearer_auth("client")
-        .json(&json!({
-            "model":"Fallback",
-            "input":"hello",
-            "stream":true,
-            "stream_idle_timeout_seconds":0.05
-        }))
-        .send()
-        .await
-        .unwrap();
+    let send = || {
+        server
+            .http
+            .post(format!("{}/v1/responses", server.base))
+            .bearer_auth("client")
+            .json(&json!({
+                "model":"Fallback",
+                "input":"hello",
+                "stream":true,
+                "stream_idle_timeout_seconds":0.05
+            }))
+            .send()
+    };
+    let key = "YOUNG_ROUTER_RECOVERY_POLICY_STREAM_IDLE_TIMEOUT";
+    server.apply_runtime_setting(key, "error").await;
+    let stopped = send().await.unwrap().text().await.unwrap();
+    assert!(stopped.contains("stream_idle_timeout"));
+    assert_eq!(second_hits.load(Ordering::SeqCst), 0);
+    server.apply_runtime_setting(key, "recovery").await;
+    let response = send().await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let text = response.text().await.unwrap();
     assert!(text.contains("recovered"), "{text}");
     assert!(text.contains("\"type\":\"response.created\""), "{text}");
     assert!(!text.contains("resp-fallback"), "{text}");
-    assert_eq!(first_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(first_hits.load(Ordering::SeqCst), 2);
     assert_eq!(second_hits.load(Ordering::SeqCst), 1);
     let log = fs::read_to_string(server.dir.path().join("server.log")).unwrap_or_default();
     assert!(log.contains("streaming_error_fallback_start"), "{log}");
@@ -88,6 +95,23 @@ async fn pre_output_stream_idle_timeout_retries_the_next_route() {
         "{log}"
     );
     assert!(log.contains("\"request\":{"), "{log}");
+    server
+        .apply_runtime_setting("YOUNG_ROUTER_DEPLOYMENT_COOLDOWN_FAILURES", "1")
+        .await;
+    server.apply_runtime_setting(key, "recovery_cooldown").await;
+    for _ in 0..2 {
+        assert!(
+            send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap()
+                .contains("recovered")
+        );
+    }
+    assert_eq!(first_hits.load(Ordering::SeqCst), 3);
+    assert_eq!(second_hits.load(Ordering::SeqCst), 3);
     task.abort();
 }
 

@@ -3119,12 +3119,12 @@ impl Wizard {
                                 .layout(egui::Layout::top_down(egui::Align::Min)),
                         );
                         let mut picked = None;
+                        list_ui.spacing_mut().item_spacing.y = 4.;
                         crate::scroll::PersistentVertical::new()
                             .id_salt("provider-wizard-relay-resources")
                             .auto_shrink([false, false])
-                            .show(&mut list_ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = 4.;
-                                for resource in &resources {
+                            .show_rows(&mut list_ui, 24., resources.len(), |ui, visible| {
+                                for resource in &resources[visible] {
                                     let id = text_of(resource, "id");
                                     let label = relay_resource_choice_label(account, resource, en);
                                     let selected = id == self.relay_resource_id;
@@ -3624,8 +3624,8 @@ impl Wizard {
                 crate::scroll::PersistentVertical::new()
                     .id_salt("provider-wizard-model-list")
                     .auto_shrink([false, false])
-                    .show(&mut child, |ui| {
-                        for model in &self.models {
+                    .show_rows(&mut child, 22., self.models.len(), |ui, visible| {
+                        for model in &self.models[visible] {
                             let mut checked = self.selected_models.contains(&model.id);
                             let response = super::native_checkbox(
                                 ui,

@@ -7,6 +7,23 @@ use eframe::egui::{self, RichText};
 use serde_json::{Value, json};
 use std::{collections::HashMap, hash::Hash};
 
+// Row indices are stable only within one immutable log snapshot.
+struct LogCellComputer(std::sync::Arc<Value>);
+
+impl egui::cache::ComputerMut<(usize, &'static str, bool), String> for LogCellComputer {
+    fn compute(&mut self, (index, field, en): (usize, &'static str, bool)) -> String {
+        log_cell(&self.0["records"][index], field, en)
+    }
+}
+
+type GroupedTrace = (bool, std::sync::Arc<Vec<RouteTraceRequest>>);
+
+struct CachedLog {
+    revision: u64,
+    log: std::sync::Arc<Value>,
+    grouped: Option<GroupedTrace>,
+}
+
 #[derive(Default)]
 pub(crate) struct Settings {
     original: Value,
@@ -15,8 +32,9 @@ pub(crate) struct Settings {
     tab: usize,
     filter: String,
     log: Option<std::sync::Arc<Value>>,
+    log_cells: Option<egui::cache::FrameCache<String, LogCellComputer>>,
     log_revision: Option<u64>,
-    cached_logs: HashMap<&'static str, (u64, std::sync::Arc<Value>)>,
+    cached_logs: HashMap<&'static str, CachedLog>,
     logs_id: Option<u64>,
     logs_request_tab: Option<&'static str>,
     logs_control_pending: Option<(u64, &'static str)>,
@@ -95,7 +113,7 @@ const LOGS_LOAD_OLDER_RETRY_SECONDS: f64 = 5.;
 #[derive(Default)]
 struct RouteTraceScrollState {
     visible: std::sync::Arc<Vec<RouteTraceRequest>>,
-    grouped: Option<(bool, std::sync::Arc<Vec<RouteTraceRequest>>)>,
+    grouped: Option<GroupedTrace>,
     #[cfg(not(target_arch = "wasm32"))]
     pending: Option<(bool, std::sync::mpsc::Receiver<Vec<RouteTraceRequest>>)>,
     scrolling: bool,
@@ -528,6 +546,7 @@ impl Settings {
             _ => 0,
         };
         self.log = None;
+        self.log_cells = None;
         self.log_layout_signature = None;
         self.log_layout_columns.clear();
         self.log_revision = None;
@@ -835,12 +854,15 @@ impl Settings {
                     );
                 },
                 |ui| {
-                    let response = ui.add(
-                        shadcn_egui::components::input::Input::new(&mut self.general_port)
-                            .id_salt("general-port")
-                            .max_width(96.)
-                            .enabled(!host_stated)
-                            .invalid(self.general_port_error.is_some()),
+                    let response = crate::kit::text_field(
+                        ui,
+                        "general-port",
+                        &mut self.general_port,
+                        96.,
+                        !host_stated,
+                        "",
+                        self.general_port_error.is_some(),
+                        false,
                     );
                     self.general_port_dirty |= response.changed();
                     let submitted = response.lost_focus()
@@ -918,14 +940,13 @@ impl Settings {
                     let enabled = self.general_master_key.loaded()
                         && !self.general_master_key.busy()
                         && !api.committing;
-                    let response = ui.add(
-                        shadcn_egui::components::input::Input::new(
-                            &mut self.general_master_key.value,
-                        )
-                        .password(true)
-                        .id_salt("general-master-key")
-                        .max_width(220.)
-                        .enabled(enabled),
+                    let response = secret_text_field(
+                        ui,
+                        "general-master-key",
+                        &mut self.general_master_key.value,
+                        220.,
+                        enabled,
+                        "",
                     );
                     if self.general_master_key.changed()
                         && (response.lost_focus()
@@ -982,12 +1003,13 @@ impl Settings {
                     let enabled = self.general_web_key.loaded()
                         && !self.general_web_key.busy()
                         && !api.committing;
-                    let response = ui.add(
-                        shadcn_egui::components::input::Input::new(&mut self.general_web_key.value)
-                            .password(true)
-                            .id_salt("general-web-key")
-                            .max_width(220.)
-                            .enabled(enabled),
+                    let response = secret_text_field(
+                        ui,
+                        "general-web-key",
+                        &mut self.general_web_key.value,
+                        220.,
+                        enabled,
+                        "",
                     );
                     if self.general_web_key.changed()
                         && (response.lost_focus()
@@ -2527,6 +2549,32 @@ impl Settings {
             Some((api.operation("logs", action, Value::Object(fields)), action));
     }
 
+    fn switch_log_tab(&mut self, previous: &'static str, current: &'static str) {
+        if matches!(previous, "requests" | "route-trace" | "service" | "actions")
+            && let (Some(revision), Some(log)) = (self.log_revision, self.log.take())
+            && log["tab"] == previous
+        {
+            // Only completed groups belong to this snapshot. Drop in-flight work
+            // and transient scroll state when leaving the tab.
+            self.cached_logs.insert(
+                previous,
+                CachedLog {
+                    revision,
+                    log,
+                    grouped: self.route_trace_scroll.grouped.take(),
+                },
+            );
+        }
+        self.open_logs_tab(current);
+        self.logs_older_retry_at = None;
+        if let Some(cached) = self.cached_logs.remove(current) {
+            self.log_revision = Some(cached.revision);
+            self.filter = cached.log["filter"].as_str().unwrap_or_default().to_owned();
+            self.log = Some(cached.log);
+            self.route_trace_scroll.grouped = cached.grouped;
+        }
+    }
+
     pub fn logs(&mut self, ui: &mut egui::Ui, api: &mut Api) {
         let en = api.english();
         const TABS: [(&str, &str, &str); 7] = [
@@ -2548,21 +2596,7 @@ impl Settings {
                 api.discard_read(id);
                 self.logs_request_tab = None;
             }
-            if matches!(
-                previous_tab,
-                "requests" | "route-trace" | "service" | "actions"
-            ) && let (Some(revision), Some(log)) = (self.log_revision, self.log.take())
-                && log["tab"] == previous_tab
-            {
-                self.cached_logs.insert(previous_tab, (revision, log));
-            }
-            self.open_logs_tab(current_tab);
-            self.logs_older_retry_at = None;
-            if let Some((revision, log)) = self.cached_logs.remove(current_tab) {
-                self.log_revision = Some(revision);
-                self.filter = log["filter"].as_str().unwrap_or_default().to_owned();
-                self.log = Some(log);
-            }
+            self.switch_log_tab(previous_tab, current_tab);
             self.request_logs(api, current_tab);
         }
         let now = ui.ctx().input(|input| input.time);
@@ -2636,13 +2670,10 @@ impl Settings {
                             {
                                 self.route_trace_scroll.pending = None;
                             }
-                            if requested_tab != "requests"
-                                || self.log_layout_columns.iter().any(|c| c.2 == "cache")
-                                    != newest_log_rows(&v["log"])
-                                        .any(|row| !log_cell(row, "cache", en).is_empty())
-                            {
+                            if requested_tab != "requests" {
                                 self.log_layout_signature = None;
                             }
+                            self.log_cells = None;
                             self.log = Some(std::sync::Arc::new(v["log"].take()));
                         } else {
                             if requested_source {
@@ -2787,8 +2818,11 @@ impl Settings {
         let controls_enabled = self.logs_control_pending.is_none();
         ui.add_space(shadcn_egui::components::tabs::Tabs::content_gap(ui));
         if current_tab != "scheduled-tasks" {
-            ui.horizontal(|ui| {
-                ui.set_min_height(24.);
+            // Reserve the height of the online usage selectors on every filtered tab.
+            let toolbar = egui::vec2(ui.available_width(), 32.);
+            let layout = egui::Layout::left_to_right(egui::Align::Center);
+            ui.allocate_ui_with_layout(toolbar, layout, |ui| {
+                ui.set_min_height(toolbar.y);
                 ui.spacing_mut().item_spacing.x = 6.;
                 ui.label(if en { "Filter" } else { "筛选" });
                 let action_reserve = match current_tab {
@@ -2963,8 +2997,6 @@ impl Settings {
                     }
                 }
             });
-        }
-        if current_tab != "scheduled-tasks" {
             ui.add_space(4.);
         }
         if current_tab == "online-usage"
@@ -3084,12 +3116,13 @@ impl Settings {
                         );
                         ui.add_space(11.);
                     }
-                    ui.add_sized(
-                        egui::Vec2::new(ui.available_width(), 24.),
-                        egui::TextEdit::singleline(draft)
-                            .id(egui::Id::new("online-usage-range-input"))
-                            .vertical_align(egui::Align::Center)
-                            .hint_text("YYYY-MM-DD HH:MM - YYYY-MM-DD HH:MM"),
+                    native_text_field(
+                        ui,
+                        "online-usage-range-input",
+                        draft,
+                        ui.available_width(),
+                        true,
+                        "YYYY-MM-DD HH:MM - YYYY-MM-DD HH:MM",
                     );
                     let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
                     ui.add_space(11.);
@@ -3226,9 +3259,9 @@ impl Settings {
             && (self.online_usage_pending_source.is_some()
                 || log["records"].as_array().is_none_or(Vec::is_empty))
         {
+            // A background poll should leave the settled empty message in place.
             let busy = self.online_usage_pending_source.is_some()
                 || self.online_usage_pending_action.is_some()
-                || self.logs_id.is_some()
                 || self.logs_control_pending.is_some();
             let text = if busy {
                 // The wait names the relay it reads, so a reader with several
@@ -3304,12 +3337,18 @@ impl Settings {
         }
         let tab_key = TABS[self.tab].0;
         let signature = (tab_key, en, ui.available_width().to_bits());
-        if self.log_layout_signature != Some(signature) {
-            let newest: Vec<_> = newest_log_rows(&log).collect();
-            let columns = log_columns(tab_key, en, &newest);
-            self.log_layout_columns = fit_log_columns(ui, columns, &newest, en);
-            self.log_layout_signature = Some(signature);
+        let resized = self.log_layout_signature != Some(signature);
+        if resized || self.log_cells.is_none() {
+            let columns = log_columns(tab_key, en, rows);
+            if resized || columns.len() != self.log_layout_columns.len() {
+                self.log_layout_columns = fit_log_columns(ui, columns, rows, en);
+                self.log_layout_signature = Some(signature);
+            }
         }
+        let mut cells = self
+            .log_cells
+            .take()
+            .unwrap_or_else(|| egui::cache::FrameCache::new(LogCellComputer(log.clone())));
         let mut columns = self.log_layout_columns.clone();
         for (_, width, field) in &mut columns {
             if let Some(stored) = self.log_column_widths.get(&(tab_key, *field)) {
@@ -3368,7 +3407,8 @@ impl Settings {
                         .show_rows(ui, TABLE_ROW_HEIGHT, rows.len(), |ui, visible| {
                             ui.set_min_width(total_width);
                             for row_index in visible {
-                                let row = &rows[rows.len() - 1 - row_index];
+                                let index = rows.len() - 1 - row_index;
+                                let row = &rows[index];
                                 let selected = self.log_selected == Some(row_index);
                                 let (rect, response) = ui.allocate_exact_size(
                                     egui::vec2(total_width, TABLE_ROW_HEIGHT),
@@ -3399,14 +3439,14 @@ impl Settings {
                                         x += width;
                                         continue;
                                     }
-                                    let text = log_cell(row, field, en);
+                                    let text = cells.get((index, *field, en));
                                     let color = if matches!(
                                         *field,
                                         "status"
                                             | "request_status"
                                             | "online_status"
                                             | "recovery_status"
-                                    ) && is_error_status(&text)
+                                    ) && is_error_status(text)
                                     {
                                         tokens.destructive
                                     } else if selected {
@@ -3420,17 +3460,13 @@ impl Settings {
                                     ui.painter()
                                         .with_clip_rect(cell.shrink2(egui::vec2(6., 0.)))
                                         .galley(egui::pos2(cell.left() + 8., top), galley, color);
-                                    if clipped
-                                        && let Some(pos) = pointer
-                                        && cell.contains(pos)
-                                    {
-                                        tip = Some((column_index, text));
-                                    }
                                     if pointer.is_some_and(|pos| cell.contains(pos)) {
                                         let declared =
                                             log_cell_tooltip(row, current_tab, field, en);
                                         if !declared.is_empty() {
                                             tip = Some((column_index, declared));
+                                        } else if clipped {
+                                            tip = Some((column_index, text.clone()));
                                         }
                                     }
                                     x += width;
@@ -3504,6 +3540,8 @@ impl Settings {
                     }
                 });
         });
+        cells.evict_cache();
+        self.log_cells = Some(cells);
         self.log_detail_window(ui.ctx(), en);
     }
 
@@ -3521,31 +3559,15 @@ impl Settings {
             6 => "scheduled-tasks",
             _ => "requests",
         };
-        let log = self
-            .log
-            .as_ref()
-            .map_or_else(|| std::sync::Arc::new(Value::Null), std::sync::Arc::clone);
-        let active = !log.is_null();
+        let Some(log) = self.log.as_deref().filter(|log| !log.is_null()) else {
+            return;
+        };
         let line_count = log["line_count"]
             .as_u64()
             .or_else(|| log["records"].as_array().map(|rows| rows.len() as u64))
             .unwrap_or(0);
         let limit = log["limit"].as_u64().unwrap_or(10_000);
-        let status = if !active {
-            if tab == "scheduled-tasks" {
-                String::new()
-            } else if tab == "route-trace" {
-                if en {
-                    "Requests: 0 · Trace events: 0".to_owned()
-                } else {
-                    "0 个请求 · 0 条跟踪事件".to_owned()
-                }
-            } else if en {
-                "0 lines".to_owned()
-            } else {
-                "0 行".to_owned()
-            }
-        } else if tab == "scheduled-tasks" {
+        let status = if tab == "scheduled-tasks" {
             let count = log["records"].as_array().map_or(0, Vec::len);
             if en {
                 format!("Tasks: {count}")
@@ -3553,8 +3575,9 @@ impl Settings {
                 format!("{count} 类任务")
             }
         } else if tab == "route-trace" {
-            if let Ok(Some(rows)) = self.route_trace_scroll.grouped_requests(&log, en, ui.ctx()) {
-                route_trace_totals(&log, en, rows.len())
+            let trace = &self.route_trace_scroll;
+            if trace.grouped.is_some() || !trace.visible.is_empty() {
+                route_trace_totals(log, en, trace.visible.len())
             } else {
                 String::new()
             }
@@ -3666,11 +3689,13 @@ impl Settings {
                         )
                         .truncate(),
                     );
-                    let page_response = ui.add_enabled(
+                    let page_response = native_text_field(
+                        ui,
+                        "online-usage-page",
+                        &mut self.online_usage_page_draft,
+                        58.,
                         !busy && page_count > 1,
-                        egui::TextEdit::singleline(&mut self.online_usage_page_draft)
-                            .desired_width(42.)
-                            .vertical_align(egui::Align::Center),
+                        "",
                     );
                     if page_response.lost_focus() {
                         let target = self
@@ -3727,9 +3752,9 @@ impl Settings {
 
     fn route_trace_log(&mut self, ui: &mut egui::Ui, requests: &[RouteTraceRequest], en: bool) {
         if requests.is_empty() {
-            ui.add_space(28.);
-            ui.vertical_centered(|ui| {
-                ui.weak(if self.filter.trim().is_empty() {
+            log_empty_surface(
+                ui,
+                if self.filter.trim().is_empty() {
                     if en {
                         "No log entries yet."
                     } else {
@@ -3739,8 +3764,9 @@ impl Settings {
                     "No log entries match the current view."
                 } else {
                     "当前视图没有匹配的日志条目。"
-                });
-            });
+                },
+                false,
+            );
             return;
         }
         if self
@@ -3766,15 +3792,16 @@ impl Settings {
                         .fill(tokens.background)
                         .stroke(egui::Stroke::new(1.0_f32, tokens.border))
                         .show(ui, |ui| {
-                            ui.set_min_size(egui::vec2(sidebar_width, height));
-                            ui.set_max_width(sidebar_width);
+                            ui.set_min_size(ui.available_size());
+                            ui.visuals_mut().clip_rect_margin = 0.;
+                            ui.spacing_mut().item_spacing.y = 0.;
                             let sidebar = crate::scroll::PersistentVertical::new()
                                 .id_salt("route-trace-sidebar")
                                 .max_height(height - 2.)
                                 .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    ui.spacing_mut().item_spacing.y = 0.;
-                                    for (index, request) in requests.iter().enumerate() {
+                                .show_rows(ui, 72., requests.len(), |ui, visible| {
+                                    for index in visible {
+                                        let request = &requests[index];
                                         let selected = index == selected_index;
                                         let (rect, response) = ui.allocate_exact_size(
                                             egui::vec2(ui.available_width(), 72.),
@@ -3921,8 +3948,8 @@ impl Settings {
                         .stroke(egui::Stroke::new(1.0_f32, tokens.border))
                         .inner_margin(0.)
                         .show(ui, |ui| {
-                            ui.set_min_size(egui::vec2(detail_width, height));
-                            ui.set_max_width(detail_width);
+                            ui.set_min_size(ui.available_size());
+                            ui.visuals_mut().clip_rect_margin = 0.;
                             use shadcn_egui::components::label::{Label, description};
                             let model = if request.model.is_empty() {
                                 if en { "N/A" } else { "不适用" }
@@ -4170,14 +4197,15 @@ impl Settings {
             .map(Vec::as_slice)
             .unwrap_or_default();
         if records.is_empty() {
-            ui.vertical_centered(|ui| {
-                ui.add_space(24.);
-                ui.weak(if en {
+            log_empty_surface(
+                ui,
+                if en {
                     "No scheduled tasks."
                 } else {
                     "暂无定时任务。"
-                });
-            });
+                },
+                false,
+            );
             return;
         }
         if self
@@ -4218,15 +4246,16 @@ impl Settings {
                         .fill(tokens.background)
                         .stroke(egui::Stroke::new(1.0_f32, tokens.border))
                         .show(ui, |ui| {
-                            ui.set_min_size(egui::vec2(sidebar_width, height));
-                            ui.set_max_width(sidebar_width);
+                            ui.set_min_size(ui.available_size());
+                            ui.visuals_mut().clip_rect_margin = 0.;
+                            ui.spacing_mut().item_spacing.y = 0.;
                             crate::scroll::PersistentVertical::new()
                                 .id_salt("scheduled-task-sidebar")
                                 .max_height(height - 2.)
                                 .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    ui.spacing_mut().item_spacing.y = 0.;
-                                    for (index, record) in records.iter().enumerate() {
+                                .show_rows(ui, 52., records.len(), |ui, visible| {
+                                    for index in visible {
+                                        let record = &records[index];
                                         let selected = index == selected_index;
                                         let (rect, response) = ui.allocate_exact_size(
                                             egui::vec2(ui.available_width(), 52.),
@@ -4305,8 +4334,8 @@ impl Settings {
                         .fill(tokens.background)
                         .stroke(egui::Stroke::new(1.0_f32, tokens.border))
                         .show(ui, |ui| {
-                            ui.set_min_size(egui::vec2(detail_width, height));
-                            ui.set_max_width(detail_width);
+                            ui.set_min_size(ui.available_size());
+                            ui.visuals_mut().clip_rect_margin = 0.;
                             egui::Frame::NONE
                                 .fill(tokens.background)
                                 .inner_margin(egui::Margin {
@@ -4496,13 +4525,14 @@ impl Settings {
                                     header_ink,
                                 );
                             }
+                            ui.spacing_mut().item_spacing.y = 0.;
                             crate::scroll::PersistentVertical::new()
                                 .id_salt("scheduled-task-history")
                                 .max_height((height - 150.).max(120.))
                                 .auto_shrink([false, false])
-                                .show(ui, |ui| {
-                                    ui.spacing_mut().item_spacing.y = 0.;
-                                    for (run_index, run) in history.iter().enumerate() {
+                                .show_rows(ui, 31., history.len(), |ui, visible| {
+                                    for run_index in visible {
+                                        let run = &history[run_index];
                                         let selected_run = self.log_run_selected == Some(run_index);
                                         let (rect, response) = ui.allocate_exact_size(
                                             egui::vec2(ui.available_width(), 31.),
@@ -7518,15 +7548,8 @@ fn is_error_status(status: &str) -> bool {
         || status.parse::<u16>().is_ok_and(|code| code >= 400)
 }
 
-fn log_columns(tab: &str, en: bool, rows: &[&Value]) -> Vec<(&'static str, f32, &'static str)> {
+fn log_columns(tab: &str, en: bool, rows: &[Value]) -> Vec<(&'static str, f32, &'static str)> {
     let label = |english: &'static str, chinese: &'static str| if en { english } else { chinese };
-    let has_distinct = |mut values: Vec<String>| {
-        if values.len() < 2 {
-            return false;
-        }
-        let first = values.remove(0);
-        values.into_iter().any(|value| value != first)
-    };
     match tab {
         "requests" => {
             let mut columns = vec![
@@ -7545,6 +7568,7 @@ fn log_columns(tab: &str, en: bool, rows: &[&Value]) -> Vec<(&'static str, f32, 
             ];
             if rows
                 .iter()
+                .rev()
                 .any(|row| !log_cell(row, "cache", en).is_empty())
             {
                 columns.push((label("CACHE HIT", "缓存命中"), 68., "cache"));
@@ -7573,15 +7597,15 @@ fn log_columns(tab: &str, en: bool, rows: &[&Value]) -> Vec<(&'static str, f32, 
             (label("DETAIL", "详情"), 300., "detail_recovery"),
         ],
         "online-usage" => {
-            let has_source = has_distinct(
-                rows.iter()
-                    .map(|row| online_source(row, en))
-                    .collect::<Vec<_>>(),
-            );
+            fn has_distinct(mut values: impl Iterator<Item = String>) -> bool {
+                values
+                    .next()
+                    .is_some_and(|first| values.any(|value| value != first))
+            }
+            let has_source = has_distinct(rows.iter().map(|row| online_source(row, en)));
             let has_account = has_distinct(
                 rows.iter()
-                    .map(|row| compact_log_value(&row["source_account"]))
-                    .collect::<Vec<_>>(),
+                    .map(|row| compact_log_value(&row["source_account"])),
             );
             let has_family = rows.len() > 1
                 && rows
@@ -7661,11 +7685,6 @@ fn log_cell_galley(
     ui.painter().layout_job(job)
 }
 
-/// The one surface a log tab shows when it has no table to draw: the original
-/// `logEmptySurface` fills the pane, takes the separator bezel, and centers its
-/// single sentence. A read in flight draws the wheel beside that sentence in
-/// the same box, so the pane never shows an empty frame or a bar of its own.
-
 /// The divider between two log columns is the drag handle AppKit gives a
 /// resizable header. Returns the horizontal drag delta while it is dragged.
 fn log_column_resize(
@@ -7710,20 +7729,11 @@ fn logs_busy_button(
 
 fn log_empty_surface(ui: &mut egui::Ui, text: &str, busy: bool) {
     let tokens = ui.tokens();
-    let height = ui.available_height().max(120.);
-    let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width(), height),
-        egui::Sense::hover(),
-    );
-    let painter = ui.painter();
-    painter.rect_filled(rect, 0., tokens.background);
-    painter.rect_stroke(
-        rect,
-        0.,
-        egui::Stroke::new(1.0_f32, tokens.border),
-        egui::StrokeKind::Inside,
-    );
-    let galley = painter.layout_no_wrap(
+    let rect = kit::table_frame(ui, |ui| {
+        let size = ui.available_size();
+        ui.allocate_exact_size(size, egui::Sense::hover()).0
+    });
+    let galley = ui.painter().layout_no_wrap(
         text.to_owned(),
         egui::FontId::proportional(crate::UI_FONT_SIZE),
         tokens.muted_foreground,
@@ -7759,7 +7769,7 @@ fn refreshed_request_selection(previous: &Value, next: &Value, selected: usize) 
 fn fit_log_columns(
     ui: &egui::Ui,
     mut columns: Vec<(&'static str, f32, &'static str)>,
-    rows: &[&Value],
+    rows: &[Value],
     en: bool,
 ) -> Vec<(&'static str, f32, &'static str)> {
     if rows.is_empty() {
@@ -7781,7 +7791,7 @@ fn fit_log_columns(
             .x
             * if label.is_ascii() { 1.2 } else { 1.0 };
         // Bound font shaping during history reloads, independent of the page count.
-        for row in rows.iter().take(32) {
+        for row in rows.iter().rev().take(32) {
             if widest + 18. >= *width {
                 break;
             }
@@ -7951,7 +7961,7 @@ pub(crate) fn native_text_area(
         bottom: 6 + residual - residual / 2,
     };
     let background = ui.painter().add(egui::Shape::Noop);
-    let field = ui.add_enabled(
+    let mut field = ui.add_enabled(
         enabled,
         egui::TextEdit::multiline(value)
             .id(id)
@@ -7990,6 +8000,7 @@ pub(crate) fn native_text_area(
             egui::StrokeKind::Inside,
         ),
     );
+    crate::form::edit_menu(ui, &mut field, value, false, true);
     field
 }
 
@@ -8330,11 +8341,13 @@ fn runtime_secret_control(
         modified,
         |ui| runtime_row_heading(ui, item, en, retained_hint),
         |ui| {
-            let response = ui.add(
-                shadcn_egui::components::input::Input::new(&mut field.value)
-                    .id_salt(("runtime-secret", key))
-                    .max_width(220.)
-                    .enabled(enabled),
+            let response = native_text_field(
+                ui,
+                ("runtime-secret", key),
+                &mut field.value,
+                220.,
+                enabled,
+                "",
             );
             commit |= field.changed()
                 && (response.lost_focus()
@@ -8413,7 +8426,7 @@ fn runtime_json_control(
     ui.add_space(10.);
     let enabled = field.loaded() && !field.busy();
     let invalid = field.error.is_some();
-    let response = ui.add_enabled(
+    let mut response = ui.add_enabled(
         enabled,
         shadcn_egui::components::textarea::Textarea::new(&mut field.value)
             .id_salt(("runtime-json", key))
@@ -8421,6 +8434,7 @@ fn runtime_json_control(
             .desired_width(f32::INFINITY)
             .invalid(invalid),
     );
+    crate::form::edit_menu(ui, &mut response, &mut field.value, false, true);
     if response.lost_focus() && field.loaded() && !field.busy() {
         let next = field.value.trim();
         if next != field.baseline.trim() {
@@ -8568,14 +8582,15 @@ fn runtime_control(
                 } else {
                     ""
                 };
-                let mut input = shadcn_egui::components::input::Input::new(value)
-                    .id_salt(("runtime-value", key))
-                    .max_width(if numeric { 96. } else { 220. })
-                    .invalid(invalid);
-                if !hint.is_empty() {
-                    input = input.hint(hint);
-                }
-                let response = ui.add(input);
+                let response = native_text_field_invalid(
+                    ui,
+                    ("runtime-value", key),
+                    value,
+                    if numeric { 96. } else { 220. },
+                    true,
+                    hint,
+                    invalid,
+                );
                 if !unit.is_empty() {
                     ui.add(
                         egui::Label::new(
@@ -9098,6 +9113,7 @@ fn settings_text_field_is_centered_and_focuses_from_its_side_inset() {
     use egui::{Event, PointerButton, RawInput};
 
     let ctx = egui::Context::default();
+    crate::install_style(&ctx);
     let mut value = String::new();
     let mut frame = |ctx: &egui::Context, events| {
         let mut measured = None;
@@ -9123,8 +9139,10 @@ fn settings_text_field_is_centered_and_focuses_from_its_side_inset() {
     let (id, rect, focused) = frame(&ctx, vec![]);
     assert!(!focused);
     assert!((rect.width() - 220.).abs() < 0.1, "{rect:?}");
-    // The shadcn Input recipe (h-9) is 36 pt high.
-    assert!((rect.height() - 36.).abs() < 0.1, "{rect:?}");
+    assert!(
+        (rect.height() - crate::form::INPUT_HEIGHT).abs() < 0.1,
+        "{rect:?}"
+    );
 
     let side_inset = egui::pos2(rect.left() + 4., rect.center().y);
     let clicked = frame(
@@ -9308,6 +9326,146 @@ fn request_log_shows_actual_stream_dispatch() {
     assert!(log_cell(&row, "detail", false).contains("上游返回 SSE"));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn log_tab_switch_does_not_outline_replaced_widgets() {
+    let ctx = egui::Context::default();
+    crate::install_style(&ctx);
+    let mut api = Api::new(ctx.clone(), "http://127.0.0.1:9".into(), None, None);
+    let mut settings = Settings::default();
+    let mut table_bounds = None;
+    for tab in [
+        "requests",
+        "service",
+        "actions",
+        "requests",
+        "recovery",
+        "online-usage",
+        "scheduled-tasks",
+        "route-trace",
+    ] {
+        settings.open_logs_tab(tab);
+        settings.logs_id = Some(42);
+        api.insert_test_reply(
+            42,
+            Ok(json!({"revision":1, "log":{"tab":tab,"records":vec![json!({"status":"ok"}); 32]}})),
+        );
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(782., 540.),
+                )),
+                ..Default::default()
+            },
+            |ui| settings.logs(ui, &mut api),
+        );
+        let mut bounds = egui::Rect::NOTHING;
+        for shape in output.shapes {
+            if let egui::Shape::Rect(rect) = shape.shape {
+                if rect.stroke.width > 0. && rect.rect.height() > 300. {
+                    bounds = bounds.union(rect.rect);
+                }
+                assert_ne!(
+                    rect.stroke.color,
+                    egui::Color32::RED,
+                    "{tab}: {:?}",
+                    rect.rect
+                );
+            }
+        }
+        assert!(bounds.is_positive(), "{tab}");
+        if tab != "scheduled-tasks" {
+            assert_eq!(bounds, *table_bounds.get_or_insert(bounds), "{tab}");
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn online_usage_empty_poll_stays_quiet_until_manual_refresh() {
+    let ctx = egui::Context::default();
+    crate::install_style(&ctx);
+    let mut api = Api::new(ctx.clone(), "http://127.0.0.1:9".into(), None, None);
+    let mut settings = Settings::default();
+    settings.open_logs_tab("online-usage");
+    settings.log = Some(json!({"tab":"online-usage", "records":[]}).into());
+    settings.logs_id = Some(42);
+    for manual in [false, true] {
+        settings.online_usage_pending_action = manual.then_some("logs.refresh_online_usage");
+        let output = ctx.run_ui(Default::default(), |ui| settings.logs(ui, &mut api));
+        let reading = output.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(text) if text.galley.text().starts_with("Reading relay usage") || text.galley.text().starts_with("正在读取中转站用量")));
+        assert_eq!(reading, manual);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn request_table_caches_only_visible_cells_and_refreshes_same_indices() {
+    use egui::cache::CacheTrait;
+    let ctx = egui::Context::default();
+    crate::install_style(&ctx);
+    let mut api = Api::new(ctx.clone(), "http://127.0.0.1:9".into(), None, None);
+    let mut settings = Settings::default();
+    for (revision, model) in [(1, "before"), (2, "after")] {
+        let mut records = vec![Value::Null; 10_000];
+        records[0] = json!({"cache_write_tokens": 15});
+        records[9999] = json!({"public_model":model});
+        settings.logs_id = Some(42);
+        api.insert_test_reply(
+            42,
+            Ok(json!({"revision":revision, "log":{"tab":"requests","records":records}})),
+        );
+        for _ in 0..2 {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(990., 660.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| settings.logs(ui, &mut api),
+            );
+            assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == model)));
+            assert!(
+                settings
+                    .log_layout_columns
+                    .iter()
+                    .any(|column| column.2 == "cache")
+            );
+            let count = settings.log_cells.as_ref().unwrap().len();
+            assert!((1..=24 * settings.log_layout_columns.len()).contains(&count));
+        }
+    }
+}
+
+#[test]
+fn scheduled_history_only_paints_visible_runs() {
+    let ctx = egui::Context::default();
+    crate::install_style(&ctx);
+    let mut settings = Settings::default();
+    let history = vec![json!({"outcome":"succeeded"}); 1000];
+    let log = json!({"records":[{"id":"test", "history":history}]});
+    let output = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(990., 660.),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            settings.scheduled_tasks_log(ui, &log, true);
+        },
+    );
+    let painted = output.shapes.iter().filter(|shape| {
+        matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "Succeeded")
+    }).count();
+    assert!((1..=23).contains(&painted), "painted {painted} runs");
+}
+
 #[test]
 fn request_log_columns_fit_content_and_keep_original_floors() {
     use egui::RawInput;
@@ -9326,7 +9484,6 @@ fn request_log_columns_fit_content_and_keep_original_floors() {
         "cache_read_tokens": 409,
         "prompt_tokens": 410
     })];
-    let refs = rows.iter().collect::<Vec<_>>();
     let context = egui::Context::default();
     crate::install_style(&context);
     let mut widths = None;
@@ -9341,7 +9498,7 @@ fn request_log_columns_fit_content_and_keep_original_floors() {
         |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let columns =
-                    fit_log_columns(ui, log_columns("requests", false, &refs), &refs, false);
+                    fit_log_columns(ui, log_columns("requests", false, &rows), &rows, false);
                 assert_eq!(columns[4].2, "request_status");
                 assert_eq!(columns[5].0, "密钥名");
                 widths = Some(
@@ -9486,9 +9643,8 @@ fn log_history_pages_leave_newest_at_the_top() {
 #[test]
 fn requests_cache_column_appears_only_when_a_page_states_cache_usage() {
     let plain = vec![json!({"status": "success", "usage": {"input_tokens": 100}})];
-    let plain_refs = plain.iter().collect::<Vec<_>>();
     assert!(
-        !log_columns("requests", true, &plain_refs)
+        !log_columns("requests", true, &plain)
             .iter()
             .any(|(_, _, field)| *field == "cache")
     );
@@ -9498,14 +9654,13 @@ fn requests_cache_column_appears_only_when_a_page_states_cache_usage() {
         "usage": {"input_tokens": 100},
         "cache_read_tokens": 25
     })];
-    let measured_refs = measured.iter().collect::<Vec<_>>();
-    let columns = log_columns("requests", true, &measured_refs);
+    let columns = log_columns("requests", true, &measured);
     let cache = columns
         .iter()
         .position(|(_, _, field)| *field == "cache")
         .expect("cache share adds its column");
     assert_eq!(columns[cache + 1].2, "detail");
-    assert_eq!(log_cell(measured_refs[0], "cache", true), "25%");
+    assert_eq!(log_cell(&measured[0], "cache", true), "25%");
 }
 
 #[cfg(test)]
@@ -9720,6 +9875,33 @@ fn route_trace_totals_count_the_filtered_events_and_show_newest_request_first() 
 }
 
 #[cfg(test)]
+#[test]
+fn route_trace_tab_reuses_completed_groups_only_for_its_snapshot() {
+    let mut settings = Settings::default();
+    settings.open_logs_tab("route-trace");
+    let log = json!({"tab":"route-trace", "records":[{"request_id":"one"}]});
+    let rows = std::sync::Arc::new(route_trace_requests(&log, false));
+    settings.log = Some(log.into());
+    settings.log_revision = Some(17);
+    settings.route_trace_scroll.grouped = Some((false, rows.clone()));
+    settings.switch_log_tab("route-trace", "actions");
+    assert!(settings.route_trace_scroll.grouped.is_none());
+    settings.switch_log_tab("actions", "route-trace");
+    assert_eq!(settings.log_revision, Some(17));
+    let restored = settings
+        .route_trace_scroll
+        .grouped_requests(
+            settings.log.as_ref().unwrap(),
+            false,
+            &egui::Context::default(),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(std::sync::Arc::ptr_eq(&rows, &restored));
+    settings.open_logs_tab("route-trace");
+    assert!(settings.route_trace_scroll.grouped.is_none());
+}
+
 #[test]
 fn route_trace_visible_requests_wait_for_scroll_idle() {
     fn request(model: &str) -> RouteTraceRequest {

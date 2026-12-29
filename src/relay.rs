@@ -3050,6 +3050,7 @@ impl Relay {
         rev: u64,
         config: Option<&Value>,
         http: Option<&remote::RelayHttp>,
+        settings: &crate::runtime::Runtime,
     ) -> Result<(), Failure> {
         if !matches!(method, "snapshot" | "staged" | "disk_state") {
             return Ok(());
@@ -3115,6 +3116,7 @@ impl Relay {
                 row["login_observed_seconds_ago"] = a["login_observed_at"]
                     .as_str()
                     .and_then(|stamp| chrono::DateTime::parse_from_rfc3339(stamp).ok())
+                    .filter(|stamp| http.is_none_or(|client| *stamp >= client.opened_at))
                     .map(|stamp| {
                         json!(
                             (chrono::Utc::now()
@@ -3130,7 +3132,7 @@ impl Relay {
                 row["auto_grouping"] = (a["auto_grouping"] == true).into();
                 let saved_password = remember_password && !text(&a["password"]).is_empty();
                 if saved_password && a["login_status"] != "signed_in" {
-                    let failure = if remote::account_session_limited(a) {
+                    let failure = if remote::account_session_limited(a, settings) {
                         Some("session_limit")
                     } else if a["auto_login_unconfirmed"] == true && a["login_status"] == "expired"
                     {
@@ -3326,7 +3328,7 @@ impl Relay {
                 "pending_operation_count":pending_operations.len(),
                 "pending_operations":pending_operations,
                 "pending_operation_summary":operation_summary,
-                "session_recheck_seconds":60.0,
+                "session_recheck_seconds":settings.seconds("YOUNG_ROUTER_RELAY_SESSION_RECHECK_SECONDS"),
                 "station_surfaces":{
                     "newapi":{"sign_in":"login","dashboard":"console","usage_logs":"usage-logs"},
                     "sub2api":{"sign_in":"login","dashboard":"dashboard","usage_logs":"usage"}
@@ -3502,7 +3504,15 @@ mod station_update_tests {
     fn snapshot(relay: &Relay, config: &Path, revision: u64) -> Value {
         let mut result = json!({});
         relay
-            .project(config, "snapshot", &mut result, revision, None, None)
+            .project(
+                config,
+                "snapshot",
+                &mut result,
+                revision,
+                None,
+                None,
+                &crate::runtime::Runtime::open(config.parent().unwrap()).unwrap(),
+            )
             .unwrap();
         result["snapshot"]["domains"]["relay_accounts"].clone()
     }
@@ -5116,7 +5126,15 @@ mod storage_migration_tests {
 
         let mut projected = json!({"snapshot":{}});
         relay
-            .project(&config, "snapshot", &mut projected, 0, None, None)
+            .project(
+                &config,
+                "snapshot",
+                &mut projected,
+                0,
+                None,
+                None,
+                &crate::runtime::Runtime::open(config.parent().unwrap()).unwrap(),
+            )
             .unwrap();
         let view = &projected["snapshot"]["relay_accounts"];
         assert_eq!(view["station_count"], 1);

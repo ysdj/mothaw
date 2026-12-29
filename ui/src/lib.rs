@@ -3,6 +3,7 @@ mod assistant;
 #[cfg(target_os = "macos")]
 mod deep_link;
 mod editor;
+mod form;
 #[allow(dead_code)] // shared control layer; call sites move over file by file
 mod kit;
 mod language;
@@ -390,7 +391,6 @@ impl YoungApp {
             deep_link::attach_context(cc.egui_ctx.clone());
         }
         let api = Api::new(cc.egui_ctx.clone(), origin, token, launch);
-        install_style(&cc.egui_ctx);
         Self {
             logo: icon(
                 &cc.egui_ctx,
@@ -716,6 +716,7 @@ impl YoungApp {
         // position and reserve the same 32 pt inset plus 38 pt header row.
         let titlebar_height = if cfg!(target_os = "macos") { 70. } else { 36. };
         let compact = self.api.is_web() && ctx.content_rect().width() < 760.;
+        let previous_nav = self.nav;
         if compact {
             egui::Panel::top("mobile-navigation")
                 .exact_size(80.)
@@ -843,6 +844,14 @@ impl YoungApp {
                     }
                 });
         }
+        if self.nav != previous_nav {
+            // The title and earlier navigation items were painted before the click.
+            ctx.request_discard("update navigation title and selection");
+            if ctx.will_discard() {
+                return;
+            }
+        }
+        let mut log_footer = None;
         egui::Panel::bottom("route-status")
             .exact_size(30.)
             .show_separator_line(false)
@@ -859,7 +868,9 @@ impl YoungApp {
                 ui.spacing_mut().button_padding = Vec2::new(6., 1.);
                 ui.spacing_mut().interact_size.y = 20.;
                 if self.page == Page::Logs && !self.api.snapshot.is_null() {
-                    self.settings.log_status_bar(ui, &mut self.api);
+                    // Reserve the panel now, then paint the count and pager after
+                    // the log body has processed tab clicks and incoming records.
+                    log_footer = Some(ui.new_child(egui::UiBuilder::new().id_salt("log-footer")));
                     return;
                 }
                 let rect = ui.max_rect();
@@ -1058,6 +1069,9 @@ impl YoungApp {
                     self.api.clear_message();
                 }
             });
+        if let Some(mut footer) = log_footer {
+            self.settings.log_status_bar(&mut footer, &mut self.api);
+        }
         self.providers.show_auth_challenge(ctx, &mut self.api);
         if self.providers.take_open_provider() {
             self.page = Page::Providers;
@@ -1275,6 +1289,7 @@ impl eframe::App for YoungApp {
         let ctx = &owned_ctx;
         let previous_children = begin_child_viewport_frame(ctx);
         self.api.poll();
+        crate::form::set_language(ctx, self.api.english());
         self.assistant.poll_claude_api(&mut self.api);
         #[cfg(all(
             not(target_arch = "wasm32"),
@@ -1366,7 +1381,7 @@ fn main_child_shield(ctx: &egui::Context) {
             ui.allocate_response(rect.size(), egui::Sense::click_and_drag());
         });
 }
-fn install_style(ctx: &egui::Context) {
+fn install_style(ctx: &egui::Context, #[cfg(target_arch = "wasm32")] sc_font: Vec<u8>) {
     let mut fonts = egui::FontDefinitions::default();
     let semibold_family = egui::FontFamily::Name(SEMIBOLD_FAMILY.into());
     let medium_family = egui::FontFamily::Name(MEDIUM_FAMILY.into());
@@ -1374,7 +1389,7 @@ fn install_style(ctx: &egui::Context) {
     #[cfg(target_os = "macos")]
     {
         let system_fonts = macos_system_fonts();
-        if let Some(data) = system_fonts.sans_regular.clone() {
+        if let Some(data) = system_fonts.sans_regular.as_deref() {
             install_host_font_data(
                 &mut fonts,
                 "macos-sans",
@@ -1392,7 +1407,7 @@ fn install_style(ctx: &egui::Context) {
                 true,
             );
         }
-        if let Some(data) = system_fonts.sans_semibold.clone() {
+        if let Some(data) = system_fonts.sans_semibold.as_deref() {
             install_host_font_data(
                 &mut fonts,
                 "macos-semibold-latin",
@@ -1410,7 +1425,7 @@ fn install_style(ctx: &egui::Context) {
                 true,
             );
         }
-        if let Some(data) = system_fonts.sans_medium.clone() {
+        if let Some(data) = system_fonts.sans_medium.as_deref() {
             install_host_font_data(
                 &mut fonts,
                 "macos-medium-latin",
@@ -1419,7 +1434,7 @@ fn install_style(ctx: &egui::Context) {
                 true,
             );
         }
-        if let Some(data) = system_fonts.sans_bold.clone() {
+        if let Some(data) = system_fonts.sans_bold.as_deref() {
             install_host_font_data(
                 &mut fonts,
                 "macos-bold-latin",
@@ -1437,7 +1452,7 @@ fn install_style(ctx: &egui::Context) {
                 true,
             );
         }
-        if let Some(data) = system_fonts.mono_regular.clone() {
+        if let Some(data) = system_fonts.mono_regular.as_deref() {
             install_host_font_data(
                 &mut fonts,
                 "macos-mono",
@@ -1612,32 +1627,24 @@ fn install_style(ctx: &egui::Context) {
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        fonts.font_data.insert(
-            "bundled-sc".into(),
-            egui::FontData::from_static(include_bytes!("../assets/NotoSansSC.ttf")).into(),
-        );
-        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        #[cfg(target_arch = "wasm32")]
+        let data = egui::FontData::from_owned(sc_font);
+        #[cfg(not(target_arch = "wasm32"))]
+        let data = egui::FontData::from_static(include_bytes!("../assets/NotoSansSC.ttf"));
+        fonts.font_data.insert("noto-sans-sc".into(), data.into());
+        for family in [
+            egui::FontFamily::Proportional,
+            egui::FontFamily::Monospace,
+            semibold_family.clone(),
+            medium_family.clone(),
+            bold_family.clone(),
+        ] {
             fonts
                 .families
                 .entry(family)
                 .or_default()
-                .push("bundled-sc".into());
+                .push("noto-sans-sc".into());
         }
-        fonts
-            .families
-            .entry(semibold_family.clone())
-            .or_default()
-            .push("bundled-sc".into());
-        fonts
-            .families
-            .entry(medium_family.clone())
-            .or_default()
-            .push("bundled-sc".into());
-        fonts
-            .families
-            .entry(bold_family.clone())
-            .or_default()
-            .push("bundled-sc".into());
     }
     let fallback_names = fonts
         .families
@@ -1682,8 +1689,17 @@ fn install_style(ctx: &egui::Context) {
     // body size to the same 13 pt so a shadcn Button and a painted label
     // beside it share one baseline and one size.
     let mut theme = shadcn_egui::Preset::default().theme();
+    // Native child passes age egui's frame cache between parent paints. Avoid
+    // rebuilding the selected tab's expensive clipped shadow mesh each time.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::sync::Arc::make_mut(&mut theme.style)
+            .tabs_trigger
+            .shadow = Default::default();
+    }
     theme.metrics.text_sm = 13.0;
     theme.metrics.text_xs = 12.0;
+    crate::form::install_theme(&mut theme);
     // A select that fits the 24 pt status bar, where the page-size picker
     // of the online-usage pager sits.
     theme = theme.size(
@@ -1705,6 +1721,12 @@ fn install_style(ctx: &egui::Context) {
             style.spacing.item_spacing = Vec2::new(6., 4.);
             style.spacing.button_padding = Vec2::new(8., 2.);
             style.spacing.interact_size.y = 21.;
+            // Different tabs intentionally reuse the same bounds with independent
+            // scroll and resize IDs. egui 0.34 outlines those changes in red.
+            #[cfg(debug_assertions)]
+            {
+                style.debug.warn_if_rect_changes_id = false;
+            }
             // Show the scrollbar immediately so its first frame is interactive.
             style.animation_time = 0.0;
             style.spacing.scroll.floating = true;
@@ -1775,9 +1797,17 @@ fn install_host_font(
     families: &[egui::FontFamily],
     first: bool,
 ) -> bool {
+    #[cfg(target_os = "macos")]
+    let Some(bytes) = macos_host_font_bytes(path) else {
+        return false;
+    };
+    #[cfg(target_os = "windows")]
     let Ok(bytes) = std::fs::read(path) else {
         return false;
     };
+    #[cfg(target_os = "macos")]
+    let mut data = egui::FontData::from_static(bytes);
+    #[cfg(target_os = "windows")]
     let mut data = egui::FontData::from_owned(bytes);
     data.index = index;
     install_font_data(fonts, name, data, families, first);
@@ -1788,14 +1818,14 @@ fn install_host_font(
 fn install_host_font_data(
     fonts: &mut egui::FontDefinitions,
     name: &str,
-    bytes: Vec<u8>,
+    bytes: &'static [u8],
     families: &[egui::FontFamily],
     first: bool,
 ) {
     install_font_data(
         fonts,
         name,
-        egui::FontData::from_owned(bytes),
+        egui::FontData::from_static(bytes),
         families,
         first,
     );
@@ -1827,6 +1857,32 @@ struct MacosSystemFonts {
     sans_medium: Option<Vec<u8>>,
     sans_bold: Option<Vec<u8>>,
     mono_regular: Option<Vec<u8>>,
+}
+
+#[cfg(target_os = "macos")]
+fn macos_host_font_bytes(path: &str) -> Option<&'static [u8]> {
+    static FILES: std::sync::OnceLock<std::collections::BTreeMap<String, memmap2::Mmap>> =
+        std::sync::OnceLock::new();
+    let files = FILES.get_or_init(|| {
+        let mut paths = vec![
+            "/System/Library/Fonts/SFNS.ttf".to_owned(),
+            "/System/Library/Fonts/SFNSMono.ttf".to_owned(),
+            "/System/Library/Fonts/HelveticaNeue.ttc".to_owned(),
+            "/System/Library/Fonts/Hiragino Sans GB.ttc".to_owned(),
+        ];
+        paths.extend(macos_pingfang_font_path());
+        paths
+            .into_iter()
+            .filter_map(|path| {
+                let file = std::fs::File::open(&path).ok()?;
+                // System font files are not modified in place. Keep one read-only
+                // mapping so every face and renderer shares the same backing bytes.
+                let bytes = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+                Some((path, bytes))
+            })
+            .collect()
+    });
+    files.get(path).map(|bytes| &bytes[..])
 }
 
 #[cfg(target_os = "macos")]
@@ -1942,6 +1998,32 @@ fn macos_system_fonts_match_native_text_metrics() {
         let cjk = width("供应商名称", egui::FontId::proportional(13.));
         assert!((63. ..=67.).contains(&cjk), "{cjk}");
     });
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn macos_fonts_share_borrowed_data_and_exclude_noto() {
+    let context = egui::Context::default();
+    install_style(&context);
+    let _ = context.run(Default::default(), |_| {});
+    let definitions = context.fonts(|fonts| fonts.definitions().clone());
+    assert!(
+        definitions
+            .font_data
+            .keys()
+            .all(|name| !name.contains("noto"))
+    );
+    let cjk = &definitions.font_data["macos-cjk"];
+    for name in ["macos-cjk-medium", "macos-cjk-semibold", "macos-cjk-bold"] {
+        let face = &definitions.font_data[name];
+        assert!(matches!(face.font, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(face.font.as_ptr(), cjk.font.as_ptr());
+    }
+    for (name, data) in &definitions.font_data {
+        if name.starts_with("macos-") {
+            assert!(matches!(data.font, std::borrow::Cow::Borrowed(_)), "{name}");
+        }
+    }
 }
 
 #[test]
@@ -2181,12 +2263,16 @@ pub struct DesktopShutdown {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl DesktopShutdown {
-    pub fn finish(&self) {
-        self.finished
-            .store(true, std::sync::atomic::Ordering::Release);
+    pub fn wake(&self) {
         if let Some(context) = self.context.get() {
             context.request_repaint();
         }
+    }
+
+    pub fn finish(&self) {
+        self.finished
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.wake();
     }
 }
 
@@ -2215,6 +2301,19 @@ mod desktop_shutdown_tests {
         std::thread::spawn(move || worker.finish()).join().unwrap();
         assert_eq!(receiver.try_recv(), Ok(egui::ViewportId::ROOT));
         assert!(shutdown.finished.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn desktop_control_wakes_without_marking_the_core_finished() {
+        let shutdown = DesktopShutdown::default();
+        let ctx = shutdown.context.get_or_init(egui::Context::default);
+        let (sender, receiver) = mpsc::channel();
+        ctx.set_request_repaint_callback(move |request| {
+            sender.send(request.viewport_id).unwrap();
+        });
+        shutdown.wake();
+        assert_eq!(receiver.try_recv(), Ok(egui::ViewportId::ROOT));
+        assert!(!shutdown.finished.load(Ordering::Acquire));
     }
 }
 
@@ -2270,6 +2369,7 @@ pub fn run_native(
         "",
         options,
         Box::new(move |cc| {
+            install_style(&cc.egui_ctx);
             let mut app = YoungApp::new(cc, origin, Some(token), None);
             shutdown.context.get_or_init(|| cc.egui_ctx.clone());
             app.shutdown = Some(shutdown);
@@ -2280,7 +2380,10 @@ pub fn run_native(
             }
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             {
-                app.tray = Some(tray::Tray::new(app.api.english()).map_err(std::io::Error::other)?);
+                app.tray = Some(
+                    tray::Tray::new(&cc.egui_ctx, app.api.english())
+                        .map_err(std::io::Error::other)?,
+                );
             }
             Ok(Box::new(app))
         }),
@@ -2294,7 +2397,10 @@ fn toggle_window_zoom(ctx: &egui::Context) {
 
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen]
-pub async fn start(canvas: web_sys::HtmlCanvasElement) -> Result<(), wasm_bindgen::JsValue> {
+pub async fn start(
+    canvas: web_sys::HtmlCanvasElement,
+    sc_font: Vec<u8>,
+) -> Result<(), wasm_bindgen::JsValue> {
     let mut options = eframe::WebOptions::default();
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
         setup.instance_descriptor.backends =
@@ -2304,7 +2410,10 @@ pub async fn start(canvas: web_sys::HtmlCanvasElement) -> Result<(), wasm_bindge
         .start(
             canvas,
             options,
-            Box::new(move |cc| Ok(Box::new(YoungApp::new(cc, String::new(), None, None)))),
+            Box::new(move |cc| {
+                install_style(&cc.egui_ctx, sc_font);
+                Ok(Box::new(YoungApp::new(cc, String::new(), None, None)))
+            }),
         )
         .await
 }

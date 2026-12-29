@@ -122,11 +122,16 @@ async fn workbuddy_gateway_reloads_only_the_configured_file_for_each_request() {
     let dir = tempfile::tempdir().unwrap();
     let auth = dir.path().join("workbuddyconfig");
     let fixture = WorkBuddyFixture::new("signed-in", core_workbuddy_catalog());
-    fs::write(
-        &auth,
-        "YOUNG_ROUTER_WORKBUDDY_KEY=fixture\nYOUNG_ROUTER_WORKBUDDY_GLOBAL_KEY=other\n",
-    )
-    .unwrap();
+    // The mounted file is the desktop app's own auth document, which is what
+    // WORKBUDDY_AUTH_FILE names upstream.
+    let sign_in = |domain: &str, token: &str| {
+        json!({
+            "auth": {"accessToken": token, "domain": domain, "expiresAt": 1_800_000_000_000_u64},
+            "account": {"nickname": "Fixture", "uid": "u-1"}
+        })
+        .to_string()
+    };
+    fs::write(&auth, sign_in("www.codebuddy.cn", "fixture")).unwrap();
     let raw = saved_workbuddy_route_config()
         .replace("master_key: client", "master_key: local-fixture-client");
     let server = Server::start_with_env(
@@ -142,7 +147,6 @@ async fn workbuddy_gateway_reloads_only_the_configured_file_for_each_request() {
                 "YOUNG_ROUTER_WORKBUDDY_GLOBAL_BASE".into(),
                 fixture.base.clone(),
             ),
-            ("YOUNG_ROUTER_WORKBUDDY_KEY".into(), "stale".into()),
         ],
     );
     let send = || async {
@@ -157,9 +161,10 @@ async fn workbuddy_gateway_reloads_only_the_configured_file_for_each_request() {
             .status()
     };
     assert_eq!(send().await, 200);
-    fs::write(&auth, "YOUNG_ROUTER_WORKBUDDY_GLOBAL_KEY=fixture\n").unwrap();
+    // A sign-in for the other region leaves this provider without a credential.
+    fs::write(&auth, sign_in("www.workbuddy.ai", "fixture")).unwrap();
     assert_eq!(send().await, 401);
-    fs::write(&auth, "YOUNG_ROUTER_WORKBUDDY_KEY=fixture\n").unwrap();
+    fs::write(&auth, sign_in("www.codebuddy.cn", "fixture")).unwrap();
     assert_eq!(send().await, 200);
     fs::remove_file(&auth).unwrap();
     assert_eq!(send().await, 401);

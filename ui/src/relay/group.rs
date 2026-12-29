@@ -39,7 +39,7 @@ struct KeyRow {
     draft: bool,
     preview: bool,
     deleted: bool,
-    models: Vec<String>,
+    models: std::sync::Arc<[String]>,
     hint: String,
 }
 
@@ -262,7 +262,7 @@ impl GroupSheet {
                 draft: true,
                 preview: true,
                 deleted: false,
-                models: Vec::new(),
+                models: Default::default(),
                 hint: String::new(),
             });
         }
@@ -501,7 +501,7 @@ impl GroupSheet {
             draft: true,
             preview: false,
             deleted: false,
-            models: Vec::new(),
+            models: Default::default(),
             hint: String::new(),
         });
         self.selected = vec![id.clone()];
@@ -1244,7 +1244,7 @@ impl GroupSheet {
                 captions[3],
                 &regular,
             );
-            let selected = (selection_count == 1).then(|| selected_detail[0].clone());
+            let selected = (selection_count == 1).then(|| &selected_detail[0]);
             let can_copy = selected.as_ref().is_some_and(|row| {
                 !row.hint.is_empty() && !row.draft && !row.id.is_empty()
             });
@@ -1339,14 +1339,14 @@ impl GroupSheet {
                 .map(|row| row.models.clone())
                 .unwrap_or_default();
             if self.loading {
-                models.clear();
+                models = Default::default();
             } else if secret_failed {
-                models = vec![if english {
+                models = std::sync::Arc::new([if english {
                     "Temporarily unavailable. Try again later."
                 } else {
                     "暂时无法读取，请稍后重试"
                 }
-                .to_owned()];
+                .to_owned()]);
             }
             let models_rect = egui::Rect::from_min_max(
                 egui::pos2(detail_left, models_list_top),
@@ -1364,9 +1364,8 @@ impl GroupSheet {
                             .id_salt("relay-group-models")
                             .max_height(models_height)
                             .auto_shrink([false, false])
-                            .show(ui, |ui| {
+                            .show_rows(ui, MODEL_ROW_HEIGHT, models.len().max(1), |ui, visible| {
                                 ui.set_width(models_rect.width());
-                                ui.spacing_mut().item_spacing = egui::vec2(0., 0.);
                                 if models.is_empty() {
                                     ui.add_sized(
                                         [models_rect.width(), MODEL_ROW_HEIGHT],
@@ -1377,7 +1376,7 @@ impl GroupSheet {
                                         ),
                                     );
                                 } else {
-                                    for model in &models {
+                                    for model in &models[visible] {
                                         ui.add_sized(
                                             [models_rect.width(), MODEL_ROW_HEIGHT],
                                             egui::Label::new(
@@ -1655,12 +1654,22 @@ impl GroupSheet {
                     .id_salt("relay-group-key-table")
                     .auto_shrink([false, false])
                     .max_height(body_rect.height())
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(0., 0.);
+                    .show_rows(ui, ROW_HEIGHT, self.rows.len(), |ui, visible| {
                         ui.set_width(body_rect.width());
                         let font = egui::FontId::proportional(13.);
-                        let row_count = self.rows.len();
-                        for (index, row) in self.rows.iter().enumerate() {
+                        if scroll_new {
+                            let bottom = ui.max_rect().top()
+                                + (self.rows.len() - visible.start) as f32 * ROW_HEIGHT;
+                            ui.scroll_to_rect(
+                                egui::Rect::from_x_y_ranges(
+                                    ui.max_rect().x_range(),
+                                    bottom - ROW_HEIGHT..=bottom,
+                                ),
+                                Some(egui::Align::BOTTOM),
+                            );
+                        }
+                        for index in visible {
+                            let row = &self.rows[index];
                             let (row_rect, response) = ui.allocate_exact_size(
                                 egui::vec2(body_rect.width(), ROW_HEIGHT),
                                 egui::Sense::click(),
@@ -1722,9 +1731,6 @@ impl GroupSheet {
                             );
                             if response.clicked() {
                                 chosen = Some((row.id.clone(), ui.input(|input| input.modifiers)));
-                            }
-                            if scroll_new && index + 1 == row_count {
-                                response.scroll_to_me(Some(egui::Align::Center));
                             }
                         }
                     });

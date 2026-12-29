@@ -151,6 +151,7 @@ pub(super) enum Failure {
         heavy: bool,
         kind: StreamStartKind,
     },
+    StreamIdle,
     HedgeLoss,
     #[allow(dead_code)]
     ItemCap,
@@ -1193,11 +1194,40 @@ fn failure_reason_name(failure: Failure) -> &'static str {
         Failure::Balance => "balance",
         Failure::RequestError => "request_error",
         Failure::StreamStart { .. } => "stream_start_timeout",
+        Failure::StreamIdle => "stream_idle_timeout",
         Failure::HedgeLoss => "hedge_loss",
         Failure::ItemCap => "item_cap",
         Failure::EmptyCompletion => "empty_completion",
         Failure::RouteCut => "upstream-truncated-stream",
     }
+}
+
+pub(super) fn record_idle_timeout(
+    app: &crate::Shared,
+    route_id: &str,
+    body: &serde_json::Value,
+    compact: bool,
+) -> Policy {
+    let cfg = app.config.read().unwrap().clone();
+    let Some(route) = cfg.routes.iter().find(|route| route.id == route_id) else {
+        return policy(
+            &app.settings,
+            "YOUNG_ROUTER_RECOVERY_POLICY_STREAM_IDLE_TIMEOUT",
+            Policy::Recovery,
+        );
+    };
+    record(
+        &app.settings,
+        route,
+        Failure::StreamIdle,
+        compact,
+        cfg.group_deployment_count(&route.name),
+        Some(&CooldownTrace {
+            activity: &app.activity,
+            body,
+            exception: None,
+        }),
+    )
 }
 
 pub(super) fn record(
@@ -1269,6 +1299,18 @@ pub(super) fn record(
                 || (heavy && matches!(kind, StreamStartKind::Dispatch)))
             .then_some(1),
         ),
+        Failure::StreamIdle => {
+            let idle = policy(
+                settings,
+                "YOUNG_ROUTER_RECOVERY_POLICY_STREAM_IDLE_TIMEOUT",
+                Policy::Recovery,
+            );
+            // Direct errors apply even when cooldown recording is disabled.
+            if idle != Policy::RecoveryCooldown {
+                return idle;
+            }
+            (idle, SECONDS, None)
+        }
         Failure::HedgeLoss => (
             policy(
                 settings,
@@ -1280,7 +1322,7 @@ pub(super) fn record(
                 settings
                     .get("YOUNG_ROUTER_HEAD_HEDGE_ABANDONED_FAILURES")
                     .and_then(|value| value.trim().parse::<u32>().ok())
-                    .unwrap_or(1),
+                    .unwrap_or(2),
             ),
         ),
         Failure::ItemCap => (
@@ -1684,6 +1726,55 @@ mod tests {
             assert!(log.contains(expected), "{expected}: {log}");
             assert!(!log.contains("policy:error"), "{expected}: {log}");
         }
+    }
+
+    #[test]
+    fn hedge_loss_default_requires_two_losses_before_cooling_a_route() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join("runtime-settings.env"),
+            "YOUNG_ROUTER_DEPLOYMENT_COOLDOWN_SECONDS=300\n",
+        )
+        .unwrap();
+        let settings = Runtime::open(directory.path()).unwrap();
+        let activity = crate::activity::Activity::new(directory.path());
+        let body = json!({"model":"Probe"});
+        let trace = CooldownTrace {
+            activity: &activity,
+            body: &body,
+            exception: None,
+        };
+        assert_eq!(
+            record(
+                &settings,
+                &route(),
+                Failure::HedgeLoss,
+                false,
+                2,
+                Some(&trace)
+            ),
+            Policy::RecoveryCooldown
+        );
+        let path = state_path(&settings);
+        let first = crate::runtime_store::read_document(&path).unwrap();
+        assert_eq!(first["cooldowns"]["id:route-a"]["cooldown_until"], 0.0);
+        assert_eq!(
+            record(
+                &settings,
+                &route(),
+                Failure::HedgeLoss,
+                false,
+                2,
+                Some(&trace)
+            ),
+            Policy::RecoveryCooldown
+        );
+        let second = crate::runtime_store::read_document(&path).unwrap();
+        assert!(
+            second["cooldowns"]["id:route-a"]["cooldown_until"]
+                .as_f64()
+                .is_some_and(|until| until > 0.0)
+        );
     }
 
     #[test]

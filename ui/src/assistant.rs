@@ -1085,7 +1085,7 @@ pub(crate) fn code_editor_ui(
             let mut read_only_text = text.as_str();
             let text_buffer: &mut dyn egui::TextBuffer =
                 if read_only { &mut read_only_text } else { text };
-            let output = TextEdit::multiline(text_buffer)
+            let mut output = TextEdit::multiline(text_buffer)
                 .id(editor_id)
                 .code_editor()
                 .frame(egui::Frame::NONE.inner_margin(text_margin))
@@ -1095,6 +1095,10 @@ pub(crate) fn code_editor_ui(
                 .interactive(true)
                 .layouter(&mut layouter)
                 .show(&mut text_ui);
+
+            if !read_only {
+                crate::form::edit_menu(&mut text_ui, &mut output.response, text, false, true);
+            }
 
             if read_only
                 && output.response.has_focus()
@@ -1165,28 +1169,6 @@ fn reveal_path(path: &Path) {
         let parent = path.parent().unwrap_or(path);
         let _ = std::process::Command::new("xdg-open").arg(parent).status();
     }
-}
-
-fn native_form_row(ui: &mut Ui, label: &str, required: bool, add_contents: impl FnOnce(&mut Ui)) {
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 3.;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.;
-            ui.add(
-                egui::Label::new(RichText::new(label).semibold())
-                    .truncate()
-                    .halign(egui::Align::Min),
-            );
-            if required {
-                ui.add(egui::Label::new(
-                    RichText::new("＊")
-                        .semibold()
-                        .color(ui.tokens().destructive),
-                ));
-            }
-        });
-        add_contents(ui);
-    });
 }
 
 fn direct_api_url_key(value: &str) -> &str {
@@ -2838,7 +2820,7 @@ impl Assistant {
                                 .show(ui, |ui| {
                                     ui.set_min_width(ui.available_width());
                                     ui.spacing_mut().item_spacing.y = 12.;
-                                    native_form_row(
+                                    crate::form::field(
                                         ui,
                                         if en { "Base URL" } else { "基础 URL" },
                                         true,
@@ -2864,7 +2846,7 @@ impl Assistant {
                                         },
                                     );
                                     if client == "claude" {
-                                        native_form_row(
+                                        crate::form::field(
                                             ui,
                                             if en { "Authentication" } else { "认证方式" },
                                             false,
@@ -2913,7 +2895,7 @@ impl Assistant {
                                             },
                                         );
                                     }
-                                    native_form_row(
+                                    crate::form::field(
                                         ui,
                                         if en { "API key" } else { "API 密钥" },
                                         false,
@@ -2933,7 +2915,7 @@ impl Assistant {
                                             }
                                         },
                                     );
-                                    native_form_row(
+                                    crate::form::field(
                                         ui,
                                         if en { "Default model" } else { "默认模型" },
                                         false,
@@ -2950,7 +2932,7 @@ impl Assistant {
                                         },
                                     );
                                     if client == "codex" {
-                                        native_form_row(
+                                        crate::form::field(
                                             ui,
                                             if en {
                                                 "Model catalog URL"

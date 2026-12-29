@@ -41,6 +41,21 @@ fn digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 impl Spec {
+    // Environment overrides historically accept out-of-range durations and clamp them.
+    pub fn environment_value(&self, raw: &str) -> Option<String> {
+        if self.kind == "int" {
+            let n = raw.trim().parse::<isize>().ok()?;
+            return Some(
+                n.clamp(self.minimum? as isize, self.maximum? as isize)
+                    .to_string(),
+            );
+        }
+        if self.kind == "float" {
+            let n = raw.trim().parse::<f64>().ok().filter(|n| n.is_finite())?;
+            return Some(decimal(n.clamp(self.minimum?, self.maximum?)));
+        }
+        self.normalize(raw).ok()
+    }
     pub fn normalize(&self, raw: &str) -> Result<String, Failure> {
         if raw == RETAIN || raw.contains('\0') {
             return Err(INVALID);
