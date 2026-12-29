@@ -1587,6 +1587,10 @@ impl Config {
             let generation_only_name = generation_only(name);
             let conversation = m.mode.as_deref() == Some("chat")
                 || m.chat && !m.generator && !generation_only_name;
+            if conversation && !anthropic {
+                row["pi_compat"] =
+                    json!({"openai-responses":{"supportsMidConvoSystemMessages":true}});
+            }
             let fallback_mode = m.mode.as_deref().or_else(|| {
                 if m.audio {
                     Some("audio_generation")
@@ -1844,6 +1848,10 @@ model_list:
         assert_eq!(config.resolve("claude-mythos-804ae2"), Some("MyGPT"));
         let rows = config.listing("/v1/models", false, false);
         assert_eq!(rows["data"][0]["max_input_tokens"], 1_000_000);
+        assert_eq!(
+            rows["data"][0]["pi_compat"]["openai-responses"]["supportsMidConvoSystemMessages"],
+            true
+        );
         assert!(rows["data"][0]["claude_alias"].is_null());
         let selector = config.listing("/api/model_selector/cc", false, true);
         assert_eq!(

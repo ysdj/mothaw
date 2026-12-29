@@ -761,6 +761,22 @@ async fn turn_limit_fixture(
 #[tokio::test]
 async fn responses_turn_limit_renews_only_the_upstream_cache_key_and_keeps_it_after_restart() {
     let (mut server, calls, task) = turn_limit_fixture(false).await;
+    for path in ["/models", "/v1/models"] {
+        let listing: Value = server
+            .http
+            .get(format!("{}{path}", server.base))
+            .bearer_auth("client")
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            listing["data"][0]["pi_compat"]["openai-responses"]["supportsMidConvoSystemMessages"],
+            true
+        );
+    }
     let mut body = json!({
         "model":"Probe","prompt_cache_key":"limited","store":false,
         "input":[{"role":"user","content":"hi"}],
