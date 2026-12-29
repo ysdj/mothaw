@@ -21,6 +21,13 @@ struct Entry {
     updated_at: f64,
     rejected_by_deployment: HashMap<String, Vec<String>>,
     tool_replay: HashMap<String, HashMap<String, ToolReplay>>,
+    upstream_cache_keys: HashMap<String, UpstreamCacheKey>,
+}
+
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct UpstreamCacheKey {
+    original: String,
+    replacement: String,
 }
 
 pub(crate) const MIN_TOOL_CALLS: usize = 100;
@@ -264,9 +271,14 @@ fn decode_values(values: Map<String, Value>) -> HashMap<String, Entry> {
                 .get("tool_replay")
                 .and_then(|replay| serde_json::from_value(replay.clone()).ok())
                 .unwrap_or_default();
+            let upstream_cache_keys: HashMap<String, UpstreamCacheKey> = value
+                .get("upstream_cache_keys")
+                .and_then(|keys| serde_json::from_value(keys.clone()).ok())
+                .unwrap_or_default();
             if deployment_id.is_empty()
                 && rejected_by_deployment.is_empty()
                 && tool_replay.is_empty()
+                && upstream_cache_keys.is_empty()
             {
                 return None;
             }
@@ -282,6 +294,7 @@ fn decode_values(values: Map<String, Value>) -> HashMap<String, Entry> {
                     updated_at,
                     rejected_by_deployment,
                     tool_replay,
+                    upstream_cache_keys,
                 },
             ))
         })
@@ -321,6 +334,9 @@ fn encode_values(entries: HashMap<String, Entry>) -> Map<String, Value> {
         }
         if !entry.tool_replay.is_empty() {
             value["tool_replay"] = serde_json::json!(entry.tool_replay);
+        }
+        if !entry.upstream_cache_keys.is_empty() {
+            value["upstream_cache_keys"] = serde_json::json!(entry.upstream_cache_keys);
         }
         values.insert(key, value);
     }
@@ -414,6 +430,57 @@ impl Store {
         (state.cutoff > 0 && state.matches(&history.calls)).then_some(state.cutoff)
     }
 
+    pub(crate) fn upstream_cache_key(
+        &self,
+        session: &str,
+        model: &str,
+        deployment: &str,
+        original: &str,
+    ) -> Option<String> {
+        let _guard = self.lock.lock().unwrap();
+        let entries = prune(self.read(), now());
+        entries
+            .get(&key(session, model))?
+            .upstream_cache_keys
+            .get(deployment)
+            .filter(|key| key.original == original)
+            .map(|key| key.replacement.clone())
+    }
+
+    pub(crate) fn renew_upstream_cache_key(
+        &self,
+        session: &str,
+        model: &str,
+        deployment: &str,
+        original: &str,
+        attempted: &str,
+    ) -> Result<String, String> {
+        let at = now();
+        let _guard = self.lock.lock().unwrap();
+        crate::runtime_store::update_document(&self.path, |payload| {
+            let mut entries = prune(decode_values(payload.clone()), at);
+            let entry = entries.entry(key(session, model)).or_default();
+            // Concurrent refusals share the first renewal for the failed key.
+            let state = entry
+                .upstream_cache_keys
+                .entry(deployment.to_owned())
+                .or_insert_with(|| UpstreamCacheKey {
+                    original: original.to_owned(),
+                    replacement: attempted.to_owned(),
+                });
+            if state.original != original || state.replacement == attempted {
+                *state = UpstreamCacheKey {
+                    original: original.to_owned(),
+                    replacement: uuid::Uuid::new_v4().to_string(),
+                };
+            }
+            let replacement = state.replacement.clone();
+            entry.updated_at = at;
+            *payload = encode_values(prune(entries, at));
+            replacement
+        })
+    }
+
     pub(crate) fn record(
         &self,
         settings: &Runtime,
@@ -505,7 +572,10 @@ impl Store {
             else {
                 return;
             };
-            if entry.rejected_by_deployment.is_empty() && entry.tool_replay.is_empty() {
+            if entry.rejected_by_deployment.is_empty()
+                && entry.tool_replay.is_empty()
+                && entry.upstream_cache_keys.is_empty()
+            {
                 entries.remove(&entry_key);
             } else {
                 entry.deployment_id.clear();
@@ -639,6 +709,7 @@ mod tests {
                 updated_at: at - TTL - 1.0,
                 rejected_by_deployment: HashMap::new(),
                 tool_replay: HashMap::new(),
+                upstream_cache_keys: HashMap::new(),
             },
         );
         entries.insert(
@@ -649,6 +720,7 @@ mod tests {
                 updated_at: at,
                 rejected_by_deployment: HashMap::new(),
                 tool_replay: HashMap::new(),
+                upstream_cache_keys: HashMap::new(),
             },
         );
         assert_eq!(prune(entries, at).keys().collect::<Vec<_>>(), ["fresh"]);
@@ -875,6 +947,50 @@ mod tests {
         assert_eq!(
             store.tool_cutoff(Some("s"), "gpt-6", "a", &history),
             Some(80)
+        );
+    }
+
+    #[test]
+    fn renewed_cache_keys_survive_reopen_and_stay_scoped_to_the_original_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path());
+        let first = store
+            .renew_upstream_cache_key("s", "m", "a", "original", "original")
+            .unwrap();
+        assert_ne!(first, "original");
+        assert_eq!(
+            store
+                .renew_upstream_cache_key("s", "m", "a", "original", "original")
+                .unwrap(),
+            first
+        );
+        drop(store);
+        let store = Store::open(dir.path());
+        assert_eq!(
+            store.upstream_cache_key("s", "m", "a", "original"),
+            Some(first.clone())
+        );
+        for (session, model, deployment, original) in [
+            ("other", "m", "a", "original"),
+            ("s", "other", "a", "original"),
+            ("s", "m", "b", "original"),
+            ("s", "m", "a", "new-key"),
+        ] {
+            assert_eq!(
+                store.upstream_cache_key(session, model, deployment, original),
+                None
+            );
+        }
+        let next = store
+            .renew_upstream_cache_key("s", "m", "a", "original", &first)
+            .unwrap();
+        assert_ne!(next, first);
+        let settings = Runtime::open(dir.path()).unwrap();
+        store.record(&settings, Some("s"), "m", "a", "route-a", &[]);
+        store.clear(&settings, Some("s"), "m", "a");
+        assert_eq!(
+            store.upstream_cache_key("s", "m", "a", "original"),
+            Some(next)
         );
     }
 

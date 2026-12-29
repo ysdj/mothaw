@@ -1844,14 +1844,14 @@ async fn usage_details_survive_protocol_and_stream_conversion() {
             },
             "/v1/chat/completions"=>{
                 if v["stream"]==true {assert_eq!(v["stream_options"]["include_usage"],true,"{v}");}
-                let usage=json!({"prompt_tokens":13,"completion_tokens":5,"total_tokens":18,"prompt_tokens_details":{"cached_tokens":7,"cache_creation_tokens":2},"completion_tokens_details":{"reasoning_tokens":3}});
+                let usage=json!({"prompt_tokens":13,"completion_tokens":5,"total_tokens":18,"prompt_tokens_details":{"cache_read_tokens":7,"cache_creation_tokens":2},"completion_tokens_details":{"reasoning_tokens":3}});
                 (json!({"id":"c","choices":[{"message":{"content":"yes"},"finish_reason":"stop"}],"usage":usage}),vec![json!({"id":"c","choices":[{"delta":{"content":"yes"},"finish_reason":"stop"}]}),json!({"choices":[],"usage":{"prompt_tokens":13,"prompt_tokens_details":{"cached_tokens":7},"completion_tokens_details":{"reasoning_tokens":1}}}),json!({"choices":[],"usage":{"completion_tokens":5,"total_tokens":18,"prompt_tokens_details":{"cache_creation_tokens":2},"completion_tokens_details":{"reasoning_tokens":3}}})])
             },
             "/v1/responses"=>{
-                let response=json!({"id":"r","status":"completed","output":[],"usage":{"input_tokens":13,"output_tokens":5,"total_tokens":18,"input_tokens_details":{"cached_tokens":7,"cache_write_tokens":2},"output_tokens_details":{"reasoning_tokens":3}}});
-                let first=json!({"type":"response.created","response":{"id":"r","usage":{"input_tokens":13,"input_tokens_details":{"cached_tokens":7},"output_tokens_details":{"reasoning_tokens":1}}}});
+                let response=json!({"id":"r","status":"completed","output":[],"usage":{"input_tokens":13,"output_tokens":5,"total_tokens":18,"input_tokens_details":{"cache_read_tokens":7,"cache_write_tokens":2},"output_tokens_details":{"reasoning_tokens":3}}});
+                let first=json!({"type":"response.created","response":{"id":"r","usage":{"input_tokens":13,"input_tokens_details":{"cache_read_tokens":7},"output_tokens_details":{"reasoning_tokens":1}}}});
                 let mut last=response.clone();
-                last["usage"]["input_tokens_details"]["cached_tokens"]=Value::Null;
+                last["usage"]["input_tokens_details"]["cache_read_tokens"]=Value::Null;
                 (response,vec![first,json!({"type":"response.completed","response":last})])
             },_=>panic!("unexpected upstream")
         };

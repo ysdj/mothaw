@@ -2013,6 +2013,20 @@ impl RetryTargetConstraints {
     }
 }
 
+pub(crate) fn session_turn_limit_error(status: u16, bytes: &[u8]) -> bool {
+    if status != 400 {
+        return false;
+    }
+    let Ok(payload) = serde_json::from_slice::<Value>(bytes) else {
+        return false;
+    };
+    let error = payload.get("error").unwrap_or(&payload);
+    error["type"] == "invalid_request_error"
+        && error["code"] == "invalid_request_error"
+        && error["message"]
+            == "This session has reached its limit of 100 turns. Start a new session to continue. Completed turns are unaffected."
+}
+
 const XHIGH_REASONING_EFFORT: &str = "xhigh";
 const XHIGH_REASONING_COMPAT_RETRY_METADATA_KEY: &str = "xhigh_reasoning_compat_retry_attempted";
 
@@ -3528,6 +3542,28 @@ mod tests {
             with_responses_native_extra_body(&routed).unwrap()["extra_body"]["client_metadata"]["thread_id"],
             "thread-proxy"
         );
+    }
+
+    #[test]
+    fn session_renewal_requires_the_explicit_turn_limit_error() {
+        let error = json!({"type":"invalid_request_error","code":"invalid_request_error","message":"This session has reached its limit of 100 turns. Start a new session to continue. Completed turns are unaffected."});
+        assert!(session_turn_limit_error(400, error.to_string().as_bytes()));
+        assert!(session_turn_limit_error(
+            400,
+            json!({"error":error}).to_string().as_bytes()
+        ));
+        assert!(!session_turn_limit_error(429, error.to_string().as_bytes()));
+        assert!(!session_turn_limit_error(400, b"invalid request"));
+        for message in [
+            "Invalid prompt_cache_key",
+            "Rate limit reached",
+            "Maximum context length exceeded",
+            "Session expired",
+        ] {
+            let mut other = error.clone();
+            other["message"] = message.into();
+            assert!(!session_turn_limit_error(400, other.to_string().as_bytes()));
+        }
     }
 
     #[test]

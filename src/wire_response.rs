@@ -32,6 +32,27 @@ fn maximum_usage_field(fields: &[(&Value, &str)]) -> u64 {
         .unwrap_or(0)
 }
 
+fn cache_read_tokens(value: &Value) -> Option<u64> {
+    let input_details = &value["input_tokens_details"];
+    let prompt_details = &value["prompt_tokens_details"];
+    [
+        (input_details, "cached_tokens"),
+        (input_details, "cache_read_tokens"),
+        (input_details, "cache_hit_tokens"),
+        (prompt_details, "cached_tokens"),
+        (prompt_details, "cache_read_tokens"),
+        (prompt_details, "cache_hit_tokens"),
+        (value, "cached_tokens"),
+        (value, "cache_read_tokens"),
+        (value, "cache_hit_tokens"),
+        (value, "prompt_cache_hit_tokens"),
+        (value, "cache_read_input_tokens"),
+    ]
+    .into_iter()
+    .filter_map(|(container, name)| usage_number(&container[name]))
+    .max()
+}
+
 /// Normalize a Responses usage block the way the original proxy does before
 /// showing it to Codex. A router-side input-token floor raises both the input
 /// count and the cached prefix so it never invents a newly billed remainder.
@@ -62,15 +83,7 @@ pub(crate) fn normalize_codex_usage(
         &value["completion_tokens_details"]
     };
     let prompt_details = &value["prompt_tokens_details"];
-    let mut cached_tokens = maximum_usage_field(&[
-        (input_details, "cached_tokens"),
-        (prompt_details, "cached_tokens"),
-        (prompt_details, "cache_read_tokens"),
-        (prompt_details, "cache_hit_tokens"),
-        (value, "cached_tokens"),
-        (value, "prompt_cache_hit_tokens"),
-        (value, "cache_read_input_tokens"),
-    ]);
+    let mut cached_tokens = cache_read_tokens(value).unwrap_or_default();
     let cache_write_tokens = maximum_usage_field(&[
         (input_details, "cache_write_tokens"),
         (input_details, "cache_creation_tokens"),
@@ -252,13 +265,7 @@ fn usage(v: &Value, from: Wire, to: Wire) -> Value {
     .into_iter()
     .filter_map(Value::as_u64)
     .max();
-    let read = [
-        &input_details["cached_tokens"],
-        &v["cache_read_input_tokens"],
-    ]
-    .into_iter()
-    .filter_map(Value::as_u64)
-    .max();
+    let read = cache_read_tokens(v);
     let cached = read.unwrap_or(0).saturating_add(written.unwrap_or(0));
     if to == Messages {
         let mut result = json!({"input_tokens":i.as_u64().unwrap_or(0).saturating_sub(cached),"output_tokens":o.as_u64().unwrap_or(0)});
@@ -1357,6 +1364,65 @@ mod tests {
         assert_eq!(normalized["output_tokens"], 20);
         assert_eq!(normalized["output_tokens_details"]["reasoning_tokens"], 7);
         assert_eq!(normalized["total_tokens"], 520);
+    }
+
+    #[test]
+    fn cache_read_aliases_survive_normalization_and_wire_conversion() {
+        for from in [Chat, Responses] {
+            for details in ["", "input_tokens_details", "prompt_tokens_details"] {
+                let fields: &[&str] = if details.is_empty() {
+                    &[
+                        "cached_tokens",
+                        "cache_read_tokens",
+                        "cache_hit_tokens",
+                        "prompt_cache_hit_tokens",
+                        "cache_read_input_tokens",
+                    ]
+                } else {
+                    &["cached_tokens", "cache_read_tokens", "cache_hit_tokens"]
+                };
+                for field in fields {
+                    let (input, output) = if from == Chat {
+                        ("prompt_tokens", "completion_tokens")
+                    } else {
+                        ("input_tokens", "output_tokens")
+                    };
+                    let mut source = json!({
+                        input: 375_000, output: 16,
+                        "input_tokens_details": {"cached_tokens": 0},
+                        "prompt_tokens_details": {"cached_tokens": 0}
+                    });
+                    if details.is_empty() {
+                        source[*field] = 300_000.into();
+                    } else {
+                        source[details][*field] = 300_000.into();
+                    }
+                    let normalized = normalize_codex_usage(&source, None, None).unwrap();
+                    assert_eq!(
+                        normalized["input_tokens_details"]["cached_tokens"], 300_000,
+                        "{source}"
+                    );
+                    let messages = usage(&source, from, Messages);
+                    assert_eq!(messages["input_tokens"], 75_000, "{source}");
+                    assert_eq!(messages["cache_read_input_tokens"], 300_000, "{source}");
+                    let bridged = usage(&source, from, Responses);
+                    assert_eq!(
+                        bridged["input_tokens_details"]["cached_tokens"], 300_000,
+                        "{source}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wire_conversion_keeps_absent_cache_usage_distinct_from_zero() {
+        let mut source = json!({"prompt_tokens": 75_000, "completion_tokens": 16});
+        let unknown = usage(&source, Chat, Responses);
+        assert!(unknown.get("input_tokens_details").is_none());
+        source["cache_read_tokens"] = 0.into();
+        let cold = usage(&source, Chat, Responses);
+        assert_eq!(cold["input_tokens_details"]["cached_tokens"], 0);
     }
 
     #[test]

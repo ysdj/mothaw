@@ -714,3 +714,137 @@ async fn restart_keeps_prompt_cache_affinity_for_the_next_pi_turn() {
     assert!(runtime_store::has_document(&file).unwrap());
     task.abort();
 }
+
+async fn turn_limit_fixture(
+    always_refuse: bool,
+) -> (Server, Arc<Mutex<Vec<Value>>>, tokio::task::JoinHandle<()>) {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upstream = Router::new()
+        .fallback(
+            move |State(calls): State<Arc<Mutex<Vec<Value>>>>,
+                  headers: axum::http::HeaderMap,
+                  Json(body): Json<Value>| async move {
+                calls.lock().unwrap().push(json!({"body":body,"session":headers.get("session-id").and_then(|v|v.to_str().ok())}));
+                if always_refuse || body["prompt_cache_key"] == "limited" {
+                    return (StatusCode::BAD_REQUEST, Json(json!({"error":{
+                        "type":"invalid_request_error","code":"invalid_request_error",
+                        "message":"This session has reached its limit of 100 turns. Start a new session to continue. Completed turns are unaffected."
+                    }}))).into_response();
+                }
+                let reply = json!({"id":"resp_ok","object":"response","status":"completed","output":[{
+                    "id":"msg_ok","type":"message","role":"assistant","status":"completed",
+                    "content":[{"type":"output_text","text":"OK","annotations":[]}]
+                }]});
+                if body["stream"] == true {
+                    let event = json!({"type":"response.completed","response":reply});
+                    ([("content-type","text/event-stream")], format!("event: response.completed\ndata: {event}\n\n")).into_response()
+                } else {
+                    Json(reply).into_response()
+                }
+            },
+        )
+        .with_state(calls.clone());
+    let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("router.yaml"), format!(concat!(
+        "general_settings: {{master_key: client}}\n",
+        "model_list:\n",
+        "  - model_name: Probe\n",
+        "    litellm_params: {{model: openai/actual, api_key: key-a, api_base: http://{addr}/v1, order: 0}}\n",
+        "    model_info: {{id: a1b2c3d4, upstream_url_surface: openai/responses, upstream_protocol_mode: fixed}}\n",
+    ), addr=addr)).unwrap();
+    (Server::launch(dir), calls, task)
+}
+
+#[tokio::test]
+async fn responses_turn_limit_renews_only_the_upstream_cache_key_and_keeps_it_after_restart() {
+    let (mut server, calls, task) = turn_limit_fixture(false).await;
+    let mut body = json!({
+        "model":"Probe","prompt_cache_key":"limited","store":false,
+        "input":[{"role":"user","content":"hi"}],
+        "reasoning":{"effort":"high"},
+        "tools":[{"type":"function","name":"read","parameters":{"type":"object","properties":{}}}]
+    });
+    for turn in 0..3 {
+        if turn == 1 {
+            let dir = std::mem::replace(&mut server.dir, tempfile::tempdir().unwrap());
+            drop(server);
+            server = Server::launch(dir);
+        }
+        body["stream"] = (turn > 0).into();
+        let reply = server
+            .http
+            .post(format!("{}/v1/responses", server.base))
+            .bearer_auth("client")
+            .header("session-id", "pi-session")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), 200, "{}", reply.text().await.unwrap());
+        let text = reply.text().await.unwrap();
+        if turn > 0 {
+            assert!(text.contains("response.completed"), "{text}");
+        } else {
+            assert_eq!(
+                serde_json::from_str::<Value>(&text).unwrap()["status"],
+                "completed"
+            );
+        }
+    }
+    let captured = calls.lock().unwrap();
+    assert_eq!(captured.len(), 4);
+    assert_eq!(captured[0]["body"]["prompt_cache_key"], "limited");
+    let replacement = &captured[1]["body"]["prompt_cache_key"];
+    assert_ne!(replacement, "limited");
+    assert!(
+        replacement
+            .as_str()
+            .is_some_and(|key| !key.is_empty() && key.len() <= 64)
+    );
+    for call in captured.iter().skip(1) {
+        assert_eq!(&call["body"]["prompt_cache_key"], replacement);
+        for field in ["input", "tools", "reasoning", "store", "model"] {
+            assert_eq!(call["body"][field], captured[0]["body"][field]);
+        }
+        assert_eq!(call["session"], "pi-session");
+    }
+    let stored = runtime_document(
+        &server
+            .dir
+            .path()
+            .join(".litellm-runtime/session-deployment-affinity.json"),
+    );
+    assert_eq!(
+        stored["session=pi-session model=Probe"]["deployment_id"],
+        "a1b2c3d4"
+    );
+    task.abort();
+}
+
+#[tokio::test]
+async fn responses_turn_limit_retries_once_and_leaves_stateful_requests_unchanged() {
+    for stateful in [false, true] {
+        let (server, calls, task) = turn_limit_fixture(true).await;
+        let mut body = json!({"model":"Probe","prompt_cache_key":"limited","input":[{"role":"user","content":"hi"}]});
+        if stateful {
+            body["previous_response_id"] = "resp_previous".into();
+        }
+        let reply = server
+            .http
+            .post(format!("{}/v1/responses", server.base))
+            .bearer_auth("client")
+            .header("session-id", "pi-session")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), 400);
+        let error = reply.text().await.unwrap();
+        assert!(error.contains("100 turns"), "{error}");
+        assert_eq!(calls.lock().unwrap().len(), if stateful { 1 } else { 2 });
+        task.abort();
+    }
+}

@@ -2552,6 +2552,7 @@ async fn serve_inner(
                         let mut reasoning_compat_active_mode: Option<&'static str> = None;
                         let mut reasoning_compat_body: Option<Value> = None;
                         let mut reasoning_compat_finished = false;
+                        let mut upstream_session_renewed = false;
                         let mut fake_stream_active;
                         'candidate: loop {
                             if !image_bridge
@@ -3353,6 +3354,20 @@ async fn serve_inner(
                             if responses_codex_client && let Some(object) = translated.as_object_mut() {
                                 object.remove("proxy_server_request");
                             }
+                            let session_cache_key = (client_wire == Wire::Responses
+                                && wire == Wire::Responses
+                                && operation == "responses"
+                                && !audio_compaction
+                                && client_body.get("previous_response_id").is_none_or(Value::is_null)
+                                && translated["input"].is_array()
+                                && crate::affinity::enabled(&app.settings))
+                                .then(|| affinity_session.as_deref().zip(client_body["prompt_cache_key"].as_str().filter(|key| !key.trim().is_empty())))
+                                .flatten();
+                            if let Some((session, original)) = session_cache_key
+                                && let Some(replacement) = app.affinity.upstream_cache_key(session, name, &route.id, original)
+                            {
+                                translated["prompt_cache_key"] = replacement.into();
+                            }
                             let browser_headers_forced = browser_compatible_headers_retried
                                 || browser_compat::request_forces_browser_compatible_headers(
                                     &client_body,
@@ -3780,6 +3795,20 @@ async fn serve_inner(
                                     consumed_error_body = Some(bytes);
                                 }
                                 let bytes = consumed_error_body.as_deref().unwrap_or_default();
+                                if !upstream_session_renewed
+                                    && crate::responses_request::session_turn_limit_error(status.as_u16(), bytes)
+                                    && let Some((session, original)) = session_cache_key
+                                    && let Some(attempted) = translated["prompt_cache_key"].as_str()
+                                {
+                                    if app.affinity.renew_upstream_cache_key(session, name, &route.id, original, attempted).is_err() {
+                                        return (StatusCode::INTERNAL_SERVER_ERROR, "Upstream session could not be renewed").into_response();
+                                    }
+                                    upstream_session_renewed = true;
+                                    app.activity.record("route-trace", codex_contract::route_trace(&client_body, "responses_session_renewed", json!({
+                                        "deployment_id":route.id, "deployment_order":route.order, "reason":"session_turn_limit"
+                                    })));
+                                    continue;
+                                }
                                 // A channel-gate refusal earns one rescue on the
                                 // same route: every system opening moves behind
                                 // the neutral head, whatever it opens with.
