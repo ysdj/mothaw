@@ -336,11 +336,34 @@ pub(crate) fn model_windows(models: &Value) -> BTreeMap<String, u64> {
 
 fn published_reasoning(entry: &Value) -> Option<Value> {
     let raw = entry.get("reasoning")?.as_object()?;
-    let efforts = raw
+    let declared_efforts = raw
         .get("supportedEfforts")
         .or_else(|| raw.get("supported_efforts"))
-        .or_else(|| raw.get("supportedReasoningLevels"))?
-        .as_array()?;
+        .or_else(|| raw.get("supportedReasoningLevels"))
+        .and_then(Value::as_array);
+    // The singular spelling (`effort` alone) names the model's DEFAULT tier.
+    // Live probes on both gateways show these models answer every level of the
+    // ladder, so the staged library folds a known singular effort into the
+    // full vocabulary and treats thinking as disableable.
+    const SINGULAR_LADDER: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
+    let singular = raw.get("effort").and_then(Value::as_str).map(str::trim);
+    let singular_form = singular.is_some()
+        && declared_efforts.is_none()
+        && !raw.get("defaultEffort").is_some_and(Value::is_string)
+        && !raw.get("canDisableThinking").is_some_and(Value::is_boolean);
+    let folded: Vec<Value>;
+    let efforts: &Vec<Value> = match declared_efforts {
+        Some(efforts) => efforts,
+        None => {
+            let effort = singular?;
+            folded = if SINGULAR_LADDER.contains(&effort) {
+                SINGULAR_LADDER.iter().map(|level| json!(level)).collect()
+            } else {
+                vec![json!(effort)]
+            };
+            &folded
+        }
+    };
     let mut present = HashSet::new();
     for effort in efforts {
         let Some(effort) = effort.as_str() else {
@@ -362,7 +385,8 @@ fn published_reasoning(entry: &Value) -> Option<Value> {
     let can_disable = raw
         .get("canDisableThinking")
         .or_else(|| raw.get("can_disable_thinking"))
-        .and_then(Value::as_bool);
+        .and_then(Value::as_bool)
+        .or(if singular_form { Some(true) } else { None });
     match can_disable {
         Some(false) => levels.retain(|level| level != "none"),
         Some(true) if !levels.iter().any(|level| level == "none") => {
@@ -383,6 +407,7 @@ fn published_reasoning(entry: &Value) -> Option<Value> {
         .get("defaultEffort")
         .or_else(|| raw.get("default_effort"))
         .and_then(Value::as_str)
+        .or(singular)
     {
         let mut default = default.trim().to_lowercase();
         if default == "off" {
@@ -558,7 +583,9 @@ impl Runtime {
             let mut status = region.read(&self.client, true).await?;
             if status["state"] == "signed-in" {
                 let balance = self.status(region).await;
-                if balance["credits"].is_object() {
+                // A failed credit read leaves the account signed in with its
+                // balance unavailable, the way the worker's refresh does.
+                if balance["state"] == "signed-in" && balance["credits"].is_object() {
                     status["credits"] = balance["credits"].clone();
                 }
             }
@@ -621,6 +648,26 @@ mod tests {
         assert_eq!(
             model_reasoning(&models)["hy4flash"]["supported_reasoning_levels"],
             json!(["none", "high"])
+        );
+    }
+    #[test]
+    fn singular_effort_folds_into_the_full_ladder() {
+        let models = json!([
+            {"id":"deepseek-v4.1-flash","reasoning":{"effort":"high","summary":"auto"}},
+            {"id":"unknown-effort","reasoning":{"effort":"weird"}}
+        ]);
+        let readings = workbuddy_model_reasoning(&models);
+        assert_eq!(
+            readings["deepseek-v4.1-flash"]["supported_reasoning_levels"],
+            json!(["none", "low", "medium", "high", "xhigh", "max"])
+        );
+        assert_eq!(
+            readings["deepseek-v4.1-flash"]["default_reasoning_level"],
+            "high"
+        );
+        assert_eq!(
+            readings["unknown-effort"]["supported_reasoning_levels"],
+            json!(["none"])
         );
     }
 }

@@ -1,4 +1,17 @@
 const ALWAYS_FREE: &[&str] = &["big-pickle", "union-alpha", "space-bunny-free"];
+const MESSAGES_MODELS: &[&str] = &["union-alpha"];
+const RESPONSES_MODELS: &[&str] = &["muse-spark-1.2-contributor-free", "muse-spark-1.3-contributor-free"];
+static FREE: LazyLock<Regex> = LazyLock::new(|| Regex::new("(?:^|[-_])free(?:$|[-_.])").unwrap());
+static VL: LazyLock<Regex> = LazyLock::new(|| Regex::new("(?i)(?:^|[-_])vl(?:$|[-_.])").unwrap());
+static MUSE: LazyLock<Regex> = LazyLock::new(|| Regex::new("(?i)^muse[-_]?spark(?:$|[-_:.\\s])").unwrap());
+static IMAGE: LazyLock<Regex> = LazyLock::new(|| Regex::new("(?i)^image(?:/[a-z0-9][a-z0-9._+-]*)?$").unwrap());
+static SUFFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new("\\([^()]+\\)\\s*$").unwrap());
+pub(super) fn wire(id:&str,kilo:bool)->Wire {
+    if kilo { return Wire::Chat; }
+    if RESPONSES_MODELS.contains(&id) || MUSE.is_match(id.rsplit('/').next().unwrap_or(id)) { return Wire::Responses; }
+    if MESSAGES_MODELS.contains(&id) { return Wire::Messages; }
+    Wire::Chat
+}
 fn exact_capabilities(id: &str) -> Option<(u64, u64, bool, &'static [&'static str])> {
     Some(match id {
         "deepseek-v4.1-flash-free" => (200000, 32000, true, &["disabled", "low", "high", "max"]),
@@ -31,3 +44,4 @@ const FAMILIES: &[(&str, u64, u64, bool)] = &[
     ("^deepseek", 128000, 64000, false),
     ("^jev", 32768, 4096, false),
 ];
+const CEILINGS:&[&str]=&["deepseek-v4.1-flash-free", "glm-5.3-flash-free"];

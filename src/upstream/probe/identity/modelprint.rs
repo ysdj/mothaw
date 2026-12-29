@@ -5,24 +5,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 use tokio::time::timeout;
-const TEXTS: [(&str, &str); 4] = [
-    (
-        "tok-english",
-        "The quick brown fox jumps over the lazy dog while packing my box with five dozen liquor jugs; sphinx of black quartz, judge my vow. Amazingly few discotheques provide jukeboxes, yet vexed zombies quip.",
-    ),
-    (
-        "tok-chinese",
-        "机器学习模型将文本切分为词元，每个实验室的切分方式都不同。上下文窗口、注意力机制与位置编码共同决定了模型如何理解长文档。爬虫抓取网页时也面临同样的分词问题，尤其是中日韩文字混排的场景。",
-    ),
-    (
-        "tok-code",
-        "def fingerprint(endpoint: str, *, probes: list[str]) -> dict:\n    \"\"\"Run every probe against one endpoint.\"\"\"\n    results = {p: run(endpoint, p) for p in probes}\n    return {k: v for k, v in sorted(results.items()) if v is not None}\n",
-    ),
-    (
-        "tok-emoji",
-        "🦀🚀🧠 ᚠᚢᚦᚨᚱᚲ 𝔪𝔬𝔡𝔢𝔩𝔭𝔯𝔦𝔫𝔱 🐍→🔍 ∑∏∫√ ⠓⠑⠇⠇⠕ 你好世界 مرحبا שלום",
-    ),
-];
+include!("../../generated/modelprint.rs");
 #[derive(Clone)]
 struct Reply {
     status: u16,
@@ -183,8 +166,7 @@ fn attribute(
     observed: &BTreeMap<String, String>,
     route: &Route,
 ) -> (Option<String>, f64, String, Vec<Value>) {
-    let data: Value =
-        serde_json::from_str(include_str!("baselines.json")).expect("bundled model data");
+    let data: Value = serde_json::from_str(BASELINES).expect("bundled model data");
     let mut rows = data.as_array().cloned().unwrap_or_default();
     rows.retain(|x| {
         !normalize(x["model"].as_str().unwrap_or("")).starts_with("claude")

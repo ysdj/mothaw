@@ -1840,10 +1840,8 @@ impl Assistant {
         egui::Frame::NONE
             .fill(ui.tokens().background)
             .inner_margin(egui::Margin {
-                left: 24,
-                right: 24,
-                top: 16,
                 bottom: 8,
+                ..crate::kit::page_inset(ui.available_width())
             })
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
@@ -1916,12 +1914,12 @@ impl Assistant {
         }
 
         if let Some(error) = &self.error {
-            ui.colored_label(ui.visuals().error_fg_color, error);
+            ui.colored_label(ui.tokens().destructive, error);
             ui.add_space(4.);
         }
 
         if let Some(error) = &self.files_error {
-            ui.colored_label(ui.visuals().error_fg_color, error);
+            ui.colored_label(ui.tokens().destructive, error);
             if ui.button(if en { "Retry" } else { "重试" }).clicked() {
                 self.files_error = None;
                 self.files_pending = Some(api.ipc("files", json!({})));
@@ -2614,7 +2612,7 @@ impl Assistant {
         if let Some(error) = error {
             ui.horizontal(|ui| {
                 ui.add_space(8.);
-                ui.colored_label(ui.visuals().error_fg_color, error);
+                ui.colored_label(ui.tokens().destructive, error);
             });
         }
         ui.add_space(FILE_ROW_GAP);
@@ -3252,7 +3250,7 @@ impl Assistant {
             if self.document.failed {
                 ui.horizontal_wrapped(|ui| {
                     ui.colored_label(
-                        ui.visuals().error_fg_color,
+                        ui.tokens().destructive,
                         self.error.as_deref().unwrap_or(if en {
                             "Unable to read this file."
                         } else {

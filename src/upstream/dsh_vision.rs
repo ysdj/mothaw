@@ -32,10 +32,6 @@ fn loopback_base(value: &str) -> bool {
         })
 }
 
-fn local_only(config: &Value) -> bool {
-    config["localOnlyVision"] == true
-}
-
 fn provider_row(name: &str, base: &str, model: &str, max_tokens: i64) -> Value {
     json!({
         "name": name,
@@ -116,16 +112,6 @@ fn http_providers(config: &Value, allow_default: bool) -> Vec<Value> {
     if !allow_default {
         return configured;
     }
-    if configured.is_empty() {
-        return DEFAULT_HTTP_PROVIDERS
-            .iter()
-            .map(|&(model, name, max_tokens)| {
-                let mut row = provider_row(name, OVH_BASE, model, max_tokens);
-                row["baseURL"] = OVH_BASE.into();
-                row
-            })
-            .collect();
-    }
     let seen: std::collections::HashSet<String> = configured
         .iter()
         .map(|row| {
@@ -136,19 +122,17 @@ fn http_providers(config: &Value, allow_default: bool) -> Vec<Value> {
             )
         })
         .collect();
-    let mut rows = configured;
-    rows.extend(
-        DEFAULT_HTTP_PROVIDERS
-            .iter()
-            .filter_map(|&(model, name, max_tokens)| {
-                (!seen.contains(&format!("{name}/{model}"))).then(|| {
-                    let mut row = provider_row(name, OVH_BASE, model, max_tokens);
-                    row["baseURL"] = OVH_BASE.into();
-                    row
-                })
-            }),
-    );
-    rows
+    let defaults = DEFAULT_HTTP_PROVIDERS
+        .iter()
+        .filter_map(|&(model, name, max_tokens)| {
+            (!seen.contains(&format!("{name}/{model}"))).then(|| {
+                let mut row = provider_row(name, OVH_BASE, model, max_tokens);
+                row["baseURL"] = OVH_BASE.into();
+                row
+            })
+        })
+        .collect();
+    ordered_providers(configured, defaults)
 }
 
 fn local_providers(config: &Value, backend: &str) -> Vec<Value> {

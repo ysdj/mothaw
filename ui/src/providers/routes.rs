@@ -6,10 +6,13 @@ use super::viewport::ChildViewport;
 use super::{
     Api, Confirm, Providers, Value, describe_table_row, display, json, native_compact_button,
     native_compact_button_width, native_field_label, native_help_button, projection, table,
-    table_frame, table_selected_fill, table_selected_ink, text,
+    table_frame, table_selected_ink, text,
 };
 use crate::SemiboldText;
 use crate::settings::native_text_area;
+
+use crate::kit::{self, TABLE_HEADER_HEIGHT, TABLE_ROW_HEIGHT};
+use std::sync::{Arc, Weak};
 
 const PUBLIC_FIELD_LABEL_WIDTH: f32 = 89.;
 const PUBLIC_SPEED_ROW_HEIGHT: f32 = 42.;
@@ -39,9 +42,148 @@ fn route_table_row_keys(
     keys
 }
 
+#[derive(Default)]
+pub(super) struct RouteIndex {
+    source: Weak<Value>,
+    query: String,
+    data: Arc<RouteData>,
+}
+
+#[derive(Default)]
+struct RouteData {
+    order: Vec<(usize, usize)>,
+    groups: Vec<(String, Vec<usize>)>,
+    keys: Vec<String>,
+    rows: Vec<RouteRow>,
+}
+
+#[derive(Clone, Copy)]
+enum RouteRow {
+    Group(usize),
+    Model(usize),
+}
+
+impl RouteIndex {
+    fn get(&mut self, snapshot: &Arc<Value>, providers: &[Value], query: &str) -> Arc<RouteData> {
+        let source = Arc::downgrade(snapshot);
+        if self.source.ptr_eq(&source) && self.query == query {
+            return self.data.clone();
+        }
+        let mut order = Vec::new();
+        for (provider, entry) in providers.iter().enumerate() {
+            if let Some(models) = entry["models"].as_array() {
+                order.extend((0..models.len()).map(|model| (provider, model)));
+            }
+        }
+        order.sort_by(|&(p, m), &(q, n)| {
+            let left = &providers[p]["models"][m];
+            let right = &providers[q]["models"][n];
+            text(&left["model_name"])
+                .to_lowercase()
+                .cmp(&text(&right["model_name"]).to_lowercase())
+                .then_with(|| {
+                    left["order"]
+                        .as_f64()
+                        .unwrap_or_default()
+                        .total_cmp(&right["order"].as_f64().unwrap_or_default())
+                })
+                .then_with(|| {
+                    text(&providers[p]["display_name"])
+                        .to_lowercase()
+                        .cmp(&text(&providers[q]["display_name"]).to_lowercase())
+                })
+                .then_with(|| text(&left["id"]).cmp(text(&right["id"])))
+        });
+        let routes = route_values(&order, providers);
+        let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+        let mut positions = std::collections::HashMap::new();
+        for (index, (_, model)) in routes.iter().enumerate() {
+            let name = text(&model["model_name"]);
+            if name.is_empty() {
+                continue;
+            }
+            let position = *positions.entry(name).or_insert_with(|| {
+                groups.push((name.to_owned(), Vec::new()));
+                groups.len() - 1
+            });
+            groups[position].1.push(index);
+        }
+        let needle = query.trim().to_lowercase();
+        if !needle.is_empty() {
+            groups.retain(|(name, indices)| {
+                super::matches_query(&needle, &[name])
+                    || indices.iter().any(|&index| {
+                        let (provider, model) = routes[index];
+                        super::matches_query(
+                            &needle,
+                            &[
+                                text(&model["upstream_model"]),
+                                text(&provider["display_name"]),
+                                text(&model["api_key_name"]),
+                                text(&model["account_ref"]),
+                            ],
+                        )
+                    })
+            });
+        }
+        let keys = route_table_row_keys(&groups, &routes);
+        let mut rows = Vec::with_capacity(keys.len());
+        for (group, (_, indices)) in groups.iter().enumerate() {
+            rows.push(RouteRow::Group(group));
+            rows.extend(indices.iter().copied().map(RouteRow::Model));
+        }
+        self.source = source;
+        self.query = query.to_owned();
+        self.data = Arc::new(RouteData {
+            order,
+            groups,
+            keys,
+            rows,
+        });
+        self.data.clone()
+    }
+}
+
+fn route_values<'a>(
+    order: &[(usize, usize)],
+    providers: &'a [Value],
+) -> Vec<(&'a Value, &'a Value)> {
+    order
+        .iter()
+        .map(|&(p, m)| (&providers[p], &providers[p]["models"][m]))
+        .collect()
+}
+
 #[cfg(test)]
 mod route_row_style_tests {
     use super::{route_public_model_row_key, route_table_row_keys};
+
+    #[test]
+    fn filter_keeps_whole_groups_and_uses_the_current_snapshot() {
+        use std::sync::Arc;
+        let mut index = super::RouteIndex::default();
+        let mut snapshot = Arc::new(serde_json::json!({"revision": 1, "providers":[
+            {"display_name":"Alpha", "models":[
+                {"model_name":"A", "id":"a", "order": 0.1},
+                {"model_name":"B", "id":"b", "order": 0}
+            ]},
+            {"display_name":"中转", "models":[
+                {"model_name":"A", "id":"c", "upstream_model":"Other", "order": -1}
+            ]}
+        ]}));
+        let get = |index: &mut super::RouteIndex, source: &Arc<serde_json::Value>, query: &str| {
+            index.get(source, source["providers"].as_array().unwrap(), query)
+        };
+        let data = get(&mut index, &snapshot, "中转");
+        assert_eq!(data.keys, ["route-public-model:A", "c", "a"]);
+        assert!(Arc::ptr_eq(&data, &get(&mut index, &snapshot, "中转")));
+        assert_eq!(get(&mut index, &snapshot, " OTHer ").keys, data.keys);
+        assert!(get(&mut index, &snapshot, "missing").rows.is_empty());
+        assert_eq!(get(&mut index, &snapshot, "").rows.len(), 5);
+        Arc::make_mut(&mut snapshot)["providers"][0]["models"][0]["order"] = (-2).into();
+        let latest = get(&mut index, &snapshot, "");
+        assert_eq!(&latest.keys[1..3], ["a", "c"]);
+    }
 
     #[test]
     fn route_table_row_order_includes_group_headers_before_their_routes() {
@@ -757,44 +899,18 @@ impl Providers {
         providers: &[Value],
     ) {
         let english = api.english();
-        let mut routes: Vec<(&Value, &Value)> = providers
-            .iter()
-            .flat_map(|provider| {
-                provider["models"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(move |model| (provider, model))
-            })
-            .collect();
+        let data = self
+            .route_index
+            .get(&api.snapshot, providers, &self.route_search);
+        let routes = route_values(&data.order, providers);
         let context = ui.ctx().clone();
         self.poll_pending_route_add(&context, api, providers);
         let route_add_pending = context.data(|data| {
             data.get_temp::<PendingRouteAdd>(pending_route_add_id())
                 .is_some()
         });
-        routes.sort_by(
-            |(left_provider, left_model), (right_provider, right_model)| {
-                text(&left_model["model_name"])
-                    .to_lowercase()
-                    .cmp(&text(&right_model["model_name"]).to_lowercase())
-                    .then_with(|| {
-                        left_model["order"]
-                            .as_f64()
-                            .unwrap_or(0.)
-                            .total_cmp(&right_model["order"].as_f64().unwrap_or(0.))
-                    })
-                    .then_with(|| {
-                        text(&left_provider["display_name"])
-                            .to_lowercase()
-                            .cmp(&text(&right_provider["display_name"]).to_lowercase())
-                    })
-                    .then_with(|| text(&left_model["id"]).cmp(text(&right_model["id"])))
-            },
-        );
-        let all_relay_accounts = projection::relay_accounts(&api.snapshot);
-        let relay_stations_snapshot =
-            projection::relay_stations(&api.snapshot, &all_relay_accounts);
+        let (all_relay_accounts, relay_stations_snapshot) =
+            self.relay_projection.refresh(&api.snapshot);
         if !self.selected_public.is_empty()
             && !routes
                 .iter()
@@ -819,46 +935,25 @@ impl Providers {
         {
             self.selected_model.clear();
         }
+        let groups = &data.groups;
+        let route_row_keys = &data.keys;
+        if !self.selected_public.is_empty()
+            && !groups.iter().any(|(name, _)| name == &self.selected_public)
+        {
+            self.selected_public.clear();
+        }
+        if !self.selected_model.is_empty() && !route_row_keys.contains(&self.selected_model) {
+            self.selected_model.clear();
+            self.selected_models.clear();
+        }
         if !route_add_pending
             && self.selected_public.is_empty()
             && self.selected_model.is_empty()
-            && let Some((provider, model)) = routes.first()
+            && let Some(&first) = groups.first().and_then(|(_, indices)| indices.first())
         {
-            self.selected_model = text(&model["id"]).to_owned();
-            self.selected_models.clear();
-            self.selected_models.insert(self.selected_model.clone());
-            self.selected_provider = text(&provider["id"]).to_owned();
-            self.provider_source_model.clear();
-            self.provider_source_routes = false;
+            self.select_route_table_key(text(&routes[first].1["id"]), &routes, groups);
         }
 
-        let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
-        let mut positions = std::collections::HashMap::new();
-        for (index, (_, model)) in routes.iter().enumerate() {
-            let public_name = text(&model["model_name"]);
-            if public_name.is_empty() {
-                continue;
-            }
-            let position = *positions.entry(public_name).or_insert_with(|| {
-                groups.push((public_name.to_owned(), Vec::new()));
-                groups.len() - 1
-            });
-            groups[position].1.push(index);
-        }
-        groups.retain(|(name, indices)| {
-            self.matches(&[name])
-                || indices.iter().any(|index| {
-                    let (provider, model) = routes[*index];
-                    self.matches(&[
-                        text(&model["upstream_model"]),
-                        text(&model["model_name"]),
-                        text(&provider["display_name"]),
-                        text(&model["api_key_name"]),
-                        text(&model["account_ref"]),
-                    ])
-                })
-        });
-        let route_row_keys = route_table_row_keys(&groups, &routes);
         let active_route_row_key = if !self.selected_public.is_empty() {
             route_public_model_row_key(&self.selected_public)
         } else {
@@ -901,38 +996,14 @@ impl Providers {
             ))
         };
 
-        let available = ui.available_size();
-        let stacked = api.is_web() && ui.ctx().content_rect().width() < 1024.;
-        let inspector_width = if stacked { available.x } else { 320. };
-        let list_width = if stacked {
-            available.x
-        } else {
-            (available.x - inspector_width - 12.).max(250.)
-        };
-        let list_height = if stacked {
-            (available.y * 0.46).max(168.)
-        } else {
-            available.y
-        };
-        let inspector_height = if stacked {
-            (available.y - list_height - 12.).max(100.)
-        } else {
-            available.y
-        };
-        let layout = if stacked {
-            egui::Layout::top_down(egui::Align::LEFT)
-        } else {
-            egui::Layout::left_to_right(egui::Align::TOP)
-        };
-        ui.with_layout(layout, |ui| {
+        let panes = kit::WorkspaceLayout::new(ui.available_size());
+        ui.with_layout(panes.layout(), |ui| {
             ui.spacing_mut().item_spacing.x = 0.;
-            if stacked { ui.spacing_mut().item_spacing.y = 0.; }
+            if panes.stacked { ui.spacing_mut().item_spacing.y = 0.; }
             ui.allocate_ui_with_layout(
-                Vec2::new(list_width, list_height),
+                panes.list,
                 egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
-                    self.provider_toolbar(ui, api, "routes", true);
-                    ui.add_space(4.);
                     ui.allocate_ui_with_layout(
                         Vec2::new(ui.available_width(), 24.),
                         egui::Layout::left_to_right(egui::Align::Center),
@@ -942,11 +1013,25 @@ impl Providers {
                                 egui::RichText::new(if english { "Routes" } else { "路由" })
                                     .semibold(),
                             );
+                            ui.add_space(6.);
+                            let count = data.rows.len() - groups.len();
+                            let summary = if english { format!("{count} in {} groups", groups.len()) } else { format!("{count} 条 · {} 组", groups.len()) };
+                            let room = (ui.available_width() - 144.).max(0.);
+                            if room > 32. {
+                                let (rect, response) = ui.allocate_exact_size(Vec2::new(room, 22.), egui::Sense::hover());
+                                if kit::truncated_line(ui, rect, &summary, egui::FontId::proportional(12.), ui.tokens().muted_foreground) {
+                                    kit::tooltip(ui, &response, &summary);
+                                }
+                            }
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.spacing_mut().item_spacing.x = 4.;
-                                    if route_action_button(ui, "↓", can_move_down).clicked()
+                                    if kit::tool_button(ui, &shadcn_egui::icons::lucide::LOCATE_FIXED,
+                                        if english { "Show selection" } else { "定位选中项" }, !active_route_row_key.is_empty()).clicked() {
+                                        self.route_rows.reveal_active();
+                                    }
+                                    if route_action_button(ui, "↓", can_move_down, english).clicked()
                                         && let Some((public_model, route_ids, moved_id)) = move_plan(1)
                                     {
                                         self.pending.push(api.dispatch(
@@ -955,7 +1040,7 @@ impl Providers {
                         json!({"public_model":public_model,"route_ids":route_ids,"moved_id":moved_id}),
                     ));
                                     }
-                                    if route_action_button(ui, "↑", can_move_up).clicked()
+                                    if route_action_button(ui, "↑", can_move_up, english).clicked()
                                         && let Some((public_model, route_ids, moved_id)) = move_plan(-1)
                                     {
                                         self.pending.push(api.dispatch(
@@ -966,7 +1051,7 @@ impl Providers {
                                     }
                                     if (!self.selected_public.is_empty()
                                         || selected_route_index.is_some())
-                                        && route_action_button(ui, "−", true).clicked()
+                                        && route_action_button(ui, "−", true, english).clicked()
                                     {
                                         if !self.selected_public.is_empty() {
                                             let name = self.selected_public.clone();
@@ -992,7 +1077,7 @@ impl Providers {
                                     });
                                     if !providers.is_empty()
                                         && !route_add_pending
-                                        && route_action_button(ui, "+", true).clicked()
+                                        && route_action_button(ui, "+", true, english).clicked()
                                     {
                                         let target_provider = selected_route_index
                                             .and_then(|index| {
@@ -1093,6 +1178,7 @@ impl Providers {
                                                 },
                                             );
                                         });
+                                        self.route_search.clear();
                                         self.selected_provider = target_provider_id;
                                         self.selected_public.clear();
                                         self.selected_model.clear();
@@ -1111,12 +1197,8 @@ impl Providers {
                         ui.set_min_width((table_width - 2.).max(240.));
                         ui.set_max_width((table_width - 2.).max(240.));
                         ui.set_min_height((table_height - 2.).max(120.));
-                        let (header, _) = ui.allocate_exact_size(
-                            Vec2::new(ui.available_width(), 24.),
-                            egui::Sense::hover(),
-                        );
-                        let available_columns = header.width().max(1.);
-                        let minimums = [150., 96., 176., 48.];
+                        let available_columns = ui.available_width().max(1.);
+                        let minimums = [150., 96., 176., if english { 58. } else { 48. }];
                         let minimum_total: f32 = minimums.iter().sum();
                         let columns = if available_columns > minimum_total {
                             let slack = available_columns - minimum_total;
@@ -1131,135 +1213,52 @@ impl Providers {
                                 (available_columns - upstream - provider - key).max(1.),
                             ]
                         } else {
-                            let share = available_columns / minimum_total;
+                            let share = (available_columns - minimums[3]) / (minimum_total - minimums[3]);
                             let first = (minimums[0] * share).floor().max(1.);
-                            let second = (minimums[1] * share).floor().max(1.);
-                            let third = (minimums[2] * share).floor().max(1.);
-                            [
-                                first,
-                                second,
-                                third,
-                                (available_columns - first - second - third).max(1.),
-                            ]
+                            let second = (minimums[1] * share).floor().max(if english { 72. } else { 58. });
+                            let third = available_columns - first - second - minimums[3];
+                            [first, second, third, minimums[3]]
                         };
+                        let labels = if english { ["Upstream model", "Provider", "Key name", "Order"] } else { ["上游模型", "供应商", "密钥名", "顺序"] };
+                        let header = kit::table_header(ui, available_columns, labels.into_iter().zip(columns));
                         let first_right = header.left() + columns[0];
                         let second_right = first_right + columns[1];
                         let third_right = second_right + columns[2];
-                        let header_painter = ui.painter().with_clip_rect(header);
-                        for x in [first_right, second_right, third_right] {
-                            header_painter.vline(
-                                x,
-                                header.y_range(),
-                                egui::Stroke::new(1_f32, ui.tokens().border),
-                            );
+                        let body_height = (table_height - TABLE_HEADER_HEIGHT - 2.).max(100.);
+                        if groups.is_empty() {
+                            let label = match (self.route_search.trim().is_empty(), english) {
+                                (true,true) => "No routes configured", (true,false) => "尚未配置路由",
+                                (false,true) => "No matching routes", (false,false) => "没有匹配的路由",
+                            };
+                            kit::empty_state(ui, label, false);
+                            return;
                         }
-                        for (x, label) in [
-                            (
-                                header.left() + 8.,
-                                if english {
-                                    "Upstream model"
-                                } else {
-                                    "上游模型"
-                                },
-                            ),
-                            (
-                                first_right + 8.,
-                                if english { "Provider" } else { "供应商" },
-                            ),
-                            (
-                                second_right + 8.,
-                                if english { "Key name" } else { "密钥名" },
-                            ),
-                            (third_right + 8., if english { "Order" } else { "顺序" }),
-                        ] {
-                            header_painter.text(
-                                egui::pos2(x, header.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                label,
-                                crate::table_header_font(),
-                                ui.tokens().foreground,
-                            );
-                        }
-                        header_painter.hline(
-                            header.x_range(),
-                            header.bottom(),
-                            egui::Stroke::new(1_f32, ui.tokens().border),
-                        );
-                        let body_height = (table_height - 26.).max(120.);
                         crate::scroll::PersistentVertical::new()
                             .id_salt("routes-master-list")
                             .auto_shrink([false, false])
                             .min_scrolled_height(body_height)
                             .max_height(body_height)
-                            .show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = 0.;
-                                if let Some(next) =
-                                    self.route_rows.keyboard(ui, &route_row_keys, "route-table")
-                                {
-                                    self.select_route_table_key(&next, &routes, &groups);
+                            .show_rows(ui, TABLE_ROW_HEIGHT, data.rows.len(), |ui, visible| {
+                                if let Some(next) = self.route_rows.keyboard(ui, route_row_keys, "route-table") {
+                                    self.select_route_table_key(&next, &routes, groups);
                                 }
-                                if groups.is_empty() {
-                                    ui.add_space(24.);
-                                    ui.vertical_centered(|ui| {
-                                        ui.label(
-                                            RichText::new(if english {
-                                                "No routes configured"
-                                            } else {
-                                                "尚未配置线路"
-                                            })
-                                            .semibold(),
-                                        );
-                                        ui.weak(if english {
-                                            "Add a provider, then add a route to one of its models."
-                                        } else {
-                                            "先添加供应商，再为它的模型新增线路。"
-                                        });
-                                    });
-                                }
+                                self.route_rows.reveal_virtual(ui, route_row_keys, visible.start, TABLE_ROW_HEIGHT);
                                 let mut credentials = std::collections::HashMap::new();
-                                for (public_name, indices) in &groups {
-                                    let group_key = route_public_model_row_key(public_name);
-                                    let group_selected = self.route_rows.selected.contains(&group_key);
-                                    let (group_rect, group_response) = ui.allocate_exact_size(
-                                        Vec2::new(ui.available_width(), 22.),
-                                        egui::Sense::click(),
-                                    );
-                                    describe_table_row(&group_response, group_selected, public_name);
-                                    if group_selected {
-                                        ui.painter().rect_filled(
-                                            group_rect,
-                                            0.,
-                                            table_selected_fill(ui),
-                                        );
-                                    } else {
-                                        ui.painter().rect_filled(group_rect, 0., ui.tokens().muted);
-                                    }
-                                    ui.painter().with_clip_rect(group_rect).text(
-                                        group_rect.left_center() + Vec2::new(8., 0.),
-                                        egui::Align2::LEFT_CENTER,
-                                        public_name,
-                                        egui::FontId::proportional(13.),
-                                        table_selected_ink(ui, group_selected),
-                                    );
-                                    if self.route_rows.row(ui, &group_response, &group_key, "route-table") {
-                                        let next = self.route_rows.click(
-                                            &route_row_keys,
-                                            &group_key,
-                                            table::click_modifiers(ui),
-                                        );
-                                        self.select_route_table_key(&next, &routes, &groups);
-                                    }
-                                    for index in indices {
-                                        let (provider, model) = routes[*index];
-                                        let id = text(&model["id"]);
-                                        let (rect, response) = ui.allocate_exact_size(
-                                            Vec2::new(ui.available_width(), 22.),
-                                            egui::Sense::click(),
-                                        );
-                                        if !ui.is_rect_visible(rect) {
-                                            self.route_rows.row(ui, &response, id, "route-table");
-                                            continue;
+                                for row in visible {
+                                    let key = &route_row_keys[row];
+                                    let selected = self.route_rows.selected.contains(key);
+                                    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), TABLE_ROW_HEIGHT), egui::Sense::click());
+                                    kit::row_background(ui, &response, selected, matches!(data.rows[row], RouteRow::Group(_)));
+                                    match data.rows[row] {
+                                        RouteRow::Group(group) => {
+                                            let name = &groups[group].0;
+                                            describe_table_row(&response, selected, name);
+                                            if kit::truncated_line(ui, rect.shrink2(Vec2::new(8.,0.)), name, crate::semibold_font(crate::UI_FONT_SIZE), table_selected_ink(ui,selected)) {
+                                                kit::tooltip(ui,&response,name);
+                                            }
                                         }
+                                        RouteRow::Model(index) => {
+                                            let (provider, model) = routes[index];
                                         let upstream = text(&model["upstream_model"]);
                                         let provider_name = text(&provider["display_name"]);
                                         let (accounts, rows, slots) = credentials
@@ -1276,93 +1275,27 @@ impl Providers {
                                         let credential = projection::model_key_label(
                                             model, slots, rows, accounts, english,
                                         );
-                                        let selected = self.route_rows.selected.contains(id);
-                                        let order = display(&model["order"]);
-                                        describe_table_row(
-                                            &response,
-                                            selected,
-                                            format!("{upstream}, {provider_name}, {credential}, {order}"),
-                                        );
-                                        let disabled = provider["enabled"] == false
-                                            || model["enabled"] == false;
-                                        if selected {
-                                            ui.painter().rect_filled(
-                                                rect,
-                                                0.,
-                                                table_selected_fill(ui),
-                                            );
-                                        } else if response.hovered() {
-                                            ui.painter().rect_filled(rect, 0., ui.tokens().muted);
+                                            let order = display(&model["order"]);
+                                            describe_table_row(&response, selected, format!("{upstream}, {provider_name}, {credential}, {order}"));
+                                            let color = table::ink(ui, selected, provider["enabled"] == false || model["enabled"] == false, false);
+                                            for (x, end, value) in [
+                                                (rect.left()+18., first_right, upstream), (first_right+8., second_right, provider_name),
+                                                (second_right+8.,third_right,credential.as_str()), (third_right+8.,rect.right(),order.as_str()),
+                                            ] { table::cell(ui, &response, x, end, value, color); }
                                         }
-                                        ui.painter().hline(rect.x_range(), rect.bottom()-0.5, egui::Stroke::new(1_f32, ui.tokens().border));
-                                        let color = if disabled {
-                                            ui.tokens().muted_foreground
-                                        } else if selected {
-                                            table_selected_ink(ui, true)
-                                        } else {
-                                            ui.tokens().foreground
-                                        };
-                                        for (x, end, value) in [
-                                            (rect.left() + 24., first_right, upstream),
-                                            (first_right + 8., second_right, provider_name),
-                                            (second_right + 8., third_right, credential.as_str()),
-                                        ] {
-                                            let mut job = egui::text::LayoutJob::simple(
-                                                value.to_owned(),
-                                                egui::FontId::proportional(13.),
-                                                color,
-                                                (end - x - 6.).max(1.),
-                                            );
-                                            job.wrap.max_rows = 1;
-                                            job.wrap.break_anywhere = true;
-                                            let galley = ui.painter().layout_job(job);
-                                            ui.painter()
-                                                .with_clip_rect(egui::Rect::from_min_max(
-                                                    egui::pos2(x, rect.top()),
-                                                    egui::pos2(end - 2., rect.bottom()),
-                                                ))
-                                                .galley(
-                                                    egui::pos2(
-                                                        x,
-                                                        rect.center().y - galley.size().y / 2.,
-                                                    ),
-                                                    galley,
-                                                    color,
-                                                );
-                                        }
-                                        ui.painter()
-                                            .with_clip_rect(egui::Rect::from_min_max(
-                                                egui::pos2(third_right, rect.top()),
-                                                rect.right_bottom(),
-                                            ))
-                                            .text(
-                                                rect.left_center()
-                                                    + Vec2::new(
-                                                        columns[0] + columns[1] + columns[2] + 8.,
-                                                        0.,
-                                                    ),
-                                                egui::Align2::LEFT_CENTER,
-                                                order,
-                                                egui::FontId::proportional(13.),
-                                                color,
-                                            );
-                                        if self.route_rows.row(ui, &response, &id, "route-table") {
-                                            let next = self.route_rows.click(
-                                                &route_row_keys,
-                                                &id,
-                                                table::click_modifiers(ui),
-                                            );
-                                            self.select_route_table_key(&next, &routes, &groups);
-                                        }
+                                    }
+                                    if self.route_rows.row(ui, &response, key, "route-table") {
+                                        let next = self.route_rows.click(route_row_keys, key, table::click_modifiers(ui));
+                                        self.select_route_table_key(&next, &routes, groups);
                                     }
                                 }
                             });
                     });
                 },
             );
-            ui.add_space(12.);
+            ui.add_space(kit::PANEL_GAP);
             ui.allocate_ui_with_layout(
-                Vec2::new(inspector_width, inspector_height),
+                panes.inspector,
                 egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
                     if !self.selected_public.is_empty() {
@@ -1382,15 +1315,8 @@ impl Providers {
                             &relay_stations_snapshot,
                             english,
                         );
-                    } else if let Some(index) = selected_route_index {
-                        let (provider, model) = routes[index];
+                    } else if let Some(&(provider, model)) = routes.iter().find(|(_, model)| text(&model["id"]) == self.selected_model) {
                         self.route_inspector(ui, api, providers, provider, model, english, true);
-                    } else {
-                        ui.label(if english {
-                            "No routes configured"
-                        } else {
-                            "没有配置线路"
-                        });
                     }
                 },
             );
@@ -2482,8 +2408,23 @@ fn delete_route_confirm(provider: &Value, model: &Value, english: bool) -> Confi
     )
 }
 
-fn route_action_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
-    native_compact_button(ui, label, 24., enabled, 15.)
+fn route_action_button(ui: &mut egui::Ui, label: &str, enabled: bool, en: bool) -> egui::Response {
+    use shadcn_egui::icons::lucide;
+    let (icon, name) = match label {
+        "↑" => (&lucide::ARROW_UP, if en { "Move up" } else { "上移" }),
+        "↓" => (&lucide::ARROW_DOWN, if en { "Move down" } else { "下移" }),
+        "−" => (
+            &lucide::MINUS,
+            if en {
+                "Delete selection"
+            } else {
+                "删除所选项"
+            },
+        ),
+        "+" => (&lucide::PLUS, if en { "Add route" } else { "添加路由" }),
+        _ => unreachable!(),
+    };
+    kit::tool_button(ui, icon, name, enabled)
 }
 
 fn display_number(value: f64) -> String {

@@ -3,6 +3,84 @@ use crate::theme::ThemeTokens;
 use eframe::egui::{self, Color32, Key, Modifiers, Rect, Response, Ui};
 use std::collections::BTreeSet;
 
+use std::sync::{Arc, Weak};
+
+#[derive(Default)]
+pub(super) struct ModelIndex {
+    source: Weak<Value>,
+    provider: String,
+    query: String,
+    data: Arc<ModelList>,
+}
+
+pub(super) enum ModelRow {
+    Group(String),
+    Item(usize),
+}
+
+#[derive(Default)]
+pub(super) struct ModelList {
+    pub rows: Vec<ModelRow>,
+    pub ids: Vec<String>,
+}
+
+impl ModelIndex {
+    pub fn get(
+        &mut self,
+        snapshot: &Arc<Value>,
+        provider: &Value,
+        query: &str,
+        slots: &[super::projection::KeySlot],
+    ) -> Arc<ModelList> {
+        let source = Arc::downgrade(snapshot);
+        let provider_id = text(&provider["id"]);
+        if self.source.ptr_eq(&source) && self.provider == provider_id && self.query == query {
+            return self.data.clone();
+        }
+        let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+        let mut positions = std::collections::HashMap::new();
+        let models = provider["models"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        for (index, model) in models.iter().enumerate() {
+            if !super::matches_query(
+                query,
+                &[text(&model["upstream_model"]), text(&model["model_name"])],
+            ) {
+                continue;
+            }
+            let group = super::projection::model_group_id(model, slots);
+            let position = *positions.entry(group.clone()).or_insert_with(|| {
+                groups.push((group, Vec::new()));
+                groups.len() - 1
+            });
+            groups[position].1.push(index);
+        }
+        groups.sort_by_key(|(key, _)| {
+            if key.is_empty() {
+                return 0;
+            }
+            key.strip_prefix("custom:")
+                .and_then(|id| slots.iter().position(|slot| slot.id == id))
+                .map_or(usize::MAX, |position| position + 1)
+        });
+        let mut data = ModelList::default();
+        for (group, items) in groups {
+            data.rows.push(ModelRow::Group(group));
+            for index in items {
+                data.ids.push(text(&models[index]["id"]).to_owned());
+                data.rows.push(ModelRow::Item(index));
+            }
+        }
+        self.source = source;
+        self.provider = provider_id.to_owned();
+        self.query = query.to_owned();
+        self.data = Arc::new(data);
+        self.data.clone()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Selection {
     pub selected: BTreeSet<String>,
@@ -12,6 +90,10 @@ pub(super) struct Selection {
 }
 
 impl Selection {
+    pub fn reveal_active(&mut self) {
+        self.reveal = !self.active.is_empty();
+    }
+
     pub fn clear(&mut self) {
         *self = Self::default();
     }
@@ -139,6 +221,33 @@ impl Selection {
         }
     }
 
+    /// Target a row outside the virtual viewport without building the intervening widgets.
+    pub fn reveal_virtual(&mut self, ui: &Ui, order: &[String], first: usize, height: f32) {
+        self.reveal_mapped(ui, first, height, |active| {
+            order.iter().position(|key| key == active)
+        });
+    }
+
+    pub fn reveal_mapped(
+        &mut self,
+        ui: &Ui,
+        first: usize,
+        height: f32,
+        locate: impl FnOnce(&str) -> Option<usize>,
+    ) {
+        if std::mem::take(&mut self.reveal)
+            && let Some(index) = locate(&self.active)
+        {
+            let top =
+                ui.max_rect().left_top() + egui::vec2(0., (index as f32 - first as f32) * height);
+            ui.scroll_to_rect_animation(
+                Rect::from_min_size(top, egui::vec2(ui.available_width(), height)),
+                None,
+                egui::style::ScrollAnimation::none(),
+            );
+        }
+    }
+
     pub fn row(
         &mut self,
         ui: &Ui,
@@ -159,28 +268,35 @@ impl Selection {
     }
 }
 
+pub(super) fn key_row(ui: &mut Ui, label: &str, selected: bool, indent: bool) -> Response {
+    let (rect, response) = crate::kit::table_row(ui, crate::kit::TABLE_ROW_HEIGHT, selected, label);
+    let x = rect.left() + if indent { 16. } else { 8. };
+    cell(
+        ui,
+        &response,
+        x,
+        rect.right(),
+        label,
+        table_selected_ink(ui, selected),
+    );
+    response
+}
+
 pub(super) fn cell(ui: &Ui, row: &Response, x: f32, end: f32, value: &str, ink: Color32) {
     if !ui.is_rect_visible(row.rect) || value.is_empty() || end <= x + 8. {
         return;
     }
     let rect = Rect::from_x_y_ranges(x..=end - 8., row.rect.y_range());
-    let mut job = egui::text::LayoutJob::simple(
-        value.to_owned(),
-        egui::FontId::proportional(13.),
+    if crate::kit::truncated_line(
+        ui,
+        rect,
+        value,
+        egui::FontId::proportional(crate::UI_FONT_SIZE),
         ink,
-        rect.width(),
-    );
-    job.wrap.max_rows = 1;
-    job.wrap.break_anywhere = true;
-    let galley = ui.painter().layout_job(job);
-    if galley.elided && row.hover_pos().is_some_and(|pos| rect.contains(pos)) {
+    ) && row.hover_pos().is_some_and(|pos| rect.contains(pos))
+    {
         row.clone().on_hover_text_at_pointer(value);
     }
-    ui.painter().with_clip_rect(rect).galley(
-        egui::pos2(x, rect.center().y - galley.size().y * 0.5),
-        galley,
-        ink,
-    );
 }
 
 /// The modifiers that were held for the primary-button click this frame.
@@ -254,6 +370,44 @@ mod tests {
             .into_iter()
             .map(str::to_owned)
             .collect()
+    }
+
+    #[test]
+    fn keyboard_reveal_reaches_the_last_virtual_row_without_building_the_list() {
+        use eframe::egui::{self, RawInput};
+        let ctx = egui::Context::default();
+        let ids = (0..10000).map(|i| i.to_string()).collect::<Vec<_>>();
+        let mut selection = Selection::default();
+        selection.sync("9999");
+        let mut last = 0;
+        for _ in 0..3 {
+            let _ = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(400., 280.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.;
+                    crate::scroll::PersistentVertical::new().show_rows(
+                        ui,
+                        28.,
+                        ids.len(),
+                        |ui, rows| {
+                            selection.reveal_virtual(ui, &ids, rows.start, 28.);
+                            assert!(rows.len() <= 12);
+                            last = rows.end;
+                            for _ in rows {
+                                ui.allocate_space(egui::vec2(100., 28.));
+                            }
+                        },
+                    );
+                },
+            );
+        }
+        assert_eq!(last, ids.len());
     }
 
     #[test]

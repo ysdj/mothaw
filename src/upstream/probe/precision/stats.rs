@@ -1,6 +1,5 @@
 use super::{
-    BASE_CROSS, BASE_DIFFERENT, BASE_SELF, FLOOR, MATCH, MISMATCH, SAMPLES, SPLIT_MIN, SPLIT_WARN,
-    Sample,
+    BASE_CROSS, BASE_DIFFERENT, BASE_SELF, MATCH, MISMATCH, SAMPLES, SPLIT_MIN, SPLIT_WARN, Sample,
     battery::{Answer, Cell, normalize},
 };
 use serde_json::{Value, json};
@@ -95,18 +94,7 @@ pub(super) fn consistency(split: Option<f64>) -> Option<bool> {
 }
 pub(super) fn compare(scores: &[f64]) -> Value {
     let jsd = mean(scores);
-    let verdict = match jsd {
-        Some(x) if scores.len() >= FLOOR => {
-            if x <= MATCH {
-                "match"
-            } else if x <= MISMATCH {
-                "uncertain"
-            } else {
-                "mismatch"
-            }
-        }
-        _ => "insufficient",
-    };
+    let verdict = super::verdict(jsd, scores.len());
     json!({"status":"measured","verdict":verdict,"mean_jsd":jsd,"comparable_cells":scores.len(),"thresholds":{"match":MATCH,"mismatch":MISMATCH},"baselines":{"sameModelSelf":BASE_SELF,"sameModelCrossProvider":BASE_CROSS,"differentModel":BASE_DIFFERENT}})
 }
 

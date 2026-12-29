@@ -125,6 +125,43 @@ impl PersistentVertical {
         }
         output
     }
+
+    /// A virtualised vertical list: only the rows inside the viewport are
+    /// laid out and drawn, so a table with thousands of rows costs the same
+    /// per frame as one with ten. `add_contents` receives the visible row
+    /// range. Mirrors [`egui::ScrollArea::show_rows`] over this capsule.
+    pub(crate) fn show_rows<R>(
+        self,
+        ui: &mut Ui,
+        row_height: f32,
+        total_rows: usize,
+        add_contents: impl FnOnce(&mut Ui, std::ops::Range<usize>) -> R,
+    ) -> egui::scroll_area::ScrollAreaOutput<R> {
+        let spacing = ui.spacing().item_spacing.y;
+        let pitch = row_height + spacing;
+        let mut add_contents = Some(add_contents);
+        self.show_viewport(ui, |ui, viewport| {
+            ui.set_height((pitch * total_rows as f32 - spacing).max(0.0));
+            let mut min_row = (viewport.min.y / pitch).floor() as usize;
+            let mut max_row = (viewport.max.y / pitch).ceil() as usize + 1;
+            if max_row > total_rows {
+                let diff = max_row.saturating_sub(min_row);
+                max_row = total_rows;
+                min_row = total_rows.saturating_sub(diff);
+            }
+            let y_min = ui.max_rect().top() + min_row as f32 * pitch;
+            let y_max = ui.max_rect().top() + max_row as f32 * pitch;
+            let rect = Rect::from_x_y_ranges(ui.max_rect().x_range(), y_min..=y_max);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |viewport_ui| {
+                viewport_ui.skip_ahead_auto_ids(min_row);
+                match add_contents.take() {
+                    Some(add_contents) => add_contents(viewport_ui, min_row..max_row),
+                    None => unreachable!("show_rows draws its rows once per call"),
+                }
+            })
+            .inner
+        })
+    }
 }
 
 #[derive(Clone, Default)]

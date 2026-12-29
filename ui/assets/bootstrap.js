@@ -9,7 +9,8 @@ const progress = document.getElementById('progress');
 const starting = en ? 'Checking access…' : '正在验证访问权限…';
 if (en) {
   document.documentElement.lang = 'en';
-  document.title = document.querySelector('h1').textContent = 'Sign in';
+  document.title = 'Young Router · Sign in';
+  document.querySelector('h1').textContent = 'Young Router';
   form.querySelector('label').textContent = 'Web admin key';
   submit.textContent = 'Sign in';
   retry.textContent = 'Retry';
@@ -82,6 +83,7 @@ async function loadUi() {
 
 async function authenticate(path, params) {
   error.textContent = '';
+  password.removeAttribute('aria-invalid');
   submit.disabled = true;
   try {
     const response = await fetch('/ipc/' + path, {
@@ -90,7 +92,10 @@ async function authenticate(path, params) {
     });
     if (response.status === 401) {
       status.textContent = '';
-      if (path === 'web/login') error.textContent = en ? 'Incorrect password.' : '密码错误。';
+      if (path === 'web/login') {
+        password.setAttribute('aria-invalid', 'true');
+        error.textContent = en ? 'Incorrect web admin key.' : '网页管理密钥不正确。';
+      }
       if (path === 'web/launch') error.textContent = en ? 'The launch link has expired.' : '启动链接已失效。';
       form.hidden = false;
       password.focus();

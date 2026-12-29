@@ -157,7 +157,7 @@ impl Dialog {
                     username,
                 );
                 ui.label(if english { "Password" } else { "密码" });
-                crate::settings::native_text_field(
+                crate::settings::secret_text_field(
                     ui,
                     "relay-login-password",
                     password,

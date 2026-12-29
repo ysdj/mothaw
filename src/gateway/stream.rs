@@ -1245,6 +1245,7 @@ pub(super) struct Delivery {
     pub gemini_sse: bool,
     pub native_gemini: bool,
     pub generation: Option<super::generation_runtime::StreamAdapter>,
+    pub workbuddy_chat: bool,
 }
 impl Delivery {
     pub fn body(self, mut up: reqwest::Response, mut pending: Vec<u8>) -> Body {
@@ -1292,6 +1293,7 @@ impl Delivery {
             gemini_sse,
             native_gemini,
             generation,
+            workbuddy_chat,
         } = self;
         if native_gemini {
             let held = std::sync::Arc::new(std::sync::Mutex::new(Some(permit)));
@@ -1509,7 +1511,13 @@ impl Delivery {
                             input_token_upper_bound,
                         ))
                         .flatten();
-                    let frame = normalized_frame.as_deref().unwrap_or(&pending[start..end]);
+                    let shaped_frame = (workbuddy_chat && wire == Wire::Chat)
+                        .then(|| super::workbuddy::normalize_chat_frame(&pending[start..end]))
+                        .flatten();
+                    let frame = shaped_frame
+                        .as_deref()
+                        .or(normalized_frame.as_deref())
+                        .unwrap_or(&pending[start..end]);
                     let placeholder_event = if wire == Wire::Responses && client_wire == Wire::Responses {
                         super::replay::frame_json(frame)
                     } else {
@@ -2198,7 +2206,9 @@ impl Delivery {
                                 },
                             )
                         } else {
-                            Some(pending[start..next].to_vec())
+                            let mut out = frame.to_vec();
+                            out.extend_from_slice(&pending[end..next]);
+                            Some(out)
                         };
                         let mut outputs = outgoing.map_or_else(Vec::new, |frame| {
                             if let Some(client) = &mut client {
@@ -2745,6 +2755,12 @@ impl Delivery {
                     yield Ok::<Bytes,io::Error>(output.into());
                 }
             } else if !pending.is_empty() {
+                let pending: Vec<u8> = if workbuddy_chat && wire == Wire::Chat {
+                    super::workbuddy::normalize_chat_frame(&pending)
+                        .unwrap_or(pending)
+                } else {
+                    pending
+                };
                 let outputs = if let Some(client) = &mut client {
                     client.push(&pending)
                 } else {

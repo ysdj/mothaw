@@ -3,23 +3,7 @@ use regex::Regex;
 use serde_json::{Value, json};
 use std::{collections::HashSet, sync::LazyLock};
 
-pub(super) fn wire(id: &str, kilo: bool) -> Wire {
-    static MUSE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?i)^muse[-_]?spark(?:$|[-_:.\s])").unwrap());
-    if kilo {
-        Wire::Chat
-    } else if MUSE.is_match(id.rsplit('/').next().unwrap_or(id)) {
-        Wire::Responses
-    } else if id == "union-alpha" {
-        Wire::Messages
-    } else {
-        Wire::Chat
-    }
-}
-
 fn free(id: &str) -> bool {
-    static FREE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?:^|[-_])free(?:$|[-_.])").unwrap());
     ALWAYS_FREE.contains(&id) || FREE.is_match(id)
 }
 
@@ -34,7 +18,7 @@ fn capabilities(id: &str) -> Option<(u64, u64, bool, &'static [&'static str])> {
     }
     let index = PATTERNS.matches(id).into_iter().next()?;
     let (_, context, output, images) = FAMILIES[index];
-    Some((context, output, images, &[]))
+    Some((context, output, images || VL.is_match(id), &[]))
 }
 fn positive(fields: &[&Value]) -> Option<u64> {
     fields.iter().find_map(|v| v.as_u64().filter(|n| *n > 0))
@@ -46,7 +30,6 @@ fn has(values: &Value, key: &str) -> bool {
 }
 
 pub(super) fn rows(payload: &Value, kilo: bool) -> anyhow::Result<Vec<Value>> {
-    static SUFFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\([^()]+\)\s*$").unwrap());
     let list = [payload, &payload["data"], &payload["models"]]
         .into_iter()
         .find_map(Value::as_array)
@@ -103,7 +86,7 @@ pub(super) fn rows(payload: &Value, kilo: bool) -> anyhow::Result<Vec<Value>> {
             )
         };
         if let Some((c, o, _, _)) = caps {
-            let adjust = if matches!(id, "deepseek-v4.1-flash-free" | "glm-5.3-flash-free") {
+            let adjust = if CEILINGS.contains(&id) {
                 u64::min
             } else {
                 u64::max
@@ -123,9 +106,6 @@ pub(super) fn rows(payload: &Value, kilo: bool) -> anyhow::Result<Vec<Value>> {
             caps.is_some_and(|c| c.2)
         } else {
             input.map_or(caps.is_some_and(|c| c.2), |v| {
-                static IMAGE: LazyLock<Regex> = LazyLock::new(|| {
-                    Regex::new(r"(?i)^image(?:/[a-z0-9][a-z0-9._+-]*)?$").unwrap()
-                });
                 v.as_array().is_some_and(|values| {
                     values
                         .iter()
@@ -218,4 +198,10 @@ fn channels_protocols_and_upstream_limits() {
     let rows=rows(&json!([{"id":"kilo-auto/free","isFree":true,"supported_parameters":["reasoning"]},{"id":"fake-free","isFree":false}]),true).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0]["x_ofm_efforts"], json!(["low", "medium", "high"]));
+}
+
+#[test]
+fn vision_family_respects_vl_suffix_but_not_an_unrelated_substring() {
+    assert!(capabilities("nemotron-new-vl-free").unwrap().2);
+    assert!(!capabilities("nemotron-new-vlog-free").unwrap().2);
 }

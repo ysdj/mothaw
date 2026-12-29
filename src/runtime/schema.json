@@ -646,7 +646,7 @@
   {
     "key": "YOUNG_ROUTER_CODEX_IMAGE_CONTEXT_FETCH",
     "category": "Attachment Context",
-    "label": "Codex image retrieval",
+    "label": "Codex attachment retrieval",
     "kind": "enum",
     "default": "auto",
     "options": [
@@ -656,10 +656,10 @@
       "http",
       "off"
     ],
-    "help": "Select how to retrieve omitted images. Audio and video use the original from the next replay.",
+    "help": "HTTP and stdio support retrieval by attachment ID. File paths apply to images. Other attachments use the next replay when tools are unavailable.",
     "category_zh": "附件上下文",
-    "label_zh": "Codex 图片取回方式",
-    "help_zh": "选择已省略图片的取回方式。音频和视频通过下一次历史回放取回。",
+    "label_zh": "Codex 附件取回方式",
+    "help_zh": "HTTP 和 stdio 支持按编号取回图片、音频和视频。文件路径适用于图片。没有取回工具时，音视频通过下一次历史回放恢复。",
     "unit_zh": ""
   },
   {

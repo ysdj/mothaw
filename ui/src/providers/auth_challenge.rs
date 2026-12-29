@@ -632,13 +632,17 @@ fn web_challenge(ui: &mut egui::Ui, window: &ChallengeWindow, english: bool) -> 
             let copied = window
                 .copied_code_until
                 .is_some_and(|until| Instant::now() < until);
-            if super::native_icon_button_sized(ui, "⧉", true, 28.)
-                .on_hover_text(if english {
+            if crate::kit::tool_button(
+                ui,
+                &shadcn_egui::icons::lucide::COPY,
+                if english {
                     "Copy code"
                 } else {
                     "复制设备码"
-                })
-                .clicked()
+                },
+                true,
+            )
+            .clicked()
             {
                 action = ChallengeAction::CopyCode;
             }
@@ -662,9 +666,13 @@ fn web_challenge(ui: &mut egui::Ui, window: &ChallengeWindow, english: bool) -> 
         {
             action = ChallengeAction::OpenBrowser;
         }
-        if super::native_icon_button_sized(ui, "⧉", true, 28.)
-            .on_hover_text(if english { "Copy link" } else { "复制链接" })
-            .clicked()
+        if crate::kit::tool_button(
+            ui,
+            &shadcn_egui::icons::lucide::COPY,
+            if english { "Copy link" } else { "复制链接" },
+            true,
+        )
+        .clicked()
         {
             action = ChallengeAction::CopyUrl;
         }
@@ -705,9 +713,14 @@ fn web_challenge(ui: &mut egui::Ui, window: &ChallengeWindow, english: bool) -> 
             action = ChallengeAction::OpenBrowser;
         }
         let loading = window.reload_request.is_some();
-        if super::native_icon_button_busy_sized(ui, "↻", !loading, loading, 30.)
-            .on_hover_text(if english { "Reload" } else { "重新加载" })
-            .clicked()
+        if crate::kit::busy_tool_button(
+            ui,
+            &shadcn_egui::icons::lucide::REFRESH_CW,
+            if english { "Reload" } else { "重新加载" },
+            !loading,
+            loading,
+        )
+        .clicked()
             || (!loading && ui.input(|i| i.key_pressed(egui::Key::Enter)))
         {
             action = ChallengeAction::Reload;

@@ -741,9 +741,10 @@ impl Catalog {
                 crate::scroll::PersistentVertical::new()
                     .id_salt("model-chooser-list")
                     .auto_shrink([false, false])
-                    .show(&mut child, |ui| {
-                        for index in &visible {
-                            let model = chooser.models[*index].clone();
+                    .show_rows(&mut child, ROW_HEIGHT, visible.len(), |ui, rows| {
+                        ui.spacing_mut().item_spacing.y = 0.;
+                        for position in rows {
+                            let model = &chooser.models[visible[position]];
                             let mut checked = chooser.selected.contains(&model.id);
                             let (row_rect, _) = ui.allocate_exact_size(
                                 Vec2::new(ui.available_width(), ROW_HEIGHT),

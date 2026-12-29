@@ -2,7 +2,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 app=target/YoungRouter.app
-python3 scripts/check_upstream_versions.py
+"${CARGO:-${HOME}/.cargo/bin/cargo}" run --quiet --locked --manifest-path src/upstream/check/Cargo.toml --target-dir target/upstream-check
 export YOUNG_ROUTER_UPSTREAMS_CHECKED=1
 sh scripts/build-web.sh
 "${CARGO:-${HOME}/.cargo/bin/cargo}" build --locked --release --features desktop

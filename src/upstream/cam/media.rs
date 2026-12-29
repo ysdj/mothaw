@@ -8,9 +8,10 @@ pub(super) enum Wire {
     Gemini,
 }
 
-fn inline(part: &Value, wire: Wire) -> Option<(&'static str, usize)> {
+fn inline(part: &Value, wire: Wire) -> Option<(&'static str, String, &str)> {
     let kind = part["type"].as_str().unwrap_or_default();
     let mut mime = "";
+    let mut format = part["format"].as_str();
     let mut data = None;
     for key in [
         "inlineData",
@@ -24,6 +25,7 @@ fn inline(part: &Value, wire: Wire) -> Option<(&'static str, usize)> {
         let source = &part[key];
         if let Some(value) = source["data"].as_str() {
             data = Some(value);
+            format = source["format"].as_str().or(format);
             mime = ["mimeType", "mime_type", "media_type"]
                 .iter()
                 .find_map(|field| source[*field].as_str())
@@ -73,7 +75,23 @@ fn inline(part: &Value, wire: Wire) -> Option<(&'static str, usize)> {
     {
         return None;
     }
-    Some((prefix, encoded.trim_end_matches('=').len() * 3 / 4))
+    let mime = if mime.contains('/') {
+        mime.to_owned()
+    } else {
+        let kind = if prefix == "AUD" { "audio" } else { "video" };
+        format!(
+            "{kind}/{}",
+            format.unwrap_or(if kind == "audio" { "wav" } else { "mp4" })
+        )
+    };
+    if mime.len() > 128
+        || !mime
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"/._+-".contains(&b))
+    {
+        return None;
+    }
+    Some((prefix, mime, encoded))
 }
 
 fn parts(item: &Value) -> &[Value] {
@@ -107,7 +125,10 @@ fn request_ids(items: &[Value]) -> HashSet<String> {
     requested_attachment_ids(&text).into_iter().collect()
 }
 
-struct Policy<'a> {
+struct Policy<'a, 'b> {
+    edits: Vec<(&'b mut Value, Value)>,
+    cache: Option<&'a media_cache::Cache>,
+    records: serde_json::Map<String, Value>,
     wire: Wire,
     options: RewriteOptions,
     selection: &'a ImageSelection,
@@ -115,10 +136,9 @@ struct Policy<'a> {
     current: usize,
     requested: HashSet<String>,
     seen: [usize; 3],
-    changed: bool,
 }
-impl Policy<'_> {
-    fn visit(&mut self, part: &mut Value, turn: usize, tool: bool, answered: bool) {
+impl<'b> Policy<'_, 'b> {
+    fn visit(&mut self, part: &'b mut Value, turn: usize, tool: bool, answered: bool) {
         let function = ["functionResponse", "function_response"]
             .into_iter()
             .find(|k| part.get(*k).is_some());
@@ -137,9 +157,10 @@ impl Policy<'_> {
             }
             return;
         }
-        let Some((prefix, size)) = inline(part, self.wire) else {
+        let Some((prefix, mime, encoded)) = inline(part, self.wire) else {
             return;
         };
+        let size = encoded.trim_end_matches('=').len() * 3 / 4;
         let serial = &mut self.seen[match prefix {
             "AUD" => 0,
             "VID" => 1,
@@ -149,7 +170,7 @@ impl Policy<'_> {
         let id = format!("{prefix}-{serial:03}");
         if turn == 0
             || !answered
-            || self.requested.contains(&id)
+            || self.requested.remove(&id)
             || self.selection.pinned.contains(&id)
         {
             return;
@@ -163,18 +184,30 @@ impl Policy<'_> {
         {
             return;
         }
-        let text = format!(
-            "[Attachment {id} | turn {turn} | {size} bytes omitted. To retrieve it on the next replay write \"need {id}\" on its own line.]"
-        );
-        *part = match self.wire {
+        if self.cache.is_some() {
+            self.records
+                .insert(id.clone(), json!({"mime":mime,"data":encoded}));
+        }
+        let text = if let Some(cache) = self.cache.filter(|c| c.tool) {
+            format!(
+                "[Attachment {id} | turn {turn} | {size} bytes omitted. Use view_attachment_by_id with threadId=\"{}\" and ids=[\"{id}\"].]",
+                cache.thread
+            )
+        } else {
+            format!(
+                "[Attachment {id} | turn {turn} | {size} bytes omitted. To retrieve it on the next replay write \"need {id}\" on its own line.]"
+            )
+        };
+        let replacement = match self.wire {
             Wire::Responses => json!({"type":"input_text","text":text}),
             Wire::Messages => json!({"type":"text","text":text}),
             Wire::Gemini => json!({"text":text}),
         };
-        self.changed = true;
+        self.edits.push((part, replacement));
     }
 }
 
+#[cfg(test)]
 pub(super) fn rewrite(
     items: &mut [Value],
     wire: Wire,
@@ -183,6 +216,18 @@ pub(super) fn rewrite(
     automatic: bool,
     selection: &ImageSelection,
 ) -> bool {
+    rewrite_cached(items, wire, starts, options, automatic, selection, None)
+}
+
+pub(super) fn rewrite_cached(
+    items: &mut [Value],
+    wire: Wire,
+    starts: &HashSet<usize>,
+    options: RewriteOptions,
+    automatic: bool,
+    selection: &ImageSelection,
+    cache: Option<&media_cache::Cache>,
+) -> bool {
     if starts.is_empty() {
         return false;
     }
@@ -190,6 +235,8 @@ pub(super) fn rewrite(
         .iter()
         .rposition(|item| matches!(item["role"].as_str(), Some("assistant" | "model")));
     let mut policy = Policy {
+        cache,
+        records: Default::default(),
         wire,
         options,
         selection,
@@ -197,7 +244,7 @@ pub(super) fn rewrite(
         current: starts.len(),
         requested: request_ids(items),
         seen: [0; 3],
-        changed: false,
+        edits: Vec::new(),
     };
     let mut turn = 0;
     for (index, item) in items.iter_mut().enumerate() {
@@ -220,8 +267,13 @@ pub(super) fn rewrite(
         {
             continue;
         }
-        for field in ["content", "output", "parts"] {
-            if let Some(blocks) = item.get_mut(field).and_then(Value::as_array_mut) {
+        let Some(fields) = item.as_object_mut() else {
+            continue;
+        };
+        for (field, value) in fields.iter_mut() {
+            if matches!(field.as_str(), "content" | "output" | "parts")
+                && let Some(blocks) = value.as_array_mut()
+            {
                 for block in blocks {
                     policy.visit(
                         block,
@@ -233,7 +285,87 @@ pub(super) fn rewrite(
             }
         }
     }
-    policy.changed
+    let Policy {
+        edits,
+        records,
+        requested,
+        ..
+    } = policy;
+    if let Some(cache) = cache
+        && !records.is_empty()
+        && cache.write(records).is_err()
+    {
+        return false;
+    }
+    let mut changed = !edits.is_empty();
+    for (part, replacement) in edits {
+        *part = replacement;
+    }
+    if let Some(cache) = cache
+        && !requested.is_empty()
+        && let Some(&last) = starts.iter().max()
+    {
+        changed |= restore(cache, wire, &mut items[last], requested);
+    }
+    changed
+}
+fn restore(
+    cache: &media_cache::Cache,
+    wire: Wire,
+    item: &mut Value,
+    requested: HashSet<String>,
+) -> bool {
+    let Some(doc) = cache.read() else {
+        return false;
+    };
+    let field = if matches!(wire, Wire::Gemini) {
+        "parts"
+    } else {
+        "content"
+    };
+    let mut requested = Vec::from_iter(requested);
+    requested.sort();
+    let mut changed = false;
+    for id in requested {
+        if id.starts_with("IMG-") {
+            continue;
+        }
+        let record = &doc["media"][&id];
+        if now_seconds().saturating_sub(record["at"].as_u64().unwrap_or(0)) > MAX_AGE_SECONDS {
+            continue;
+        }
+        let (Some(mime), Some(data)) = (record["mime"].as_str(), record["data"].as_str()) else {
+            continue;
+        };
+        let Some((kind, format)) = mime.split_once('/') else {
+            continue;
+        };
+        let url = || format!("data:{mime};base64,{data}");
+        let part = match wire {
+            Wire::Gemini => json!({"inlineData":{"mimeType":mime,"data":data}}),
+            Wire::Messages if cache.client == "claude" => {
+                json!({"type":kind,"source":{"type":"base64","media_type":mime,"data":data}})
+            }
+            _ if kind == "audio" => {
+                json!({"type":"input_audio","input_audio":{"data":data,"format":format}})
+            }
+            Wire::Responses => json!({"type":"input_video","video_url":url()}),
+            Wire::Messages => json!({"type":"video_url","video_url":{"url":url()}}),
+        };
+        if let Some(text) = item[field].as_str() {
+            let kind = if matches!(wire, Wire::Responses) {
+                "input_text"
+            } else {
+                "text"
+            };
+            item[field] = json!([{"type":kind,"text":text}]);
+        }
+        if let Some(content) = item[field].as_array_mut() {
+            content.push(part);
+            changed = true;
+        }
+    }
+    changed
 }
 
 #[cfg(test)]

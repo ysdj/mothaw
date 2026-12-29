@@ -1,0 +1,15 @@
+[package]
+name = "yr-upstream-check"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+flate2 = "1"
+json5 = "1"
+regex = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
+tar = { version = "0.4", default-features = false }
+tempfile = "3"
+ureq = "2.12"

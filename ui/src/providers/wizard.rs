@@ -2220,7 +2220,9 @@ impl Wizard {
         if self.open {
             self.relay.show_overlays(ctx, api);
         }
-        self.poll(api)
+        // The poll at the top of `show` already ran this frame; a second
+        // full poll repeated every relay probe and projection for nothing.
+        self.take_outcome()
     }
 
     fn begin_relay_provider_create(&mut self, api: &mut Api, add_models: bool, import_key: bool) {
@@ -3575,6 +3577,7 @@ impl Wizard {
         if draw_link_button(
             ui,
             refresh_rect,
+            "refresh-models",
             refresh_label,
             !wizard_busy && self.model_operation_target(),
         )
@@ -3692,7 +3695,11 @@ impl Wizard {
             let row = Rect::from_min_size(Pos2::new(form_x, y), Vec2::new(form_width, 24.));
             let mut checked = self.selected_manual.contains(&model.id);
             let label = model.name.clone();
-            let response = super::native_checkbox(ui, &mut checked, &label, !wizard_busy);
+            // Place the checkbox at the row's own rect: allocated from the
+            // body's cursor it stacked at the dialog's top-left instead.
+            let response = place(ui, row, |ui| {
+                super::native_checkbox(ui, &mut checked, &label, !wizard_busy)
+            });
             response.widget_info(|| {
                 egui::WidgetInfo::selected(
                     egui::WidgetType::Checkbox,
@@ -3722,6 +3729,7 @@ impl Wizard {
             if draw_link_button(
                 ui,
                 remove_rect,
+                ("remove-manual-model", model.id),
                 if en { "Remove" } else { "移除" },
                 !wizard_busy,
             )
@@ -3810,6 +3818,7 @@ impl Wizard {
             if draw_link_button(
                 ui,
                 add_rect,
+                "add-pending-model",
                 if en {
                     "Add to pending list"
                 } else {
@@ -4071,10 +4080,17 @@ impl Wizard {
             && self.selected_model_count() == 0;
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, 0., ui.tokens().background);
-        if ui.ctx().input(|input| input.key_pressed(egui::Key::Escape)) && busy.close_enabled() {
+        // While a dropdown is open, Escape and Enter belong to the popup:
+        // closing it must not close the wizard or advance the step.
+        let popup_open = egui::Popup::is_any_open(ui.ctx());
+        if !popup_open
+            && ui.ctx().input(|input| input.key_pressed(egui::Key::Escape))
+            && busy.close_enabled()
+        {
             *action = WizardAction::Close;
         }
-        if ui.ctx().input(|input| input.key_pressed(egui::Key::Enter))
+        if !popup_open
+            && ui.ctx().input(|input| input.key_pressed(egui::Key::Enter))
             && !primary_hidden
             && busy.primary_enabled(model_needs_pick)
         {
@@ -4479,8 +4495,17 @@ fn draw_footer_button(
     response
 }
 
-fn draw_link_button(ui: &mut egui::Ui, rect: Rect, label: &str, enabled: bool) -> egui::Response {
-    super::native_navigation_link(ui, rect, ("wizard-link", label), label, label, enabled)
+/// A link-style action. `salt` must be unique among the links alive in one
+/// frame: egui keeps one rect per id, so a shared id (the label, as before)
+/// made every row after the first unclickable.
+fn draw_link_button(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    salt: impl std::hash::Hash,
+    label: &str,
+    enabled: bool,
+) -> egui::Response {
+    super::native_navigation_link(ui, rect, ("wizard-link", salt), label, label, enabled)
 }
 
 fn operation_summary(value: &Value) -> Value {

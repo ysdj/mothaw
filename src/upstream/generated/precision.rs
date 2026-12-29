@@ -9,3 +9,9 @@ const SAMPLES: usize = 10;
 const BASE_SELF: f64 = 0.14;
 const BASE_CROSS: f64 = 0.227;
 const BASE_DIFFERENT: f64 = 0.463;
+fn verdict(jsd:Option<f64>,cells:usize)->&'static str {
+    if jsd.is_none() || cells < FLOOR {return "insufficient";}
+    if jsd.is_some_and(|x|x <= MATCH) {return "match";}
+    if jsd.is_some_and(|x|x <= MISMATCH) {return "uncertain";}
+    "mismatch"
+}

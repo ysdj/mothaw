@@ -60,7 +60,7 @@ impl Editor {
         let ((), viewport_closed) = viewport.show(ctx, |ui, _| {
             ui.add_enabled_ui(!busy, |ui| self.form.show(ui, english));
             if let Some(message) = self.form.save.error.as_deref() {
-                ui.colored_label(ui.visuals().error_fg_color, message);
+                ui.colored_label(ui.tokens().destructive, message);
             }
             ui.separator();
             ui.horizontal_wrapped(|ui| {

@@ -29,10 +29,9 @@ impl Providers {
             .sync(provider_id, model, inherited_concurrency);
         let integration = self
             .integration_models
-            .as_ref()
+            .as_deref()
             .filter(|_| self.integration_models_provider == provider_id);
-        let all_accounts = projection::relay_accounts(&api.snapshot);
-        let stations = projection::relay_stations(&api.snapshot, &all_accounts);
+        let (all_accounts, stations) = self.relay_projection.refresh(&api.snapshot);
         let station_accounts = projection::provider_accounts(provider, &all_accounts, &stations);
         let provided_rows = projection::provided_rows(provider, &station_accounts, english);
         let slots = projection::key_slots(provider);
@@ -1060,7 +1059,7 @@ impl Providers {
             },
         );
         if let Some(error) = &self.route_edit.error {
-            ui.colored_label(ui.visuals().error_fg_color, error);
+            ui.colored_label(ui.tokens().destructive, error);
         }
         self.route_edit.show_note(ui.ctx(), api);
     }

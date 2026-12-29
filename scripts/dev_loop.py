@@ -166,7 +166,8 @@ def run():
             return sync_installed(pid, None)
     desktop = not args.isolated or args.action == "desktop" or args.desktop
     build = [os.getenv("CARGO", "cargo"), "build", "--locked", "--bin", "young-router-rust"]
-    subprocess.run([sys.executable, "scripts/check_upstream_versions.py"], check=True)
+    subprocess.run([build[0], "run", "--locked", "--quiet", "--manifest-path",
+                    "src/upstream/check/Cargo.toml", "--target-dir", "target/upstream-check"], check=True)
     if args.web:
         subprocess.run(["sh", "scripts/build-web.sh"], check=True,
                        env={**os.environ, "YOUNG_ROUTER_UPSTREAMS_CHECKED": "1"})

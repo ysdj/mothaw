@@ -79,6 +79,7 @@ mod video_status;
 mod vision;
 mod web_search_native;
 pub(crate) mod websocket;
+mod workbuddy;
 
 async fn with_deadline<T>(
     deadline: Option<tokio::time::Instant>,
@@ -1599,6 +1600,18 @@ async fn serve_inner(
             client_body = prepared;
         }
     }
+    // WorkBuddy's gateways refuse a non-streaming chat request, so a
+    // non-streaming client is always served by collecting the upstream stream,
+    // the way the Python worker aggregated it, regardless of the global toggle.
+    let buddy_chat_request = client_wire == Wire::Chat
+        && operation == "chat/completions"
+        && cfg.routes.iter().any(|route| {
+            route.name == name
+                && route
+                    .managed_provider
+                    .as_deref()
+                    .is_some_and(|provider| crate::workbuddy::PROVIDERS.contains(&provider))
+        });
     let auto_stream = !streaming
         && matches!(operation, "messages" | "chat/completions" | "responses")
         && gemini_client.is_none()
@@ -1610,7 +1623,7 @@ async fn serve_inner(
         && !client_body["modalities"]
             .as_array()
             .is_some_and(|values| values.iter().any(|value| value != "text"))
-        && app.settings.auto_stream_non_streaming();
+        && (app.settings.auto_stream_non_streaming() || buddy_chat_request);
     let timers =
         stream::Timers::new_cached(&app.settings, &mut client_body, streaming || auto_stream);
     let gemini_log_body = gemini_client
@@ -1811,6 +1824,7 @@ async fn serve_inner(
                 let mut encrypted_replay_retried = false;
                 let mut agent_message_items_retried = false;
                 let mut browser_compatible_headers_retried = false;
+                let mut workbuddy_channel_gate_retried = false;
                 let mut state_replay_retry: Option<Value> = None;
                 let retry_targets =
                     crate::responses_request::RetryTargetConstraints::from_request(&client_body);
@@ -2426,6 +2440,7 @@ async fn serve_inner(
                         }
                         let mut image_bridge = false;
                         let mut thinking_retry = None;
+                        let mut workbuddy_channel_retry: Option<Value> = None;
                         let mut replay_elided = false;
                         let mut forced_choice_retried = false;
                         let mut function_tool_schema_compat_retried = false;
@@ -2865,6 +2880,8 @@ async fn serve_inner(
                             }
                             let mut translated = if let Some(repaired) = thinking_retry.take() {
                                 repaired
+                            } else if let Some(repaired) = workbuddy_channel_retry.take() {
+                                repaired
                             } else if let Some(repaired) = state_replay_retry.clone() {
                                 repaired
                             } else if image_bridge {
@@ -3243,6 +3260,18 @@ async fn serve_inner(
                             if collect_stream {
                                 auto_stream::prepare(&mut translated, wire);
                             }
+                            // The WorkBuddy chat wire enforces rules an
+                            // OpenAI-compatible client does not know; shape the
+                            // final upstream body the way the staged library did.
+                            let buddy_chat_send = buddy.is_some()
+                                && wire == Wire::Chat
+                                && !image_bridge
+                                && !media
+                                && !direct
+                                && !native_operation;
+                            if buddy_chat_send {
+                                workbuddy::prepare_chat_body(&mut translated);
+                            }
                             if let Some((provider, _, runtime)) = free_model && !image_bridge && !media && !direct && !native_operation {
                                 if let Err(status) = runtime.prepare(provider, upstream_model, wire, &mut translated).await {
                                     return (status,Json(json!({"error":{"message":"Our Free Model catalog does not provide this model"}}))).into_response();
@@ -3329,6 +3358,22 @@ async fn serve_inner(
                             let mut builder = app.client.request(method.clone(), request_url);
                             let mut upstream_stream = is_stream;
                             let mut wire_tool_choice = None;
+                            // The library's chat identity headers, computed
+                            // before the generic defaults so those defer to it.
+                            let buddy_identity_headers: Vec<(String, String)> = if buddy_chat_send {
+                                workbuddy::chat_headers(
+                                    buddy == Some(crate::workbuddy::GLOBAL),
+                                    workbuddy::stable_conversation_id(&translated),
+                                )
+                            } else {
+                                Vec::new()
+                            };
+                            let buddy_header = |name: &str| {
+                                buddy_identity_headers
+                                    .iter()
+                                    .find(|(key, _)| key == name)
+                                    .map(|(_, value)| value.as_str())
+                            };
                             builder = if let Some(native) = native_gemini.as_ref() {
                                 builder.json(native.body())
                             } else if json_attempt
@@ -3386,6 +3431,7 @@ async fn serve_inner(
                                 for (k, v) in &headers {
                                     let n = k.as_str();
                                     if response_header_names.contains(&n.to_ascii_lowercase())
+                                        || buddy_header(&n.to_ascii_lowercase()).is_some()
                                         || ((wire != client_wire || legacy || video)
                                         && n == "accept-encoding")
                                         || n.eq_ignore_ascii_case("host")
@@ -3435,15 +3481,21 @@ async fn serve_inner(
                                 } else {
                                     if !headers.contains_key("accept")
                                         && !response_header_names.contains("accept")
+                                        && buddy_header("accept").is_none()
                                     {
                                         builder = builder.header("accept", browser_compat::ACCEPT);
                                     }
-                                    if !headers.contains_key("accept-language") {
+                                    if !headers.contains_key("accept-language")
+                                        && buddy_header("accept-language").is_none()
+                                    {
                                         builder = builder
                                             .header("accept-language", "zh-CN,zh;q=0.9,en;q=0.8");
                                     }
                                 }
-                                if browser_headers_forced {
+                                if buddy_header("user-agent").is_some() {
+                                    // The WorkBuddy identity below carries the
+                                    // official client UA; no browser shaping.
+                                } else if browser_headers_forced {
                                     let user_agent = incoming_user_agent
                                         .filter(|value| {
                                             browser_compat::is_browser_compatible_user_agent(value)
@@ -3504,6 +3556,9 @@ async fn serve_inner(
                                 }
                                 if let Some(account_id) = &account_id {
                                     builder = builder.header("ChatGPT-Account-Id", account_id);
+                                }
+                                for (name, value) in &buddy_identity_headers {
+                                    builder = builder.header(name.as_str(), value.as_str());
                                 }
                             }
                             let bridge_timeout = image_bridge
@@ -3615,7 +3670,7 @@ async fn serve_inner(
                             }
                             if collect_stream && status.is_success() && sse {
                                 up_headers.insert("content-type", axum::http::HeaderValue::from_static("application/json"));
-                                match auto_stream::read(&mut up, wire, deadline, timers.gap(), &request_attempt).await {
+                                match auto_stream::read(&mut up, wire, deadline, timers.gap(), &request_attempt, buddy_chat_send).await {
                                     Ok(bytes) => checked_json = Some(Ok(bytes)),
                                     Err((code, bytes)) => {
                                         status = code;
@@ -3693,6 +3748,30 @@ async fn serve_inner(
                                     consumed_error_body = Some(bytes);
                                 }
                                 let bytes = consumed_error_body.as_deref().unwrap_or_default();
+                                // A channel-gate refusal earns one rescue on the
+                                // same route: every system opening moves behind
+                                // the neutral head, whatever it opens with.
+                                if buddy_chat_send
+                                    && !workbuddy_channel_gate_retried
+                                    && status.as_u16() == 400
+                                    && workbuddy::channel_gate_refusal(&String::from_utf8_lossy(bytes))
+                                    && let Some(rescued) = workbuddy::force_system_head(&translated)
+                                {
+                                    workbuddy_channel_gate_retried = true;
+                                    workbuddy_channel_retry = Some(rescued);
+                                    app.activity.record(
+                                        "route-trace",
+                                        codex_contract::route_trace(
+                                            &client_body,
+                                            "workbuddy_channel_gate_rescue_start",
+                                            json!({
+                                                "deployment_id": route.id,
+                                                "route_key": route.info.get("route_key").cloned().unwrap_or(Value::Null),
+                                            }),
+                                        ),
+                                    );
+                                    continue;
+                                }
                                 if learned == Some(wire) && wire != client_wire {
                                     forget_protocol_fallback(&app.settings, route, client_wire);
                                 }
@@ -6515,6 +6594,7 @@ async fn serve_inner(
                                             && native_gemini.is_none(),
                                         native_gemini: native_gemini.is_some(),
                                         generation,
+                                        workbuddy_chat: buddy_chat_send,
                                     }
                                     .body(up, prefix)
                                 } else if fake_stream_active {

@@ -136,17 +136,24 @@ pub(super) async fn handle(
         return expected_object_response("gemini");
     }
     *parsed = true;
-    if path == "v1internal:countTokens"
-        || (path.starts_with("v1beta/models/") && path.ends_with(":countTokens"))
-    {
-        return Json(json!({"totalTokens":body.to_string().len().div_ceil(4)})).into_response();
-    }
-    let internal = path == "v1internal:streamGenerateContent";
+    let count = path == "v1internal:countTokens"
+        || (path.starts_with("v1beta/models/") && path.ends_with(":countTokens"));
+    let internal = matches!(
+        path.as_str(),
+        "v1internal:streamGenerateContent" | "v1internal:countTokens"
+    );
+    let suffix = if count {
+        ":countTokens"
+    } else {
+        ":streamGenerateContent"
+    };
     let id = if internal {
-        body["model"].as_str()
+        body["model"]
+            .as_str()
+            .or_else(|| body["request"]["model"].as_str())
     } else {
         path.strip_prefix("v1beta/")
-            .and_then(|s| s.strip_suffix(":streamGenerateContent"))
+            .and_then(|s| s.strip_suffix(suffix))
     };
     let Some(model) = id.and_then(|id| {
         catalog
@@ -163,8 +170,28 @@ pub(super) async fn handle(
     if internal && body["request"].is_object() {
         body = body["request"].take();
     }
+    if count && body["generateContentRequest"].is_object() {
+        body = body["generateContentRequest"].take();
+    }
     crate::image_context::rewrite_native_media(&app, &mut body);
     body["model"] = model.clone().into();
+    if count {
+        let chat = match gemini_adapter::to_chat_request(&body, model, Default::default()) {
+            Ok(chat) => chat,
+            Err(error) => {
+                return (StatusCode::BAD_REQUEST, Json(error.error_body())).into_response();
+            }
+        };
+        return match tokio::task::spawn_blocking(move || {
+            context_window::measured_input_tokens(&chat)
+        })
+        .await
+        {
+            Ok(Some(total)) => Json(json!({"totalTokens":total})).into_response(),
+            Ok(None) => StatusCode::BAD_REQUEST.into_response(),
+            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
+    }
     let mut builder = Request::post("/v1beta/models/antigravity:streamGenerateContent")
         .header("content-type", "application/json")
         .header("x-young-router-client", "antigravity");

@@ -3,6 +3,8 @@ mod assistant;
 #[cfg(target_os = "macos")]
 mod deep_link;
 mod editor;
+#[allow(dead_code)] // shared control layer; call sites move over file by file
+mod kit;
 mod language;
 #[cfg(target_os = "macos")]
 mod native_relay_login;
@@ -35,6 +37,10 @@ pub(crate) const UI_FONT_SIZE: f32 = 13.;
 pub(crate) const UI_TIP_FONT_SIZE: f32 = 12.;
 pub(crate) const SOURCE_LIST_FONT_SIZE: f32 = 13.5;
 pub(crate) const PAGE_TITLE_FONT_SIZE: f32 = 15.;
+/// The app size of a shadcn `Select` that fits the status bar (24 pt).
+pub(crate) const STATUS_SELECT_SIZE: shadcn_egui::style::AppVariant<
+    shadcn_egui::components::select::SelectSize,
+> = shadcn_egui::components::select::SelectSize::app("status-bar");
 
 pub(crate) trait SemiboldText {
     fn semibold(self) -> Self;
@@ -146,8 +152,8 @@ impl Nav {
             (Self::Providers, false) => "供应商与模型",
             (Self::Runtime, true) => "Runtime",
             (Self::Runtime, false) => "运行时",
-            (Self::External, true) => "External",
-            (Self::External, false) => "外部",
+            (Self::External, true) => "External clients",
+            (Self::External, false) => "外部客户端",
             (Self::Sync, true) => "Backup and sync",
             (Self::Sync, false) => "备份与同步",
             (Self::Activity, true) => "Tasks and logs",
@@ -162,44 +168,6 @@ impl Nav {
             Self::External => Page::Codex,
             Self::Sync => Page::Webdav,
             Self::Activity => Page::Logs,
-        }
-    }
-}
-impl Page {
-    fn title(self, english: bool) -> &'static str {
-        if english {
-            return match self {
-                Self::Routes => "Routes",
-                Self::General => "General",
-                Self::Providers => "Providers",
-                Self::Webdav => "WebDAV sync",
-                Self::Runtime => "Runtime settings",
-                Self::Codex => "Codex settings",
-                Self::Claude => "Claude settings",
-                Self::Data => "Import",
-                Self::Export => "Export",
-                Self::Antigravity => "Antigravity settings",
-                Self::Pi => "Pi settings",
-                Self::Dsh => "DSH settings",
-                Self::OpenCode => "OpenCode settings",
-                Self::Logs => "Logs",
-            };
-        }
-        match self {
-            Self::Routes => "路由",
-            Self::General => "常规",
-            Self::Providers => "供应商",
-            Self::Webdav => "WebDAV 同步",
-            Self::Runtime => "运行设置",
-            Self::Codex => "Codex 设置",
-            Self::Claude => "Claude 设置",
-            Self::Data => "导入",
-            Self::Export => "导出",
-            Self::Antigravity => "Antigravity 设置",
-            Self::Pi => "Pi 设置",
-            Self::Dsh => "DSH 设置",
-            Self::OpenCode => "OpenCode 设置",
-            Self::Logs => "运行日志",
         }
     }
 }
@@ -220,19 +188,16 @@ fn style_picker(ui: &mut egui::Ui) {
 
 fn logout_button(ui: &mut egui::Ui, english: bool) -> egui::Response {
     let label = if english { "Sign out" } else { "退出登录" };
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(32.), egui::Sense::click());
-    if response.hovered() || response.has_focus() {
-        ui.painter().rect_filled(rect, 6., ui.tokens().accent);
-    }
-    shadcn_egui::components::icon::paint_icon(
-        ui.painter(),
-        rect.shrink(7.),
+    let response = kit::icon_button(
+        ui,
         &shadcn_egui::icons::lucide::LOG_OUT,
-        ui.tokens().foreground,
-        1.6,
+        label,
+        shadcn_egui::components::button::ButtonSize::IconSm,
+        true,
+        false,
     );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
-    response.on_hover_text(label)
+    kit::tooltip(ui, &response, label);
+    response
 }
 
 fn section_tabs(ui: &mut egui::Ui, id: &str, selected: &mut usize, labels: &[&str]) {
@@ -250,19 +215,15 @@ fn section_tabs(ui: &mut egui::Ui, id: &str, selected: &mut usize, labels: &[&st
     if width <= ui.available_width() {
         ui.add(shadcn_egui::components::tabs::Tabs::new(selected, labels));
     } else {
-        ui.scope(|ui| {
-            ui.spacing_mut().interact_size.y = 32.;
-            style_picker(ui);
-            egui::ComboBox::from_id_salt(id)
-                .width(ui.available_width().min(440.))
-                .icon(providers::native_picker_icon)
-                .selected_text(labels[*selected])
-                .show_ui(ui, |ui| {
-                    for (index, label) in labels.iter().enumerate() {
-                        ui.selectable_value(selected, index, *label);
-                    }
-                });
-        });
+        kit::select(
+            ui,
+            id,
+            selected,
+            labels,
+            ui.available_width().min(440.),
+            true,
+            shadcn_egui::components::select::SelectSize::Sm,
+        );
     }
 }
 
@@ -339,60 +300,35 @@ fn line_tabs(ui: &mut egui::Ui, selected: &mut usize, labels: &[&str]) {
     });
 }
 
-/// The pane of a page that switches between several views: a shadcn
-/// `Tabs` bar pinned to the top, a separator, and the selected view below.
-/// A detail view names itself in the active tab, so it does not repeat
-/// its title.
-fn settings_shell<T: Clone + PartialEq>(
+/// Resolve the active tab before drawing its body so both change in the same pass.
+fn settings_tabs<T: Clone + PartialEq>(
     ui: &mut egui::Ui,
-    rows: &[(T, String)],
-    selected: T,
-    add_detail: impl FnOnce(&mut egui::Ui),
+    id: &str,
+    rows: &[(T, impl AsRef<str>)],
+    selected: &T,
 ) -> T {
-    let mut selected = selected;
-    let area = ui.max_rect();
-    if cfg!(target_arch = "wasm32") && area.width() < 760. {
-        let labels = rows
-            .iter()
-            .map(|(_, label)| label.as_str())
-            .collect::<Vec<_>>();
-        let mut index = rows
-            .iter()
-            .position(|(value, _)| *value == selected)
-            .unwrap_or_default();
-        let inset = if area.width() >= 700. { 32 } else { 8 };
-        egui::Frame::NONE
-            .inner_margin(egui::Margin::symmetric(inset, 4))
-            .show(ui, |ui| {
-                section_tabs(ui, "settings-tabs", &mut index, &labels)
-            });
-        selected = rows[index].0.clone();
-        ui.add_space(8.);
-        add_detail(ui);
-        return selected;
-    }
     let mut index = rows
         .iter()
-        .position(|(value, _)| *value == selected)
+        .position(|(value, _)| value == selected)
         .unwrap_or_default();
-    if !rows.is_empty() {
-        let labels: Vec<&str> = rows.iter().map(|(_, label)| label.as_str()).collect();
-        egui::Frame::NONE
-            .inner_margin(egui::Margin {
-                left: 24,
-                right: 24,
-                top: 8,
-                bottom: 4,
-            })
-            .show(ui, |ui| {
+    let labels = rows
+        .iter()
+        .map(|(_, label)| label.as_ref())
+        .collect::<Vec<_>>();
+    let gutter = kit::page_inset(ui.available_width()).left;
+    egui::Frame::NONE
+        .inner_margin(egui::Margin::symmetric(gutter, 4))
+        .show(ui, |ui| {
+            if ui.available_width() < 500. {
+                section_tabs(ui, id, &mut index, &labels);
+            } else {
                 line_tabs(ui, &mut index, &labels);
-            });
-        ui.add(shadcn_egui::components::separator::Separator::new());
-        selected = rows[index].0.clone();
-    }
-    add_detail(ui);
-    selected
+            }
+        });
+    kit::divider(ui);
+    rows[index].0.clone()
 }
+
 fn icon(ctx: &egui::Context, name: &str, bytes: &[u8]) -> egui::TextureHandle {
     let rgba = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
         .expect("embedded icon")
@@ -484,9 +420,9 @@ impl YoungApp {
             tray: None,
         }
     }
-    fn login(&mut self, ctx: &egui::Context) {
+    fn login(&mut self, root: &mut egui::Ui) {
         let en = self.api.english();
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show_inside(root, |ui| {
             ui.vertical_centered(|ui| {
                 ui.add_space(((ui.available_height() - 210.) * 0.5).max(0.));
                 ui.heading(
@@ -496,11 +432,15 @@ impl YoungApp {
                 );
                 ui.add_space(16.);
                 let width = ui.available_width().min(280.);
-                let r = ui.add(
-                    egui::TextEdit::singleline(&mut self.password)
-                        .hint_text(if en { "Admin key" } else { "管理密钥" })
-                        .vertical_align(egui::Align::Center)
-                        .desired_width(width),
+                let r = kit::text_field(
+                    ui,
+                    "login-admin-key",
+                    &mut self.password,
+                    width,
+                    !self.api.busy,
+                    if en { "Admin key" } else { "管理密钥" },
+                    false,
+                    true,
                 );
                 let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 ui.add_space(8.);
@@ -750,30 +690,26 @@ impl YoungApp {
         }
         ctx.request_repaint();
     }
-    fn app(&mut self, ctx: &egui::Context) {
-        let english = self.api.english();
-        let tokens = ctx.tokens();
-        let icon_stroke = shadcn_egui::Theme::current(ctx).metrics.icon_stroke;
-        let previous_page = self.page;
-        if let Some(page) = ctx
-            .data_mut(|data| data.remove_temp::<String>(egui::Id::new("young-router-provider-tab")))
-        {
-            self.page = if page == "routes" {
-                Page::Routes
-            } else {
-                Page::Providers
-            };
-        }
-        if page_change_clears_message(previous_page, self.page) {
+    fn navigate(&mut self, nav: Nav) {
+        if self.nav != nav {
+            self.nav = nav;
+            self.page = nav.initial_page();
             self.api.clear_message();
         }
+    }
+
+    fn app(&mut self, root: &mut egui::Ui) {
+        let context = root.ctx().clone();
+        let ctx = &context;
+        let english = self.api.english();
+        let tokens = ctx.tokens();
         let chrome = tokens.background;
         let sidebar = if ctx.content_rect().width() < 860. {
             52.
         } else if english {
-            220.
-        } else {
             200.
+        } else {
+            168.
         };
         // macOS uses a full-size content view with a transparent native title
         // bar, as Young Router 1 does.  Keep the traffic lights in the native
@@ -782,14 +718,14 @@ impl YoungApp {
         let compact = self.api.is_web() && ctx.content_rect().width() < 760.;
         if compact {
             egui::Panel::top("mobile-navigation")
-                .exact_height(80.)
+                .exact_size(80.)
                 .show_separator_line(false)
                 .frame(
                     egui::Frame::NONE
                         .fill(tokens.sidebar)
                         .inner_margin(egui::Margin::symmetric(8, 4)),
                 )
-                .show(ctx, |ui| {
+                .show_inside(root, |ui| {
                     ui.horizontal(|ui| {
                         ui.add(egui::Image::new((self.logo.id(), Vec2::splat(20.))));
                         ui.label(RichText::new(self.nav.title(english)).semibold());
@@ -803,50 +739,27 @@ impl YoungApp {
                         ui.spacing_mut().item_spacing.x = 0.;
                         let width = ui.available_width() / self.icons.len() as f32;
                         for (nav, icon) in self.icons {
-                            let selected = self.nav == nav;
-                            let (rect, response) =
-                                ui.allocate_exact_size(Vec2::new(width, 40.), egui::Sense::click());
-                            if selected || response.hovered() {
-                                ui.painter().rect_filled(
-                                    rect,
-                                    6.,
-                                    if selected {
-                                        tokens.menu_active()
-                                    } else {
-                                        tokens.menu_hover()
-                                    },
-                                );
-                            }
-                            shadcn_egui::components::icon::paint_icon(
-                                ui.painter(),
-                                egui::Rect::from_center_size(rect.center(), Vec2::splat(20.)),
+                            if kit::navigation_item(
+                                ui,
+                                Vec2::new(width, 40.),
                                 icon,
-                                tokens.menu_ink(selected),
-                                icon_stroke,
-                            );
-                            let title = nav.title(english);
-                            response.widget_info(|| {
-                                egui::WidgetInfo::selected(
-                                    egui::WidgetType::SelectableLabel,
-                                    true,
-                                    selected,
-                                    title,
-                                )
-                            });
-                            if response.on_hover_text(title).clicked() {
-                                self.nav = nav;
-                                self.page = nav.initial_page();
-                                self.api.clear_message();
+                                nav.title(english),
+                                self.nav == nav,
+                                false,
+                            )
+                            .clicked()
+                            {
+                                self.navigate(nav);
                             }
                         }
                     });
                 });
         } else {
-            egui::TopBottomPanel::top("application-titlebar")
-                .exact_height(titlebar_height)
+            egui::Panel::top("application-titlebar")
+                .exact_size(titlebar_height)
                 .show_separator_line(false)
                 .frame(egui::Frame::NONE.fill(chrome))
-                .show(ctx, |ui| {
+                .show_inside(root, |ui| {
                     let bar = ui.max_rect();
                     #[cfg(target_os = "macos")]
                     {
@@ -888,17 +801,17 @@ impl YoungApp {
                                     .semibold(),
                                 );
                             }
-                            ui.add_space((sidebar + 16. - ui.next_widget_position().x).max(0.));
-                            ui.label(
-                                RichText::new(self.nav.title(english))
-                                    .size(PAGE_TITLE_FONT_SIZE)
-                                    .semibold(),
+                            ui.add_space(
+                                (sidebar + f32::from(kit::PAGE_GUTTER)
+                                    - ui.next_widget_position().x)
+                                    .max(0.),
                             );
+                            ui.label(RichText::new(self.nav.title(english)).size(18.).semibold());
                         },
                     );
                 });
-            egui::SidePanel::left("navigation")
-                .exact_width(sidebar)
+            egui::Panel::left("navigation")
+                .exact_size(sidebar)
                 .resizable(false)
                 .show_separator_line(true)
                 .frame(
@@ -906,77 +819,19 @@ impl YoungApp {
                         .fill(tokens.sidebar)
                         .inner_margin(egui::Margin::same(10)),
                 )
-                .show(ctx, |ui| {
-                    let window_focused =
-                        ctx.input(|input| input.viewport().focused.unwrap_or(true));
-                    ui.spacing_mut().item_spacing.y = 0.;
-                    for (page, icon) in &self.icons {
-                        let selected = *page == self.nav;
-                        let (rect, response) = ui.allocate_exact_size(
-                            Vec2::new(ui.available_width(), 32.),
-                            egui::Sense::click(),
-                        );
-                        if selected || response.hovered() {
-                            ui.painter().rect_filled(
-                                rect,
-                                8.,
-                                if selected {
-                                    tokens.menu_active()
-                                } else {
-                                    tokens.menu_hover()
-                                },
-                            );
-                        }
-                        let title = page.title(english);
-                        let icon_rect = egui::Rect::from_center_size(
-                            rect.left_center()
-                                + Vec2::new(if sidebar > 52. { 24. } else { 16. }, 0.),
-                            Vec2::splat(20.),
-                        );
-                        let icon_ink = if selected {
-                            tokens.menu_ink(true)
-                        } else if window_focused {
-                            tokens.foreground
-                        } else {
-                            tokens.muted_foreground
-                        };
-                        shadcn_egui::components::icon::paint_icon(
-                            ui.painter(),
-                            icon_rect,
+                .show_inside(root, |ui| {
+                    ui.spacing_mut().item_spacing.y = 4.;
+                    for (nav, icon) in self.icons {
+                        let response = kit::navigation_item(
+                            ui,
+                            Vec2::new(ui.available_width(), 36.),
                             icon,
-                            icon_ink,
-                            icon_stroke,
+                            nav.title(english),
+                            self.nav == nav,
+                            sidebar > 52.,
                         );
-                        if sidebar > 52. {
-                            ui.painter().text(
-                                rect.left_center() + Vec2::new(42., 0.),
-                                egui::Align2::LEFT_CENTER,
-                                title,
-                                medium_font(SOURCE_LIST_FONT_SIZE),
-                                if selected {
-                                    tokens.menu_ink(true)
-                                } else if window_focused {
-                                    tokens.foreground
-                                } else {
-                                    tokens.muted_foreground
-                                },
-                            );
-                        }
-                        response.widget_info(|| {
-                            egui::WidgetInfo::selected(
-                                egui::WidgetType::SelectableLabel,
-                                true,
-                                selected,
-                                title,
-                            )
-                        });
                         if response.clicked() {
-                            let next_page = page.initial_page();
-                            if page_change_clears_message(self.page, next_page) {
-                                self.api.clear_message();
-                            }
-                            self.nav = *page;
-                            self.page = next_page;
+                            self.navigate(nav);
                         }
                     }
                     if self.api.is_web() {
@@ -988,19 +843,22 @@ impl YoungApp {
                     }
                 });
         }
-        egui::TopBottomPanel::bottom("route-status")
-            .exact_height(24.)
+        egui::Panel::bottom("route-status")
+            .exact_size(30.)
             .show_separator_line(false)
             .frame(
                 egui::Frame::NONE
                     .fill(tokens.background)
-                    .inner_margin(egui::Margin::symmetric(16, 0))
+                    .inner_margin(egui::Margin::symmetric(
+                        if compact { 12 } else { kit::PAGE_GUTTER },
+                        0,
+                    ))
                     .stroke(egui::Stroke::new(1_f32, tokens.border)),
             )
-            .show(ctx, |ui| {
+            .show_inside(root, |ui| {
                 ui.spacing_mut().button_padding = Vec2::new(6., 1.);
                 ui.spacing_mut().interact_size.y = 20.;
-                if self.page == Page::Logs {
+                if self.page == Page::Logs && !self.api.snapshot.is_null() {
                     self.settings.log_status_bar(ui, &mut self.api);
                     return;
                 }
@@ -1032,190 +890,172 @@ impl YoungApp {
                         tokens.muted_foreground,
                     )
                 };
-                ui.painter().with_clip_rect(rect).text(
-                    rect.left_center() + Vec2::new(if busy { 22. } else { 1. }, 0.),
-                    egui::Align2::LEFT_CENTER,
-                    label,
-                    egui::FontId::proportional(12.),
-                    color,
-                );
+                if !busy {
+                    use shadcn_egui::icons::lucide;
+                    let icon = match &self.api.message {
+                        Some((true, _)) => &lucide::CIRCLE_ALERT,
+                        Some((false, _)) => &lucide::CIRCLE_CHECK,
+                        None => &lucide::CHECK,
+                    };
+                    shadcn_egui::components::icon::paint_icon(
+                        ui.painter(),
+                        egui::Rect::from_center_size(
+                            rect.left_center() + Vec2::new(8., 0.),
+                            Vec2::splat(14.),
+                        ),
+                        icon,
+                        color,
+                        1.6,
+                    );
+                }
+                let mut line = rect;
+                line.min.x += 22.;
+                let response = ui.interact(rect, ui.id().with("status"), egui::Sense::hover());
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label)
+                });
+                if kit::truncated_line(ui, line, label, egui::FontId::proportional(12.), color)
+                    || label.contains('\n')
+                {
+                    kit::tooltip(ui, &response, label);
+                }
             });
-        let settings_margin =
-            if !compact && matches!(self.nav, Nav::Runtime | Nav::External | Nav::Sync) {
-                egui::Margin::ZERO
-            } else if compact {
-                egui::Margin::same(8)
-            } else if self.nav == Nav::General {
-                egui::Margin {
-                    left: 24,
-                    right: 24,
-                    top: 24,
-                    bottom: 24,
-                }
-            } else if self.page == Page::Logs {
-                egui::Margin {
-                    left: 22,
-                    right: 22,
-                    top: 12,
-                    bottom: 0,
-                }
-            } else {
-                egui::Margin {
-                    left: 16,
-                    right: 16,
-                    top: 12,
-                    bottom: 6,
-                }
-            };
         egui::CentralPanel::default()
-            .frame(
-                egui::Frame::NONE
-                    .fill(tokens.background)
-                    .inner_margin(settings_margin),
-            )
-            .show(ctx, |ui| {
-                if self.nav == Nav::Sync {
-                    let rows = vec![
-                        (
-                            Page::Data,
-                            if english { "Import" } else { "导入" }.to_owned(),
-                        ),
-                        (
-                            Page::Export,
-                            if english { "Export" } else { "导出" }.to_owned(),
-                        ),
-                        (
-                            Page::Webdav,
-                            if english { "Sync" } else { "同步" }.to_owned(),
-                        ),
-                    ];
-                    let selected = self.page;
-                    let next = settings_shell(ui, &rows, selected, |ui| {
-                        crate::scroll::PersistentVertical::new()
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| match selected {
-                                Page::Data => self.editor.data_management(ui, &mut self.api, false),
-                                Page::Export => {
-                                    self.editor.data_management(ui, &mut self.api, true)
-                                }
-                                Page::Webdav => self.settings.webdav(ui, &mut self.api),
-                                _ => self.editor.data_management(ui, &mut self.api, false),
-                            });
-                    });
-                    if next != selected {
-                        self.api.clear_message();
+            .frame(egui::Frame::NONE.fill(tokens.background))
+            .show_inside(root, |ui| {
+                if self.api.snapshot.is_null() {
+                    if self.api.loading {
+                        kit::empty_state(
+                            ui,
+                            if english {
+                                "Loading configuration…"
+                            } else {
+                                "正在读取配置…"
+                            },
+                            true,
+                        );
+                    } else {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space((ui.available_height() * 0.33).min(120.));
+                            ui.label(
+                                RichText::new(if english {
+                                    "Could not load configuration"
+                                } else {
+                                    "无法读取配置"
+                                })
+                                .size(16.)
+                                .semibold(),
+                            );
+                            ui.add_space(8.);
+                            if ui
+                                .add(
+                                    shadcn_egui::components::button::Button::new(if english {
+                                        "Retry"
+                                    } else {
+                                        "重试"
+                                    })
+                                    .icon(&shadcn_egui::icons::lucide::REFRESH_CW),
+                                )
+                                .clicked()
+                            {
+                                self.api.clear_message();
+                                self.api.refresh();
+                            }
+                        });
                     }
-                    self.page = next;
                     return;
                 }
-                if self.nav == Nav::External {
-                    let rows = [
-                        Page::Codex,
-                        Page::Claude,
-                        Page::Antigravity,
-                        Page::Pi,
-                        Page::Dsh,
-                        Page::OpenCode,
-                    ]
-                    .into_iter()
-                    .map(|page| {
-                        let label = match page {
-                            Page::Codex => "Codex",
-                            Page::Claude => "Claude",
-                            Page::Antigravity => "Antigravity",
-                            Page::Pi => "Pi",
-                            Page::Dsh => "DSH",
-                            Page::OpenCode => "OpenCode",
-                            _ => page.title(english),
-                        };
-                        (page, label.to_owned())
-                    })
-                    .collect::<Vec<_>>();
-                    let selected = self.page;
-                    let next = settings_shell(ui, &rows, selected, |ui| {
-                        let client = match selected {
+                let previous = self.page;
+                match self.nav {
+                    Nav::General => {
+                        crate::scroll::PersistentVertical::new()
+                            .id_salt("general-settings")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| self.settings.general(ui, &mut self.api));
+                    }
+                    Nav::Runtime => self.settings.runtime(ui, &mut self.api),
+                    Nav::Sync => {
+                        let tabs = [
+                            (Page::Data, if english { "Import" } else { "导入" }),
+                            (Page::Export, if english { "Export" } else { "导出" }),
+                            (Page::Webdav, if english { "Sync" } else { "同步" }),
+                        ];
+                        self.page = settings_tabs(ui, "sync-tabs", &tabs, &previous);
+                        if self.page == Page::Webdav {
+                            self.settings.webdav(ui, &mut self.api);
+                        } else {
+                            self.editor.data_management(
+                                ui,
+                                &mut self.api,
+                                self.page == Page::Export,
+                            );
+                        }
+                    }
+                    Nav::External => {
+                        let tabs = [
+                            (Page::Codex, "Codex"),
+                            (Page::Claude, "Claude"),
+                            (Page::Antigravity, "Antigravity"),
+                            (Page::Pi, "Pi"),
+                            (Page::Dsh, "DSH"),
+                            (Page::OpenCode, "OpenCode"),
+                        ];
+                        self.page = settings_tabs(ui, "external-tabs", &tabs, &previous);
+                        let client = match self.page {
                             Page::Codex => "codex",
                             Page::Claude => "claude",
                             Page::Antigravity => "antigravity",
                             Page::Pi => "pi",
                             Page::Dsh => "dsh",
                             Page::OpenCode => "opencode",
-                            _ => "codex",
+                            _ => unreachable!(),
                         };
-                        // The title band stays in place; only the pane body
-                        // below it scrolls, as in the original.
                         self.assistant.header(ui, &self.api, client);
                         crate::scroll::PersistentVertical::new()
+                            .id_salt(("client-settings", client))
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                egui::Frame::NONE
-                                    .inner_margin(egui::Margin {
-                                        left: 24,
-                                        right: 24,
-                                        top: 0,
-                                        bottom: 24,
-                                    })
-                                    .show(ui, |ui| {
-                                        ui.set_min_width(ui.available_width());
-                                        self.assistant.show(ui, &mut self.api, client)
-                                    });
+                                let margin = egui::Margin {
+                                    top: 0,
+                                    ..kit::page_inset(ui.available_width())
+                                };
+                                egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
+                                    ui.set_min_width(ui.available_width());
+                                    self.assistant.show(ui, &mut self.api, client)
+                                });
                             });
-                    });
-                    if next != selected {
-                        self.api.clear_message();
                     }
-                    self.page = next;
-                    return;
-                }
-                if self.api.snapshot.is_null() {
-                    if self.api.loading {
-                        crate::spinner::show(ui);
-                        ui.label(if english {
-                            "Loading configuration…"
-                        } else {
-                            "正在读取配置…"
+                    Nav::Providers | Nav::Activity => {
+                        let margin = egui::Margin {
+                            bottom: 8,
+                            ..kit::page_inset(ui.available_width())
+                        };
+                        egui::Frame::NONE.inner_margin(margin).show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            if self.nav == Nav::Activity {
+                                self.settings.logs(ui, &mut self.api);
+                            } else {
+                                let routes = self.providers.provider_toolbar(
+                                    ui,
+                                    &self.api,
+                                    previous == Page::Routes,
+                                );
+                                self.page = if routes {
+                                    Page::Routes
+                                } else {
+                                    Page::Providers
+                                };
+                                self.providers.show(
+                                    ui,
+                                    &mut self.api,
+                                    if routes { "routes" } else { "providers" },
+                                );
+                            }
                         });
                     }
-                    return;
                 }
-                match self.page {
-                    Page::Routes => self.providers.show(ui, &mut self.api, "routes"),
-                    Page::Providers => self.providers.show(ui, &mut self.api, "providers"),
-                    page => {
-                        let mut draw = |ui: &mut egui::Ui| match page {
-                            Page::Routes | Page::Providers => {}
-                            Page::Webdav => self.settings.webdav(ui, &mut self.api),
-                            Page::Runtime => self.settings.runtime(ui, &mut self.api),
-                            Page::General => {
-                                self.settings.general(ui, &mut self.api);
-                            }
-                            Page::Data => self.editor.data_management(ui, &mut self.api, false),
-                            Page::Export => self.editor.data_management(ui, &mut self.api, true),
-                            Page::Codex => self.assistant.show(ui, &mut self.api, "codex"),
-                            Page::Claude => self.assistant.show(ui, &mut self.api, "claude"),
-                            Page::Antigravity => {
-                                self.assistant.show(ui, &mut self.api, "antigravity")
-                            }
-                            Page::Pi => self.assistant.show(ui, &mut self.api, "pi"),
-                            Page::Dsh => self.assistant.show(ui, &mut self.api, "dsh"),
-                            Page::OpenCode => self.assistant.show(ui, &mut self.api, "opencode"),
-                            Page::Logs => self.settings.logs(ui, &mut self.api),
-                        };
-                        // The runtime rail, the log tabs and the provider
-                        // workspaces scroll inside themselves; wrapping them in
-                        // this page scroll would move their headers and take
-                        // the wheel before their own lists.
-                        if matches!(page, Page::Runtime | Page::Logs) {
-                            draw(ui);
-                        } else {
-                            crate::scroll::PersistentVertical::new()
-                                .scroll_bar_visibility(
-                                    egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
-                                )
-                                .auto_shrink([false, false])
-                                .show(ui, draw);
-                        }
-                    }
+                if page_change_clears_message(previous, self.page) {
+                    self.api.clear_message();
                 }
             });
         self.providers.show_auth_challenge(ctx, &mut self.api);
@@ -1472,7 +1312,7 @@ impl eframe::App for YoungApp {
             }
         }
         if self.api.login {
-            self.login(ctx)
+            self.login(root_ui)
         } else {
             let previous_child = previous_children.last().copied();
             let mut raise_child = false;
@@ -1484,12 +1324,23 @@ impl eframe::App for YoungApp {
                         || input.zoom_delta() != 1.0
                 });
                 ctx.input_mut(|input| {
-                    input.events.clear();
+                    // Keep keyboard, text and IME events so the main window
+                    // stays typeable while a child dialog is open; only the
+                    // pointer and wheel belong to the child viewport.
+                    input.events.retain(|event| {
+                        !matches!(
+                            event,
+                            egui::Event::PointerMoved(_)
+                                | egui::Event::PointerButton { .. }
+                                | egui::Event::PointerGone
+                                | egui::Event::MouseWheel { .. }
+                        )
+                    });
                     input.pointer = egui::PointerState::default();
                     input.smooth_scroll_delta = Vec2::ZERO;
                 });
             }
-            self.app(ctx);
+            self.app(root_ui);
             self.assistant
                 .render_direct_api_viewports(ctx, &mut self.api);
             let current_children = child_viewports_this_frame(ctx);
@@ -1827,9 +1678,25 @@ fn install_style(ctx: &egui::Context) {
         }
     }
     ctx.set_theme(egui::ThemePreference::Light);
-    shadcn_egui::Preset::default()
-        .theme()
-        .apply_with_fonts(ctx, fonts);
+    // The app's hand-painted text is 13 pt; bring the shadcn type scale's
+    // body size to the same 13 pt so a shadcn Button and a painted label
+    // beside it share one baseline and one size.
+    let mut theme = shadcn_egui::Preset::default().theme();
+    theme.metrics.text_sm = 13.0;
+    theme.metrics.text_xs = 12.0;
+    // A select that fits the 24 pt status bar, where the page-size picker
+    // of the online-usage pager sits.
+    theme = theme.size(
+        STATUS_SELECT_SIZE,
+        shadcn_egui::components::select::SelectSize::Sm,
+        |recipes, _| {
+            recipes.select_trigger.height.set(24.0);
+            recipes.select_trigger.pad_top.set(4.0);
+            recipes.select_trigger.pad_bottom.set(4.0);
+        },
+    );
+    theme.apply_with_fonts(ctx, fonts);
+    crate::theme::invalidate_tokens_cache(ctx);
     let tokens = ctx.tokens();
     // Keep the original layout metrics and persistent AppKit scroll capsules
     // on top of the shadcn palette and component recipes.
@@ -1858,9 +1725,10 @@ fn install_style(ctx: &egui::Context) {
             style.spacing.scroll.dormant_handle_opacity = 0.55;
             style.spacing.scroll.active_handle_opacity = 0.55;
             style.spacing.scroll.interact_handle_opacity = 0.55;
-            // The remaining hand-painted AppKit controls and the native scroll
+            // The remaining hand-painted controls and the native scroll
             // capsule still derive their state ink and 3 pt radius from egui's
-            // widget visuals.  shadcn components use the theme recipes instead.
+            // widget visuals (the 6 pt capsule is a full pill at 3 pt).
+            // shadcn components use the theme recipes instead.
             style.visuals.widgets.inactive.fg_stroke.color = tokens.muted_foreground;
             style.visuals.widgets.hovered.fg_stroke.color = tokens.foreground;
             style.visuals.widgets.active.fg_stroke.color = tokens.foreground;

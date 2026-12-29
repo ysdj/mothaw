@@ -604,6 +604,15 @@ async fn external_router_change_refreshes_enabled_antigravity_native_catalog() {
     let marker = fs::read_to_string(antigravity.join("native_catalog.on")).unwrap();
     let endpoint = marker.trim();
     assert!(endpoint.starts_with(&format!("{}/antigravity/", server.proxy_base)));
+    let count = |text: String, metadata: String| async move {
+        reqwest::Client::new().post(format!("{endpoint}/v1internal:countTokens"))
+            .json(&json!({"model":"MODEL_PLACEHOLDER_M100","project":metadata,"request":{"contents":[{"role":"user","parts":[{"text":text}]}]}}))
+            .send().await.unwrap().json::<Value>().await.unwrap()["totalTokens"].as_u64().unwrap()
+    };
+    let small = count("test".into(), String::new()).await;
+    assert!(small > 0);
+    assert_eq!(small, count("test".into(), "irrelevant".repeat(128)).await);
+    assert!(count("longer input ".repeat(100), String::new()).await > small);
     assert!(!antigravity.join("native_catalog.port").exists());
     let catalog = || async {
         server

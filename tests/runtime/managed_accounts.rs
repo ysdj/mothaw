@@ -6,6 +6,9 @@ pub(super) struct WorkBuddyFixture {
     base: String,
     state: Arc<Mutex<String>>,
     calls: Arc<Mutex<Vec<String>>>,
+    chats: Arc<Mutex<Vec<(Value, Vec<(String, String)>)>>>,
+    sse_chat: Arc<Mutex<bool>>,
+    channel_gate_once: Arc<Mutex<bool>>,
     task: tokio::task::JoinHandle<()>,
 }
 impl Drop for WorkBuddyFixture {
@@ -23,20 +26,55 @@ impl WorkBuddyFixture {
         }
         let state = Arc::new(Mutex::new(state.to_owned()));
         let calls = Arc::new(Mutex::new(Vec::new()));
+        let chats = Arc::new(Mutex::new(Vec::new()));
+        let sse_chat = Arc::new(Mutex::new(false));
+        let channel_gate_once = Arc::new(Mutex::new(false));
         let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         socket.set_nonblocking(true).unwrap();
         let base = format!("http://{}/v2", socket.local_addr().unwrap());
         let listener = tokio::net::TcpListener::from_std(socket).unwrap();
-        let app=Router::new().fallback({let state=state.clone();let calls=calls.clone();move |req:axum::extract::Request|{
-            let state=state.clone();let calls=calls.clone();let catalog=catalog.clone();
+        let app=Router::new().fallback({let state=state.clone();let calls=calls.clone();let chats=chats.clone();let sse_chat=sse_chat.clone();let channel_gate_once=channel_gate_once.clone();move |req:axum::extract::Request|{
+            let state=state.clone();let calls=calls.clone();let chats=chats.clone();let sse_chat=sse_chat.clone();let channel_gate_once=channel_gate_once.clone();let catalog=catalog.clone();
             async move{
                 let path=req.uri().path();
                 calls.lock().unwrap().push(path.to_owned());
                 if state.lock().unwrap().as_str()!="signed-in" || !req.headers().get("authorization").is_some_and(|value|value=="Bearer fixture"){return StatusCode::UNAUTHORIZED.into_response()}
+                if path == "/v2/chat/completions" {
+                    let headers: Vec<(String, String)> = req.headers().iter()
+                        .map(|(name, value)| (name.as_str().to_owned(), value.to_str().unwrap_or_default().to_owned()))
+                        .collect();
+                    let bytes = axum::body::to_bytes(req.into_body(), 64 * 1024 * 1024).await.unwrap();
+                    let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                    let sse = *sse_chat.lock().unwrap();
+                    chats.lock().unwrap().push((body, headers));
+                    if *channel_gate_once.lock().unwrap() {
+                        *channel_gate_once.lock().unwrap() = false;
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"code":11128,"message":"Illegal API invocation from an unapproved channel"})),
+                        ).into_response();
+                    }
+                    if sse {
+                        // The upstream's own shape: every delta field stated on
+                        // every frame, including the empty ones and the legacy
+                        // function_call mirror.
+                        let frames = concat!(
+                            "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"wb-chat\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"We\",\"content\":\"\",\"refusal\":\"\",\"tool_calls\":[],\"extra_fields\":null},\"finish_reason\":null}]}\n\n",
+                            "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"wb-chat\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\" think\",\"content\":\"\",\"function_call\":{\"name\":\"\",\"arguments\":\"\"}},\"finish_reason\":null}]}\n\n",
+                            "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"wb-chat\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\",\"reasoning_content\":\"\"},\"finish_reason\":null}]}\n\n",
+                            "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"wb-chat\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: [DONE]\n\n"
+                        );
+                        return (
+                            [("content-type", "text/event-stream")],
+                            frames,
+                        ).into_response();
+                    }
+                    return Json(json!({"id":"test","model":"wb-chat","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]})).into_response();
+                }
                 let data=match path {
                     MODELS=>json!({"models":catalog,"nickname":"Example User"}),
                     BALANCE=>json!({"Packages":[{"CycleRemainCapacity":"40"},{"CycleRemainCapacity":2}],"nickname":"Example User"}),
-                    "/v2/chat/completions"=>return Json(json!({"id":"test","model":"wb-chat","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]})).into_response(),
                     _=>return StatusCode::NOT_FOUND.into_response()
                 };
                 Json(json!({"code":0,"data":data})).into_response()
@@ -47,6 +85,9 @@ impl WorkBuddyFixture {
             base,
             state,
             calls,
+            chats,
+            sse_chat,
+            channel_gate_once,
             task,
         }
     }
@@ -55,6 +96,15 @@ impl WorkBuddyFixture {
     }
     pub(super) fn calls(&self) -> Vec<String> {
         self.calls.lock().unwrap().clone()
+    }
+    pub(super) fn chats(&self) -> Vec<(Value, Vec<(String, String)>)> {
+        self.chats.lock().unwrap().clone()
+    }
+    pub(super) fn answer_chat_with_sse(&self) {
+        *self.sse_chat.lock().unwrap() = true;
+    }
+    pub(super) fn refuse_next_chat_with_channel_gate(&self) {
+        *self.channel_gate_once.lock().unwrap() = true;
     }
     pub(super) fn start(&self, raw: &str) -> Server {
         Server::start_with_env(
@@ -895,9 +945,29 @@ async fn workbuddy_routes_added_later_inherit_the_account_route_without_rewritin
 
 #[tokio::test]
 async fn workbuddy_without_credentials_reports_signed_out_without_a_worker() {
+    // Isolate the desktop scan: this test asserts the no-credential state,
+    // and the host machine may itself carry a signed-in WorkBuddy app.
+    let home = tempfile::tempdir().unwrap();
     let server = Server::start_with_env(
         "general_settings: {master_key: client}\nproviders: {}\nmodel_list: []\n",
-        &[("YOUNG_ROUTER_WORKBUDDY_KEY".into(), String::new())],
+        &[
+            ("YOUNG_ROUTER_WORKBUDDY_KEY".into(), String::new()),
+            ("HOME".into(), home.path().to_string_lossy().into_owned()),
+            (
+                "WORKBUDDY_AUTH_FILE".into(),
+                home.path()
+                    .join("absent.info")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            (
+                "WORKBUDDY_APP_EXECUTABLE".into(),
+                home.path()
+                    .join("absent-app")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+        ],
     );
     let cookie = server.login_cookie().await;
     let created = server
@@ -925,4 +995,222 @@ async fn workbuddy_without_credentials_reports_signed_out_without_a_worker() {
     assert_eq!(provider["auth_configured"], false);
     assert_eq!(provider["auth_observed"]["state"], "signed-out");
     assert!(provider["auth_observed_seconds_ago"].is_number());
+}
+
+#[tokio::test]
+async fn workbuddy_chat_wire_carries_the_library_shaping_and_identity_headers() {
+    let fixture = WorkBuddyFixture::new("signed-in", core_workbuddy_catalog());
+    let server = fixture.start(saved_workbuddy_route_config());
+    let answer: Value = server
+        .http
+        .post(format!("{}/v1/chat/completions", server.proxy_base))
+        .bearer_auth("client")
+        .json(&json!({
+            "model": "wb-chat",
+            "stream": false,
+            "messages": [
+                {"role": "developer", "content": "You are an AI agent powered by DeepSeek Harness. Rules."},
+                {"role": "user", "content": "hello"}
+            ],
+            "tool_choice": {"type": "function", "function": {"name": "lookup"}},
+            "tools": [{"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{"q":{"type":"string"}}}}}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(answer["choices"][0]["message"]["content"], "ok");
+    let chats = fixture.chats();
+    assert_eq!(chats.len(), 1);
+    let (body, headers) = &chats[0];
+    // The upstream refuses non-streaming; the gateway collected the stream
+    // and answered the client with one JSON document.
+    assert_eq!(body["stream"], json!(true));
+    // developer renamed, fingerprinted opening moved off the gate.
+    assert_eq!(body["messages"][0]["role"], "system");
+    let system = body["messages"][0]["content"].as_str().unwrap();
+    // The phrase rewrite lands first, then the clause break inserts invisible
+    // separators; compare on the visible words.
+    let visible = system.replace('\u{200b}', "");
+    assert!(visible.contains("running inside the harness"), "{system}");
+    assert!(!visible.contains("powered by DeepSeek Harness"), "{system}");
+    // tool_choice flattened to the upstream's string form.
+    assert_eq!(body["tool_choice"], "lookup");
+    let header = |name: &str| {
+        headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+    };
+    // The conversation-id triple the international gate requires, sent on
+    // both regions; the conversation id is the prefix-derived affinity key.
+    let conversation = header("x-conversation-id").expect("conversation id");
+    assert_eq!(conversation.len(), 36);
+    assert_eq!(conversation.as_bytes()[14], b'4');
+    assert!(header("x-conversation-request-id").is_some());
+    assert!(header("x-conversation-message-id").is_some());
+    assert_eq!(header("x-product").as_deref(), Some("WorkBuddy"));
+    assert_eq!(header("x-private-data").as_deref(), Some("true"));
+    assert!(
+        header("user-agent").is_some_and(|ua| ua.starts_with("WorkBuddy/")),
+        "{headers:?}"
+    );
+    // A second turn with the same prefix keeps the same affinity key; the
+    // request and message ids stay fresh.
+    let _: Value = server
+        .http
+        .post(format!("{}/v1/chat/completions", server.proxy_base))
+        .bearer_auth("client")
+        .json(&json!({
+            "model": "wb-chat",
+            "messages": [
+                {"role": "developer", "content": "You are an AI agent powered by DeepSeek Harness. Rules."},
+                {"role": "user", "content": "hello"},
+                {"role": "assistant", "content": "ok"},
+                {"role": "user", "content": "again"}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let chats = fixture.chats();
+    assert_eq!(chats.len(), 2);
+    let (second_body, second_headers) = &chats[1];
+    assert_eq!(second_body["stream"], json!(true));
+    let second_header = |name: &str| {
+        second_headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+    };
+    assert_eq!(
+        second_header("x-conversation-id").as_deref(),
+        Some(conversation.as_str())
+    );
+    assert_ne!(
+        second_header("x-conversation-message-id"),
+        header("x-conversation-message-id")
+    );
+}
+
+#[tokio::test]
+async fn workbuddy_streaming_drops_empty_delta_fields_and_aggregates_non_streaming() {
+    let fixture = WorkBuddyFixture::new("signed-in", core_workbuddy_catalog());
+    fixture.answer_chat_with_sse();
+    let server = fixture.start(saved_workbuddy_route_config());
+    // A streaming client sees the shaped frames: a reasoning-only frame states
+    // only its reasoning, never an empty content that would close the thinking
+    // block, and the content-free legacy function_call mirror is gone.
+    let streamed = server
+        .http
+        .post(format!("{}/v1/chat/completions", server.proxy_base))
+        .bearer_auth("client")
+        .json(&json!({
+            "model": "wb-chat",
+            "stream": true,
+            "messages": [{"role":"system","content":"rules"},{"role": "user", "content": "hello"}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let payloads: Vec<Value> = streamed
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .map(str::trim)
+        .filter(|data| !data.is_empty() && *data != "[DONE]")
+        .filter_map(|data| serde_json::from_str(data).ok())
+        .collect();
+    assert!(!payloads.is_empty(), "{streamed}");
+    let reasoning_frames: Vec<&Value> = payloads
+        .iter()
+        .filter(|payload| payload["choices"][0]["delta"]["reasoning_content"].is_string())
+        .collect();
+    assert_eq!(reasoning_frames.len(), 2, "{streamed}");
+    for frame in &reasoning_frames {
+        let delta = frame["choices"][0]["delta"].as_object().unwrap();
+        assert!(delta.get("content").is_none(), "{frame}");
+        assert!(delta.get("refusal").is_none(), "{frame}");
+        assert!(delta.get("tool_calls").is_none(), "{frame}");
+        assert!(delta.get("function_call").is_none(), "{frame}");
+        assert!(delta.get("extra_fields").is_none(), "{frame}");
+    }
+    assert!(
+        payloads
+            .iter()
+            .any(|payload| payload["choices"][0]["delta"]["content"] == "ok"),
+        "{streamed}"
+    );
+    assert!(streamed.contains("data: [DONE]"), "{streamed}");
+    // A non-streaming client is served from the same upstream stream: the
+    // gateway aggregates it into one JSON answer (the Python worker's shape).
+    let aggregated: Value = server
+        .http
+        .post(format!("{}/v1/chat/completions", server.proxy_base))
+        .bearer_auth("client")
+        .json(&json!({
+            "model": "wb-chat",
+            "stream": false,
+            "messages": [{"role":"system","content":"rules"},{"role": "user", "content": "hello"}]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(aggregated["object"], "chat.completion");
+    assert_eq!(aggregated["choices"][0]["message"]["content"], "ok");
+    assert_eq!(
+        aggregated["choices"][0]["message"]["reasoning_content"],
+        "We think"
+    );
+    assert_eq!(aggregated["choices"][0]["finish_reason"], "stop");
+    // Both requests went upstream with stream: true.
+    for (body, _) in fixture.chats() {
+        assert_eq!(body["stream"], json!(true));
+    }
+}
+
+#[tokio::test]
+async fn workbuddy_channel_gate_refusal_earns_one_neutral_head_rescue() {
+    let fixture = WorkBuddyFixture::new("signed-in", core_workbuddy_catalog());
+    fixture.refuse_next_chat_with_channel_gate();
+    let server = fixture.start(saved_workbuddy_route_config());
+    let answer: Value = server
+        .http
+        .post(format!("{}/v1/chat/completions", server.proxy_base))
+        .bearer_auth("client")
+        .json(&json!({
+            "model": "wb-chat",
+            "messages": [
+                {"role": "system", "content": "You are some future agent the gate refuses"},
+                {"role": "user", "content": "hello"}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(answer["choices"][0]["message"]["content"], "ok");
+    let chats = fixture.chats();
+    // The generic same-deployment retry may spend one attempt before the
+    // rescue lands; the rescue is the attempt that carries the neutral head.
+    assert!(chats.len() >= 2, "one refusal, one rescue: {}", chats.len());
+    let rescued = chats.last().unwrap().0["messages"][0]["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        rescued.starts_with("You are a helpful assistant.\n\nYou are some future agent"),
+        "{rescued}"
+    );
 }

@@ -1,5 +1,7 @@
 #[path = "cam/media.rs"]
 mod media;
+#[path = "cam/media_cache.rs"]
+mod media_cache;
 include!("generated/cam.rs");
 use crate::Shared;
 use axum::{
@@ -161,6 +163,7 @@ struct ImageSelection {
 
 #[derive(Clone, Debug, Default)]
 struct StoredImageFiles {
+    media: Option<media_cache::Cache>,
     by_id: HashMap<String, String>,
     by_path: HashMap<String, String>,
 }
@@ -849,13 +852,21 @@ fn rewrite_responses_body(
         .filter(|(_, item)| item["role"] == "user" && item["type"] == "message")
         .map(|(i, _)| i)
         .collect();
-    let media_changed = media::rewrite(
+    let media_changed = media::rewrite_cached(
         items,
         media::Wire::Responses,
         &starts,
         options,
         automatic,
         selection,
+        files
+            .media
+            .clone()
+            .map(|mut cache| {
+                cache.tool = fetch_kind == "tool";
+                cache
+            })
+            .as_ref(),
     );
     let images = scan_response_images(items, files);
     if images.is_empty() {
@@ -1652,13 +1663,14 @@ fn rewrite_ask_blocks(
     (true, true)
 }
 
+#[cfg(test)]
 fn rewrite_messages_body(
     headers: &HeaderMap,
     body: &mut Value,
     enabled: bool,
     options: RewriteOptions,
 ) -> bool {
-    rewrite_messages_body_detail(headers, body, enabled, options).0
+    rewrite_messages_body_detail(headers, body, enabled, options, None).0
 }
 
 fn rewrite_messages_body_detail(
@@ -1666,6 +1678,7 @@ fn rewrite_messages_body_detail(
     body: &mut Value,
     enabled: bool,
     options: RewriteOptions,
+    cache: Option<&media_cache::Cache>,
 ) -> (bool, bool) {
     let client_evidence = claude_client_evidence(headers, body);
     let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
@@ -1684,13 +1697,14 @@ fn rewrite_messages_body_detail(
         .filter(|(_, message)| message_starts_turn(message))
         .map(|(index, _)| index)
         .collect();
-    let media_changed = media::rewrite(
+    let media_changed = media::rewrite_cached(
         messages,
         media::Wire::Messages,
         &starts,
         options,
         true,
         &ImageSelection::default(),
+        cache,
     );
     let images = scan_messages_images(messages, &starts);
     let (rewritten, omitted) =
@@ -1701,13 +1715,14 @@ fn rewrite_messages_body_detail(
     )
 }
 
+#[cfg(test)]
 fn rewrite_antigravity_body(
     headers: &HeaderMap,
     body: &mut Value,
     enabled: bool,
     options: RewriteOptions,
 ) -> bool {
-    rewrite_antigravity_body_detail(headers, body, enabled, options).0
+    rewrite_antigravity_body_detail(headers, body, enabled, options, None).0
 }
 
 fn rewrite_antigravity_body_detail(
@@ -1715,6 +1730,7 @@ fn rewrite_antigravity_body_detail(
     body: &mut Value,
     enabled: bool,
     options: RewriteOptions,
+    cache: Option<&media_cache::Cache>,
 ) -> (bool, bool) {
     if !enabled {
         return (false, false);
@@ -1756,13 +1772,14 @@ fn rewrite_antigravity_body_detail(
     if starts.is_empty() {
         return (false, false);
     }
-    let media_changed = media::rewrite(
+    let media_changed = media::rewrite_cached(
         messages,
         media::Wire::Messages,
         &starts,
         options,
         true,
         &ImageSelection::default(),
+        cache,
     );
     let images = scan_antigravity_images(messages, &starts, &tool_media);
     let (rewritten, omitted) =
@@ -1779,6 +1796,13 @@ pub fn rewrite_native_media(app: &Shared, body: &mut Value) {
     {
         return;
     }
+    let cache = media_cache::Cache::session(
+        app,
+        "gemini",
+        body["sessionId"]
+            .as_str()
+            .or_else(|| body["session_id"].as_str()),
+    );
     let Some(items) = body.get_mut("contents").and_then(Value::as_array_mut) else {
         return;
     };
@@ -1795,13 +1819,14 @@ pub fn rewrite_native_media(app: &Shared, body: &mut Value) {
         })
         .map(|(i, _)| i)
         .collect();
-    media::rewrite(
+    media::rewrite_cached(
         items,
         media::Wire::Gemini,
         &starts,
         RewriteOptions::from_settings(&app.settings),
         true,
         &ImageSelection::default(),
+        cache.as_ref(),
     );
 }
 
@@ -1813,11 +1838,18 @@ pub fn rewrite_messages(app: &Shared, headers: &HeaderMap, body: &mut Value) {
         .get("YOUNG_ROUTER_CLAUDE_IMAGE_CONTEXT_ENABLED")
         .as_deref()
         != Some("0");
-    rewrite_messages_body(
+    let cache = media_cache::Cache::session(
+        app,
+        "claude",
+        header_text(headers, "x-claude-code-session-id")
+            .or_else(|| body["metadata"]["session_id"].as_str()),
+    );
+    rewrite_messages_body_detail(
         headers,
         body,
         enabled,
         RewriteOptions::from_settings(&app.settings),
+        cache.as_ref(),
     );
 }
 
@@ -1828,11 +1860,17 @@ pub fn rewrite_antigravity(app: &Shared, headers: &HeaderMap, body: &mut Value) 
         .get("YOUNG_ROUTER_ANTIGRAVITY_IMAGE_CONTEXT_ENABLED")
         .as_deref()
         != Some("0");
-    rewrite_antigravity_body(
+    let cache = media_cache::Cache::session(
+        app,
+        "antigravity",
+        header_text(headers, "x-session-id").or_else(|| body["session_id"].as_str()),
+    );
+    rewrite_antigravity_body_detail(
         headers,
         body,
         enabled,
         RewriteOptions::from_settings(&app.settings),
+        cache.as_ref(),
     );
 }
 
@@ -1849,7 +1887,7 @@ pub fn rewrite_messages_for_size(
     let mut options = RewriteOptions::from_settings(&app.settings);
     options.keep_recent = keep;
     options.forced = true;
-    rewrite_messages_body_detail(headers, body, true, options).1
+    rewrite_messages_body_detail(headers, body, true, options, None).1
 }
 
 fn safe_thread_id(value: &str) -> Option<&str> {
@@ -2025,16 +2063,19 @@ fn stored_image_files(root: &Path, thread_id: &str) -> StoredImageFiles {
     let Some(thread_id) = safe_thread_id(thread_id) else {
         return StoredImageFiles::default();
     };
+    let mut files = StoredImageFiles {
+        media: media_cache::Cache::new(root, thread_id),
+        ..Default::default()
+    };
     let Ok(contents) = fs::read(root.join(format!("{thread_id}.json"))) else {
-        return StoredImageFiles::default();
+        return files;
     };
     let Ok(payload) = serde_json::from_slice::<Value>(&contents) else {
-        return StoredImageFiles::default();
+        return files;
     };
     if now_seconds().saturating_sub(payload["at"].as_u64().unwrap_or(0)) > MAX_AGE_SECONDS {
-        return StoredImageFiles::default();
+        return files;
     }
-    let mut files = StoredImageFiles::default();
     for image in payload["images"].as_array().into_iter().flatten() {
         let (Some(id), Some(path)) = (image["id"].as_str(), image["file"].as_str()) else {
             continue;
@@ -2304,7 +2345,14 @@ pub async fn cleanup_scheduler(app: Shared) {
     let interval = std::time::Duration::from_secs(60 * 60);
     loop {
         app.activity.scheduled.begin(TaskId::ImageContextCleanup);
-        let removed = sweep(&cache_root(&app));
+        let root = cache_root(&app);
+        let media = root.join("media");
+        let removed = sweep(&root)
+            + sweep(&media)
+            + ["gemini", "antigravity", "claude"]
+                .iter()
+                .map(|client| sweep(&media.join(client)))
+                .sum::<usize>();
         app.activity.scheduled.finish(
             TaskId::ImageContextCleanup,
             Outcome::Succeeded,
@@ -2392,7 +2440,7 @@ fn image_batch_plan(id: &Value, parts: &[(&str, usize)], limit: usize) -> Option
         .to_string()
         .len()
         + 1;
-    let budget = limit.saturating_sub(overhead);
+    let budget = result_budget(limit, overhead + 1);
     let mut steps = Vec::new();
     let mut group = Vec::new();
     let mut used = 0usize;
@@ -2446,6 +2494,9 @@ fn batch_plan_orders_groups_and_isolates_oversized_images() {
 
 fn fetched_result_in(root: &Path, message: &Value) -> Option<Value> {
     let params = message.get("params")?;
+    if params["name"] == media_cache::TOOL {
+        return Some(media_cache::fetch(root, message));
+    }
     if params.get("name").and_then(Value::as_str) != Some("view_image_by_id") {
         return None;
     }
@@ -2639,7 +2690,7 @@ fn rpc(message: Value) -> Option<Value> {
                         "description":"Return the original bytes of images the user's image-context manager left out of the current turn, addressed by the id in their placeholder (for example IMG-004). Use it when the placeholder's description is not enough to answer. An image fetched here is provided for this call only.",
                         "inputSchema":{"type":"object","properties":{"ids":{"type":"array","items":{"type":"string"},"description":"Image ids from the placeholders, e.g. [\"IMG-004\"]."}},"required":["ids"]},
                         "annotations":{"readOnlyHint":true}
-                    }]}),
+                    },media_cache::definition()]}),
                 ))
             }
         }
@@ -2709,9 +2760,7 @@ pub fn serve_stdio(root: &Path) -> std::io::Result<()> {
         }
         let answer = match serde_json::from_str::<Value>(text) {
             Ok(message) if message.is_object() => {
-                let is_fetch = message.get("method").and_then(Value::as_str) == Some("tools/call")
-                    && message.pointer("/params/name").and_then(Value::as_str)
-                        == Some("view_image_by_id");
+                let is_fetch = message.get("method").and_then(Value::as_str) == Some("tools/call");
                 if is_fetch {
                     fetched_result_in(root, &message)
                 } else {
@@ -2775,9 +2824,7 @@ pub async fn handle(State(app): State<Shared>, request: axum::extract::Request) 
             json!({"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"invalid request"}}),
         );
     }
-    let answer = if message.get("method").and_then(Value::as_str) == Some("tools/call")
-        && message.pointer("/params/name").and_then(Value::as_str) == Some("view_image_by_id")
-    {
+    let answer = if message.get("method").and_then(Value::as_str) == Some("tools/call") {
         fetched_result(&app, &message)
     } else {
         None

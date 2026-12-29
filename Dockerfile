@@ -1,16 +1,23 @@
 FROM rust:1.100.1-bookworm AS base
 WORKDIR /src
 ENV CARGO_BUILD_JOBS=2
-RUN apt-get update && apt-get install -y --no-install-recommends git python3 ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 
 FROM base AS upstream-build
-COPY scripts/check_upstream_versions.py scripts/port_upstreams.py ./scripts/
 COPY src/upstream ./src/upstream
-RUN python3 -B scripts/check_upstream_versions.py
+RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/src/target cargo build --locked --manifest-path src/upstream/check/Cargo.toml --target-dir target && cp target/debug/yr-upstream-check /usr/local/bin/
+ADD https://registry.npmjs.org/dsh-vision-router/latest /tmp/releases/dsh-vision-router
+ADD https://registry.npmjs.org/dsh-connect-workbuddy/latest /tmp/releases/dsh-connect-workbuddy
+ADD https://github.com/Ebony-Vinyl/dsh-our-free-model.git/info/refs?service=git-upload-pack /tmp/releases/dsh-our-free-model
+ADD https://github.com/chipfighter/context-attachment-manager.git/info/refs?service=git-upload-pack /tmp/releases/context-attachment-manager
+ADD https://github.com/unclecode/modelprint.git/info/refs?service=git-upload-pack /tmp/releases/modelprint
+ADD https://raw.githubusercontent.com/ToseaAI/llm-fingerprint-detector/HEAD/package.json /tmp/releases/llm-fingerprint-detector
+RUN YR_BUILD_METADATA=/tmp/releases yr-upstream-check
 
 FROM base AS web-build
 RUN rustup target add wasm32-unknown-unknown
 RUN cargo install --locked --version 0.2.130 wasm-bindgen-cli
+COPY build.rs ./
 COPY ui ./ui
 COPY scripts/build-web.sh ./scripts/build-web.sh
 COPY --from=upstream-build /src/src/upstream/versions.json ./src/upstream/versions.json

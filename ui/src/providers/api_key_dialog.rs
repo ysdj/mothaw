@@ -150,10 +150,7 @@ impl ApiKeyCreateDialog {
                         .layout(egui::Layout::left_to_right(egui::Align::Center)),
                 );
                 let close_response =
-                    super::native_icon_button_sized(&mut close_ui, "×", !busy, 22.);
-                close_response.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::WidgetType::Button, !busy, close_label)
-                });
+                    crate::kit::tool_button(&mut close_ui, &shadcn_egui::icons::lucide::X, close_label, !busy);
                 if close_response.clicked() && !busy {
                     action = ApiKeyDialogAction::Close;
                 }

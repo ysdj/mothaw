@@ -26,7 +26,10 @@ pub fn paint(ui: &Ui, center: Pos2, side: f32, ink: Color32) {
     if !ui.is_rect_visible(rect) {
         return;
     }
-    ui.ctx().request_repaint();
+    // One turn every 33 ms keeps the glyph smooth without pinning the event
+    // loop to the display refresh rate for the whole time a spinner is up.
+    ui.ctx()
+        .request_repaint_after(std::time::Duration::from_millis(33));
     let angle = ui.input(|i| i.time.fract() as f32) * std::f32::consts::TAU;
     // shadcn-egui 0.7 exposes the Lucide glyph as a rotatable image atom.
     let atom = egui::Atom::from(IconAtom::new(LOADER_CIRCLE).size(side).tint(ink));

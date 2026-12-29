@@ -155,14 +155,50 @@ pub(crate) trait ThemeTokens {
     fn tokens(&self) -> Tokens;
 }
 
+/// The token set of the current pass.
+///
+/// Building it reads the shadcn theme (a clone of the style, both palettes
+/// and the metrics) and blends a dozen derived roles. Pages ask for it per
+/// row and per cell — hundreds of times a frame — so the result is memoised
+/// in egui's temp store for the duration of the pass and invalidated when
+/// `install_style` applies a theme.
+#[derive(Clone, Copy)]
+struct CachedTokens {
+    pass: u64,
+    tokens: Tokens,
+}
+
+fn cached_tokens_id() -> eframe::egui::Id {
+    eframe::egui::Id::new("young-router-tokens-cache")
+}
+
+pub(crate) fn tokens_for_pass(ctx: &Context) -> Tokens {
+    let pass = ctx.cumulative_pass_nr();
+    if let Some(cached) = ctx.data(|data| data.get_temp::<CachedTokens>(cached_tokens_id()))
+        && cached.pass == pass
+    {
+        return cached.tokens;
+    }
+    let tokens = Tokens::from_context(ctx);
+    ctx.data_mut(|data| {
+        data.insert_temp(cached_tokens_id(), CachedTokens { pass, tokens });
+    });
+    tokens
+}
+
+/// Drop the pass cache after the installed theme changed.
+pub(crate) fn invalidate_tokens_cache(ctx: &Context) {
+    ctx.data_mut(|data| data.remove::<CachedTokens>(cached_tokens_id()));
+}
+
 impl ThemeTokens for Context {
     fn tokens(&self) -> Tokens {
-        Tokens::from_context(self)
+        tokens_for_pass(self)
     }
 }
 
 impl ThemeTokens for Ui {
     fn tokens(&self) -> Tokens {
-        Tokens::from_context(self.ctx())
+        tokens_for_pass(self.ctx())
     }
 }

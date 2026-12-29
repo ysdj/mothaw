@@ -266,6 +266,18 @@ impl Server {
             .env_remove("LITELLM_WEBDAV_PASSWORD")
             .env_remove("LITELLM_WEBDAV_CONFLICT_FILE")
             .env("YOUNG_ROUTER_DISABLE_MODEL_CONTEXT_REFRESH", "1")
+            // Pin the WorkBuddy desktop scan to an absent file so runtime
+            // tests never read the host machine's real sign-in or send its
+            // credential to a real upstream. A test that exercises the
+            // desktop path overrides these through its own extra env.
+            .env(
+                "WORKBUDDY_AUTH_FILE",
+                dir.path().join("workbuddy-auth-absent.info"),
+            )
+            .env(
+                "WORKBUDDY_APP_EXECUTABLE",
+                dir.path().join("workbuddy-app-absent"),
+            )
             .env("CODEX_HOME", dir.path().join(".codex"))
             .env(
                 "CLAUDE_DESKTOP_CONFIG_LIBRARY",

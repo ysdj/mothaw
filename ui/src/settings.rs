@@ -1,5 +1,6 @@
 use crate::Api;
 use crate::SemiboldText;
+use crate::kit::{self, TABLE_HEADER_HEIGHT, TABLE_ROW_HEIGHT};
 use crate::record_child_viewport;
 use crate::theme::ThemeTokens;
 use eframe::egui::{self, RichText};
@@ -24,6 +25,10 @@ pub(crate) struct Settings {
     route_trace_scroll: RouteTraceScrollState,
     log_run_selected: Option<usize>,
     log_detail: Option<Value>,
+    /// Bumped whenever `log_detail` gets a new record, so the pretty-printed
+    /// text below is rebuilt once per record instead of once per frame.
+    log_detail_serial: u64,
+    log_detail_text: Option<((u64, u8, bool), std::sync::Arc<str>)>,
     log_detail_open: bool,
     log_detail_mode: u8,
     log_filter_changed_at: Option<f64>,
@@ -523,6 +528,8 @@ impl Settings {
             _ => 0,
         };
         self.log = None;
+        self.log_layout_signature = None;
+        self.log_layout_columns.clear();
         self.log_revision = None;
         self.log_error = None;
         self.filter.clear();
@@ -531,7 +538,7 @@ impl Settings {
         self.log_selected = None;
         self.route_trace_scroll.reset();
         self.log_run_selected = None;
-        self.log_detail = None;
+        self.clear_log_detail();
         self.online_usage_pending_source = None;
         self.online_usage_pending_action = None;
         self.log_last_poll = None;
@@ -649,146 +656,140 @@ impl Settings {
             self.general_port_error = None;
         }
 
-        ui.add(egui::Label::new(
-            RichText::new(if en { "Interface" } else { "界面" })
-                .size(13.)
-                .semibold(),
-        ));
-        ui.add_space(4.);
-        ui.vertical(|ui| {
-            settings_field_row(ui, if en { "Language" } else { "语言" }, |ui| {
-                crate::language::show(ui, api, en);
-            });
-        });
-
-        if !api.is_web() {
-            ui.add_space(20.);
-            ui.add(egui::Label::new(
-                RichText::new(if en { "Startup" } else { "启动" })
-                    .size(13.)
-                    .semibold(),
-            ));
-            ui.add_space(4.);
-            self.service_preferences(ui, api);
-        }
-
-        ui.add_space(20.);
-        ui.add(egui::Label::new(
-            RichText::new(if en { "Service" } else { "服务" })
-                .size(13.)
-                .semibold(),
-        ));
-        ui.add_space(4.);
-        let service = api.snapshot["service"].clone();
-        let state = service["state"].as_str().unwrap_or("unknown");
-        let port = api.snapshot["service"]["port"]
-            .as_u64()
-            .or_else(|| self.general_port.parse::<u64>().ok())
-            .unwrap_or(12390);
-        let service_label = match (state, en) {
-            ("running", true) => format!("Running (port {port})"),
-            ("running", false) => format!("运行中 (端口 {port})"),
-            ("starting", true) => "Starting".into(),
-            ("starting", false) => "启动中".into(),
-            ("unhealthy", true) => "Unhealthy".into(),
-            ("unhealthy", false) => "不健康".into(),
-            ("stopped", true) => "Stopped".into(),
-            ("stopped", false) => "已停止".into(),
-            (_, true) => "Unknown".into(),
-            (_, false) => "未知".into(),
-        };
-        let conflict_port = service["port_conflict"]["port"]
+        let conflict_port = api.snapshot["service"]["port_conflict"]["port"]
             .as_u64()
             .map(|port| port.to_string())
             .unwrap_or_default();
-        let restart = matches!(state, "unhealthy" | "starting");
-        let reclaim = !conflict_port.is_empty() && !restart;
-        let action_available = state == "stopped" || restart || reclaim;
-        let action_title = action_available.then(|| {
-            if reclaim {
-                if en {
-                    "End the process and restart"
-                } else {
-                    "结束占用进程并重启"
-                }
-            } else if restart {
-                if en {
-                    "Restart service"
-                } else {
-                    "重启服务"
-                }
-            } else if en {
-                "Start service"
-            } else {
-                "启动服务"
+        crate::kit::page_body(ui, |ui| {
+            settings_section_title(ui, if en { "Interface" } else { "界面" });
+            ui.add_space(4.);
+            runtime_row(
+                ui,
+                false,
+                |ui| {
+                    settings_row_heading(
+                        ui,
+                        if en { "Language" } else { "语言" },
+                        if en {
+                            "The language of the interface and messages."
+                        } else {
+                            "界面和提示信息使用的语言。"
+                        },
+                        None,
+                        None,
+                        en,
+                    );
+                },
+                |ui| crate::language::show(ui, api, en),
+            );
+
+            if !api.is_web() {
+                settings_section_divider(ui);
+                settings_section_title(ui, if en { "Startup" } else { "启动" });
+                ui.add_space(4.);
+                self.service_preferences(ui, api);
             }
-        });
-        let action_width = action_title
-            .map(|title| (crate::providers::native_tight_button_width(ui, title) + 16.).max(72.))
-            .unwrap_or(72.);
-        ui.vertical(|ui| {
-            settings_field_row(ui, if en { "Proxy service" } else { "代理服务" }, |ui| {
-                if action_title.is_none() {
-                    ui.label(service_label);
-                    return;
+
+            settings_section_divider(ui);
+            settings_section_title(ui, if en { "Service" } else { "服务" });
+            ui.add_space(4.);
+            let service = api.snapshot["service"].clone();
+            let state = service["state"].as_str().unwrap_or("unknown");
+            let port = api.snapshot["service"]["port"]
+                .as_u64()
+                .or_else(|| self.general_port.parse::<u64>().ok())
+                .unwrap_or(12390);
+            let service_label = match (state, en) {
+                ("running", true) => format!("Running (port {port})"),
+                ("running", false) => format!("运行中 (端口 {port})"),
+                ("starting", true) => "Starting".into(),
+                ("starting", false) => "启动中".into(),
+                ("unhealthy", true) => "Unhealthy".into(),
+                ("unhealthy", false) => "不健康".into(),
+                ("stopped", true) => "Stopped".into(),
+                ("stopped", false) => "已停止".into(),
+                (_, true) => "Unknown".into(),
+                (_, false) => "未知".into(),
+            };
+            let restart = matches!(state, "unhealthy" | "starting");
+            let reclaim = !conflict_port.is_empty() && !restart;
+            let action_available = state == "stopped" || restart || reclaim;
+            let action_title = action_available.then(|| {
+                if reclaim {
+                    if en {
+                        "End the process and restart"
+                    } else {
+                        "结束占用进程并重启"
+                    }
+                } else if restart {
+                    if en {
+                        "Restart service"
+                    } else {
+                        "重启服务"
+                    }
+                } else if en {
+                    "Start service"
+                } else {
+                    "启动服务"
                 }
-                let service_width = if api.is_web() {
-                    (ui.available_width() - action_width - 18.).clamp(64., 420.)
-                } else { 420. };
-                ui.allocate_ui_with_layout(
-                    egui::Vec2::new(service_width, 26.),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        ui.set_min_width(service_width);
-                        ui.add(egui::Label::new(service_label).truncate());
-                    },
-                );
-                ui.add_space(6.);
-                ui.allocate_ui_with_layout(
-                    egui::Vec2::new(action_width, 26.),
-                    egui::Layout::left_to_right(egui::Align::Center),
-                    |ui| {
-                        ui.set_min_width(action_width);
-                        if let Some(title) = action_title {
-                            let service_busy = self.service_action_pending.is_some();
-                            let enabled = crate::providers::busy_action_enabled(
-                                service_busy,
-                                api.busy || api.committing,
-                            );
-                            let kind = if restart {
-                                crate::providers::NativeButtonKind::Secondary
-                            } else {
-                                crate::providers::NativeButtonKind::Primary
-                            };
-                            if crate::providers::native_action_button(
-                                ui,
-                                title,
-                                egui::Vec2::new(action_width, 20.),
-                                enabled,
-                                service_busy,
-                                kind,
+            });
+            runtime_row(
+                ui,
+                false,
+                |ui| {
+                    settings_row_heading(
+                        ui,
+                        if en { "Proxy service" } else { "代理服务" },
+                        if en {
+                            "The local gateway that forwards requests to your providers."
+                        } else {
+                            "把请求转发给各供应商的本地网关。"
+                        },
+                        None,
+                        None,
+                        en,
+                    );
+                },
+                |ui| {
+                    ui.add(egui::Label::new(service_label.as_str()).truncate());
+                    if let Some(title) = action_title {
+                        let service_busy = self.service_action_pending.is_some();
+                        let enabled = crate::providers::busy_action_enabled(
+                            service_busy,
+                            api.busy || api.committing,
+                        );
+                        let variant = if restart {
+                            shadcn_egui::components::button::ButtonVariant::Outline
+                        } else {
+                            shadcn_egui::components::button::ButtonVariant::Default
+                        };
+                        if ui
+                            .add(
+                                shadcn_egui::components::button::Button::new(title)
+                                    .variant(variant)
+                                    .size(shadcn_egui::components::button::ButtonSize::Sm)
+                                    .enabled(enabled),
                             )
                             .clicked()
-                                && !service_busy
-                            {
-                                if reclaim {
-                                    self.service_reclaim_confirm = true;
+                            && !service_busy
+                        {
+                            if reclaim {
+                                self.service_reclaim_confirm = true;
+                            } else {
+                                let operation = if restart {
+                                    "service.restart"
                                 } else {
-                                    let operation = if restart {
-                                        "service.restart"
-                                    } else {
-                                        "service.start"
-                                    };
-                                    self.service_action_pending = Some((
-                                        api.service(operation, json!({})),
-                                        if restart { "restart" } else { "start" },
-                                    ));
-                                }
+                                    "service.start"
+                                };
+                                self.service_action_pending = Some((
+                                    api.service(operation, json!({})),
+                                    if restart { "restart" } else { "start" },
+                                ));
                             }
                         }
-                    },
-                );
-            });
+                    }
+                },
+            );
             let failure_detail = service["detail"].as_str().unwrap_or_default();
             if state != "running" && conflict_port.is_empty() && !failure_detail.is_empty() {
                 let reason = if let Some(code) = failure_detail.strip_prefix("exit ") {
@@ -806,70 +807,75 @@ impl Settings {
                 } else {
                     failure_detail.to_owned()
                 };
-                ui.horizontal(|ui| {
-                    ui.add_space(142.);
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(if en {
-                                format!(
-                                    "Last service start failed: {reason}. See server.log for details."
-                                )
-                            } else {
-                                format!("服务上次启动失败：{reason}。详情请查看 server.log。")
-                            })
-                            .size(12.),
-                        )
-                        .wrap(),
-                    );
-                });
-            }
-            ui.add_space(6.);
-            settings_field_row(ui, if en { "Local port" } else { "本地端口" }, |ui| {
-                let response = native_text_field_invalid(
+                runtime_row_error(
                     ui,
-                    "general-port",
-                    &mut self.general_port,
-                    84.,
-                    !host_stated,
-                    &port_default,
-                    self.general_port_error.is_some(),
+                    &if en {
+                        format!("Last service start failed: {reason}. See server.log for details.")
+                    } else {
+                        format!("服务上次启动失败：{reason}。详情请查看 server.log。")
+                    },
                 );
-                self.general_port_dirty |= response.changed();
-                let submitted =
-                    response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-                if self.general_port_dirty
-                    && (response.lost_focus() || submitted)
-                    && self.general_port_pending.is_none()
-                {
-                    let trimmed = self.general_port.trim();
-                    match trimmed.parse::<u16>().ok().filter(|port| *port > 0) {
-                        Some(port) if trimmed != self.general_port_original => {
-                            self.general_port_error = None;
-                            self.general_port_pending = Some(api.dispatch_apply(
-                                "runtime",
-                                "set_setting",
-                                json!({"key":"LITELLM_PORT","value":port.to_string()}),
-                            ));
-                        }
-                        Some(_) => {
-                            self.general_port_dirty = false;
-                            self.general_port_error = None;
-                        }
-                        None => {
-                            self.general_port_error = Some(if en {
-                                "Enter a value between 1 and 65535".into()
-                            } else {
-                                "请输入 1 - 65535 之间的值".into()
-                            });
+            }
+            settings_row_divider(ui);
+            runtime_row(
+                ui,
+                false,
+                |ui| {
+                    settings_row_heading(
+                        ui,
+                        if en { "Local port" } else { "本地端口" },
+                        if en {
+                            "The local port the proxy service listens on."
+                        } else {
+                            "代理服务监听的本地端口。"
+                        },
+                        None,
+                        Some(port_default.clone()),
+                        en,
+                    );
+                },
+                |ui| {
+                    let response = ui.add(
+                        shadcn_egui::components::input::Input::new(&mut self.general_port)
+                            .id_salt("general-port")
+                            .max_width(96.)
+                            .enabled(!host_stated)
+                            .invalid(self.general_port_error.is_some()),
+                    );
+                    self.general_port_dirty |= response.changed();
+                    let submitted = response.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    if self.general_port_dirty
+                        && (response.lost_focus() || submitted)
+                        && self.general_port_pending.is_none()
+                    {
+                        let trimmed = self.general_port.trim();
+                        match trimmed.parse::<u16>().ok().filter(|port| *port > 0) {
+                            Some(port) if trimmed != self.general_port_original => {
+                                self.general_port_error = None;
+                                self.general_port_pending = Some(api.dispatch_apply(
+                                    "runtime",
+                                    "set_setting",
+                                    json!({"key":"LITELLM_PORT","value":port.to_string()}),
+                                ));
+                            }
+                            Some(_) => {
+                                self.general_port_dirty = false;
+                                self.general_port_error = None;
+                            }
+                            None => {
+                                self.general_port_error = Some(if en {
+                                    "Enter a value between 1 and 65535".into()
+                                } else {
+                                    "请输入 1 - 65535 之间的值".into()
+                                });
+                            }
                         }
                     }
-                }
-            });
+                },
+            );
             if let Some(error) = &self.general_port_error {
-                ui.horizontal(|ui| {
-                    ui.add_space(142.);
-                    ui.colored_label(ui.tokens().destructive, error);
-                });
+                runtime_row_error(ui, error);
             }
             let port_notice = if !conflict_port.is_empty() {
                 Some(if en {
@@ -887,85 +893,101 @@ impl Settings {
                 None
             };
             if let Some(notice) = port_notice {
-                ui.horizontal(|ui| {
-                    ui.add_space(142.);
-                    ui.add(egui::Label::new(RichText::new(notice).size(12.).color(ui.tokens().muted_foreground)).wrap());
-                });
+                ui.add_space(6.);
+                shadcn_egui::components::label::description(ui, &notice);
             }
-            ui.add_space(6.);
-            settings_field_row(ui, if en { "API key" } else { "API 密钥" }, |ui| {
-                let enabled = self.general_master_key.loaded()
-                    && !self.general_master_key.busy()
-                    && !api.committing;
-                let response = native_text_field(
-                    ui,
-                    "general-master-key",
-                    &mut self.general_master_key.value,
-                    ui.available_width().min(420.),
-                    enabled,
-                    if en {
-                        "Enter the proxy API key"
-                    } else {
-                        "输入代理 API 密钥"
-                    },
-                );
-                if self.general_master_key.changed()
-                    && (response.lost_focus()
-                        || response.has_focus()
-                            && ui.input(|input| input.key_pressed(egui::Key::Enter)))
-                {
-                    if self.general_master_key.value.trim().is_empty() {
-                        api.error(if en {
-                            "Fill in the required fields to continue."
-                        } else {
-                            "请填写必填项后继续。"
-                        });
-                    } else {
-                        self.general_master_key.stage(
-                            api,
-                            "runtime",
-                            "setting",
-                            "YOUNG_ROUTER_MASTER_KEY",
-                            false,
-                        );
-                    }
-                }
-                if let Some(error) = &self.general_master_key.error {
-                    ui.colored_label(ui.tokens().destructive, error);
-                }
-            });
-        });
-
-        ui.add_space(20.);
-        ui.add(egui::Label::new(
-            RichText::new(if en { "Web page" } else { "网页" })
-                .size(13.)
-                .semibold(),
-        ));
-        ui.add_space(6.);
-        ui.vertical(|ui| {
-            settings_field_row(
+            settings_row_divider(ui);
+            runtime_row(
                 ui,
-                if en {
-                    "Web admin key"
-                } else {
-                    "网页管理密钥"
+                false,
+                |ui| {
+                    settings_row_heading(
+                        ui,
+                        if en { "API key" } else { "API 密钥" },
+                        if en {
+                            "The key clients present when calling the proxy."
+                        } else {
+                            "客户端调用代理时出示的密钥。"
+                        },
+                        None,
+                        None,
+                        en,
+                    );
+                },
+                |ui| {
+                    let enabled = self.general_master_key.loaded()
+                        && !self.general_master_key.busy()
+                        && !api.committing;
+                    let response = ui.add(
+                        shadcn_egui::components::input::Input::new(
+                            &mut self.general_master_key.value,
+                        )
+                        .password(true)
+                        .id_salt("general-master-key")
+                        .max_width(220.)
+                        .enabled(enabled),
+                    );
+                    if self.general_master_key.changed()
+                        && (response.lost_focus()
+                            || response.has_focus()
+                                && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+                    {
+                        if self.general_master_key.value.trim().is_empty() {
+                            api.error(if en {
+                                "Fill in the required fields to continue."
+                            } else {
+                                "请填写必填项后继续。"
+                            });
+                        } else {
+                            self.general_master_key.stage(
+                                api,
+                                "runtime",
+                                "setting",
+                                "YOUNG_ROUTER_MASTER_KEY",
+                                false,
+                            );
+                        }
+                    }
+                },
+            );
+            if let Some(error) = &self.general_master_key.error {
+                runtime_row_error(ui, error);
+            }
+
+            settings_section_divider(ui);
+            settings_section_title(ui, if en { "Web page" } else { "网页" });
+            ui.add_space(4.);
+            runtime_row(
+                ui,
+                false,
+                |ui| {
+                    settings_row_heading(
+                        ui,
+                        if en {
+                            "Web admin key"
+                        } else {
+                            "网页管理密钥"
+                        },
+                        if en {
+                            "The key asked for when opening the web admin page."
+                        } else {
+                            "打开网页管理界面时需要的密钥。"
+                        },
+                        None,
+                        None,
+                        en,
+                    );
                 },
                 |ui| {
                     let enabled = self.general_web_key.loaded()
                         && !self.general_web_key.busy()
                         && !api.committing;
-                    let response = native_text_field(
-                        ui,
-                        "general-web-key",
-                        &mut self.general_web_key.value,
-                        ui.available_width().min(420.),
-                        enabled,
-                        if en {
-                            "Enter a web key"
-                        } else {
-                            "输入网页管理密钥"
-                        },
+                    let response = ui.add(
+                        shadcn_egui::components::input::Input::new(&mut self.general_web_key.value)
+                            .password(true)
+                            .id_salt("general-web-key")
+                            .max_width(220.)
+                            .enabled(enabled),
                     );
                     if self.general_web_key.changed()
                         && (response.lost_focus()
@@ -988,24 +1010,42 @@ impl Settings {
                             );
                         }
                     }
-                    if let Some(error) = &self.general_web_key.error {
-                        ui.colored_label(ui.tokens().destructive, error);
+                },
+            );
+            if let Some(error) = &self.general_web_key.error {
+                runtime_row_error(ui, error);
+            }
+            settings_row_divider(ui);
+            runtime_row(
+                ui,
+                false,
+                |ui| {
+                    settings_row_heading(
+                        ui,
+                        if en { "Address" } else { "地址" },
+                        if en {
+                            "Where the web admin page is served."
+                        } else {
+                            "网页管理界面的访问地址。"
+                        },
+                        None,
+                        None,
+                        en,
+                    );
+                },
+                |ui| {
+                    #[cfg(target_arch = "wasm32")]
+                    if let Some(location) = web_sys::window().map(|window| window.location())
+                        && let (Ok(origin), Ok(path)) = (location.origin(), location.pathname())
+                    {
+                        ui.hyperlink(format!("{origin}{path}"));
+                    }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if general_web_address_link(ui, &api.web_address()).clicked() {
+                        api.open_web_page();
                     }
                 },
             );
-            ui.add_space(6.);
-            settings_field_row(ui, if en { "Address" } else { "地址" }, |ui| {
-                #[cfg(target_arch = "wasm32")]
-                if let Some(location) = web_sys::window().map(|window| window.location())
-                    && let (Ok(origin), Ok(path)) = (location.origin(), location.pathname())
-                {
-                    ui.hyperlink(format!("{origin}{path}"));
-                }
-                #[cfg(not(target_arch = "wasm32"))]
-                if general_web_address_link(ui, &api.web_address()).clicked() {
-                    api.open_web_page();
-                }
-            });
         });
         if self.service_reclaim_confirm {
             let port = conflict_port.clone();
@@ -1087,6 +1127,11 @@ impl Settings {
                 } else {
                     "开机自启动"
                 },
+                if en {
+                    "Start Young Router when you log in."
+                } else {
+                    "登录系统时自动启动漾路由。"
+                },
             ),
             (
                 "background",
@@ -1096,15 +1141,32 @@ impl Settings {
                 } else {
                     "启动后在后台运行"
                 },
+                if en {
+                    "Keep running in the menu bar after launch instead of opening the window."
+                } else {
+                    "启动后留在菜单栏运行，不打开主窗口。"
+                },
             ),
         ];
-        ui.add_enabled_ui(
-            self.service_preference_pending.is_none(),
-            |ui| {
-                for (kind, current, label) in rows {
-                    let mut next = current;
-                    let interactive = kind == "background" || !api.is_web();
-                    settings_field_row(ui, label, |ui| {
+        ui.add_enabled_ui(self.service_preference_pending.is_none(), |ui| {
+            let mut first = true;
+            for (kind, current, title, help) in rows {
+                if !first {
+                    settings_row_divider(ui);
+                }
+                first = false;
+                let mut next = current;
+                let interactive = kind == "background" || !api.is_web();
+                let note = (kind == "autostart" && api.is_web()).then_some(if en {
+                    "Only the desktop app can register a login item, so this switch is off here."
+                } else {
+                    "开机自启动只能由桌面应用登记，此页面不提供。"
+                });
+                runtime_row(
+                    ui,
+                    false,
+                    |ui| settings_row_heading(ui, title, help, note, None, en),
+                    |ui| {
                         let changed = ui
                             .push_id(("service-preference", kind), |ui| {
                                 ui.add_enabled_ui(interactive, |ui| switch(ui, &mut next))
@@ -1120,57 +1182,50 @@ impl Settings {
                                 ("background", false) => "service.launch_background_disable",
                                 _ => unreachable!(),
                             };
-                            self.service_preference_pending = Some((
-                                api.service(operation, serde_json::json!({})),
-                                operation,
-                            ));
+                            self.service_preference_pending =
+                                Some((api.service(operation, serde_json::json!({})), operation));
                         }
-                    });
-                    ui.add_space(6.);
-                    if kind == "autostart" && api.is_web() {
-                        ui.horizontal(|ui| {
-                            ui.add_space(142.);
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(if en {
-                                        "Only the desktop app can register a login item, so this switch is off here."
-                                    } else {
-                                        "开机自启动只能由桌面应用登记，此页面不提供。"
-                                    })
-                                    .size(12.)
-                                    .color(ui.tokens().muted_foreground),
-                                )
-                                .wrap(),
-                            );
-                        });
-                    }
-                }
-                if !api.is_web() {
-                    let mut updates = service["auto_update_enabled"] == true;
-                    settings_field_row(
-                        ui,
-                        if en {
-                            "Automatic updates"
-                        } else {
-                            "自动更新"
-                        },
-                        |ui| {
-                            if switch(ui, &mut updates).changed() {
-                                let operation = if updates {
-                                    "service.auto_update_enable"
-                                } else {
-                                    "service.auto_update_disable"
-                                };
-                                self.service_preference_pending = Some((
-                                    api.service(operation, serde_json::json!({})),
-                                    operation,
-                                ));
-                            }
-                        },
-                    );
-                }
-            },
-        );
+                    },
+                );
+            }
+            if !api.is_web() {
+                settings_row_divider(ui);
+                let mut updates = service["auto_update_enabled"] == true;
+                runtime_row(
+                    ui,
+                    false,
+                    |ui| {
+                        settings_row_heading(
+                            ui,
+                            if en {
+                                "Automatic updates"
+                            } else {
+                                "自动更新"
+                            },
+                            if en {
+                                "Download and install new versions automatically."
+                            } else {
+                                "有新版本时自动下载并安装。"
+                            },
+                            None,
+                            None,
+                            en,
+                        );
+                    },
+                    |ui| {
+                        if switch(ui, &mut updates).changed() {
+                            let operation = if updates {
+                                "service.auto_update_enable"
+                            } else {
+                                "service.auto_update_disable"
+                            };
+                            self.service_preference_pending =
+                                Some((api.service(operation, serde_json::json!({})), operation));
+                        }
+                    },
+                );
+            }
+        });
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1223,7 +1278,8 @@ impl Settings {
                 }
             }
         }
-        let runtime = &api.snapshot["domains"]["runtime"];
+        let snapshot = api.snapshot.clone();
+        let runtime = &snapshot["domains"]["runtime"];
         if runtime.is_object()
             && !self.runtime_changed()
             && self.runtime_pending.is_none()
@@ -1240,10 +1296,9 @@ impl Settings {
             });
             return;
         };
-        let items: Vec<Value> = settings
+        let items: Vec<&Value> = settings
             .iter()
             .filter(|item| item["hidden"] != true)
-            .cloned()
             .collect();
         let dsh_sync_token = DSH_VISION_ROUTER_QUICK_KEYS
             .iter()
@@ -1281,104 +1336,77 @@ impl Settings {
                 .unwrap_or_default();
         }
         let mut edit: Option<(String, String)> = None;
-        let selected_category = self.runtime_category.clone();
-        ui.scope(|ui| {
-            let selected_category =
-                crate::settings_shell(ui, &categories, selected_category, |ui| {
-                    crate::scroll::PersistentVertical::new()
-                        .id_salt(("runtime-category", self.runtime_category.as_str()))
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            egui::Frame::NONE
-                                .inner_margin(egui::Margin {
-                                    left: 24,
-                                    right: 24,
-                                    top: 16,
-                                    bottom: 24,
-                                })
-                                .show(ui, |ui| {
-                                    ui.set_min_width(ui.available_width());
-                                    let mut shown = false;
-                                    for item in &items {
-                                        if txt(item, "category") != self.runtime_category {
-                                            continue;
-                                        }
-                                        if shown {
-                                            ui.add_space(16.);
-                                            ui.add(
-                                                shadcn_egui::components::separator::Separator::new(
-                                                ),
-                                            );
-                                            ui.add_space(16.);
-                                        }
-                                        shown = true;
-                                        let key = txt(item, "key").to_owned();
-                                        if item["secret"] == true || txt(item, "kind") == "json" {
-                                            let is_json = txt(item, "kind") == "json";
-                                            let field = self
-                                                .runtime_secrets
-                                                .entry(key.clone())
-                                                .or_default();
-                                            if is_json {
-                                                if item["value"] == "configured" {
-                                                    field.load(api, "runtime", "setting", &key);
-                                                } else {
-                                                    let raw = item["value"]
-                                                        .as_str()
-                                                        .unwrap_or_default()
-                                                        .trim();
-                                                    let value = if raw.is_empty()
-                                                        || serde_json::from_str::<Value>(raw)
-                                                            .is_ok()
-                                                    {
-                                                        raw.to_owned()
-                                                    } else {
-                                                        runtime_default(item).to_owned()
-                                                    };
-                                                    field.adopt(value);
-                                                }
-                                            }
-                                            let mut clear = false;
-                                            let mut commit = false;
-                                            ui.push_id(&key, |ui| {
-                                                if is_json {
-                                                    (clear, commit) =
-                                                        runtime_json_control(ui, item, field, en);
-                                                } else {
-                                                    (clear, commit) =
-                                                        runtime_secret_control(ui, item, field, en);
-                                                }
-                                            });
-                                            if clear {
-                                                field.stage(api, "runtime", "setting", &key, true);
-                                            } else if commit {
-                                                field.stage(api, "runtime", "setting", &key, false);
-                                            }
-                                        } else if let Some(Value::String(value)) =
-                                            self.runtime_values.get_mut(&key)
-                                        {
-                                            let key_for_edit = key.clone();
-                                            ui.push_id(&key, |ui| {
-                                                if let Some(next) =
-                                                    runtime_control(ui, item, value, en)
-                                                {
-                                                    edit = Some((key_for_edit, next));
-                                                }
-                                            });
-                                        }
-                                    }
-                                    if !shown {
-                                        ui.weak(if en {
-                                            "This category has no settings."
-                                        } else {
-                                            "此分类暂无设置。"
-                                        });
-                                    }
-                                });
+        if categories.is_empty() {
+            crate::kit::empty_state(
+                ui,
+                if en {
+                    "No runtime settings."
+                } else {
+                    "暂无运行设置。"
+                },
+                false,
+            );
+            return;
+        }
+        self.runtime_category =
+            crate::settings_tabs(ui, "runtime-tabs", &categories, &self.runtime_category);
+        crate::kit::scroll_body(
+            ui,
+            ("runtime-category", self.runtime_category.as_str()),
+            |ui| {
+                let mut shown = false;
+                for item in &items {
+                    if txt(item, "category") != self.runtime_category {
+                        continue;
+                    }
+                    if shown {
+                        settings_row_divider(ui);
+                    }
+                    shown = true;
+                    let key = txt(item, "key").to_owned();
+                    if item["secret"] == true || txt(item, "kind") == "json" {
+                        let is_json = txt(item, "kind") == "json";
+                        let field = self.runtime_secrets.entry(key.clone()).or_default();
+                        if is_json {
+                            if item["value"] == "configured" {
+                                field.load(api, "runtime", "setting", &key);
+                            } else {
+                                let raw = item["value"].as_str().unwrap_or_default().trim();
+                                let value = if raw.is_empty()
+                                    || serde_json::from_str::<Value>(raw).is_ok()
+                                {
+                                    raw.to_owned()
+                                } else {
+                                    runtime_default(item).to_owned()
+                                };
+                                field.adopt(value);
+                            }
+                        }
+                        let mut clear = false;
+                        let mut commit = false;
+                        ui.push_id(&key, |ui| {
+                            if is_json {
+                                (clear, commit) = runtime_json_control(ui, item, field, en);
+                            } else {
+                                (clear, commit) = runtime_secret_control(ui, item, field, en);
+                            }
                         });
-                });
-            self.runtime_category = selected_category;
-        });
+                        if clear {
+                            field.stage(api, "runtime", "setting", &key, true);
+                        } else if commit {
+                            field.stage(api, "runtime", "setting", &key, false);
+                        }
+                    } else if let Some(Value::String(value)) = self.runtime_values.get_mut(&key) {
+                        let key_for_edit = key.clone();
+                        ui.push_id(&key, |ui| {
+                            if let Some(next) = runtime_control(ui, item, value, en) {
+                                edit = Some((key_for_edit, next));
+                            }
+                        });
+                    }
+                }
+            },
+        );
         if let Some((key, next)) = edit {
             let previous = self.runtime_original[&key]
                 .as_str()
@@ -1518,147 +1546,120 @@ impl Settings {
         }
         let en = api.english();
         let tokens = ui.tokens();
-        let dav = api.snapshot["domains"]["webdav"].clone();
+        let snapshot = api.snapshot.clone();
+        let dav = &snapshot["domains"]["webdav"];
         let enabled = dav["enabled"] == true;
         let host = webdav_host(dav["url"].as_str().unwrap_or_default());
-        // The tab names the pane; only its body scrolls.
-        crate::scroll::PersistentVertical::new()
-            .id_salt("webdav-body")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                egui::Frame::NONE
-                    .fill(tokens.background)
-                    .inner_margin(egui::Margin {
-                        left: 24,
-                        right: 24,
-                        top: 16,
-                        bottom: 24,
-                    })
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 10.;
-                            ui.add_space(8.);
-                            ui.vertical(|ui| {
-                                ui.spacing_mut().item_spacing.y = 1.;
-                                ui.add(egui::Label::new(RichText::new(if en {
-                                    "WebDAV Sync"
+        crate::kit::scroll_body(ui, "webdav-body", |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.;
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 1.;
+                    ui.add(egui::Label::new(RichText::new(if en {
+                        "WebDAV Sync"
+                    } else {
+                        "WebDAV 同步"
+                    })));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.;
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(if enabled {
+                                    if en { "On" } else { "已开启" }
+                                } else if en {
+                                    "Off"
                                 } else {
-                                    "WebDAV 同步"
-                                })));
-                                ui.horizontal_wrapped(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 12.;
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(if enabled {
-                                                if en { "On" } else { "已开启" }
-                                            } else if en {
-                                                "Off"
-                                            } else {
-                                                "未开启"
-                                            })
-                                            .size(12.)
-                                            .color(tokens.muted_foreground),
-                                        )
-                                        .truncate(),
-                                    );
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(if en {
-                                                format!(
-                                                    "Server: {}",
-                                                    if host.is_empty() { "Not set" } else { &host }
-                                                )
-                                            } else {
-                                                format!(
-                                                    "服务器：{}",
-                                                    if host.is_empty() {
-                                                        "未设置"
-                                                    } else {
-                                                        &host
-                                                    }
-                                                )
-                                            })
-                                            .size(12.)
-                                            .color(tokens.muted_foreground),
-                                        )
-                                        .truncate(),
-                                    );
-                                    if let Some(at) = dav["last_sync"]["at"].as_str() {
-                                        let time = format_action_timestamp(at);
-                                        let failed = dav["last_result"]["ok"] == false
-                                            && matches!(
-                                                dav["last_result"]["action"].as_str(),
-                                                Some("sync" | "push" | "pull")
-                                            );
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(if en {
-                                                    format!(
-                                                        "Last sync: {time}{}",
-                                                        if failed { " failed" } else { "" }
-                                                    )
-                                                } else {
-                                                    format!(
-                                                        "上次同步：{time}{}",
-                                                        if failed { "（失败）" } else { "" }
-                                                    )
-                                                })
-                                                .size(12.)
-                                                .color(if failed {
-                                                    tokens.destructive
-                                                } else {
-                                                    tokens.muted_foreground
-                                                }),
-                                            )
-                                            .truncate(),
-                                        );
-                                        if failed {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(webdav_failure_remedy(
-                                                        dav["last_result"]["code"]
-                                                            .as_str()
-                                                            .unwrap_or(""),
-                                                        en,
-                                                    ))
-                                                    .size(12.)
-                                                    .color(tokens.muted_foreground),
-                                                )
-                                                .truncate(),
-                                            );
-                                        }
-                                    }
-                                });
-                            });
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let label = if en { "Settings" } else { "设置" };
-                                    if crate::providers::native_action_button(
-                                        ui,
-                                        label,
-                                        egui::Vec2::new(
-                                            crate::providers::native_tight_button_width(ui, label)
-                                                .max(72.),
-                                            20.,
-                                        ),
-                                        true,
-                                        false,
-                                        crate::providers::NativeButtonKind::Secondary,
+                                    "未开启"
+                                })
+                                .size(12.)
+                                .color(tokens.muted_foreground),
+                            )
+                            .truncate(),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(if en {
+                                    format!(
+                                        "Server: {}",
+                                        if host.is_empty() { "Not set" } else { &host }
                                     )
-                                    .clicked()
-                                    {
-                                        self.webdav_open = true;
-                                        self.webdav_conflict_open = false;
-                                    }
-                                },
+                                } else {
+                                    format!(
+                                        "服务器：{}",
+                                        if host.is_empty() { "未设置" } else { &host }
+                                    )
+                                })
+                                .size(12.)
+                                .color(tokens.muted_foreground),
+                            )
+                            .truncate(),
+                        );
+                        if let Some(at) = dav["last_sync"]["at"].as_str() {
+                            let time = format_action_timestamp(at);
+                            let failed = dav["last_result"]["ok"] == false
+                                && matches!(
+                                    dav["last_result"]["action"].as_str(),
+                                    Some("sync" | "push" | "pull")
+                                );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(if en {
+                                        format!(
+                                            "Last sync: {time}{}",
+                                            if failed { " failed" } else { "" }
+                                        )
+                                    } else {
+                                        format!(
+                                            "上次同步：{time}{}",
+                                            if failed { "（失败）" } else { "" }
+                                        )
+                                    })
+                                    .size(12.)
+                                    .color(if failed {
+                                        tokens.destructive
+                                    } else {
+                                        tokens.muted_foreground
+                                    }),
+                                )
+                                .truncate(),
                             );
-                        });
+                            if failed {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(webdav_failure_remedy(
+                                            dav["last_result"]["code"].as_str().unwrap_or(""),
+                                            en,
+                                        ))
+                                        .size(12.)
+                                        .color(tokens.muted_foreground),
+                                    )
+                                    .truncate(),
+                                );
+                            }
+                        }
                     });
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let label = if en { "Settings" } else { "设置" };
+                    if crate::kit::action_button(
+                        ui,
+                        label,
+                        shadcn_egui::components::button::ButtonVariant::Outline,
+                        shadcn_egui::components::button::ButtonSize::Sm,
+                        true,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        self.webdav_open = true;
+                        self.webdav_conflict_open = false;
+                    }
+                });
             });
-        if let Some(error) = &self.webdav_error {
-            ui.colored_label(ui.tokens().destructive, error);
-        }
+            if let Some(error) = &self.webdav_error {
+                crate::kit::error_text(ui, error);
+            }
+        });
         if self.webdav_open {
             let ctx = ui.ctx().clone();
             let title = if en {
@@ -2228,7 +2229,7 @@ impl Settings {
                                         || self.webdav_secret_staged;
                                     let password_enabled =
                                         !field_locked && !self.webdav_password.busy();
-                                    let response = native_text_field(
+                                    let response = secret_text_field(
                                         ui,
                                         "webdav-password",
                                         &mut self.webdav_password.value,
@@ -2556,7 +2557,6 @@ impl Settings {
                 self.cached_logs.insert(previous_tab, (revision, log));
             }
             self.open_logs_tab(current_tab);
-            self.log_layout_signature = None;
             self.logs_older_retry_at = None;
             if let Some((revision, log)) = self.cached_logs.remove(current_tab) {
                 self.log_revision = Some(revision);
@@ -2571,8 +2571,12 @@ impl Settings {
             "online-usage" => 15.0,
             _ => 5.0,
         };
-        if self.log_last_poll.is_none() {
-            self.log_last_poll = Some(now);
+        let last = *self.log_last_poll.get_or_insert(now);
+        if now < last + poll_interval {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs_f64(
+                    last + poll_interval - now,
+                ));
         }
         if let Some(id) = self.logs_id
             && let Some(reply) = api.take(id)
@@ -2599,7 +2603,15 @@ impl Settings {
                             {
                                 self.filter = filter.to_owned();
                             }
-                            if let Some(rows) = v["log"]["records"].as_array()
+                            if requested_tab == "requests" {
+                                self.log_selected = self.log_selected.and_then(|selected| {
+                                    refreshed_request_selection(
+                                        self.log.as_deref()?,
+                                        &v["log"],
+                                        selected,
+                                    )
+                                });
+                            } else if let Some(rows) = v["log"]["records"].as_array()
                                 && self
                                     .log_selected
                                     .is_some_and(|selected| selected >= rows.len())
@@ -2624,7 +2636,13 @@ impl Settings {
                             {
                                 self.route_trace_scroll.pending = None;
                             }
-                            self.log_layout_signature = None;
+                            if requested_tab != "requests"
+                                || self.log_layout_columns.iter().any(|c| c.2 == "cache")
+                                    != newest_log_rows(&v["log"])
+                                        .any(|row| !log_cell(row, "cache", en).is_empty())
+                            {
+                                self.log_layout_signature = None;
+                            }
                             self.log = Some(std::sync::Arc::new(v["log"].take()));
                         } else {
                             if requested_source {
@@ -2667,7 +2685,7 @@ impl Settings {
                     self.log_error = None;
                     if action == "logs.clear_recovery_and_cooldowns" {
                         self.log_selected = None;
-                        self.log_detail = None;
+                        self.clear_log_detail();
                     }
                     if action == "logs.set_time_range"
                         && current_tab == "online-usage"
@@ -2774,105 +2792,95 @@ impl Settings {
                 ui.spacing_mut().item_spacing.x = 6.;
                 ui.label(if en { "Filter" } else { "筛选" });
                 let action_reserve = match current_tab {
-                    "recovery" => 102.,
-                    "online-usage" => 308.,
+                    // Measured from the button's label instead of a fixed
+                    // number: the English label is nearly twice the Chinese one.
+                    "recovery" => {
+                        let label = if en {
+                            "Reset Recovery / Cooldown"
+                        } else {
+                            "重置恢复和冷却"
+                        };
+                        crate::providers::native_tight_button_width(ui, label) + 6.
+                    }
+                    "online-usage" => 120. + 176. + 12.,
                     _ => 0.,
                 };
                 // The filter takes every point the row has left; only a
                 // window too narrow for the actions keeps the 50 pt floor
                 // the original macOS row declares.
                 let filter_width = (ui.available_width() - action_reserve).max(50.);
-                let response = native_text_field(
+                let response = kit::search_field(
                     ui,
                     "logs-filter",
                     &mut self.filter,
                     filter_width,
-                    true,
                     if en {
                         "Filter current tab"
                     } else {
                         "筛选当前标签"
                     },
+                    en,
                 );
                 if response.changed() {
                     self.log_filter_queued = true;
                     self.log_filter_changed_at = Some(now);
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(250));
                     self.log_selected = None;
                 }
                 if current_tab == "online-usage" {
-                    let range = self.online_usage_range.as_str();
-                    let range_label = match range {
-                        "today" if en => "Today",
-                        "today" => "今天",
-                        "7d" if en => "Last 7 days",
-                        "7d" => "近 7 天",
-                        "30d" if en => "Last 30 days",
-                        "30d" => "近 30 天",
-                        "custom" if en => "Time range (local time)",
-                        "custom" => "时间范围（本机时间）",
-                        _ if en => "All time",
-                        _ => "全部时间",
-                    };
-                    with_native_settings_picker(ui, |ui| {
-                        egui::ComboBox::from_id_salt("online-usage-range")
-                            .width(120.)
-                            .selected_text(range_label)
-                            .icon(crate::providers::native_picker_icon)
-                            .show_ui(ui, |ui| {
-                                for (value, english, chinese) in [
-                                    ("all", "All time", "全部时间"),
-                                    ("today", "Today", "今天"),
-                                    ("7d", "Last 7 days", "近 7 天"),
-                                    ("30d", "Last 30 days", "近 30 天"),
-                                    ("custom", "Time range (local time)", "时间范围（本机时间）"),
-                                ] {
-                                    if ui
-                                        .selectable_label(
-                                            self.online_usage_range == value,
-                                            if en { english } else { chinese },
-                                        )
-                                        .clicked()
-                                    {
-                                        self.online_usage_range_error = None;
-                                        if value == "custom" {
-                                            self.online_usage_range_draft
-                                                .clone_from(&self.online_usage_range_saved);
-                                            self.online_usage_range_prompt = true;
-                                            continue;
-                                        }
-                                        self.online_usage_range = value.to_owned();
-                                        let now_ms = web_time::SystemTime::now()
-                                            .duration_since(web_time::UNIX_EPOCH)
-                                            .map(|value| value.as_millis() as i64)
-                                            .unwrap_or_default();
-                                        let mut payload = json!({"until":now_ms});
-                                        match value {
-                                            "today" => {
-                                                payload["since"] =
-                                                    json!(local_day_start_ms(now_ms));
-                                            }
-                                            "7d" => {
-                                                payload["since"] = json!(now_ms - 7 * 86_400_000)
-                                            }
-                                            "30d" => {
-                                                payload["since"] = json!(now_ms - 30 * 86_400_000)
-                                            }
-                                            _ => {
-                                                if let Some(object) = payload.as_object_mut() {
-                                                    object.remove("until");
-                                                }
-                                            }
-                                        }
-                                        self.control_logs(
-                                            api,
-                                            current_tab,
-                                            "logs.set_time_range",
-                                            payload,
-                                        );
+                    let ranges = [
+                        ("all", "All time", "全部时间"),
+                        ("today", "Today", "今天"),
+                        ("7d", "Last 7 days", "近 7 天"),
+                        ("30d", "Last 30 days", "近 30 天"),
+                        ("custom", "Time range (local time)", "时间范围（本机时间）"),
+                    ];
+                    let range_labels: Vec<&str> = ranges
+                        .iter()
+                        .map(|(_, english, chinese)| if en { *english } else { *chinese })
+                        .collect();
+                    let mut selected = ranges
+                        .iter()
+                        .position(|(value, _, _)| *value == self.online_usage_range)
+                        .unwrap_or(0);
+                    if crate::kit::select(
+                        ui,
+                        "online-usage-range",
+                        &mut selected,
+                        &range_labels,
+                        120.,
+                        controls_enabled,
+                        shadcn_egui::components::select::SelectSize::Default,
+                    ) {
+                        let value = ranges[selected].0;
+                        self.online_usage_range_error = None;
+                        if value == "custom" {
+                            self.online_usage_range_draft
+                                .clone_from(&self.online_usage_range_saved);
+                            self.online_usage_range_prompt = true;
+                        } else {
+                            self.online_usage_range = value.to_owned();
+                            let now_ms = web_time::SystemTime::now()
+                                .duration_since(web_time::UNIX_EPOCH)
+                                .map(|value| value.as_millis() as i64)
+                                .unwrap_or_default();
+                            let mut payload = json!({"until":now_ms});
+                            match value {
+                                "today" => {
+                                    payload["since"] = json!(local_day_start_ms(now_ms));
+                                }
+                                "7d" => payload["since"] = json!(now_ms - 7 * 86_400_000),
+                                "30d" => payload["since"] = json!(now_ms - 30 * 86_400_000),
+                                _ => {
+                                    if let Some(object) = payload.as_object_mut() {
+                                        object.remove("until");
                                     }
                                 }
-                            })
-                    });
+                            }
+                            self.control_logs(api, current_tab, "logs.set_time_range", payload);
+                        }
+                    }
                 }
                 if current_tab == "recovery" {
                     let clear_pending = matches!(
@@ -2900,80 +2908,46 @@ impl Settings {
                         .online_usage_pending_source
                         .clone()
                         .unwrap_or_else(|| self.online_usage_source.clone());
-                    let selected_source = online_sources
-                        .iter()
-                        .find(|(id, _, _)| id == &picker_source)
-                        .map(|(_, label, _)| label.clone())
-                        .unwrap_or_else(|| {
-                            if en {
-                                "Select a relay".into()
-                            } else {
-                                "选择中转站".into()
-                            }
-                        });
                     let picker_enabled = controls_enabled
                         && self.online_usage_pending_source.is_none()
                         && self.online_usage_pending_action.is_none();
-                    with_native_settings_picker(ui, |ui| {
-                        ui.add_enabled_ui(picker_enabled, |ui| {
-                            egui::ComboBox::from_id_salt("online-usage-source")
-                                .width(176.)
-                                .selected_text(selected_source)
-                                .icon(crate::providers::native_picker_icon)
-                                .show_ui(ui, |ui| {
-                                    if ui
-                                        .add(egui::Button::selectable(
-                                            picker_source.is_empty(),
-                                            if en {
-                                                "Select a relay"
-                                            } else {
-                                                "选择中转站"
-                                            },
-                                        ))
-                                        .clicked()
-                                    {
-                                        self.online_usage_pending_source = Some(String::new());
-                                        self.log_selected = None;
-                                        self.log_detail = None;
-                                        self.control_logs(
-                                            api,
-                                            current_tab,
-                                            "logs.refresh_online_usage",
-                                            json!({"source_id": ""}),
-                                        );
-                                    }
-                                    if online_sources.is_empty() {
-                                        ui.weak(if en {
-                                            "No relay login is available"
-                                        } else {
-                                            "没有可用的中转站登录"
-                                        });
-                                    }
-                                    for (id, label, available) in &online_sources {
-                                        if ui
-                                            .add_enabled(
-                                                *available,
-                                                egui::Button::selectable(
-                                                    &picker_source == id,
-                                                    label,
-                                                ),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.online_usage_pending_source = Some(id.clone());
-                                            self.log_selected = None;
-                                            self.log_detail = None;
-                                            self.control_logs(
-                                                api,
-                                                current_tab,
-                                                "logs.refresh_online_usage",
-                                                json!({"source_id":id}),
-                                            );
-                                        }
-                                    }
-                                })
-                        });
-                    });
+                    let placeholder = if en {
+                        "Select a relay"
+                    } else {
+                        "选择中转站"
+                    };
+                    let mut source_ids: Vec<String> = vec![String::new()];
+                    let mut source_labels: Vec<&str> = vec![placeholder];
+                    for (id, label, available) in &online_sources {
+                        if *available || *id == picker_source {
+                            source_ids.push(id.clone());
+                            source_labels.push(label.as_str());
+                        }
+                    }
+                    let mut selected = source_ids
+                        .iter()
+                        .position(|id| *id == picker_source)
+                        .unwrap_or(0);
+                    if crate::kit::select(
+                        ui,
+                        "online-usage-source",
+                        &mut selected,
+                        &source_labels,
+                        176.,
+                        picker_enabled,
+                        shadcn_egui::components::select::SelectSize::Default,
+                    ) {
+                        let id = source_ids[selected].clone();
+                        self.online_usage_pending_source = Some(id.clone());
+                        self.log_selected = None;
+                        self.clear_log_detail();
+                        self.control_logs(
+                            api,
+                            current_tab,
+                            "logs.refresh_online_usage",
+                            json!({"source_id": id}),
+                        );
+                    }
                 }
             });
         }
@@ -3292,7 +3266,10 @@ impl Settings {
             self.log_detail_window(ui.ctx(), en);
             return;
         }
-        let rows = newest_log_rows(&log);
+        let rows = log["records"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
         if rows.is_empty() {
             log_empty_surface(
                 ui,
@@ -3315,8 +3292,9 @@ impl Settings {
         let tab_key = TABS[self.tab].0;
         let signature = (tab_key, en, ui.available_width().to_bits());
         if self.log_layout_signature != Some(signature) {
-            self.log_layout_columns =
-                fit_log_columns(ui, log_columns(tab_key, en, &rows), &rows, en);
+            let newest: Vec<_> = newest_log_rows(&log).collect();
+            let columns = log_columns(tab_key, en, &newest);
+            self.log_layout_columns = fit_log_columns(ui, columns, &newest, en);
             self.log_layout_signature = Some(signature);
         }
         let mut columns = self.log_layout_columns.clone();
@@ -3328,251 +3306,191 @@ impl Settings {
         let mut total_width: f32 = columns.iter().map(|column| column.1).sum();
         let table_height = ui.available_height().max(180.);
         let tokens = ui.tokens();
-        // The original frame is a plain 1 pt separator bezel drawn by
-        // `LiteLLMTableFrameView`: square corners, no rounding.
-        egui::Frame::NONE
-            .stroke(egui::Stroke::new(1.0_f32, tokens.border))
-            .corner_radius(0.)
-            .show(ui, |ui| {
-                ui.set_min_width(ui.available_width());
-                egui::ScrollArea::horizontal()
-                    .scroll_bar_visibility(
-                        egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
-                    )
-                    .id_salt(("logs-table-horizontal", TABS[self.tab].0))
-                    .max_height(table_height - 2.)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 0.;
-                        ui.set_min_width(total_width);
-                        let (header_rect, _) = ui.allocate_exact_size(
-                            egui::vec2(total_width, 24.),
-                            egui::Sense::hover(),
-                        );
-                        ui.painter().rect_filled(header_rect, 0., tokens.background);
-                        let mut x = header_rect.left();
-                        let mut resize: Option<(usize, f32)> = None;
-                        for (index, (label, width, field)) in columns.iter().enumerate() {
-                            let cell = egui::Rect::from_min_size(
-                                egui::pos2(x, header_rect.top()),
-                                egui::vec2(*width, 24.),
-                            );
-                            if x > header_rect.left() {
-                                ui.painter().vline(
-                                    x,
-                                    egui::Rangef::new(
-                                        header_rect.top() + 5.,
-                                        header_rect.bottom() - 4.,
-                                    ),
-                                    egui::Stroke::new(1.0_f32, tokens.border),
-                                );
-                            }
-                            let mut job = egui::text::LayoutJob::simple_singleline(
-                                (*label).to_owned(),
-                                crate::table_header_font(),
-                                tokens.foreground,
-                            );
-                            job.wrap = egui::text::TextWrapping {
-                                max_width: (*width - LOG_CELL_PADDING).max(0.),
-                                max_rows: 1,
-                                break_anywhere: true,
-                                overflow_character: Some('…'),
-                            };
-                            let galley = ui.painter().layout_job(job);
-                            ui.painter().with_clip_rect(cell).galley(
-                                egui::pos2(
-                                    cell.left() + 8.,
-                                    cell.center().y - galley.size().y / 2.,
-                                ),
-                                galley,
-                                tokens.foreground,
-                            );
-                            x += width;
-                            if index + 1 < columns.len()
-                                && let Some(delta) = log_column_resize(
-                                    ui,
-                                    x,
-                                    header_rect,
-                                    ui.id().with(("logs-column-resize", tab_key, *field)),
-                                )
-                                && delta != 0.
-                            {
-                                resize = Some((index, (*width + delta).max(40.)));
-                            }
-                        }
-                        if let Some((index, new_width)) = resize {
-                            let field = columns[index].2;
-                            self.log_column_widths.insert((tab_key, field), new_width);
-                            columns[index].1 = new_width;
-                            self.log_layout_columns = columns.clone();
-                            total_width = columns.iter().map(|column| column.1).sum();
-                            ui.ctx().request_repaint();
-                        }
-                        ui.painter().hline(
-                            header_rect.x_range(),
-                            header_rect.bottom(),
-                            egui::Stroke::new(1.0_f32, tokens.border),
-                        );
-                        let table = crate::scroll::PersistentVertical::new()
-                            .scroll_bar_visibility(
-                                egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+        kit::table_frame(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            egui::ScrollArea::horizontal()
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                .id_salt(("logs-table-horizontal", TABS[self.tab].0))
+                .max_height(table_height - 2.)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 0.;
+                    ui.set_min_width(total_width);
+                    let header_rect = kit::table_header(
+                        ui,
+                        total_width,
+                        columns.iter().map(|&(label, width, _)| (label, width)),
+                    );
+                    let mut x = header_rect.left();
+                    let mut resize = None;
+                    for (index, (_, width, field)) in columns.iter().enumerate() {
+                        x += width;
+                        if index + 1 < columns.len()
+                            && let Some(delta) = log_column_resize(
+                                ui,
+                                x,
+                                header_rect,
+                                ui.id().with(("logs-column-resize", tab_key, *field)),
                             )
-                            .id_salt(("logs-table", TABS[self.tab].0))
-                            .max_height((table_height - 26.).max(80.))
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                ui.set_min_width(total_width);
-                                for (row_index, row) in rows.iter().enumerate() {
-                                    let selected = self.log_selected == Some(row_index);
-                                    let (rect, response) = ui.allocate_exact_size(
-                                        egui::vec2(total_width, 22.),
-                                        egui::Sense::click(),
+                            && delta != 0.
+                        {
+                            resize = Some((index, (*width + delta).max(40.)));
+                        }
+                    }
+                    if let Some((index, new_width)) = resize {
+                        let field = columns[index].2;
+                        self.log_column_widths.insert((tab_key, field), new_width);
+                        columns[index].1 = new_width;
+                        self.log_layout_columns = columns.clone();
+                        total_width = columns.iter().map(|column| column.1).sum();
+                        ui.ctx().request_repaint();
+                    }
+                    let table = crate::scroll::PersistentVertical::new()
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                        )
+                        .id_salt(("logs-table", TABS[self.tab].0))
+                        .max_height((table_height - TABLE_HEADER_HEIGHT - 2.).max(80.))
+                        .auto_shrink([false, false])
+                        .show_rows(ui, TABLE_ROW_HEIGHT, rows.len(), |ui, visible| {
+                            ui.set_min_width(total_width);
+                            for row_index in visible {
+                                let row = &rows[rows.len() - 1 - row_index];
+                                let selected = self.log_selected == Some(row_index);
+                                let (rect, response) = ui.allocate_exact_size(
+                                    egui::vec2(total_width, TABLE_ROW_HEIGHT),
+                                    egui::Sense::click(),
+                                );
+                                if !ui.is_rect_visible(rect) {
+                                    continue;
+                                }
+                                response.widget_info(|| {
+                                    egui::WidgetInfo::selected(
+                                        egui::WidgetType::SelectableLabel,
+                                        true,
+                                        selected,
+                                        if en { "Log row" } else { "日志行" },
+                                    )
+                                });
+                                kit::row_background(ui, &response, selected, false);
+                                let pointer = response.hover_pos();
+                                let mut tip = None;
+                                let mut x = rect.left();
+                                for (column_index, (_, width, field)) in columns.iter().enumerate()
+                                {
+                                    let cell = egui::Rect::from_min_size(
+                                        egui::pos2(x, rect.top()),
+                                        egui::vec2(*width, TABLE_ROW_HEIGHT),
                                     );
-                                    if !ui.is_rect_visible(rect) {
+                                    if !ui.is_rect_visible(cell) {
+                                        x += width;
                                         continue;
                                     }
-                                    response.widget_info(|| {
-                                        egui::WidgetInfo::selected(
-                                            egui::WidgetType::SelectableLabel,
-                                            true,
-                                            selected,
-                                            if en { "Log row" } else { "日志行" },
-                                        )
-                                    });
-                                    if selected {
-                                        ui.painter().rect_filled(
-                                            rect,
-                                            0.,
-                                            crate::providers::table_selected_fill(ui),
-                                        );
-                                    } else if response.hovered() {
-                                        ui.painter().rect_filled(rect, 0., tokens.muted);
-                                    }
-                                    ui.painter().hline(
-                                        rect.x_range(),
-                                        rect.bottom() - 0.5,
-                                        egui::Stroke::new(1_f32, tokens.border),
-                                    );
-                                    // A cell states its whole text under the
-                                    // pointer only while the column could not
-                                    // hold it; the original cells do the same
-                                    // through `NSTextField.hoverText`.
-                                    let pointer = response.hover_pos();
-                                    let mut tip = None;
-                                    let mut x = rect.left();
-                                    for (column_index, (_, width, field)) in
-                                        columns.iter().enumerate()
+                                    let text = log_cell(row, field, en);
+                                    let color = if matches!(
+                                        *field,
+                                        "status"
+                                            | "request_status"
+                                            | "online_status"
+                                            | "recovery_status"
+                                    ) && is_error_status(&text)
                                     {
-                                        let cell = egui::Rect::from_min_size(
-                                            egui::pos2(x, rect.top()),
-                                            egui::vec2(*width, 22.),
-                                        );
-                                        let text = log_cell(row, field, en);
-                                        let color = if matches!(
-                                            *field,
-                                            "status"
-                                                | "request_status"
-                                                | "online_status"
-                                                | "recovery_status"
-                                        ) && is_error_status(&text)
-                                        {
-                                            tokens.destructive
-                                        } else if selected {
-                                            crate::providers::table_selected_ink(ui, true)
-                                        } else {
-                                            tokens.foreground
-                                        };
-                                        let galley =
-                                            log_cell_galley(ui, text.clone(), *width, color);
-                                        let clipped = galley.elided;
-                                        let top = cell.center().y - galley.size().y / 2.;
-                                        ui.painter()
-                                            .with_clip_rect(cell.shrink2(egui::vec2(6., 0.)))
-                                            .galley(
-                                                egui::pos2(cell.left() + 8., top),
-                                                galley,
-                                                color,
-                                            );
-                                        if clipped
-                                            && let Some(pos) = pointer
-                                            && cell.contains(pos)
-                                        {
-                                            tip = Some((column_index, text));
+                                        tokens.destructive
+                                    } else if selected {
+                                        crate::providers::table_selected_ink(ui, true)
+                                    } else {
+                                        tokens.foreground
+                                    };
+                                    let galley = log_cell_galley(ui, text.clone(), *width, color);
+                                    let clipped = galley.elided;
+                                    let top = cell.center().y - galley.size().y / 2.;
+                                    ui.painter()
+                                        .with_clip_rect(cell.shrink2(egui::vec2(6., 0.)))
+                                        .galley(egui::pos2(cell.left() + 8., top), galley, color);
+                                    if clipped
+                                        && let Some(pos) = pointer
+                                        && cell.contains(pos)
+                                    {
+                                        tip = Some((column_index, text));
+                                    }
+                                    if pointer.is_some_and(|pos| cell.contains(pos)) {
+                                        let declared =
+                                            log_cell_tooltip(row, current_tab, field, en);
+                                        if !declared.is_empty() {
+                                            tip = Some((column_index, declared));
                                         }
-                                        if pointer.is_some_and(|pos| cell.contains(pos)) {
-                                            let declared =
-                                                log_cell_tooltip(row, current_tab, field, en);
-                                            if !declared.is_empty() {
-                                                tip = Some((column_index, declared));
-                                            }
-                                        }
-                                        x += width;
                                     }
-                                    if let Some((column_index, text)) = tip {
-                                        egui::Tooltip::always_open(
-                                            ui.ctx().clone(),
-                                            ui.layer_id(),
-                                            egui::Id::new((
-                                                "log-cell-tooltip",
-                                                TABS[self.tab].0,
-                                                row_index,
-                                                column_index,
-                                            )),
-                                            egui::PopupAnchor::Pointer,
-                                        )
-                                        .gap(6.0)
-                                        .show(|ui| {
-                                            ui.label(text);
-                                        });
-                                    }
-                                    if response.clicked() {
-                                        self.log_selected = Some(row_index);
-                                    }
-                                    if response.double_clicked() {
-                                        self.log_selected = Some(row_index);
-                                        self.log_detail = Some((*row).clone());
-                                        self.log_detail_open = true;
-                                        self.log_detail_mode =
-                                            u8::from(current_tab == "online-usage");
-                                    }
-                                    response.context_menu(|ui| {
-                                        if ui
-                                            .button(if en {
-                                                "View original record"
-                                            } else {
-                                                "查看原始记录"
-                                            })
-                                            .clicked()
-                                        {
-                                            self.log_selected = Some(row_index);
-                                            self.log_detail = Some((*row).clone());
-                                            self.log_detail_open = true;
-                                            self.log_detail_mode =
-                                                u8::from(current_tab == "online-usage");
-                                            ui.close();
-                                        }
+                                    x += width;
+                                }
+                                if let Some((column_index, text)) = tip {
+                                    egui::Tooltip::always_open(
+                                        ui.ctx().clone(),
+                                        ui.layer_id(),
+                                        egui::Id::new((
+                                            "log-cell-tooltip",
+                                            TABS[self.tab].0,
+                                            row_index,
+                                            column_index,
+                                        )),
+                                        egui::PopupAnchor::Pointer,
+                                    )
+                                    .gap(6.0)
+                                    .show(|ui| {
+                                        ui.label(text);
                                     });
                                 }
-                            });
-                        // Older requests load by themselves once the end of
-                        // the list is in view. Rows are newest first, so a
-                        // page loaded here is appended below the rows in
-                        // view and the list stays where it is.
-                        if current_tab == "requests"
-                            && has_older
-                            && controls_enabled
-                            && self.logs_older_retry_at.is_none_or(|at| now >= at)
-                        {
-                            let page_rows = log["page_rows"].as_u64().unwrap_or(0);
-                            let limit = log["limit"].as_u64().unwrap_or(u64::MAX);
-                            let at_end = table.state.offset.y + table.inner_rect.height()
-                                >= table.content_size.y - LOGS_LOAD_OLDER_MARGIN;
-                            if at_end && page_rows < limit {
-                                self.control_logs(api, current_tab, "logs.load_older", json!({}));
+                                if response.clicked() {
+                                    self.log_selected = Some(row_index);
+                                }
+                                if response.double_clicked() {
+                                    self.log_selected = Some(row_index);
+                                    self.show_log_detail(
+                                        row.clone(),
+                                        u8::from(current_tab == "online-usage"),
+                                    );
+                                }
+                                response.context_menu(|ui| {
+                                    if ui
+                                        .button(if en {
+                                            "View original record"
+                                        } else {
+                                            "查看原始记录"
+                                        })
+                                        .clicked()
+                                    {
+                                        self.log_selected = Some(row_index);
+                                        self.show_log_detail(
+                                            row.clone(),
+                                            u8::from(current_tab == "online-usage"),
+                                        );
+                                        ui.close();
+                                    }
+                                });
                             }
+                        });
+                    // Older requests load by themselves once the end of
+                    // the list is in view. Rows are newest first, so a
+                    // page loaded here is appended below the rows in
+                    // view and the list stays where it is.
+                    if current_tab == "requests"
+                        && has_older
+                        && controls_enabled
+                        && self.logs_id.is_none()
+                        && self.logs_older_retry_at.is_none_or(|at| now >= at)
+                    {
+                        let page_rows = log["page_rows"].as_u64().unwrap_or(0);
+                        let limit = log["limit"].as_u64().unwrap_or(u64::MAX);
+                        let at_end = requests_at_end(
+                            table.state.offset.y,
+                            table.inner_rect.height(),
+                            table.content_size.y,
+                        );
+                        if at_end && page_rows < limit {
+                            self.control_logs(api, current_tab, "logs.load_older", json!({}));
                         }
-                    });
-            });
+                    }
+                });
+        });
         self.log_detail_window(ui.ctx(), en);
     }
 
@@ -3672,40 +3590,40 @@ impl Settings {
             }
             if let Some((page, page_count, page_rows, remaining, busy, next_busy)) = controls {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    with_native_settings_picker(ui, |ui| {
-                        ui.add_enabled_ui(!busy, |ui| {
-                            egui::ComboBox::from_id_salt("online-usage-page-rows")
-                                .selected_text(if en {
-                                    format!("{page_rows} per page")
-                                } else {
-                                    format!("每页 {page_rows} 条")
-                                })
-                                .width(108.)
-                                .icon(crate::providers::native_picker_icon)
-                                .show_ui(ui, |ui| {
-                                    for rows in [50_u64, 100, 200, 300, 500, 1000] {
-                                        if ui
-                                            .selectable_label(
-                                                page_rows == rows,
-                                                if en {
-                                                    format!("{rows} per page")
-                                                } else {
-                                                    format!("每页 {rows} 条")
-                                                },
-                                            )
-                                            .clicked()
-                                        {
-                                            self.control_logs(
-                                                api,
-                                                "online-usage",
-                                                "logs.set_page_rows",
-                                                json!({"rows_per_page":rows}),
-                                            );
-                                        }
-                                    }
-                                })
-                        });
-                    });
+                    let page_sizes = [50_u64, 100, 200, 300, 500, 1000];
+                    let page_labels: Vec<String> = page_sizes
+                        .iter()
+                        .map(|rows| {
+                            if en {
+                                format!("{rows} per page")
+                            } else {
+                                format!("每页 {rows} 条")
+                            }
+                        })
+                        .collect();
+                    let page_label_refs: Vec<&str> =
+                        page_labels.iter().map(String::as_str).collect();
+                    let mut selected_rows = page_sizes
+                        .iter()
+                        .position(|rows| *rows == page_rows)
+                        .unwrap_or(1);
+                    if crate::kit::select(
+                        ui,
+                        "online-usage-page-rows",
+                        &mut selected_rows,
+                        &page_label_refs,
+                        108.,
+                        !busy,
+                        crate::STATUS_SELECT_SIZE,
+                    ) {
+                        let rows = page_sizes[selected_rows];
+                        self.control_logs(
+                            api,
+                            "online-usage",
+                            "logs.set_page_rows",
+                            json!({"rows_per_page": rows}),
+                        );
+                    }
                     if logs_busy_button(
                         ui,
                         if en { "Last" } else { "末页" },
@@ -4086,10 +4004,10 @@ impl Settings {
                                                     )
                                                     .clicked()
                                                 {
-                                                    self.log_detail =
-                                                        Some(Value::Array(request.rows.clone()));
-                                                    self.log_detail_open = true;
-                                                    self.log_detail_mode = 0;
+                                                    self.show_log_detail(
+                                                        Value::Array(request.rows.clone()),
+                                                        0,
+                                                    );
                                                 }
                                             },
                                         );
@@ -4719,14 +4637,19 @@ impl Settings {
                                             } else {
                                                 run.clone()
                                             };
-                                            self.log_detail = Some(json!({
-                                                "task": {
-                                                    "id": record["id"],
-                                                    "name": scheduled_task_label(&record["id"], en),
-                                                },
-                                                "execution": execution,
-                                            }));
-                                            self.log_detail_open = true;
+                                            self.show_log_detail(
+                                                json!({
+                                                    "task": {
+                                                        "id": record["id"],
+                                                        "name": scheduled_task_label(
+                                                            &record["id"],
+                                                            en
+                                                        ),
+                                                    },
+                                                    "execution": execution,
+                                                }),
+                                                0,
+                                            );
                                         }
                                         response.on_hover_text(if en {
                                             "Double-click to view the original record"
@@ -4741,14 +4664,28 @@ impl Settings {
         });
     }
 
+    /// Open the record viewer on `record`.
+    fn show_log_detail(&mut self, record: Value, mode: u8) {
+        self.log_detail = Some(record);
+        self.log_detail_serial = self.log_detail_serial.wrapping_add(1);
+        self.log_detail_mode = mode;
+        self.log_detail_open = true;
+    }
+
+    fn clear_log_detail(&mut self) {
+        self.log_detail = None;
+        self.log_detail_text = None;
+        self.log_detail_mode = 0;
+    }
+
     fn log_detail_window(&mut self, ctx: &egui::Context, en: bool) {
         if !self.log_detail_open {
             return;
         }
-        let Some(record) = self.log_detail.clone() else {
+        if self.log_detail.is_none() {
             self.log_detail_open = false;
             return;
-        };
+        }
         let title = if self.log_detail_mode == 1 {
             if en { "Usage Detail" } else { "用量详情" }
         } else if en {
@@ -4756,16 +4693,31 @@ impl Settings {
         } else {
             "日志原文"
         };
-        let text = if self.log_detail_mode == 1 {
-            online_usage_detail(&record, en)
-        } else if let Some(rows) = record.as_array() {
-            rows.iter()
-                .map(|row| serde_json::to_string_pretty(row).unwrap_or_default())
-                .collect::<Vec<_>>()
-                .join("\n\n")
-        } else {
-            serde_json::to_string_pretty(&record).unwrap_or_default()
-        };
+        // Pretty-printing a record with hundreds of rows costs milliseconds;
+        // do it once per record, mode and language, not on every repaint.
+        let key = (self.log_detail_serial, self.log_detail_mode, en);
+        if self.log_detail_text.as_ref().map(|(cached, _)| *cached) != Some(key) {
+            let record = self
+                .log_detail
+                .as_ref()
+                .expect("the record was just checked");
+            let text = if self.log_detail_mode == 1 {
+                online_usage_detail(record, en)
+            } else if let Some(rows) = record.as_array() {
+                rows.iter()
+                    .map(|row| serde_json::to_string_pretty(row).unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            } else {
+                serde_json::to_string_pretty(record).unwrap_or_default()
+            };
+            self.log_detail_text = Some((key, std::sync::Arc::from(text)));
+        }
+        let text = self
+            .log_detail_text
+            .as_ref()
+            .map(|(_, text)| std::sync::Arc::clone(text))
+            .unwrap_or_default();
         let viewport_id = egui::ViewportId::from_hash_of("log-detail-viewport");
         let inner_size = if cfg!(target_os = "windows") {
             egui::Vec2::new(760., 520.)
@@ -4794,7 +4746,7 @@ impl Settings {
                 inner_size,
                 |ui| {
                     ui.add(
-                        egui::Label::new(RichText::new(text.as_str()).monospace())
+                        egui::Label::new(RichText::new(text.to_string()).monospace())
                             .selectable(true)
                             .wrap(),
                     );
@@ -4841,7 +4793,7 @@ impl Settings {
                                                     ui.add_space(8.);
                                                     ui.add(
                                                         egui::Label::new(
-                                                            RichText::new(text.as_str())
+                                                            RichText::new(text.to_string())
                                                                 .monospace(),
                                                         )
                                                         .selectable(true)
@@ -4883,8 +4835,7 @@ impl Settings {
         let open = !viewport_close;
         self.log_detail_open = open;
         if !open {
-            self.log_detail = None;
-            self.log_detail_mode = 0;
+            self.clear_log_detail();
         }
     }
 }
@@ -5706,14 +5657,8 @@ fn route_protocol_label(value: &str, en: bool) -> String {
     }
 }
 
-fn newest_log_rows(log: &Value) -> Vec<&Value> {
-    // Core returns the filtered history in chronological order, prepending older pages.
-    log["records"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .rev()
-        .collect()
+fn newest_log_rows(log: &Value) -> impl Iterator<Item = &Value> {
+    log["records"].as_array().into_iter().flatten().rev()
 }
 
 fn route_trace_requests(log: &Value, en: bool) -> Vec<RouteTraceRequest> {
@@ -7573,13 +7518,13 @@ fn log_columns(tab: &str, en: bool, rows: &[&Value]) -> Vec<(&'static str, f32, 
         "requests" => {
             let mut columns = vec![
                 (label("LOCAL TIME", "本地时间"), 120., "time"),
-                (label("PROTOCOL", "协议"), 90., "protocol"),
-                (label("MODE", "模式"), 122., "mode"),
                 (label("Client model", "客户端模型"), 150., "client_model"),
                 (label("Upstream model", "上游模型"), 150., "upstream_model"),
-                (label("Provider", "供应商"), 78., "provider"),
-                (label("KEY", "密钥名"), 144., "key_name"),
+                (label("Provider", "供应商"), 84., "provider"),
                 (label("Status", "状态"), 160., "request_status"),
+                (label("Key", "密钥名"), 144., "key_name"),
+                (label("Protocol", "协议"), 90., "protocol"),
+                (label("Mode", "模式"), 122., "mode"),
                 (label("TTFT (s)", "首字耗时(s)"), 96., "ttft"),
                 (label("TOTAL (s)", "总耗时(s)"), 76., "duration"),
                 (label("TOKENS/s", "速度(tok/s)"), 96., "speed"),
@@ -7733,21 +7678,19 @@ fn log_column_resize(
 fn logs_busy_button(
     ui: &mut egui::Ui,
     label: &str,
-    size: egui::Vec2,
+    _size: egui::Vec2,
     busy: bool,
     enabled: bool,
-    reserve_busy: bool,
+    _reserve_busy: bool,
 ) -> bool {
-    let width = (crate::providers::native_tight_button_width(ui, label)
-        + if reserve_busy { 16. } else { 0. })
-    .max(size.x);
-    crate::providers::native_action_button(
+    use shadcn_egui::components::button::{ButtonSize, ButtonVariant};
+    crate::kit::action_button(
         ui,
         label,
-        egui::vec2(width, 20.),
+        ButtonVariant::Secondary,
+        ButtonSize::Xs,
         enabled,
         busy,
-        crate::providers::NativeButtonKind::Secondary,
     )
     .clicked()
 }
@@ -7791,6 +7734,15 @@ fn log_empty_surface(ui: &mut egui::Ui, text: &str, busy: bool) {
     );
 }
 
+fn refreshed_request_selection(previous: &Value, next: &Value, selected: usize) -> Option<usize> {
+    let old = newest_log_rows(previous).nth(selected)?;
+    let id = old["request_id"].as_str().filter(|id| !id.is_empty());
+    newest_log_rows(next).position(|row| match id {
+        Some(id) => row["request_id"] == id,
+        None => row == old,
+    })
+}
+
 fn fit_log_columns(
     ui: &egui::Ui,
     mut columns: Vec<(&'static str, f32, &'static str)>,
@@ -7815,7 +7767,8 @@ fn fit_log_columns(
             .size()
             .x
             * if label.is_ascii() { 1.2 } else { 1.0 };
-        for row in rows {
+        // Bound font shaping during history reloads, independent of the page count.
+        for row in rows.iter().take(32) {
             if widest + 18. >= *width {
                 break;
             }
@@ -7875,6 +7828,7 @@ fn settings_label(ui: &mut egui::Ui, label: &str) {
     );
 }
 
+#[cfg(test)]
 fn with_native_settings_picker<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     ui.scope(|ui| {
         ui.spacing_mut().interact_size.y = 20.;
@@ -7917,56 +7871,37 @@ fn native_text_field_inner(
     hint: &str,
     invalid: bool,
 ) -> egui::Response {
-    let tokens = ui.tokens();
-    let id = ui.make_persistent_id(id_salt);
-    // Keep the inset inside the editor so a click on either end places the caret.
-    let width = width.max(38.);
-    let row_height =
-        ui.fonts_mut(|fonts| fonts.row_height(&ui.style().text_styles[&egui::TextStyle::Body]));
-    let extra_height = (26.0 - row_height).max(0.0).round() as i8;
-    let margin = egui::Margin {
-        left: 9,
-        right: 9,
-        top: extra_height / 2,
-        bottom: extra_height - extra_height / 2,
-    };
-    let background = ui.painter().add(egui::Shape::Noop);
-    let field = ui.add_enabled(
+    crate::kit::text_field(
+        ui,
+        id_salt,
+        value,
+        width.max(38.),
         enabled,
-        egui::TextEdit::singleline(value)
-            .id(id)
-            .frame(egui::Frame::NONE.inner_margin(margin))
-            .desired_width(width - 18.)
-            .min_size(egui::vec2(width, 26.))
-            .text_color(tokens.foreground)
-            .font(egui::TextStyle::Body)
-            .vertical_align(egui::Align::Center)
-            .hint_text(hint),
-    );
-    let border = if invalid {
-        egui::Stroke::new(1_f32, tokens.destructive)
-    } else if field.enabled() && field.has_focus() {
-        egui::Stroke::new(2_f32, tokens.ring)
-    } else if field.hovered() {
-        egui::Stroke::new(1_f32, tokens.ring)
-    } else {
-        egui::Stroke::new(1_f32, tokens.input)
-    };
-    ui.painter().set(
-        background,
-        egui::epaint::RectShape::new(
-            field.rect,
-            4.,
-            if field.enabled() {
-                tokens.background
-            } else {
-                tokens.muted
-            },
-            border,
-            egui::StrokeKind::Inside,
-        ),
-    );
-    field
+        hint,
+        invalid,
+        false,
+    )
+}
+
+/// A masked single-line field for a password or other secret.
+pub(crate) fn secret_text_field(
+    ui: &mut egui::Ui,
+    id_salt: impl Hash,
+    value: &mut String,
+    width: f32,
+    enabled: bool,
+    hint: &str,
+) -> egui::Response {
+    crate::kit::text_field(
+        ui,
+        id_salt,
+        value,
+        width.max(38.),
+        enabled,
+        hint,
+        false,
+        true,
+    )
 }
 
 pub(crate) fn native_text_area(
@@ -8133,27 +8068,68 @@ fn runtime_default_display(item: &Value, en: bool) -> String {
 
 /// The left column of a runtime setting row: the shadcn `Label`, the help
 /// sentence and the default value as muted text.
-fn runtime_row_heading(ui: &mut egui::Ui, item: &Value, en: bool, hint: Option<&str>) {
+/// A section title on a settings page, above its rows.
+fn settings_section_title(ui: &mut egui::Ui, title: &str) {
+    ui.add(egui::Label::new(RichText::new(title).size(15.).semibold()));
+}
+
+/// The rule between two sections of a settings page.
+fn settings_section_divider(ui: &mut egui::Ui) {
+    ui.add_space(20.);
+    crate::kit::divider(ui);
+    ui.add_space(16.);
+}
+
+/// The rule between two settings rows.
+fn settings_row_divider(ui: &mut egui::Ui) {
+    ui.add_space(12.);
+    crate::kit::divider(ui);
+    ui.add_space(12.);
+}
+
+/// The heading of a settings row: its title, its description, an optional
+/// further note and, where the setting has one, its default value. The same
+/// heading serves the runtime settings and the pages whose rows are not
+/// described by the runtime schema.
+fn settings_row_heading(
+    ui: &mut egui::Ui,
+    title: &str,
+    help: &str,
+    note: Option<&str>,
+    default: Option<String>,
+    en: bool,
+) {
     use shadcn_egui::components::label::{Label, description};
-    ui.add(Label::new(localized(item, en, "label", "label_zh")));
-    let help = localized(item, en, "help", "help_zh");
+    ui.add(Label::new(title));
     if !help.is_empty() {
         description(ui, help);
     }
-    if let Some(hint) = hint.filter(|hint| !hint.is_empty()) {
-        description(ui, hint);
+    if let Some(note) = note.filter(|note| !note.is_empty()) {
+        description(ui, note);
     }
-    let default = runtime_default_display(item, en);
-    ui.add(
-        egui::Label::new(
-            RichText::new(format!(
-                "{}: {default}",
-                if en { "Default" } else { "默认值" }
-            ))
-            .size(12.)
-            .color(ui.tokens().muted_foreground),
-        )
-        .wrap(),
+    if let Some(default) = default {
+        ui.add(
+            egui::Label::new(
+                RichText::new(format!(
+                    "{}: {default}",
+                    if en { "Default" } else { "默认值" }
+                ))
+                .size(12.)
+                .color(ui.tokens().muted_foreground),
+            )
+            .wrap(),
+        );
+    }
+}
+
+fn runtime_row_heading(ui: &mut egui::Ui, item: &Value, en: bool, hint: Option<&str>) {
+    settings_row_heading(
+        ui,
+        localized(item, en, "label", "label_zh"),
+        localized(item, en, "help", "help_zh"),
+        hint,
+        Some(runtime_default_display(item, en)),
+        en,
     );
 }
 
@@ -8988,6 +8964,122 @@ fn runtime_rows_center_their_controls_flush_right_without_redoing_passes() {
     assert!(!discards.iter().any(|d| *d), "{discards:?}");
 }
 
+/// Whether the request list has been scrolled to its end, within the
+/// margin older rows start loading by. A list with nothing to scroll (or a
+/// missing state) counts as at its end.
+fn requests_at_end(offset: f32, viewport_height: f32, content_height: f32) -> bool {
+    offset + viewport_height >= content_height - LOGS_LOAD_OLDER_MARGIN
+}
+
+#[test]
+fn requests_load_older_by_themselves_once_the_list_reaches_its_end() {
+    use egui::{Event, MouseWheelUnit, RawInput};
+
+    // 40 rows overflow the pane; five fit in it.
+    let log = |rows: usize, has_older: bool, page_rows: u64| {
+        let records: Vec<Value> = (0..rows)
+            .map(|index| json!({"time": format!("12-28 23:{index:02}:00")}))
+            .collect();
+        std::sync::Arc::new(json!({
+            "tab": "requests",
+            "available": true,
+            "records": records,
+            "line_count": rows,
+            "filter": "",
+            "limit": 10_000,
+            "page_rows": page_rows,
+            "has_older": has_older,
+        }))
+    };
+    // Runs the page until the list has been scrolled to its end, and
+    // reports whether an older page was asked for on the way.
+    let scrolled_to_end =
+        |log: std::sync::Arc<Value>, retry_at: Option<f64>, read_in_flight: Option<u64>| {
+            let ctx = egui::Context::default();
+            crate::install_style(&ctx);
+            let mut api = Api::new(ctx.clone(), "http://127.0.0.1:9".into(), None, None);
+            let mut settings = Settings::default();
+            settings.log = Some(log);
+            settings.log_last_poll = Some(100.);
+            settings.logs_older_retry_at = retry_at;
+            settings.logs_id = read_in_flight;
+            let mut asked = false;
+            for frame in 0..90 {
+                let events = if frame == 0 {
+                    vec![
+                        Event::PointerMoved(egui::pos2(600., 400.)),
+                        Event::MouseWheel {
+                            unit: MouseWheelUnit::Point,
+                            delta: egui::vec2(0., -2000.),
+                            modifiers: egui::Modifiers::NONE,
+                            phase: egui::TouchPhase::Move,
+                        },
+                    ]
+                } else {
+                    Vec::new()
+                };
+                let _ = ctx.run(
+                    RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(990., 660.),
+                        )),
+                        time: Some(100. + frame as f64 * 0.016),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| settings.logs(ui, &mut api));
+                    },
+                );
+                asked |= matches!(settings.logs_control_pending, Some((_, "logs.load_older")));
+                if asked {
+                    break;
+                }
+            }
+            asked
+        };
+
+    // The end of a long list is out of view at first, so nothing is asked
+    // for until the reader scrolls down to it.
+    let ctx = egui::Context::default();
+    crate::install_style(&ctx);
+    let mut api = Api::new(ctx.clone(), "http://127.0.0.1:9".into(), None, None);
+    let mut settings = Settings::default();
+    settings.log = Some(log(40, true, 300));
+    settings.log_last_poll = Some(100.);
+    let _ = ctx.run(
+        RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(990., 660.),
+            )),
+            time: Some(100.),
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| settings.logs(ui, &mut api));
+        },
+    );
+    assert!(settings.logs_control_pending.is_none());
+
+    assert!(scrolled_to_end(log(40, true, 300), None, None));
+    // A list that fits in the pane is already showing its end.
+    assert!(scrolled_to_end(log(5, true, 300), None, None));
+    // Nothing older to load.
+    assert!(!scrolled_to_end(log(40, false, 300), None, None));
+    // The view limit is reached: the page cannot grow.
+    assert!(!scrolled_to_end(log(40, true, 10_000), None, None));
+    // A load that failed waits before it is tried again.
+    assert!(!scrolled_to_end(log(40, true, 300), Some(200.), None));
+    // While the refreshed list is on its way, the rows on screen are still
+    // the old ones: the end they show must not ask for another page.
+    assert!(!scrolled_to_end(log(40, true, 300), None, Some(7)));
+    // The margin: within four rows of the end.
+    assert!(requests_at_end(100., 400., 588.));
+    assert!(!requests_at_end(100., 400., 589.));
+}
+
 #[test]
 fn settings_text_field_is_centered_and_focuses_from_its_side_inset() {
     use egui::{Event, PointerButton, RawInput};
@@ -9018,7 +9110,8 @@ fn settings_text_field_is_centered_and_focuses_from_its_side_inset() {
     let (id, rect, focused) = frame(&ctx, vec![]);
     assert!(!focused);
     assert!((rect.width() - 220.).abs() < 0.1, "{rect:?}");
-    assert!((rect.height() - 26.).abs() < 0.1, "{rect:?}");
+    // The shadcn Input recipe (h-9) is 36 pt high.
+    assert!((rect.height() - 36.).abs() < 0.1, "{rect:?}");
 
     let side_inset = egui::pos2(rect.left() + 4., rect.center().y);
     let clicked = frame(
@@ -9236,7 +9329,8 @@ fn request_log_columns_fit_content_and_keep_original_floors() {
             egui::CentralPanel::default().show(ctx, |ui| {
                 let columns =
                     fit_log_columns(ui, log_columns("requests", false, &refs), &refs, false);
-                assert_eq!(columns[6].0, "密钥名");
+                assert_eq!(columns[4].2, "request_status");
+                assert_eq!(columns[5].0, "密钥名");
                 widths = Some(
                     columns
                         .into_iter()
@@ -9247,10 +9341,19 @@ fn request_log_columns_fit_content_and_keep_original_floors() {
         },
     );
     let widths = widths.expect("columns");
-    assert_eq!(&widths[..3], &[120., 56., 88.]);
-    assert!((140. ..=150.).contains(&widths[3]));
-    assert!((140. ..=150.).contains(&widths[4]));
-    assert!(widths[6] <= 144.);
+    assert_eq!(widths[0], 120.);
+    assert_eq!(&widths[6..8], &[56., 88.]);
+    assert!((140. ..=150.).contains(&widths[1]));
+    assert!((140. ..=150.).contains(&widths[2]));
+    assert!(widths[5] <= 144.);
+}
+
+#[test]
+fn request_selection_follows_the_record_across_new_rows_and_status_updates() {
+    let old = json!({"records":[{"request_id":"a","status":"pending"}]});
+    let new = json!({"records":[{"request_id":"a","status":"ok"},{"request_id":"b"}]});
+    assert_eq!(refreshed_request_selection(&old, &new, 0), Some(1));
+    assert_eq!(refreshed_request_selection(&new, &old, 0), None);
 }
 
 #[cfg(test)]
@@ -9353,14 +9456,13 @@ fn log_times_use_the_local_zone_for_display_and_ranges() {
 #[test]
 fn log_history_pages_leave_newest_at_the_top() {
     let mut log = json!({"records":[{"id":1},{"id":2}]});
-    assert_eq!(newest_log_rows(&log)[0]["id"], 2);
+    assert_eq!(newest_log_rows(&log).next().unwrap()["id"], 2);
     log["records"]
         .as_array_mut()
         .unwrap()
         .insert(0, json!({"id":0}));
     assert_eq!(
         newest_log_rows(&log)
-            .iter()
             .map(|r| r["id"].as_i64().unwrap())
             .collect::<Vec<_>>(),
         [2, 1, 0]

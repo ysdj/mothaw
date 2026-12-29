@@ -353,8 +353,10 @@ async fn attachment_replay_omits_audio_and_video_then_restores_only_the_requeste
     let config = format!(
         "general_settings: {{master_key: client}}\nmodel_list:\n - model_name: Demo\n   litellm_params: {{model: openai/demo, api_base: http://{addr}}}\n   model_info: {{upstream_protocol_mode: fixed, upstream_url_surface: openai/responses}}\n"
     );
-    let server =
-        launch_with_runtime_settings(&config, "YOUNG_ROUTER_CODEX_IMAGE_CONTEXT_MIN_BYTES=0\n");
+    let server = launch_with_runtime_settings(
+        &config,
+        "YOUNG_ROUTER_CODEX_IMAGE_CONTEXT_MIN_BYTES=0\nYOUNG_ROUTER_CODEX_IMAGE_CONTEXT_FETCH=http\n",
+    );
     let audio = json!({"type":"input_audio","input_audio":{"data":"QUJD","format":"wav"}});
     let video = json!({"type":"input_video","video_url":"data:video/mp4;base64,REVG"});
     for (reply, restore) in [("ok", false), ("need VID-001", true)] {
@@ -385,6 +387,41 @@ async fn attachment_replay_omits_audio_and_video_then_restores_only_the_requeste
             );
         }
         assert_eq!(seen[2]["content"][0], audio);
+    }
+    let cleared=server.http.post(format!("{}/v1/responses",server.proxy_base)).bearer_auth("client")
+        .header("x-codex-turn-metadata",r#"{"thread_id":"media-test"}"#)
+        .json(&json!({"model":"Demo","input":[{"role":"user","type":"message","content":[{"type":"input_text","text":"next"}]}]})).send().await.unwrap();
+    assert_eq!(cleared.status(), 200);
+    let _ = rx.recv().await.unwrap();
+    let short = json!([{"type":"message","role":"assistant","content":[{"type":"output_text","text":"need VID-001"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"next"}]}]);
+    let res = server
+        .http
+        .post(format!("{}/v1/responses", server.proxy_base))
+        .bearer_auth("client")
+        .header("x-codex-turn-metadata", r#"{"thread_id":"media-test"}"#)
+        .json(&json!({"model":"Demo","input":short}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+    let restored = rx.recv().await.unwrap();
+    assert_eq!(restored[1]["content"][1], video);
+    for thread in ["another-thread", "media-test"] {
+        let response:Value=server.http.post(format!("{}/v1/image-context/mcp",server.base)).bearer_auth("client")
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"view_attachment_by_id","arguments":{"threadId":thread,"ids":["AUD-001","VID-001"]}}}))
+            .send().await.unwrap().json().await.unwrap();
+        let result = &response["result"];
+        if thread == "media-test" {
+            assert_eq!(
+                result["content"][1],
+                json!({"type":"audio","mimeType":"audio/wav","data":"QUJD"})
+            );
+            assert_eq!(result["content"][3]["resource"]["mimeType"], "video/mp4");
+            assert_eq!(result["content"][3]["resource"]["blob"], "REVG");
+        } else {
+            assert_eq!(result["isError"], true);
+            assert!(!result.to_string().contains("QUJD"));
+        }
     }
     task.abort();
 }

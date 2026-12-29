@@ -221,6 +221,7 @@ pub(super) async fn read(
     mut deadline: Option<Instant>,
     idle: Option<Duration>,
     attempt: &super::request_log::Attempt,
+    workbuddy_chat: bool,
 ) -> Result<Bytes, (StatusCode, Bytes)> {
     let bad = |error| (StatusCode::BAD_GATEWAY, as_bytes(error));
     let timeout = || {
@@ -269,6 +270,9 @@ pub(super) async fn read(
             }
             let progress = match wire {
                 Wire::Chat => {
+                    if workbuddy_chat {
+                        super::workbuddy::normalize_chat_chunk(&mut event);
+                    }
                     chat.push(&event).map_err(bad)?;
                     super::meaningful_chat_frame(frame)
                 }
