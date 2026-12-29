@@ -50,7 +50,7 @@ struct Inner {
     write: Mutex<()>,
     read_attempts: Vec<Duration>,
     optional_timeout: Duration,
-    write_timeout: Duration,
+    request_timeout: Duration,
     probe_timeout: Duration,
     interval: (f64, f64),
 }
@@ -101,7 +101,7 @@ impl RelayHttp {
                     .map(Duration::from_secs_f64)
                     .collect(),
                 optional_timeout: Duration::from_secs_f64(OPTIONAL_READ_TIMEOUT_SECONDS),
-                write_timeout: Duration::from_secs_f64(REQUEST_TIMEOUT_SECONDS),
+                request_timeout: Duration::from_secs_f64(REQUEST_TIMEOUT_SECONDS),
                 probe_timeout: Duration::from_secs_f64(PROBE_TIMEOUT_SECONDS),
                 interval: REQUEST_INTERVAL_SECONDS,
             }),
@@ -262,7 +262,7 @@ impl RelayHttp {
 
     fn request_bounds(&self, method: &Method, path: &str) -> Vec<Duration> {
         if *method != Method::GET {
-            return vec![self.inner.write_timeout];
+            return vec![self.inner.request_timeout];
         }
         if OPTIONAL_READ_PATHS.contains(&path.split('?').next().unwrap_or(path)) {
             return vec![self.inner.optional_timeout];
@@ -287,6 +287,28 @@ impl RelayHttp {
             None,
             vec![self.inner.probe_timeout],
             DETECTION_RESPONSE_BYTES,
+        )
+        .await
+    }
+
+    // The profile is required for a scheduled balance read, even though it is
+    // optional when listing resources interactively.
+    pub(super) async fn scheduled_balance(
+        &self,
+        client: &Client,
+        origin: &str,
+        path: &str,
+        headers: HeaderMap,
+    ) -> Result<RelayResponse, super::Failure> {
+        self.request_with(
+            client,
+            origin,
+            Method::GET,
+            path,
+            headers,
+            None,
+            vec![self.inner.optional_timeout, self.inner.request_timeout],
+            MAX_RESPONSE_BYTES,
         )
         .await
     }
@@ -507,7 +529,7 @@ pub(super) fn test_http(journal: &Path, interval: (f64, f64)) -> RelayHttp {
             write: Mutex::new(()),
             read_attempts: vec![Duration::from_millis(120), Duration::from_millis(250)],
             optional_timeout: Duration::from_millis(120),
-            write_timeout: Duration::from_millis(200),
+            request_timeout: Duration::from_millis(200),
             probe_timeout: Duration::from_millis(120),
             interval,
         }),

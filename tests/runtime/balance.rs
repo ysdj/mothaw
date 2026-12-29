@@ -15,9 +15,17 @@ async fn station_balance_changes_select_the_correct_key_and_preserve_free_routes
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let balance = Arc::new(AtomicI64::new(0));
     let balance_at_station = balance.clone();
+    let refresh = Arc::new(tokio::sync::Barrier::new(2));
+    let in_flight = refresh.clone();
     let router = Router::new().fallback(move |method: Method, uri: Uri, h: HeaderMap| {
         let balance = balance_at_station.clone();
+        let in_flight = in_flight.clone();
         async move {
+            if uri.path().starts_with("/slow/") {
+                in_flight.wait().await;
+                in_flight.wait().await;
+                return StatusCode::BAD_GATEWAY.into_response();
+            }
             if method == Method::POST && uri.path() == "/v1/chat/completions" {
                 let key = h["authorization"].to_str().unwrap().to_owned();
                 return Json(json!({"id":"fixture","choices":[{"message":{"role":"assistant","content":key},"finish_reason":"stop"}]})).into_response();
@@ -35,6 +43,9 @@ async fn station_balance_changes_select_the_correct_key_and_preserve_free_routes
     });
     let upstream = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let config = json!({"general_settings":{"master_key":"test-gateway"},"providers":{"p":{"api_base":format!("{origin}/v1"),"api_keys":[{"name":"A","value":"fixture-a"},{"name":"B","value":"fixture-b"},{"name":"Free","value":"fixture-free"}],"x-young-router-relay-keys":{"version":1,"slots":[{"id":"paid","api_key_name":"A","source":{"kind":"relay","account_id":"acct","resource_id":"sub2api-one"}},{"id":"free","api_key_name":"Free","source":{"kind":"relay","account_id":"acct","resource_id":"sub2api-free"}},{"id":"independent","api_key_name":"B","source":{"kind":"independent"}}]}}},"model_list":[
+        {"model_name":"Switch","litellm_params":{"model":"openai/test","api_key":"fixture","api_base":format!("{origin}/slow/v1"),"order":0}},
+        {"model_name":"Switch","litellm_params":{"model":"openai/test","order":1},"model_info":{"provider":"p","x-young-router-provider-key-id":"paid"}},
+        {"model_name":"Switch","litellm_params":{"model":"openai/test","order":2},"model_info":{"provider":"p","x-young-router-provider-key-id":"independent"}},
         {"model_name":"Paid","litellm_params":{"model":"openai/test","order":1},"model_info":{"provider":"p","x-young-router-provider-key-id":"paid"}},
         {"model_name":"Paid","litellm_params":{"model":"openai/test","order":2},"model_info":{"provider":"p","x-young-router-provider-key-id":"independent"}},
         {"model_name":"FreeGroup","litellm_params":{"model":"openai/test"},"model_info":{"provider":"p","x-young-router-provider-key-id":"free"}},
@@ -62,6 +73,25 @@ async fn station_balance_changes_select_the_correct_key_and_preserve_free_routes
     assert_eq!(invoke(&server, "Paid").await, "Bearer fixture-b");
     assert_eq!(invoke(&server, "FreeGroup").await, "Bearer fixture-free");
     assert_eq!(invoke(&server, "FreeFollow").await, "Bearer fixture-a");
+    let mut stale: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    stale["accounts"][0]["balance"] = json!(-0.05);
+    stale["accounts"][0]["balance_observed_at"] = json!("");
+    fs::write(&path, stale.to_string()).unwrap();
+    assert_eq!(invoke(&server, "Paid").await, "Bearer fixture-a");
+    let update = async {
+        refresh.wait().await;
+        stale["accounts"][0]["balance_observed_at"] = json!(chrono::Utc::now().to_rfc3339());
+        fs::write(&path, stale.to_string()).unwrap();
+        refresh.wait().await;
+    };
+    let (selected, ()) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(invoke(&server, "Switch"), update)
+    })
+    .await
+    .unwrap();
+    assert_eq!(selected, "Bearer fixture-b");
+    assert_eq!(invoke(&server, "Paid").await, "Bearer fixture-b");
+    assert_eq!(invoke(&server, "FreeGroup").await, "Bearer fixture-free");
     for (revision, amount, expected) in [(0, 10, "Bearer fixture-a"), (1, 0, "Bearer fixture-b")] {
         balance.store(amount, SeqCst);
         let refreshed = server
@@ -98,7 +128,9 @@ async fn stale_negative_balance_is_refreshed_by_the_running_scheduler() {
         let calls = calls.clone();
         async move {
             assert_eq!(uri.path(), "/api/v1/user/profile");
-            calls.fetch_add(1, SeqCst);
+            if calls.fetch_add(1, SeqCst) == 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
             Json(json!({"code":0,"data":{"balance":8}}))
         }
     });
@@ -133,7 +165,7 @@ async fn stale_negative_balance_is_refreshed_by_the_running_scheduler() {
             .as_f64(),
         Some(8.)
     );
-    assert_eq!(reads.load(SeqCst), 1);
+    assert_eq!(reads.load(SeqCst), 2);
     upstream.abort();
 }
 

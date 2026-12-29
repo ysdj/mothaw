@@ -501,7 +501,7 @@ async fn online_usage_keeps_the_last_page_when_refresh_becomes_unavailable() {
         after["result"]["log"]["records"],
         before["result"]["log"]["records"]
     );
-    assert_eq!(after["result"]["log"]["reason"], "unsupported");
+    assert_eq!(after["result"]["log"]["reason"], "unavailable");
     task.abort();
 }
 
@@ -593,7 +593,7 @@ async fn switching_to_an_unavailable_relay_drops_the_previous_page() {
     assert_eq!(log["records"], json!([]));
     assert_eq!(log["line_count"], 0);
     assert_eq!(log["total"], 0);
-    assert_eq!(log["reason"], "unsupported");
+    assert_eq!(log["reason"], "unavailable");
     available_task.abort();
     unavailable_task.abort();
 }

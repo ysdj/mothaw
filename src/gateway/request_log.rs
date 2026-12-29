@@ -181,6 +181,9 @@ struct State {
     upstream_stream: Option<bool>,
     upstream_format: Option<&'static str>,
     attempt_started: Instant,
+    sent: Option<Instant>,
+    headers: Option<Instant>,
+    first_chunk: Option<Instant>,
     attempt_started_wall: String,
     progress_written: bool,
     terminal_written: bool,
@@ -199,6 +202,10 @@ pub(super) struct Attempt {
 #[derive(Clone)]
 pub(super) struct AttemptExtension(pub(super) Arc<Attempt>);
 
+// A heartbeat can commit the HTTP response before a racing deployment wins.
+#[derive(Clone, Default)]
+pub(super) struct DeferredAttempt(pub(super) Arc<std::sync::OnceLock<AttemptExtension>>);
+
 impl Drop for Attempt {
     fn drop(&mut self) {
         // A cancelled dispatch never reaches the client response guard.
@@ -216,6 +223,9 @@ impl Attempt {
                 upstream_stream: None,
                 upstream_format: None,
                 attempt_started: Instant::now(),
+                sent: None,
+                headers: None,
+                first_chunk: None,
                 attempt_started_wall: now_iso(),
                 progress_written: false,
                 terminal_written: false,
@@ -292,6 +302,9 @@ impl Attempt {
             state.upstream_stream = None;
             state.upstream_format = None;
             state.attempt_started = Instant::now();
+            state.sent = None;
+            state.headers = None;
+            state.first_chunk = None;
             state.attempt_started_wall = now_iso();
             state.progress_written = false;
             state.terminal_written = false;
@@ -306,6 +319,9 @@ impl Attempt {
         let record = {
             let mut state = self.state.lock().unwrap();
             state.upstream_stream = Some(upstream_stream);
+            state.sent = Some(Instant::now());
+            state.headers = None;
+            state.first_chunk = None;
             state.upstream_format = None;
             state.first_output = None;
             state.progress_written = false;
@@ -316,6 +332,14 @@ impl Attempt {
             record
         };
         self.app.activity.record("requests", record);
+    }
+
+    pub(super) fn received_headers(&self) {
+        self.state.lock().unwrap().headers = Some(Instant::now());
+    }
+
+    pub(super) fn received_first_chunk(&self) {
+        self.state.lock().unwrap().first_chunk = Some(Instant::now());
     }
 
     pub(super) fn response_format(&self, format: &'static str) {
@@ -347,6 +371,18 @@ impl Attempt {
         record.insert("client_surface".into(), json!(self.spec.client_surface));
         record.insert("upstream_surface".into(), json!(self.spec.client_surface));
         record.insert("stream".into(), json!(self.spec.stream));
+        for (key, time) in [
+            ("dispatch_ms", state.sent),
+            ("upstream_headers_ms", state.headers),
+            ("upstream_first_chunk_ms", state.first_chunk),
+        ] {
+            if let Some(at) = time {
+                record.insert(
+                    key.into(),
+                    json!(at.duration_since(state.attempt_started).as_millis() as u64),
+                );
+            }
+        }
         if let Some(stream) = state.upstream_stream {
             record.insert("upstream_stream".into(), json!(stream));
         }
@@ -506,19 +542,27 @@ impl Attempt {
         let usage = event
             .get("usage")
             .filter(|value| value.is_object())
+            .or_else(|| event["message"].get("usage").filter(|v| v.is_object()))
             .or_else(|| {
                 event["response"]
                     .get("usage")
                     .filter(|value| value.is_object())
             })
-            .or_else(|| event.get("usageMetadata").filter(|value| value.is_object()))
-            .cloned();
-        if usage.is_some() {
-            self.state.lock().unwrap().last_usage = usage;
-        }
+            .or_else(|| event.get("usageMetadata").filter(|value| value.is_object()));
         let meaningful = self.frame_is_meaningful(&event);
         {
             let mut state = self.state.lock().unwrap();
+            if let Some(usage) = usage {
+                // Messages deltas are cumulative and may omit the opening input counts.
+                if event["type"] == "message_delta"
+                    && let Some(Value::Object(previous)) = state.last_usage.as_mut()
+                    && let Value::Object(fields) = usage
+                {
+                    previous.extend(fields.clone());
+                } else {
+                    state.last_usage = Some(usage.clone());
+                }
+            }
             if meaningful {
                 state.saw_output = true;
                 if state.first_output.is_none() {
@@ -765,6 +809,15 @@ fn usage_summary(usage: &Value) -> Option<Value> {
         source,
         &["output_tokens", "completion_tokens", "candidatesTokenCount"],
     );
+    // Native Messages reports only uncached tokens in input_tokens.
+    let input = if source.contains_key("input_tokens") && !source.contains_key("prompt_tokens") {
+        input.map(|n| {
+            n + usage_number(source, &["cache_read_input_tokens"]).unwrap_or_default()
+                + usage_number(source, &["cache_creation_input_tokens"]).unwrap_or_default()
+        })
+    } else {
+        input
+    };
     let total = usage_number(source, &["total_tokens", "totalTokenCount"])
         .or_else(|| input.zip(output).map(|(input, output)| input + output));
     let mut read = maximum(&[
@@ -887,9 +940,15 @@ pub(super) async fn finalize_response(response: Response) -> Response {
         let source = body.into_data_stream();
         let guard = StreamGuard {
             attempt: attempt.clone(),
+            deferred: parts.extensions.remove::<DeferredAttempt>(),
         };
-        let guarded = stream::unfold((source, guard), |(mut source, guard)| async move {
-            match source.next().await {
+        let guarded = stream::unfold((source, guard), |(mut source, mut guard)| async move {
+            let next = source.next().await;
+            if let Some(winner) = guard.deferred.as_ref().and_then(|slot| slot.0.get()) {
+                guard.attempt = winner.0.clone();
+                guard.deferred = None;
+            }
+            match next {
                 Some(Ok(bytes)) => {
                     guard.attempt.observe_frame(&bytes);
                     Some((Ok::<Bytes, axum::Error>(bytes), (source, guard)))
@@ -979,6 +1038,7 @@ pub(super) async fn finalize_response(response: Response) -> Response {
 
 struct StreamGuard {
     attempt: Arc<Attempt>,
+    deferred: Option<DeferredAttempt>,
 }
 
 impl Drop for StreamGuard {
@@ -994,6 +1054,15 @@ mod tests {
         Spec, gemini_finish_reason, gemini_frame_is_meaningful, response_usage, usage_summary,
     };
     use serde_json::json;
+
+    #[test]
+    fn messages_cache_is_separate_from_uncached_input() {
+        let summary = usage_summary(&json!({"input_tokens":4,"cache_read_input_tokens":185800,"cache_creation_input_tokens":3600,"output_tokens":7})).unwrap();
+        assert_eq!(
+            summary,
+            json!({"input_tokens":189404,"cache_read_tokens":185800,"cache_write_tokens":3600,"output_tokens":7,"total_tokens":189411})
+        );
+    }
 
     #[test]
     fn cache_usage_uses_every_original_spelling_and_bounds_the_share() {

@@ -1677,7 +1677,9 @@ async fn serve_inner(
     let dispatch_announced_response_slot = announced_response_slot.clone();
     let dispatch_messages_search_blocks = messages_search_blocks.clone();
     let dispatch_request_log = request_log_spec.clone();
-    let dispatch_request_log_slot = request_log_slot.clone();
+    // Only the initial HTTP response needs the pending attempt. Retry closures
+    // outlive it and must not keep a cancelled sibling's log open.
+    let dispatch_request_log_slot = std::sync::Arc::downgrade(&request_log_slot);
     let generation_followup_slot: std::sync::Arc<
         std::sync::OnceLock<generation_runtime::FollowupDispatch>,
     > = std::sync::Arc::new(std::sync::OnceLock::new());
@@ -1786,7 +1788,9 @@ async fn serve_inner(
                     };
                 }
                 let request_attempt = request_log::Attempt::new(app.clone(), request_log_spec);
-                *request_log_slot.lock().unwrap() = Some(request_attempt.clone());
+                if let Some(slot) = request_log_slot.upgrade() {
+                    *slot.lock().unwrap() = Some(request_attempt.clone());
+                }
                 let response = async {
                 let name = name.as_str();
                 let operation = operation.as_str();
@@ -1807,7 +1811,6 @@ async fn serve_inner(
                 } else {
                     timers
                 };
-                let balance_gate = crate::relay::balance::Gate::load(&app);
                 recovery::sync_all(&app.settings, &cfg.routes);
                 let limit = cfg.doc["router_settings"]["max_fallbacks"]
                     .as_u64()
@@ -1848,6 +1851,7 @@ async fn serve_inner(
                         .filter(|route| route.name == name)
                         .collect();
                     let audio_refused_now = audio_refused.lock().unwrap().clone();
+                    let balance_gate = crate::relay::balance::Gate::load(&app);
                     let mut candidates: Vec<_> = cfg
                         .routes
                         .iter()
@@ -2163,6 +2167,7 @@ async fn serve_inner(
                     );
                     }
 
+                    let mut retrying = false;
                     while !candidates.is_empty() {
                         let mut image_generation_probe_attempted = false;
                         let mut image_generation_probe_source: Option<Value> = None;
@@ -2192,6 +2197,7 @@ async fn serve_inner(
                             .iter()
                             .enumerate()
                             .find_map(|(i, r)| r.slots.try_acquire_owned().map(|p| (i, p)));
+                        let waited = available.is_none();
                         let (index, permit) = match available {
                             Some(v) => v,
                             None if streaming => {
@@ -2220,6 +2226,11 @@ async fn serve_inner(
                             }
                         };
                         let route = candidates.remove(index);
+                        // A balance refresh can finish during a previous attempt or a slot wait.
+                        if (retrying || waited) && crate::relay::balance::Gate::load(&app).blocks(&cfg, route) {
+                            continue;
+                        }
+                        retrying = true;
                         if !claims.try_claim(&route.id) {
                             drop(permit);
                             continue;
@@ -3655,6 +3666,7 @@ async fn serve_inner(
                                     break;
                                 }
                             };
+                            request_attempt.received_headers();
                             let mut status = up.status();
                             app.activity.record("route-trace",json!({"model":name,"order":route.order,"protocol":format!("{wire:?}"),"status":status.as_u16()}));
                             let mut up_headers = up.headers().clone();
@@ -4176,6 +4188,9 @@ async fn serve_inner(
                                                     None
                                                 );
                                             };
+                                            if prefix.is_empty() && !chunk.is_empty() {
+                                                request_attempt.received_first_chunk();
+                                            }
                                             prefix.extend_from_slice(&chunk);
                                             while let Some((len, separator)) =
                                                 sse_separator(&prefix[frame_start..])

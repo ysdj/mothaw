@@ -465,6 +465,8 @@ async fn verify_heavy_messages_hedge(auto_stream: bool) {
                             tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
                         } else if body["max_tokens"] == 101 {
                             return;
+                        } else if body["max_tokens"] == 105 {
+                            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
                         }
                         for event in [
                             json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":route}}),
@@ -531,6 +533,7 @@ async fn verify_heavy_messages_hedge(auto_stream: bool) {
         (false, 104, 16384, "slow"),
         (false, 101, 16384, "slow"),
         (false, 100, 16384, "fast"),
+        (true, 105, 16384, "slow"),
         (true, 100, 16384, "fast"),
     ] {
         calls.lock().unwrap().clear();
@@ -539,6 +542,9 @@ async fn verify_heavy_messages_hedge(auto_stream: bool) {
             "model":"claude-opus-5-6", "stream":stream, "max_tokens":max_tokens,
             "messages":[{"role":"user","content":"x".repeat(size)}]
         });
+        if stream {
+            request["litellm_metadata"] = json!({"stream_keepalive_interval_seconds":0.02});
+        }
         if max_tokens == 103 {
             request["container"] = json!("cntr_test");
         } else if max_tokens == 104 {
@@ -574,11 +580,23 @@ async fn verify_heavy_messages_hedge(auto_stream: bool) {
         }
         assert!(started.elapsed() < std::time::Duration::from_millis(1500));
         if stream {
+            assert!(body.contains(": young_router keepalive"));
+            let success = rows
+                .iter()
+                .rev()
+                .find(|row| row["status"] == "success")
+                .unwrap();
+            let expected = if winner == "fast" {
+                "b1b2c3d4"
+            } else {
+                "a1b2c3d4"
+            };
+            assert_eq!(success["deployment_id"], expected);
             assert_eq!(body.matches("event: message_start").count(), 1);
             assert_eq!(body.matches("event: ping").count(), 22);
             assert_eq!(body.matches("event: message_stop").count(), 1);
-            assert!(body.contains("fast"));
-            assert!(!body.contains("slow"));
+            assert!(body.contains(winner));
+            assert!(!body.contains(if winner == "fast" { "slow" } else { "fast" }));
         } else {
             let value: Value = serde_json::from_str(&body).unwrap();
             assert_eq!(value["content"][0]["text"], winner);

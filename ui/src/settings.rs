@@ -2802,7 +2802,7 @@ impl Settings {
                         };
                         crate::providers::native_tight_button_width(ui, label) + 6.
                     }
-                    "online-usage" => 120. + 176. + 12.,
+                    "online-usage" => 120. + 176. + 24. + 18.,
                     _ => 0.,
                 };
                 // The filter takes every point the row has left; only a
@@ -2947,6 +2947,19 @@ impl Settings {
                             "logs.refresh_online_usage",
                             json!({"source_id": id}),
                         );
+                    }
+                    if kit::busy_tool_button(
+                        ui,
+                        &shadcn_egui::icons::lucide::REFRESH_CW,
+                        if en { "Refresh usage" } else { "刷新用量" },
+                        picker_enabled && !picker_source.is_empty(),
+                        self.online_usage_pending_action == Some("logs.refresh_online_usage"),
+                    )
+                    .clicked()
+                    {
+                        self.log_selected = None;
+                        self.clear_log_detail();
+                        self.control_logs(api, current_tab, "logs.refresh_online_usage", json!({}));
                     }
                 }
             });

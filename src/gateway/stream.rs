@@ -608,6 +608,11 @@ pub(super) async fn deliver(
             None,
         ),
     };
+    let deferred = ready_body.is_none().then(|| {
+        let slot = super::request_log::DeferredAttempt::default();
+        response.extensions_mut().insert(slot.clone());
+        slot
+    });
     let started = Instant::now();
     let no_progress = timers.no_progress;
     let stream = async_stream::stream! {
@@ -623,6 +628,11 @@ pub(super) async fn deliver(
                 sequence+=1;
                 yield Ok::<Bytes,axum::Error>(heartbeat(wire,sequence));
                 if let Ok(result)=tokio::time::timeout(interval,&mut dispatch).await {
+                    if let Some(slot) = &deferred
+                        && let Some(attempt) = result.extensions().get::<super::request_log::AttemptExtension>()
+                    {
+                        let _ = slot.0.set(attempt.clone());
+                    }
                     if result.status().is_success() && is_sse(&result) {break result.into_body();}
                     let status=result.status();
                     let bytes=axum::body::to_bytes(result.into_body(),1024*1024).await.unwrap_or_default();

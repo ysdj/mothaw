@@ -451,6 +451,47 @@ async fn successful_non_streaming_request_logs_terminal_usage_and_route_fields()
 }
 
 #[tokio::test]
+async fn messages_stream_combines_cache_and_incremental_usage() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upstream = Router::new().route("/v1/messages", post(|| async {
+        let events = [
+            json!({"type":"message_start","message":{"type":"message","role":"assistant","content":[],"usage":{"input_tokens":4,"cache_read_input_tokens":185800,"cache_creation_input_tokens":3600,"output_tokens":1}}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}),
+            json!({"type":"message_stop"}),
+        ];
+        let body = events.iter().map(|e| format!("event: {}\ndata: {e}\n\n",e["type"].as_str().unwrap())).collect::<String>();
+        ([(axum::http::header::CONTENT_TYPE, "text/event-stream")], body)
+    }));
+    let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let server = Server::start(&format!(
+        "general_settings: {{master_key: client}}\nmodel_list:\n - model_name: Native\n   litellm_params: {{model: anthropic/claude-opus-5-6, api_key: k, api_base: http://{addr}}}\n   model_info: {{id: b2222222}}\n"
+    ));
+    let response = server.http.post(format!("{}/v1/messages",server.base)).bearer_auth("client")
+        .json(&json!({"model":"Native","stream":true,"max_tokens":32,"messages":[{"role":"user","content":"hello"}]})).send().await.unwrap();
+    assert!(response.text().await.unwrap().contains("message_stop"));
+    let records = request_records(&server);
+    let row = records.last().unwrap();
+    assert_eq!(row["status"], "success");
+    let stages = [
+        "dispatch_ms",
+        "upstream_headers_ms",
+        "upstream_first_chunk_ms",
+        "time_to_first_token_ms",
+    ]
+    .map(|key| row[key].as_u64().unwrap());
+    assert!(stages.is_sorted());
+    assert_eq!(
+        row["usage"],
+        json!({"input_tokens":189404,"cache_read_tokens":185800,"cache_write_tokens":3600,"output_tokens":7,"total_tokens":189411})
+    );
+    task.abort();
+}
+
+#[tokio::test]
 async fn streaming_request_logs_progress_ttft_and_terminal_usage() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

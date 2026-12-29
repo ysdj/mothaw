@@ -1,5 +1,6 @@
 use super::*;
 use crate::activity::{Outcome, TaskId, TaskResult};
+use futures_util::StreamExt;
 use std::sync::Mutex as StdMutex;
 use tokio::{sync::Notify, time::Instant};
 const PERIOD: Duration = Duration::from_secs(1800);
@@ -577,14 +578,7 @@ async fn balance_request(
 ) -> Result<Value, Value> {
     let response = station
         .http
-        .request(
-            &station.client,
-            &station.base,
-            Method::GET,
-            path,
-            headers,
-            None,
-        )
+        .scheduled_balance(&station.client, &station.base, path, headers)
         .await
         .map_err(|failure| exception_issue("read_balance", failure))?;
     let payload = serde_json::from_slice::<Value>(&response.body).ok();
@@ -912,8 +906,12 @@ async fn balance_loop(app: Shared) {
             }
             let mut negative_outcomes = Vec::new();
             let mut signed_in_outcomes = Vec::new();
-            for (task, id) in due_jobs {
-                let outcome = refresh_balance(&app, &id).await;
+            // RelayHttp serializes requests to the same station.
+            let shared = &app;
+            let mut readings = futures_util::stream::iter(due_jobs)
+                .map(|(task, id)| async move { (task, refresh_balance(shared, &id).await) })
+                .buffered(8);
+            while let Some((task, outcome)) = readings.next().await {
                 if task == TaskId::RelayNegativeBalance {
                     negative_outcomes.push(outcome);
                 } else {

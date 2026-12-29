@@ -106,7 +106,8 @@ impl Reader {
         let client = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(15))
+            .connect_timeout(Duration::from_secs(8))
+            .read_timeout(Duration::from_secs(15))
             .timeout(DEFAULT_TIMEOUT)
             .build()
             .expect("online usage HTTP client");
@@ -204,6 +205,7 @@ impl Reader {
         let mut total = 0usize;
         let mut applied_rows = 0usize;
         let mut readable = false;
+        let mut unavailable = false;
         let mut expired = false;
         let mut expired_accounts: Vec<String> = Vec::new();
         let mut answers: Vec<(usize, Target, TargetPage)> =
@@ -237,7 +239,8 @@ impl Reader {
                         expired_accounts.push(target.account_id);
                     }
                 }
-                TargetPage::Unavailable => {}
+                TargetPage::Unavailable => unavailable = true,
+                TargetPage::Unsupported => {}
             }
         }
         records = deduplicate(records);
@@ -250,6 +253,8 @@ impl Reader {
             }
         } else if expired {
             REASON_LOGIN_EXPIRED
+        } else if unavailable {
+            REASON_UNAVAILABLE
         } else {
             REASON_UNSUPPORTED
         };
@@ -280,7 +285,7 @@ impl Reader {
         match target.station_type.as_str() {
             "sub2api" => self.read_sub2api(target, page, rows, standalone).await,
             "newapi" => self.read_newapi(target, page, rows).await,
-            _ => TargetPage::Unavailable,
+            _ => TargetPage::Unsupported,
         }
     }
 
@@ -319,6 +324,7 @@ impl Reader {
         }
         match answer {
             Fetch::Ok(payload) => page_from_payload(&payload, target, "sub2api", rows),
+            Fetch::Unsupported => TargetPage::Unsupported,
             Fetch::Refused => TargetPage::Expired,
             Fetch::Failed => TargetPage::Unavailable,
         }
@@ -342,6 +348,7 @@ impl Reader {
                 };
                 page_from_payload_with_quota(&payload, target, "newapi", rows, quota_unit)
             }
+            Fetch::Unsupported => TargetPage::Unsupported,
             Fetch::Refused => TargetPage::Expired,
             Fetch::Failed => TargetPage::Unavailable,
         }
@@ -459,47 +466,59 @@ impl Reader {
     }
 
     async fn get_json(&self, url: &str, headers: &BTreeMap<String, String>) -> Fetch {
-        let mut request = self.browser_request(Method::GET, url);
+        // Retry a stalled GET once. A session refresh POST can rotate credentials.
+        let read = || self.get_json_once(url, headers);
+        match read().await {
+            Ok(answer) => answer,
+            Err(error)
+                if error
+                    .downcast_ref::<reqwest::Error>()
+                    .is_some_and(reqwest::Error::is_timeout) =>
+            {
+                read().await.unwrap_or(Fetch::Failed)
+            }
+            Err(_) => Fetch::Failed,
+        }
+    }
+
+    async fn get_json_once(&self, url: &str, headers: &BTreeMap<String, String>) -> Result<Fetch> {
+        let mut request = self
+            .browser_request(Method::GET, url)
+            .header(reqwest::header::ACCEPT_ENCODING, "gzip");
         for (name, value) in headers {
             request = request.header(name, value);
         }
-        let response = match request.send().await {
-            Ok(response) => response,
-            Err(_) => return Fetch::Failed,
-        };
+        let response = request.send().await?;
         let status = response.status();
-        let bytes = match read_limited(response).await {
-            Ok(bytes) => bytes,
-            Err(_) => return Fetch::Failed,
-        };
+        if matches!(
+            status,
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+        ) {
+            return Ok(Fetch::Unsupported);
+        }
+        let bytes = read_limited(response).await?;
         let payload: Value = if bytes.is_empty() {
             Value::Null
         } else {
-            match serde_json::from_slice(&bytes) {
-                Ok(payload) => payload,
-                Err(_) => return Fetch::Failed,
-            }
+            serde_json::from_slice(&bytes)?
         };
         if rejects_account_header(&payload) {
-            return Fetch::Failed;
+            return Ok(Fetch::Failed);
         }
         if payload_refuses_session(&payload) || status == StatusCode::UNAUTHORIZED {
-            return Fetch::Refused;
+            return Ok(Fetch::Refused);
         }
-        if !status.is_success() {
-            return Fetch::Failed;
-        }
-        if payload["success"] == false {
-            return Fetch::Failed;
+        if !status.is_success() || payload["success"] == false {
+            return Ok(Fetch::Failed);
         }
         if let Some(code) = payload.get("code")
             && !matches!(code.as_i64(), Some(0 | 200))
             && !matches!(code.as_str(), Some("0" | "200"))
             && !code.is_null()
         {
-            return Fetch::Failed;
+            return Ok(Fetch::Failed);
         }
-        Fetch::Ok(payload)
+        Ok(Fetch::Ok(payload))
     }
 
     fn browser_request(&self, method: Method, url: &str) -> reqwest::RequestBuilder {
@@ -520,6 +539,7 @@ impl CachedToken {
 
 enum Fetch {
     Ok(Value),
+    Unsupported,
     Refused,
     Failed,
 }
@@ -531,6 +551,7 @@ enum TargetPage {
         page_rows: usize,
     },
     Expired,
+    Unsupported,
     Unavailable,
 }
 
@@ -1050,6 +1071,10 @@ fn browser_headers() -> BTreeMap<&'static str, &'static str> {
 }
 
 async fn read_limited(mut response: reqwest::Response) -> Result<Vec<u8>> {
+    let gzip = response
+        .headers()
+        .get(reqwest::header::CONTENT_ENCODING)
+        .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"gzip"));
     if response
         .content_length()
         .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
@@ -1062,6 +1087,17 @@ async fn read_limited(mut response: reqwest::Response) -> Result<Vec<u8>> {
             return Err(anyhow!("relay answer too large"));
         }
         bytes.extend_from_slice(&part);
+    }
+    if gzip {
+        use std::io::Read;
+        let mut decoded = Vec::new();
+        flate2::read::MultiGzDecoder::new(bytes.as_slice())
+            .take(MAX_RESPONSE_BYTES as u64 + 1)
+            .read_to_end(&mut decoded)?;
+        if decoded.len() > MAX_RESPONSE_BYTES {
+            return Err(anyhow!("relay answer too large"));
+        }
+        return Ok(decoded);
     }
     Ok(bytes)
 }
@@ -2090,6 +2126,79 @@ model_list:
         assert!(!text.contains("access-new"));
         assert!(!text.contains("refresh-old"));
         assert!(!text.contains("refresh-new"));
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn stalled_usage_get_retries_once_but_http_failures_do_not_retry() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = calls.clone();
+        let app = Router::new().fallback(move || {
+            let attempt = count.fetch_add(1, Ordering::SeqCst);
+            async move {
+                match attempt {
+                    0 => std::future::pending().await,
+                    1 => Json(json!({"code":0})).into_response(),
+                    _ => StatusCode::TOO_MANY_REQUESTS.into_response(),
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/api/v1/usage", listener.local_addr().unwrap());
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut reader = Reader::new();
+        reader.client = Client::builder()
+            .no_proxy()
+            .read_timeout(Duration::from_millis(500))
+            .build()
+            .unwrap();
+        let headers = BTreeMap::new();
+        assert!(matches!(
+            reader.get_json(&url, &headers).await,
+            Fetch::Ok(_)
+        ));
+        assert!(matches!(
+            reader.get_json(&url, &headers).await,
+            Fetch::Failed
+        ));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn managed_usage_reads_gzip_and_distinguishes_oversize_from_missing_endpoint() {
+        use std::io::Write;
+        let app = Router::new().route(
+            "/api/v1/usage",
+            axum::routing::get(|uri: Uri, headers: HeaderMap| async move {
+                assert_eq!(headers["accept-encoding"], "gzip");
+                let mut body =
+                    json!({"data":{"items":[{"model":"compressed","input_tokens":7}]}}).to_string();
+                match uri.query().unwrap().split('&').next().unwrap() {
+                    "page=1" => {}
+                    "page=2" => body.push_str(&" ".repeat(MAX_RESPONSE_BYTES)),
+                    _ => return StatusCode::NOT_FOUND.into_response(),
+                }
+                let mut gzip =
+                    flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                gzip.write_all(body.as_bytes()).unwrap();
+                ([("content-encoding", "gzip")], gzip.finish().unwrap()).into_response()
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let (_dir, config) = fixture(
+            &format!("http://{address}"),
+            "sub2api",
+            json!({"cookie":"dash=session"}),
+        );
+        let sources = sources(&config);
+        let source = sources[0]["id"].as_str().unwrap();
+        let read = |page| collect_managed(&config, Some(source), page, Some(300));
+        assert_eq!(read(1).await.0["records"][0]["model"], "compressed");
+        assert_eq!(read(2).await.0["reason"], REASON_UNAVAILABLE);
+        assert_eq!(read(3).await.0["reason"], REASON_UNSUPPORTED);
         task.abort();
     }
 
