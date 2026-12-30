@@ -420,6 +420,48 @@ async fn mid_stream_sse_error_frame_before_output_retries_the_next_route() {
 }
 
 #[tokio::test]
+async fn http_403_before_stream_retries_the_next_route() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let first_hits = Arc::new(AtomicUsize::new(0));
+    let second_hits = Arc::new(AtomicUsize::new(0));
+    let first_counter = first_hits.clone();
+    let second_counter = second_hits.clone();
+    let upstream = Router::new().fallback(move |Json(body): Json<Value>| {
+        let first_counter = first_counter.clone();
+        let second_counter = second_counter.clone();
+        async move {
+            if body["model"].as_str().unwrap_or_default().contains("upstream-one") {
+                first_counter.fetch_add(1, Ordering::SeqCst);
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"error":{"message":"Request rejected by upstream policy","type":"permission_error"}})),
+                )
+                    .into_response();
+            }
+            second_counter.fetch_add(1, Ordering::SeqCst);
+            completed_response("resp-http-403-fallback")
+        }
+    });
+    let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let server = Server::start(&fallback_config(addr));
+    let response = server
+        .http
+        .post(format!("{}/v1/responses", server.base))
+        .bearer_auth("client")
+        .json(&json!({"model":"Fallback","input":"hello","stream":true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let text = response.text().await.unwrap();
+    assert!(text.contains("recovered"), "{text}");
+    assert_eq!(first_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(second_hits.load(Ordering::SeqCst), 1);
+    task.abort();
+}
+
+#[tokio::test]
 async fn mid_stream_sse_request_error_frame_stops_while_context_refusal_retries_same_route() {
     for message in [
         "This model's maximum context length is 128000 tokens.",

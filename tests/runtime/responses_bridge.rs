@@ -3009,3 +3009,50 @@ async fn failed_chat_bridge_fallback_moves_to_the_next_deployment() {
     );
     task.abort();
 }
+
+#[tokio::test]
+async fn upstream_403_moves_to_the_next_deployment() {
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let capture = seen.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = Router::new().fallback(move |uri: axum::http::Uri| {
+        let capture = capture.clone();
+        async move {
+            let path = uri.path().to_owned();
+            capture.lock().unwrap().push(path.clone());
+            if path.contains("/a/") {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({"error":{"message":"Request rejected by upstream policy","type":"permission_error"}})),
+                )
+                    .into_response();
+            }
+            Json(json!({
+                "id":"resp-backup",
+                "status":"completed",
+                "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"backup"}]}]
+            }))
+            .into_response()
+        }
+    });
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let raw = format!(
+        "general_settings: {{master_key: client}}\nmodel_list:\n - model_name: Mini\n   litellm_params: {{model: openai/first, api_key: k, api_base: http://{addr}/a, order: 0}}\n   model_info: {{provider: first, upstream_url_surface: openai/responses, upstream_protocol_mode: fixed}}\n - model_name: Mini\n   litellm_params: {{model: openai/backup, api_key: k, api_base: http://{addr}/b, order: 1}}\n   model_info: {{provider: backup, upstream_url_surface: openai/responses, upstream_protocol_mode: fixed}}\n"
+    );
+    let server = Server::start(&raw);
+    let response = server
+        .http
+        .post(format!("{}/v1/responses", server.base))
+        .bearer_auth("client")
+        .json(&json!({"model":"Mini","input":"hello"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200, "{}", response.text().await.unwrap());
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec!["/a/v1/responses", "/b/v1/responses"]
+    );
+    task.abort();
+}

@@ -55,6 +55,13 @@ async fn fixture(settings: &str, routes: &[&str]) -> (Server, Calls, tokio::task
                             yield Ok::<_, std::io::Error>(chunk(json!({"role":"assistant"}), None));
                             std::future::pending::<()>().await;
                         }
+                        "empty_burst" => {
+                            yield Ok::<_, std::io::Error>(chunk(json!({"role":"assistant"}), None));
+                            for _ in 0..24 {
+                                yield Ok::<_, std::io::Error>(chunk(json!({"content":" "}), None));
+                            }
+                            std::future::pending::<()>().await;
+                        }
                         "whitespace_stall" => {
                             yield Ok::<_, std::io::Error>(chunk(json!({"role":"assistant"}), None));
                             loop {
@@ -252,6 +259,122 @@ async fn ordinary_chat_role_only_does_not_defeat_the_hedge() {
     assert!(raw.contains("save_1"), "{raw}");
     assert_hedge_routes(&server, &calls, ["role_silent", "tool_good"]);
     task.abort();
+}
+
+#[tokio::test]
+async fn empty_chat_frame_bursts_do_not_defeat_the_hedge() {
+    let settings = concat!(
+        "YOUNG_ROUTER_STREAM_HEDGE_ENABLED=1\n",
+        "YOUNG_ROUTER_STREAM_HEDGE_DELAY_SECONDS=0.03\n",
+        "YOUNG_ROUTER_STREAM_START_TIMEOUT_SECONDS=0.5\n",
+        "YOUNG_ROUTER_STALL_TIMEOUT_SECONDS=0.1\n",
+        "YOUNG_ROUTER_STREAM_KEEPALIVE_INTERVAL_SECONDS=0\n",
+        "YOUNG_ROUTER_DEPLOYMENT_COOLDOWN_SECONDS=300\n",
+    );
+    for headers in [
+        vec![("x-young-router-client", "antigravity")],
+        vec![("user-agent", "antigravity/2.43.0")],
+        vec![],
+    ] {
+        let (server, calls, task) = fixture(settings, &["empty_burst", "tool_good"]).await;
+        let response = send(
+            &server,
+            json!({"model":"Probe","stream":true,"messages":[{"role":"user","content":"Run the fixture."}]}),
+            &headers,
+        )
+        .await;
+        assert_eq!(response.status(), 200);
+        let raw = tokio::time::timeout(Duration::from_secs(1), response.text())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(raw.contains("save_1"), "{headers:?}: {raw}");
+        assert!(!raw.contains("\"role\":\"assistant\""), "{raw}");
+        assert_eq!(raw.matches("data: [DONE]").count(), 1, "{raw}");
+        assert_hedge_routes(&server, &calls, ["empty_burst", "tool_good"]);
+        let cooldowns = runtime_document(
+            &server
+                .dir
+                .path()
+                .join(".litellm-runtime/deployment-cooldowns.json"),
+        );
+        assert_eq!(cooldowns["cooldowns"]["id:a1b2c3d4"]["hedge_loss"], true);
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn repeated_silent_openings_cool_only_the_losing_primary() {
+    let settings = concat!(
+        "YOUNG_ROUTER_STREAM_HEDGE_ENABLED=1\n",
+        "YOUNG_ROUTER_STREAM_HEDGE_DELAY_SECONDS=0.03\n",
+        "YOUNG_ROUTER_STREAM_START_TIMEOUT_SECONDS=0.5\n",
+        "YOUNG_ROUTER_STALL_TIMEOUT_SECONDS=2\n",
+        "YOUNG_ROUTER_STREAM_KEEPALIVE_INTERVAL_SECONDS=0\n",
+        "YOUNG_ROUTER_HEAD_HEDGE_ABANDONED_FAILURES=2\n",
+        "YOUNG_ROUTER_DEPLOYMENT_COOLDOWN_SECONDS=300\n",
+    );
+    for headers in [
+        vec![("x-young-router-client", "antigravity")],
+        vec![("user-agent", "antigravity/2.43.0")],
+        vec![],
+    ] {
+        let (server, calls, task) = fixture(settings, &["role_silent", "tool_good"]).await;
+        for turn in 1..=3 {
+            let mut body = followup_request();
+            body["metadata"] = json!({"request_id":format!("silent-opening-{turn}")});
+            let response = send(&server, body, &headers).await;
+            assert_eq!(response.status(), 200);
+            let raw = tokio::time::timeout(Duration::from_secs(1), response.text())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(raw.contains("save_1"), "{raw}");
+            assert_eq!(raw.matches("data: [DONE]").count(), 1, "{raw}");
+            assert!(!raw.contains("\"role\":\"assistant\""), "{raw}");
+            let cooldowns = runtime_document(
+                &server
+                    .dir
+                    .path()
+                    .join(".litellm-runtime/deployment-cooldowns.json"),
+            );
+            let primary = &cooldowns["cooldowns"]["id:a1b2c3d4"];
+            assert_eq!(primary["hedge_loss"], true, "{headers:?}, turn={turn}");
+            assert_eq!(primary["failures"], turn.min(2));
+            let until = primary["cooldown_until"].as_f64().unwrap();
+            assert_eq!(until > 0.0, turn >= 2);
+            assert!(cooldowns["cooldowns"]["id:b1b2c3d4"].is_null());
+        }
+        let routes: Vec<_> = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(route, _)| route.clone())
+            .collect();
+        assert_eq!(
+            routes
+                .iter()
+                .filter(|route| *route == "role_silent")
+                .count(),
+            2
+        );
+        assert_eq!(
+            routes.iter().filter(|route| *route == "tool_good").count(),
+            3
+        );
+        let rows = super::logs::request_records(&server);
+        let cancelled: Vec<_> = rows
+            .iter()
+            .filter(|row| row["status"] == "aborted")
+            .collect();
+        assert_eq!(cancelled.len(), 2);
+        assert!(
+            cancelled
+                .iter()
+                .all(|row| row["deployment_id"] == "a1b2c3d4")
+        );
+        task.abort();
+    }
 }
 
 fn assert_hedge_routes(server: &Server, calls: &Calls, mut routes: [&str; 2]) {

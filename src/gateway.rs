@@ -4286,8 +4286,9 @@ async fn serve_inner(
                                                 if start != replay::StartFrame::Continue {
                                                     return Ok(Some(start));
                                                 }
-                                                if wire == Wire::Responses
-                                                    || stream::has_data(frame)
+                                                if wire != Wire::Chat
+                                                    && (wire == Wire::Responses
+                                                        || stream::has_data(frame))
                                                 {
                                                     start_frames += 1;
                                                     if start_frames >= 20 {
@@ -5341,27 +5342,31 @@ async fn serve_inner(
                                         }
                                         _ => vec![],
                                     };
-                                    let mut error = Response::new(Body::from(bytes));
-                                    *error.status_mut() = status;
-                                    for (k, v) in &up_headers {
-                                        if !matches!(
-                                            k.as_str(),
-                                            "set-cookie"
-                                                | "transfer-encoding"
-                                                | "content-length"
-                                                | "connection"
-                                                | "keep-alive"
-                                        ) {
-                                            error.headers_mut().append(k, v.clone());
+                                    if targets.is_empty() {
+                                        consumed_error_body = Some(bytes);
+                                    } else {
+                                        let mut error = Response::new(Body::from(bytes));
+                                        *error.status_mut() = status;
+                                        for (k, v) in &up_headers {
+                                            if !matches!(
+                                                k.as_str(),
+                                                "set-cookie"
+                                                    | "transfer-encoding"
+                                                    | "content-length"
+                                                    | "connection"
+                                                    | "keep-alive"
+                                            ) {
+                                                error.headers_mut().append(k, v.clone());
+                                            }
                                         }
+                                        if targets.iter().all(|t| visited.contains(t)) {
+                                            return error;
+                                        }
+                                        groups.clear();
+                                        groups.extend(targets);
+                                        last = Some(error);
+                                        continue 'groups;
                                     }
-                                    if targets.iter().all(|t| visited.contains(t)) {
-                                        return error;
-                                    }
-                                    groups.clear();
-                                    groups.extend(targets);
-                                    last = Some(error);
-                                    continue 'groups;
                                 }
                             }
                             let mut client_gate = false;
@@ -6050,6 +6055,7 @@ async fn serve_inner(
                                             | "no-available-deployment"
                                             | "upstream-client-identity-required"
                                             | "upstream-tool-history-rejected"
+                                            | "upstream-input-modality-unsupported"
                                             | "upstream-request-field-rejected"
                                     )
                                 );
@@ -7541,14 +7547,19 @@ async fn serve_inner(
                 if let Some(response) = ready {
                     response
                 } else {
-                    let before = claims.snapshot();
                     let mut sibling = Box::pin(dispatch_once(claims.clone(), None, false, true));
                     tokio::select! {
                         response = &mut sibling => {
                             if response.status().is_success() {
-                                if let Some(id) = before.last()
+                                // Messages may still collect a complete body after headers.
+                                // Chat and Responses dispatches await a usable stream opening.
+                                let lost_primary = primary_request_log_slot
+                                    .lock().unwrap()
+                                    .as_ref()
+                                    .and_then(|attempt| attempt.pending_hedge_route(messages));
+                                if let Some(id) = lost_primary
                                     && let Some(route) =
-                                        cfg.routes.iter().find(|route| route.id == *id)
+                                        cfg.routes.iter().find(|route| route.id == id)
                                 {
                                     let _ = recovery::record(
                                         &app.settings,
@@ -7648,7 +7659,10 @@ async fn serve_inner(
                 &opening_bytes,
                 &client_body,
             );
-            if !opening_eligible {
+            if !opening_eligible
+                || trace_details::trace_reason(status.as_u16(), &opening_bytes)
+                    == "upstream-input-modality-unsupported"
+            {
                 app.activity.record(
                     "route-trace",
                     codex_contract::route_trace(
@@ -7668,9 +7682,11 @@ async fn serve_inner(
                     status.as_u16(),
                     &opening_bytes,
                 );
+            let deployment_refusal = opening_eligible && matches!(status.as_u16(), 401 | 402 | 403);
             if !(matches!(status.as_u16(), 408 | 429) || status.is_server_error())
                 && !channel_refused_single_route
                 && !refusal_about_the_body
+                && !deployment_refusal
             {
                 return response;
             }

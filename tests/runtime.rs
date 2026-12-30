@@ -68,6 +68,8 @@ mod logs_actions;
 mod maintenance;
 #[path = "runtime/managed_accounts.rs"]
 mod managed_accounts;
+#[path = "runtime/messages_responses.rs"]
+mod messages_responses;
 #[path = "runtime/messages_web_search.rs"]
 mod messages_web_search;
 #[path = "runtime/model_contexts.rs"]

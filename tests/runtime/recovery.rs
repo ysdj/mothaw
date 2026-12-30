@@ -943,7 +943,7 @@ async fn verify_heavy_messages_hedge(auto_stream: bool) {
             concat!(
                 "YOUNG_ROUTER_HEAVY_REPLAY_STREAM_START_THRESHOLD_BYTES=8192\n",
                 "YOUNG_ROUTER_STREAM_HEDGE_DELAY_SECONDS=0.08\n",
-                "YOUNG_ROUTER_HEAD_HEDGE_ABANDONED_FAILURES=3\n",
+                "YOUNG_ROUTER_HEAD_HEDGE_ABANDONED_FAILURES=1\n",
                 "YOUNG_ROUTER_AUTO_STREAM_NON_STREAMING={}\n",
             ),
             auto_stream
@@ -1031,6 +1031,16 @@ async fn verify_heavy_messages_hedge(auto_stream: bool) {
             assert_eq!(value["content"][0]["text"], winner);
             assert_eq!(value["stop_reason"], "end_turn");
         }
+        let cooldowns = runtime_document(
+            &server
+                .dir
+                .path()
+                .join(".litellm-runtime/deployment-cooldowns.json"),
+        );
+        assert!(
+            cooldowns["cooldowns"]["id:a1b2c3d4"]["hedge_loss"].is_null(),
+            "a primary that already sent headers must not receive a hedge-loss strike: stream={stream}, auto_stream={auto_stream}, max_tokens={max_tokens}, cooldowns={cooldowns}"
+        );
     }
     task.abort();
 }

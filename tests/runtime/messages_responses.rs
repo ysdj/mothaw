@@ -1,0 +1,90 @@
+use super::*;
+use axum::{Json, Router, http::Uri, response::IntoResponse};
+
+#[tokio::test]
+async fn messages_cache_controls_are_not_sent_to_responses_upstreams() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let router = Router::new().fallback(move |uri: Uri, Json(body): Json<Value>| {
+        let tx = tx.clone();
+        async move {
+            tx.send((uri.path().to_owned(), body.clone())).unwrap();
+            let output = json!([{"id":"msg_1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"checked","annotations":[]}]}]);
+            let response = json!({"id":"resp_1","object":"response","model":"gpt-demo","status":"completed","output":output,"usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}});
+            if body["stream"] == true {
+                let events = [
+                    json!({"type":"response.created","response":{"id":"resp_1","status":"in_progress","output":[]}}),
+                    json!({"type":"response.output_item.added","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","content":[]}}),
+                    json!({"type":"response.content_part.added","item_id":"msg_1","output_index":0,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}),
+                    json!({"type":"response.output_text.delta","item_id":"msg_1","output_index":0,"content_index":0,"delta":"checked"}),
+                    json!({"type":"response.output_item.done","output_index":0,"item":output[0]}),
+                    json!({"type":"response.completed","response":response}),
+                ];
+                let stream = events.into_iter().map(|event| format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap())).collect::<String>();
+                return ([("content-type", "text/event-stream")], stream).into_response();
+            }
+            Json(response).into_response()
+        }
+    });
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let server = Server::start(&format!(
+        "general_settings: {{master_key: client}}\nmodel_list:\n - model_name: GPT\n   litellm_params: {{model: openai/gpt-demo, api_base: http://{addr}/v1}}\n   model_info: {{upstream_protocol_mode: fixed, upstream_url_surface: openai/responses}}\n"
+    ));
+    for stream in [false, true] {
+        let request = json!({
+            "model":"GPT","max_tokens":64,"stream":stream,
+            "thinking":{"type":"adaptive"},
+            "output_config":{"effort":"max"},
+            "system":[{"type":"text","text":"Be concise.","cache_control":{"type":"ephemeral"}}],
+            "tools":[{"name":"check","input_schema":{"type":"object","properties":{}},"cache_control":{"type":"ephemeral"}}],
+            "messages":[
+                {"role":"user","content":[{"type":"text","text":"check","cache_control":{"type":"ephemeral"}}]},
+                {"role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"check","input":{}}]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"text","text":"done","cache_control":{"type":"ephemeral"}}]}]}
+            ]
+        });
+        let response = server
+            .http
+            .post(format!("{}/v1/messages", server.base))
+            .bearer_auth("client")
+            .header("anthropic-version", "2023-06-01")
+            .json(&request)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let text = response.text().await.unwrap();
+        if stream {
+            let events = text
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+                .collect::<Vec<_>>();
+            assert_eq!(events.last().unwrap()["type"], "message_stop");
+            let visible = events
+                .iter()
+                .filter_map(|event| event["delta"]["text"].as_str())
+                .collect::<String>();
+            assert_eq!(visible, "checked");
+        } else {
+            let answer: Value = serde_json::from_str(&text).unwrap();
+            assert_eq!(answer["stop_reason"], "end_turn");
+            assert_eq!(answer["content"][0]["text"], "checked");
+        }
+        let (path, body) = rx.try_recv().unwrap();
+        assert_eq!(path, "/v1/responses");
+        assert_eq!(body["model"], "gpt-demo");
+        assert_eq!(body["instructions"], "Be concise.");
+        assert!(body.get("thinking").is_none());
+        assert!(body.get("output_config").is_none());
+        assert_eq!(body["reasoning"]["effort"], "max");
+        assert!(!body.to_string().contains("cache_control"));
+        assert_eq!(body["input"][0]["content"][0]["type"], "input_text");
+        assert_eq!(body["input"][1]["type"], "function_call");
+        assert_eq!(body["input"][2]["type"], "function_call_output");
+        assert_eq!(body["input"][2]["output"][0]["type"], "input_text");
+        assert!(rx.try_recv().is_err());
+    }
+    task.abort();
+}

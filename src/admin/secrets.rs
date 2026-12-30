@@ -122,7 +122,16 @@ fn provider_secret(core: &crate::core::Core, target: &str) -> Result<(bool, Stri
             .unwrap_or_default();
         return Ok((!value.trim().is_empty(), value));
     }
-    let (_, _, present, value) = locate(&core.projected()?, target)?;
+    let document = core.projected()?;
+    if let [provider, "id", id] = target.split('\x1f').collect::<Vec<_>>().as_slice()
+        && let Some(record) =
+            crate::providers::provider_key_records(provider, &document["providers"][*provider])
+                .into_iter()
+                .find(|record| record.id == *id && record.source["kind"] == "relay")
+    {
+        return Ok((!record.value.is_empty(), record.value));
+    }
+    let (_, _, present, value) = locate(&document, target)?;
     Ok((present, value))
 }
 

@@ -476,12 +476,17 @@ pub fn translate(body: &Value, src: Wire, dst: Wire, model: &str) -> Value {
         return b;
     }
     if src != Wire::Chat && dst != Wire::Chat {
-        return translate(
-            &translate(body, src, Wire::Chat, model),
-            Wire::Chat,
-            dst,
-            model,
-        );
+        let mut chat = translate(body, src, Wire::Chat, model);
+        if src == Wire::Messages && dst == Wire::Responses {
+            // Responses uses reasoning.effort instead of Anthropic's thinking config.
+            if chat["thinking"]["type"] == "disabled" {
+                apply_effort_default(&mut chat, Wire::Chat, "none");
+            }
+            if let Some(fields) = chat.as_object_mut() {
+                fields.remove("thinking");
+            }
+        }
+        return translate(&chat, Wire::Chat, dst, model);
     }
     let tool_map = ToolMap::new(&body["tools"]);
     let mut b = body.clone();
@@ -573,6 +578,7 @@ pub fn translate(body: &Value, src: Wire, dst: Wire, model: &str) -> Value {
                 match dst {
                     Wire::Chat => *tool = json!({"type":"function","function":f}),
                     Wire::Responses => {
+                        obj.remove("cache_control");
                         f["type"] = "function".into();
                         *tool = f
                     }
@@ -634,7 +640,7 @@ pub fn translate(body: &Value, src: Wire, dst: Wire, model: &str) -> Value {
                     instructions.push_str(&instruction_text(&content));
                 } else {
                     if role == "tool" {
-                        input.push(json!({"type":"function_call_output","call_id":m["tool_call_id"],"output":content}));
+                        input.push(json!({"type":"function_call_output","call_id":m["tool_call_id"],"output":parts(content,dst,"tool")}));
                         continue;
                     }
                     if !content.is_null() {
@@ -819,6 +825,11 @@ fn parts(mut content: Value, dst: Wire, role: &str) -> Value {
         for b in blocks {
             match b["type"].as_str() {
                 Some("text" | "input_text" | "output_text") => {
+                    if dst == Wire::Responses
+                        && let Some(fields) = b.as_object_mut()
+                    {
+                        fields.remove("cache_control");
+                    }
                     b["type"] = if dst == Wire::Responses {
                         if role == "assistant" {
                             "output_text"
@@ -1109,6 +1120,90 @@ mod tests {
         assert_eq!(b["messages"][0]["role"], "system");
         assert_eq!(b["messages"][0]["content"], "be useful");
         assert_eq!(b["max_tokens"], 44);
+    }
+    #[test]
+    fn messages_to_responses_removes_cache_controls_from_wire_fields() {
+        let body = json!({
+            "model":"public",
+            "max_tokens":64,
+            "system":[{"type":"text","text":"rules","cache_control":{"type":"ephemeral"}}],
+            "tools":[{
+                "name":"check",
+                "input_schema":{"type":"object","properties":{"cache_control":{"type":"string"}}},
+                "cache_control":{"type":"ephemeral"}
+            }],
+            "messages":[
+                {"role":"user","content":[{"type":"text","text":"check","cache_control":{"type":"ephemeral"}}]},
+                {"role":"assistant","content":[
+                    {"type":"text","text":"checking","cache_control":{"type":"ephemeral"}},
+                    {"type":"tool_use","id":"call_1","name":"check","input":{"cache_control":"argument"}}
+                ]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":[{"type":"text","text":"done","cache_control":{"type":"ephemeral"}}]}]}
+            ]
+        });
+        let responses = translate(&body, Wire::Messages, Wire::Responses, "upstream");
+        assert_eq!(responses["instructions"], "rules");
+        assert_eq!(responses["max_output_tokens"], 64);
+        assert_eq!(responses["tools"][0]["type"], "function");
+        assert!(responses["tools"][0].get("cache_control").is_none());
+        assert_eq!(
+            responses["tools"][0]["parameters"]["properties"]["cache_control"]["type"],
+            "string"
+        );
+        assert_eq!(
+            responses["input"][0]["content"][0],
+            json!({"type":"input_text","text":"check"})
+        );
+        assert_eq!(
+            responses["input"][1]["content"][0],
+            json!({"type":"output_text","text":"checking"})
+        );
+        assert_eq!(responses["input"][2]["type"], "function_call");
+        assert_eq!(responses["input"][2]["call_id"], "call_1");
+        assert_eq!(
+            responses["input"][2]["arguments"],
+            r#"{"cache_control":"argument"}"#
+        );
+        assert_eq!(responses["input"][3]["type"], "function_call_output");
+        assert_eq!(
+            responses["input"][3]["output"][0],
+            json!({"type":"input_text","text":"done"})
+        );
+        assert_eq!(
+            translate(&body, Wire::Messages, Wire::Messages, "public"),
+            body
+        );
+        let chat = translate(&body, Wire::Messages, Wire::Chat, "upstream");
+        assert_eq!(
+            chat["messages"][1]["content"][0]["cache_control"]["type"],
+            "ephemeral"
+        );
+    }
+    #[test]
+    fn messages_to_responses_uses_reasoning_instead_of_anthropic_thinking() {
+        for (thinking, effort, expected) in [
+            (json!({"type":"adaptive"}), Some("max"), Some("max")),
+            (
+                json!({"type":"enabled","budget_tokens":1024}),
+                Some("high"),
+                Some("high"),
+            ),
+            (json!({"type":"disabled"}), None, Some("none")),
+            (json!({"type":"adaptive"}), None, None),
+        ] {
+            let mut body = json!({"model":"public","max_tokens":64,"thinking":thinking,"messages":[{"role":"user","content":"check"}]});
+            if let Some(effort) = effort {
+                body["output_config"] = json!({"effort":effort});
+            }
+            let responses = translate(&body, Wire::Messages, Wire::Responses, "upstream");
+            assert!(responses.get("thinking").is_none());
+            assert!(responses.get("output_config").is_none());
+            assert_eq!(responses["reasoning"]["effort"].as_str(), expected);
+            assert_eq!(
+                translate(&body, Wire::Messages, Wire::Messages, "public"),
+                body
+            );
+        }
     }
     #[test]
     fn responses_custom_tool_becomes_chat_function_with_raw_input_schema() {

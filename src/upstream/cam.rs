@@ -1421,6 +1421,7 @@ fn promote_tool_result_images(messages: &mut [Value]) -> bool {
                 }
             }
             if pictures.is_empty() {
+                *content = kept;
                 rewritten.push(block);
                 continue;
             }
@@ -3110,6 +3111,50 @@ mod tests {
             duplicate.contains("那一条在本次请求里照常提供"),
             "{duplicate}"
         );
+    }
+
+    #[test]
+    fn tool_result_promotion_preserves_blocks_without_images() {
+        let original = json!([
+            {"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"text","content":[
+                    {"type":"text","text":"first","cache_control":{"type":"ephemeral"}},
+                    {"type":"text","text":"second"}
+                ]},
+                {"type":"tool_result","tool_use_id":"empty","content":[]},
+                {"type":"tool_result","tool_use_id":"string","content":"plain"}
+            ]}
+        ]);
+        let mut messages = original.as_array().unwrap().clone();
+        assert!(!promote_tool_result_images(&mut messages));
+        assert_eq!(Value::Array(messages), original);
+
+        for enabled in [false, true] {
+            let mut body = json!({"messages":original});
+            let expected = body.clone();
+            assert!(!rewrite_messages_body(
+                &headers(&[("user-agent", "claude-cli/2.1.309")]),
+                &mut body,
+                enabled,
+                options(24, 30_000)
+            ));
+            assert_eq!(body, expected);
+        }
+    }
+
+    #[test]
+    fn tool_result_promotion_preserves_text_beside_image_results() {
+        let text = json!({"type":"tool_result","tool_use_id":"text","content":[{"type":"text","text":"keep this"}]});
+        let image = messages_image(80, 60, 4);
+        let mut messages = vec![
+            json!({"role":"user","content":[text.clone(),{"type":"tool_result","tool_use_id":"image","content":[{"type":"text","text":"caption"},image.clone()]}]}),
+        ];
+        assert!(promote_tool_result_images(&mut messages));
+        let blocks = messages[0]["content"].as_array().unwrap();
+        assert_eq!(blocks[0], text);
+        assert_eq!(blocks[1]["content"][0]["text"], "caption");
+        assert_eq!(blocks[2]["text"], "The image the tool returned:");
+        assert_eq!(blocks[3], image);
     }
 
     #[test]

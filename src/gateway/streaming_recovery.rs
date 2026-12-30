@@ -519,7 +519,7 @@ pub(super) async fn guard_opening_summary(
     Ok(OpeningSummary::Release)
 }
 
-fn stream_chunk_error_payload(value: &Value) -> Option<&Value> {
+pub(super) fn stream_chunk_error_payload(value: &Value) -> Option<&Value> {
     if let Some(error) = value.get("error").filter(|error| !error.is_null()) {
         return Some(error);
     }

@@ -1,6 +1,97 @@
 use super::*;
 
 #[tokio::test]
+async fn public_model_note_updates_all_matching_routes_and_listing_once_applied() {
+    let server = Server::start(
+        r#"general_settings: {master_key: client}
+providers:
+  demo: {api_base: 'http://127.0.0.1:9/v1'}
+  other: {api_base: 'http://127.0.0.1:8/v1'}
+model_list:
+  - {model_name: Alpha, litellm_params: {model: openai/first}, model_info: {provider: demo, id: a1b2c3d4, x-young-router-note: First}}
+  - {model_name: Alpha, litellm_params: {model: openai/second}, model_info: {provider: other, id: a1b2c3d5, x-young-router-note: Second}}
+  - {model_name: Alpha, litellm_params: {model: openai/third}, model_info: {provider: other, id: a1b2c3d6, x-young-router-model-enabled: false, x-young-router-note: Disabled}}
+  - {model_name: alpha, litellm_params: {model: openai/fourth}, model_info: {provider: demo, id: a1b2c3d7, x-young-router-note: Separate}}
+"#,
+    );
+    let cookie = server.login_cookie().await;
+    let patch = |revision, note: Value| json!({"revision":revision,"action":{"domain":"providers_models","type":"public.model_patch","payload":{"public_model":"Alpha","changes":{"note":note}}}});
+    let remark = |listing: Value, name: &str| {
+        listing["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == name)
+            .unwrap()["remark"]
+            .clone()
+    };
+    assert_eq!(remark(server.catalog().await, "Alpha"), "First\nSecond");
+    for invalid in [Value::Null, json!(123), json!("x".repeat(2001))] {
+        let reply = server.ipc(&cookie, "dispatch", patch(0, invalid)).await;
+        assert_eq!(reply["ok"], false, "{reply}");
+    }
+    let saved = server
+        .ipc(&cookie, "dispatch", patch(0, json!("Shared\nPublic note")))
+        .await;
+    assert_eq!(saved["ok"], true, "{saved}");
+    assert_eq!(remark(server.catalog().await, "Alpha"), "First\nSecond");
+    let revision = saved["result"]["revision"].as_u64().unwrap();
+    let applied = server
+        .ipc(
+            &cookie,
+            "apply",
+            json!({"domain":"providers_models","revision":revision}),
+        )
+        .await;
+    assert_eq!(applied["ok"], true, "{applied}");
+    assert_eq!(
+        remark(server.catalog().await, "Alpha"),
+        "Shared\nPublic note"
+    );
+    assert_eq!(remark(server.catalog().await, "alpha"), "Separate");
+    let read = || {
+        serde_yaml::from_slice::<Value>(&fs::read(server.dir.path().join("router.yaml")).unwrap())
+            .unwrap()
+    };
+    for row in read()["model_list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["model_name"] == "Alpha")
+    {
+        assert_eq!(
+            row["model_info"]["x-young-router-note"],
+            "Shared\nPublic note"
+        );
+    }
+    let snapshot = server.ipc(&cookie, "snapshot", json!({})).await;
+    let revision = snapshot["result"]["snapshot"]["revision"].as_u64().unwrap();
+    let cleared = server
+        .ipc(&cookie, "dispatch", patch(revision, json!("  \n")))
+        .await;
+    assert_eq!(cleared["ok"], true, "{cleared}");
+    let revision = cleared["result"]["revision"].as_u64().unwrap();
+    let applied = server
+        .ipc(
+            &cookie,
+            "apply",
+            json!({"domain":"providers_models","revision":revision}),
+        )
+        .await;
+    assert_eq!(applied["ok"], true, "{applied}");
+    assert!(remark(server.catalog().await, "Alpha").is_null());
+    assert_eq!(remark(server.catalog().await, "alpha"), "Separate");
+    for row in read()["model_list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["model_name"] == "Alpha")
+    {
+        assert!(row["model_info"].get("x-young-router-note").is_none());
+    }
+}
+
+#[tokio::test]
 async fn imported_catalog_models_keep_or_fold_case_by_explicit_choice() {
     let raw = "general_settings: {master_key: client}\nproviders:\n  demo:\n    api_base: http://127.0.0.1:9/v1\n    api_keys:\n      - {name: default, value: local}\nmodel_list: []\n";
     let server = Server::start(raw);

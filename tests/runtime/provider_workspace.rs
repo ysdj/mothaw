@@ -41,6 +41,57 @@ async fn native_provider_key_read_uses_the_stable_key_id_target() {
 }
 
 #[tokio::test]
+async fn native_imported_relay_key_is_readable_before_station_resources_load() {
+    let raw = r#"
+general_settings: {master_key: client}
+providers:
+  Relay:
+    api_base: http://127.0.0.1:9/v1
+    api_keys: [{name: Primary, value: local-relay-test-key}]
+    x-young-router-provider-source: {kind: relay, station_id: station-a}
+    x-young-router-relay-keys:
+      version: 1
+      slots:
+        - id: slot-a
+          api_key_name: Primary
+          source: {kind: relay, station_id: station-a, account_id: account-a, resource_id: resource-a}
+model_list: []
+"#;
+    let server = Server::start(raw);
+    let cookie = server.login_cookie().await;
+    let target = "Relay\x1fid\x1fslot-a";
+    let snapshot = server.ipc(&cookie, "snapshot", json!({})).await;
+    assert_eq!(snapshot["ok"], true);
+    assert!(!snapshot.to_string().contains("local-relay-test-key"));
+    let capability = server
+        .http
+        .post(format!("{}/ipc/host/secret/read-capability", server.base))
+        .header("cookie", &cookie)
+        .json(&json!({
+            "domain":"providers_models", "field":"api_key", "target":target
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(capability.status(), reqwest::StatusCode::OK);
+    let capability = capability.json::<Value>().await.unwrap();
+    assert_eq!(capability["present"], true);
+    let read = server
+        .http
+        .post(format!("{}/ipc/host/secret/read", server.base))
+        .header("cookie", &cookie)
+        .json(&json!({"secret_read_token":capability["secret_read_token"]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(read.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        read.json::<Value>().await.unwrap()["value"],
+        "local-relay-test-key"
+    );
+}
+
+#[tokio::test]
 async fn deleting_a_provided_relay_key_stages_remote_delete_and_disables_linked_routes() {
     use axum::{
         Json, Router,

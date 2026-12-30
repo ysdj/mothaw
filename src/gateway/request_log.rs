@@ -348,6 +348,21 @@ impl Attempt {
         self.state.lock().unwrap().headers = Some(Instant::now());
     }
 
+    pub(super) fn pending_hedge_route(&self, headers_suffice: bool) -> Option<String> {
+        let state = self.state.lock().unwrap();
+        if state.sent.is_some()
+            && !state.terminal_written
+            && (!headers_suffice || state.headers.is_none())
+        {
+            state
+                .selected
+                .as_ref()
+                .map(|selected| selected.deployment_id.clone())
+        } else {
+            None
+        }
+    }
+
     pub(super) fn received_first_chunk(&self) {
         self.state.lock().unwrap().first_chunk = Some(Instant::now());
     }

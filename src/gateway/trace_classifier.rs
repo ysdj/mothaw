@@ -363,6 +363,39 @@ pub(super) fn upstream_request_body_capacity(status: u16, lower: &str) -> bool {
     matches!(status, 400 | 413) && lower.contains("request body storage capacity exhausted")
 }
 
+fn upstream_input_modality_unsupported(status: u16, lower: &str) -> bool {
+    if !matches!(status, 400 | 422) {
+        return false;
+    }
+    const MARKERS: &[&str] = &[
+        "本站只收文本",
+        "仅支持文本输入",
+        "只支持文本输入",
+        "不支持图片输入",
+        "不支持图像输入",
+        "only accepts text input",
+        "only supports text input",
+        "only text input is supported",
+        "image input is not supported",
+        "does not support image input",
+        "unsupported image input",
+        "no endpoints found that support image input",
+    ];
+    if contains_any(lower, MARKERS) {
+        return true;
+    }
+    serde_json::from_str::<serde_json::Value>(lower)
+        .ok()
+        .and_then(|value| {
+            value
+                .pointer("/error/message")
+                .or_else(|| value.get("message"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_ascii_lowercase)
+        })
+        .is_some_and(|message| contains_any(&message, MARKERS))
+}
+
 fn upstream_deployment_compatible_bad_request(status: u16, bytes: &[u8], lower: &str) -> bool {
     if status != 400
         || super::reasoning_replay::is_contract_error(status, bytes)
@@ -609,6 +642,9 @@ pub(super) fn trace_reason(status: u16, bytes: &[u8]) -> String {
     if matches!(status, 400 | 422) && lower.contains("could not be processed by the model") {
         return "upstream-request-unprocessable".to_owned();
     }
+    if upstream_input_modality_unsupported(status, &lower) {
+        return "upstream-input-modality-unsupported".to_owned();
+    }
     if matches!(status, 400 | 422) && image_parameter_or_capability_bad_request(&lower) {
         return "image-parameter-or-capability-bad-request".to_owned();
     }
@@ -639,6 +675,46 @@ pub(super) fn trace_reason(status: u16, bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_modality_refusals_are_distinct_from_invalid_images_and_policy() {
+        for message in [
+            "本站只收文本，请去掉图片、音频、文件等非文本内容",
+            "This endpoint only accepts text input",
+            "Image input is not supported by this model",
+        ] {
+            for status in [400, 422] {
+                assert_eq!(
+                    trace_reason(status, message.as_bytes()),
+                    "upstream-input-modality-unsupported",
+                );
+            }
+        }
+        assert_eq!(
+            trace_reason(
+                400,
+                br#"{"error":{"message":"\u672c\u7ad9\u53ea\u6536\u6587\u672c"}}"#
+            ),
+            "upstream-input-modality-unsupported",
+        );
+        assert_eq!(
+            trace_reason(
+                400,
+                b"content policy violation: only text input is supported"
+            ),
+            "terminal-prompt-or-policy",
+        );
+        for message in [
+            "Invalid image data",
+            "Unsupported image format",
+            "Unsupported image size",
+        ] {
+            assert_ne!(
+                trace_reason(400, message.as_bytes()),
+                "upstream-input-modality-unsupported",
+            );
+        }
+    }
 
     #[test]
     fn terminal_policy_precedes_account_and_image_branches() {

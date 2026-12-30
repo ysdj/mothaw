@@ -1027,10 +1027,9 @@ fn media_kind(
     params: &Value,
     info: &Value,
     metadata: &mut crate::model_contexts::ListingMetadata,
-) -> (bool, bool) {
+) -> (bool, bool, bool) {
     if let Some(mode) = crate::config::ModelMode::parse(text(&info["mode"])) {
-        let (image, video, _) = mode.media_kind();
-        return (image, video);
+        return mode.media_kind();
     }
     let lower = crate::config::normalized_model_name(model_name);
     let family = |names: &[&str]| {
@@ -1042,9 +1041,9 @@ fn media_kind(
                 || lower.contains(&format!("/{name}"))
         })
     };
-    let (upstream_image, upstream_video, _) =
+    let (upstream_image, upstream_video, upstream_audio) =
         crate::model_contexts::generation_kind_by_name(model_name);
-    let (public_image, public_video, _) =
+    let (public_image, public_video, public_audio) =
         crate::model_contexts::generation_kind_by_name(public_name);
     let video = family(&[
         "seedance",
@@ -1083,9 +1082,14 @@ fn media_kind(
             ])
             || params["mode"] == "image_generation"
             || info["mode"] == "image_generation");
-    let (remembered_image, remembered_video, _) =
+    let (remembered_image, remembered_video, remembered_audio) =
         metadata.media_generation(public_name, model_name);
-    (image || remembered_image, video || remembered_video)
+    let audio = upstream_audio
+        || public_audio
+        || remembered_audio
+        || crate::config::ModelMode::parse(text(&params["mode"]))
+            == Some(crate::config::ModelMode::Audio);
+    (image || remembered_image, video || remembered_video, audio)
 }
 
 fn managed_key_value(value: &str) -> bool {
@@ -1423,7 +1427,7 @@ pub fn summary(
             } else {
                 Value::Null
             };
-            let (serves_images, serves_video) = media_kind(
+            let (serves_images, serves_video, serves_audio) = media_kind(
                 &litellm_model,
                 &model_name,
                 params,
@@ -1516,6 +1520,7 @@ pub fn summary(
                 "probe_surfaces": probe_surfaces,
                 "serves_images": serves_images,
                 "serves_video": serves_video,
+                "serves_audio": serves_audio,
                 "model_info_extra": Value::Object(model_info_extras(info)),
             });
             let trailing_fields = json!({
@@ -4066,6 +4071,7 @@ pub(crate) fn dispatch_with_baseline(
                                 | "public_model"
                                 | "new_name"
                                 | "max_input_tokens"
+                                | "note"
                         ))),
                     "unsupported public model change"
                 );
@@ -4088,6 +4094,17 @@ pub(crate) fn dispatch_with_baseline(
                     })
                     .transpose()?
                     .filter(|name| *name != old);
+                let note = patch
+                    .get("note")
+                    .map(|value| {
+                        let note = value.as_str().context("Public model note must be text")?;
+                        ensure!(
+                            note.chars().count() <= 2000,
+                            "Public model note must be at most 2000 characters"
+                        );
+                        Ok::<_, anyhow::Error>(note)
+                    })
+                    .transpose()?;
                 for row in rows.iter_mut().filter(|r| r["model_name"] == old) {
                     if let Some(name) = new {
                         row["model_name"] = name.into()
@@ -4109,6 +4126,15 @@ pub(crate) fn dispatch_with_baseline(
                             row["model_info"]
                                 .as_object_mut()
                                 .map(|info| info.remove("max_input_tokens"));
+                        }
+                    }
+                    if let Some(note) = note {
+                        if note.trim().is_empty() {
+                            row["model_info"]
+                                .as_object_mut()
+                                .map(|info| info.remove("x-young-router-note"));
+                        } else {
+                            row["model_info"]["x-young-router-note"] = note.into();
                         }
                     }
                 }
@@ -6255,6 +6281,12 @@ model_list:
   - model_name: plain-chat
     litellm_params: {model: openai/plain-model}
     model_info: {id: 2234abcf, provider: relay, api_key_name: primary}
+  - model_name: spoken-answer
+    litellm_params: {model: openai/unlisted-speech}
+    model_info: {id: 2234abd0, provider: relay, api_key_name: primary, mode: audio_speech}
+  - model_name: video-enlargement
+    litellm_params: {model: openai/C10-videoUpscale-2K}
+    model_info: {id: 2234abd1, provider: relay, api_key_name: primary}
 "#;
         let doc: Value = serde_yaml::from_str(raw).unwrap();
         let mut committed = doc.clone();
@@ -6300,6 +6332,12 @@ model_list:
         let chat = model("plain-chat");
         assert_eq!(chat["serves_images"], false);
         assert_eq!(chat["serves_video"], false);
+        assert_eq!(chat["serves_audio"], false);
+        let audio = model("spoken-answer");
+        assert_eq!(audio["serves_images"], false);
+        assert_eq!(audio["serves_video"], false);
+        assert_eq!(audio["serves_audio"], true);
+        assert_eq!(model("video-enlargement")["serves_video"], true);
         assert_eq!(
             chat["probe_surfaces"],
             json!(["openai/responses", "openai/chat", "anthropic"])

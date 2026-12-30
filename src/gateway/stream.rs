@@ -1726,12 +1726,13 @@ impl Delivery {
                     });
                     if (rejection.is_some() || audio.is_none() && bridge.is_none())
                         && let Some(chunk_event) = rejection.as_ref().or(chunk_event.as_ref())
-                        && !matches!(
-                            chunk_event["type"].as_str().unwrap_or_default(),
-                            "response.failed" | "response.incomplete" | "response.cancelled"
-                        )
                         && let Some(chunk_error) =
                             super::streaming_recovery::stream_chunk_error(chunk_event)
+                        && (!matches!(
+                            chunk_event["type"].as_str().unwrap_or_default(),
+                            "response.failed" | "response.incomplete" | "response.cancelled"
+                        ) || chunk_event["type"] == "response.failed"
+                            && chunk_error.reason == "upstream-input-modality-unsupported")
                     {
                         if chunk_error.reason == "upstream-truncated-stream" {
                             let cfg = app.config.read().unwrap().clone();
@@ -1874,6 +1875,10 @@ impl Delivery {
                                     error["status_code"] = json!(status);
                                 }
                                 error
+                            } else if chunk_error.reason == "upstream-input-modality-unsupported" {
+                                super::streaming_recovery::stream_chunk_error_payload(chunk_event)
+                                    .expect("stream error has a payload")
+                                    .clone()
                             } else {
                                 json!({
                                     "type": "api_error",

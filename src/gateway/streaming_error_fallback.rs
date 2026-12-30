@@ -233,6 +233,7 @@ pub(super) fn priority_deployment_failover_error(
             | "upstream-client-version-rejected"
             | "upstream-model-unpriced"
             | "upstream-tool-history-rejected"
+            | "upstream-input-modality-unsupported"
             | "upstream-request-field-rejected"
             | "upstream-auth-or-balance"
             | "upstream-gateway-bad-request"

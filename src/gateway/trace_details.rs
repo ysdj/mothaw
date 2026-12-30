@@ -198,6 +198,7 @@ pub(super) fn recovery_policy_with_retry_after(
         | "no-available-deployment"
         | "upstream-client-identity-required"
         | "upstream-tool-history-rejected"
+        | "upstream-input-modality-unsupported"
         | "upstream-request-field-rejected" => return "recovery",
         _ => {}
     }
@@ -2046,6 +2047,7 @@ mod tests {
             "tool call history is incomplete",
             "no deployments available for this package",
             "route concurrency limit reached",
+            "本站只收文本，请去掉图片、音频、文件等非文本内容",
         ] {
             assert_eq!(
                 recovery_policy(400, message.as_bytes()),

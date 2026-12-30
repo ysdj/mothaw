@@ -1431,6 +1431,8 @@ fn name_states_generation(value: &str, modality: GenerationModality) -> bool {
                 ("hailuo", FamilyBoundary::Compact),
                 ("cogvideo", FamilyBoundary::Compact),
                 ("pixverse", FamilyBoundary::Extended),
+                ("video-upscale", FamilyBoundary::Extended),
+                ("videoupscale", FamilyBoundary::Extended),
             ]
             .iter()
             .any(|(family, boundary)| bounded_family(candidate, family, *boundary))
@@ -4597,6 +4599,8 @@ mod tests {
             "pixverse-v7(720p)(4-60s)",
             "openai/responses/pixverse-v7(1080p)",
             "wan-3.0-video(1080p)(3-15s)",
+            "C10-videoUpscale-2K",
+            "openai/C10-videoUpscale-2K",
         ] {
             assert_eq!(
                 generation_kind_by_name(name),
