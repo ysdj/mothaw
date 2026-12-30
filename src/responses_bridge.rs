@@ -29,22 +29,61 @@ const RESPONSES_BRIDGE_NAMESPACE_KEY: &str = "x-young-router-responses-namespace
 const CHAT_BRIDGE_INPUT_SANITIZED_METADATA_KEY: &str = "responses_chat_bridge_input_sanitized";
 const TOOL_ADAPTER_INPUT_SANITIZED_METADATA_KEY: &str = "responses_tool_adapter_input_sanitized";
 
-fn has_cache_breakpoints(body: &Value) -> bool {
-    let marked =
-        |v: &Value| !v["cache_control"].is_null() || !v["prompt_cache_breakpoint"].is_null();
-    let marked_parts = |v: &Value| v.as_array().is_some_and(|parts| parts.iter().any(marked));
+/// Inspect cache strategy only at protocol-owned locations, never inside a
+/// schema, tool arguments or business metadata. Callers select request wrappers.
+pub(crate) fn has_cache_breakpoints(body: &Value) -> bool {
+    fn marked(value: &Value) -> bool {
+        !value["cache_control"].is_null() || !value["prompt_cache_breakpoint"].is_null()
+    }
+    fn content_marked(content: &Value) -> bool {
+        let block_marked = |block: &Value| {
+            marked(block)
+                || declaration_tools_marked(block)
+                || (block["type"] == "tool_result" && content_marked(&block["content"]))
+        };
+        match content {
+            Value::Array(parts) => parts.iter().any(block_marked),
+            Value::Object(_) => block_marked(content),
+            _ => false,
+        }
+    }
+    fn declaration_tools_marked(item: &Value) -> bool {
+        matches!(
+            item["type"].as_str(),
+            Some("additional_tools" | "tool_search_output")
+        ) && item["tools"]
+            .as_array()
+            .is_some_and(|tools| tools.iter().any(tool_marked))
+    }
+    fn tool_marked(tool: &Value) -> bool {
+        marked(tool)
+            || marked(&tool["function"])
+            || (tool["type"] == "namespace"
+                && tool["tools"]
+                    .as_array()
+                    .is_some_and(|tools| tools.iter().any(tool_marked)))
+    }
     marked(body)
-        || marked_parts(&body["system"])
+        || content_marked(&body["system"])
+        || content_marked(&body["instructions"])
         || body["tools"]
             .as_array()
-            .into_iter()
-            .flatten()
-            .any(|tool| marked(tool) || marked(&tool["function"]))
-        || body["messages"]
+            .is_some_and(|tools| tools.iter().any(tool_marked))
+        || body["functions"]
             .as_array()
-            .into_iter()
-            .flatten()
-            .any(|m| marked(m) || marked_parts(&m["content"]) || marked_parts(&m["tool_calls"]))
+            .is_some_and(|functions| functions.iter().any(marked))
+        || ["messages", "input"].iter().any(|key| {
+            body[*key].as_array().is_some_and(|items| {
+                items.iter().any(|item| {
+                    marked(item)
+                        || content_marked(&item["content"])
+                        || item["tool_calls"]
+                            .as_array()
+                            .is_some_and(|calls| calls.iter().any(marked))
+                        || declaration_tools_marked(item)
+                })
+            })
+        })
 }
 
 fn one_shot_claude_subagent(body: &Value, agent: Option<&str>) -> bool {
@@ -99,8 +138,14 @@ fn one_shot_claude_subagent(body: &Value, agent: Option<&str>) -> bool {
 /// Default Claude breakpoints share the provider's four slots with the client.
 /// An explicit client strategy takes precedence, including tool-only marks.
 pub(crate) fn mark_anthropic_cache_prefix(body: &mut Value, agent: Option<&str>) {
-    if has_cache_breakpoints(body)
-        || has_cache_breakpoints(&body["extra_body"])
+    if [
+        &*body,
+        &body["extra_body"],
+        &body["litellm_params"],
+        &body["litellm_params"]["extra_body"],
+    ]
+    .into_iter()
+    .any(has_cache_breakpoints)
         || one_shot_claude_subagent(body, agent)
     {
         return;
@@ -3580,6 +3625,59 @@ mod tests {
             regular["messages"][0]["content"][1]
                 .get("cache_control")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn cache_signal_breakpoints_follow_protocol_locations() {
+        for body in [
+            json!({"instructions":[{"type":"input_text","text":"hi","cache_control":{"type":"ephemeral"}}]}),
+            json!({"input":[{"role":"user","content":[{"type":"input_text","text":"hi","cache_control":{"type":"ephemeral"}}]}]}),
+            json!({"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"c","content":[{"type":"text","text":"ok","cache_control":{"type":"ephemeral"}}]}]}]}),
+            json!({"tools":[{"type":"namespace","name":"functions","tools":[{"type":"function","name":"lookup","cache_control":{"type":"ephemeral"}}]}]}),
+            json!({"messages":[{"role":"assistant","tool_calls":[{"type":"function","function":{"name":"lookup"},"prompt_cache_breakpoint":false}]}]}),
+        ] {
+            assert!(has_cache_breakpoints(&body));
+        }
+        for body in [
+            json!({"cache_control":null,"prompt_cache_breakpoint":null}),
+            json!({"tools":[{"name":"lookup","input_schema":{"properties":{"cache_control":{"type":"string"}}}}]}),
+            json!({"tools":[{"type":"function","function":{"name":"lookup","parameters":{"cache_control":{"type":"ephemeral"}}}}]}),
+            json!({"input":[{"type":"function_call","arguments":{"cache_control":{"type":"ephemeral"}}}]}),
+            json!({"messages":[{"role":"assistant","content":[{"type":"tool_use","input":{"cache_control":{"type":"ephemeral"}}}]}]}),
+            json!({"messages":[{"role":"user","content":[{"type":"text","text":"hi","metadata":{"cache_control":{"type":"ephemeral"}}}]}]}),
+            json!({"messages":[{"role":"user","content":[{"type":"text","text":"hi","content":[{"cache_control":{"type":"ephemeral"}}]}]}]}),
+            json!({"metadata":{"cache_control":{"type":"ephemeral"}}}),
+        ] {
+            assert!(!has_cache_breakpoints(&body));
+        }
+    }
+
+    #[test]
+    fn cache_signal_default_prefix_respects_explicit_wrapped_strategy() {
+        for strategy in [
+            json!({"prompt_cache_breakpoint":false}),
+            json!({"litellm_params":{"cache_control":{"type":"ephemeral"}}}),
+            json!({"litellm_params":{"extra_body":{"tools":[{"name":"lookup","prompt_cache_breakpoint":false}]}}}),
+            json!({"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"c","content":[{"type":"text","text":"ok","cache_control":{"type":"ephemeral"}}]}]}]}),
+        ] {
+            let mut body = json!({"system":"stable","messages":[{"role":"user","content":"hi"}]});
+            body.as_object_mut()
+                .unwrap()
+                .extend(strategy.as_object().unwrap().clone());
+            let before = body.clone();
+            mark_anthropic_cache_prefix(&mut body, None);
+            assert!(body == before);
+        }
+        let mut body = json!({"system":"stable","messages":[{"role":"user","content":"hi"}],
+            "tools":[{"name":"lookup","input_schema":{"properties":{"cache_control":{"type":"string"}}}}],
+            "metadata":{"cache_control":{"type":"ephemeral"}}
+        });
+        mark_anthropic_cache_prefix(&mut body, None);
+        assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
+        assert_eq!(
+            body["messages"][0]["content"][0]["cache_control"]["type"],
+            "ephemeral"
         );
     }
 

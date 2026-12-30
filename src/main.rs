@@ -1460,11 +1460,11 @@ mod parent_watchdog_tests {
 
     #[test]
     fn core_parent_pid_must_be_positive() {
-        let args = Args::try_parse_from(["young-router-rust", "--parent-pid", "4321"]).unwrap();
+        let args = Args::try_parse_from(["young-router", "--parent-pid", "4321"]).unwrap();
         assert_eq!(args.parent_pid, Some(4321));
-        assert!(Args::try_parse_from(["young-router-rust", "--parent-pid", "0"]).is_err());
-        assert!(Args::try_parse_from(["young-router-rust", "--parent-pid", "-1"]).is_err());
-        assert!(Args::try_parse_from(["young-router-rust", "--parent-pid", "abc"]).is_err());
+        assert!(Args::try_parse_from(["young-router", "--parent-pid", "0"]).is_err());
+        assert!(Args::try_parse_from(["young-router", "--parent-pid", "-1"]).is_err());
+        assert!(Args::try_parse_from(["young-router", "--parent-pid", "abc"]).is_err());
     }
 
     #[cfg(unix)]

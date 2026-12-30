@@ -186,14 +186,29 @@ pub(super) fn align_announced_response_frame(frame: &[u8], announced: &str) -> O
     Some(Bytes::copy_from_slice(frame))
 }
 
-pub(super) type StreamingRetry = std::sync::Arc<
-    dyn Fn(
-            &str,
-            Option<Value>,
-        ) -> std::pin::Pin<Box<dyn Future<Output = (Response, Option<String>)> + Send>>
-        + Send
-        + Sync,
->;
+type StreamingRetryCallback = dyn Fn(
+        &str,
+        Option<Value>,
+    ) -> std::pin::Pin<Box<dyn Future<Output = (Response, Option<String>)> + Send>>
+    + Send
+    + Sync;
+
+pub(super) type StreamingRetry = std::sync::Arc<StreamingRetryCallback>;
+
+/// The dispatcher owns the slot, never the callback that captures it.
+/// Requests, returned streams and follow-ups provide the strong roots.
+#[derive(Default)]
+pub(super) struct StreamingRetrySlot(std::sync::OnceLock<std::sync::Weak<StreamingRetryCallback>>);
+
+impl StreamingRetrySlot {
+    pub(super) fn get(&self) -> Option<StreamingRetry> {
+        self.0.get().and_then(std::sync::Weak::upgrade)
+    }
+
+    pub(super) fn set(&self, retry: &StreamingRetry) -> bool {
+        self.0.set(std::sync::Arc::downgrade(retry)).is_ok()
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Timers {
@@ -708,6 +723,10 @@ async fn deliver_announced_response(
     };
     let interval = timers.keepalive;
     let no_progress = timers.no_progress;
+    // The announced opening commits the response before a deployment wins.
+    // Preserve that winner's attempt just as the ordinary heartbeat path does.
+    let deferred = super::request_log::DeferredAttempt::default();
+    let winner_slot = deferred.clone();
     let stream = async_stream::stream! {
         for frame in opening {
             yield Ok::<Bytes, axum::Error>(frame);
@@ -725,6 +744,9 @@ async fn deliver_announced_response(
                 sequence += 1;
                 yield Ok(heartbeat(Wire::Responses, sequence));
                 if let Ok(result) = tokio::time::timeout(interval, &mut dispatch).await {
+                    if let Some(attempt) = result.extensions().get::<super::request_log::AttemptExtension>() {
+                        let _ = winner_slot.0.set(attempt.clone());
+                    }
                     if result.status().is_success() && is_sse(&result) {
                         break result.into_body();
                     }
@@ -739,6 +761,9 @@ async fn deliver_announced_response(
             }
         } else {
             let result = dispatch.await;
+            if let Some(attempt) = result.extensions().get::<super::request_log::AttemptExtension>() {
+                let _ = winner_slot.0.set(attempt.clone());
+            }
             if result.status().is_success() && is_sse(&result) {
                 result.into_body()
             } else {
@@ -782,12 +807,14 @@ async fn deliver_announced_response(
             }
         }
     };
-    Response::builder()
+    let mut response = Response::builder()
         .status(200)
         .header("content-type", "text/event-stream")
         .header("cache-control", "no-cache")
         .body(Body::from_stream(stream))
-        .unwrap_or_else(|_| axum::http::StatusCode::BAD_GATEWAY.into_response())
+        .unwrap_or_else(|_| axum::http::StatusCode::BAD_GATEWAY.into_response());
+    response.extensions_mut().insert(deferred);
+    response
 }
 
 pub(super) fn has_data(frame: &[u8]) -> bool {
@@ -1347,9 +1374,10 @@ impl Delivery {
             }
             return body;
         }
+        let web_search_request = std::sync::Arc::new(web_search_request);
         let gap = timers.gap();
         let fallback_method =
-            super::streaming_error_fallback::method_for(client_wire, &web_search_request)
+            super::streaming_error_fallback::method_for(client_wire, web_search_request.as_ref())
                 .map(|method| method.name())
                 .unwrap_or("unknown");
         let bridged = bridge.is_some();
@@ -1498,6 +1526,7 @@ impl Delivery {
             let mut saw_answer=false;
             let mut opening_delivered=false;
             let mut visible_chat=false;
+            let mut stream_health_cleared=false;
             let mut continuation_text=String::new();
             let mut continuation_pending_terminal: Option<Value> = None;
             let mut continuation_usage_frame: Option<Vec<u8>> = None;
@@ -1719,6 +1748,50 @@ impl Delivery {
                         return;
                     }
                     let chunk_event = super::replay::frame_json(frame);
+                    let successful_terminal = super::raw_sse_is_done(frame)
+                        || chunk_event.as_ref().is_some_and(|event| {
+                            matches!(event["type"].as_str(), Some("message_stop" | "response.completed"))
+                                || event["response"]["status"] == "completed"
+                        });
+                    if successful_terminal && !stream_health_cleared {
+                        stream_health_cleared = true;
+                        let cfg = app.config.read().unwrap().clone();
+                        if let Some(route) = cfg.routes.iter().find(|route| route.id == route_id) {
+                            super::recovery::clear(
+                                &app.settings,
+                                &cfg.routes,
+                                route,
+                                Some(&super::recovery::CooldownTrace {
+                                    activity: &app.activity,
+                                    body: &web_search_request,
+                                    exception: None,
+                                }),
+                            );
+                        }
+                    }
+                    // Record route health before any wire bridge consumes a terminal
+                    // error. Visible output prevents replay, but the next request
+                    // still needs the failed deployment's cooldown.
+                    if let Some(error) = chunk_event.as_ref()
+                        .and_then(super::streaming_recovery::stream_chunk_error)
+                        && let Some(failure) = super::recovery::stream_failure(&error, &app.settings)
+                    {
+                        let cfg = app.config.read().unwrap().clone();
+                        if let Some(route) = cfg.routes.iter().find(|route| route.id == route_id) {
+                            let _ = super::recovery::record(
+                                &app.settings,
+                                route,
+                                failure,
+                                compact,
+                                cfg.group_deployment_count(&route.name),
+                                Some(&super::recovery::CooldownTrace {
+                                    activity: &app.activity,
+                                    body: &web_search_request,
+                                    exception: Some(super::streaming_recovery::stream_chunk_error_trace_exception(&error)),
+                                }),
+                            );
+                        }
+                    }
                     let rejection = chunk_event.as_ref().and_then(|event| {
                         let guard = rejected_answer(event)?;
                         guard.record(&app, &trace_context, event);
@@ -1734,29 +1807,6 @@ impl Delivery {
                         ) || chunk_event["type"] == "response.failed"
                             && chunk_error.reason == "upstream-input-modality-unsupported")
                     {
-                        if chunk_error.reason == "upstream-truncated-stream" {
-                            let cfg = app.config.read().unwrap().clone();
-                            if let Some(route) =
-                                cfg.routes.iter().find(|route| route.id == route_id)
-                            {
-                                let _ = super::recovery::record(
-                                    &app.settings,
-                                    route,
-                                    super::recovery::Failure::RouteCut,
-                                    compact,
-                                    cfg.group_deployment_count(&route.name),
-                                    Some(&super::recovery::CooldownTrace {
-                                        activity: &app.activity,
-                                        body: &web_search_request,
-                                        exception: Some(
-                                            super::streaming_recovery::stream_chunk_error_trace_exception(
-                                                &chunk_error,
-                                            ),
-                                        ),
-                                    }),
-                                );
-                            }
-                        }
                         if let Some(client) = &mut client {
                             let outputs = client.finish_image_generation_completion(
                                 "stream error after completed image generation output",
@@ -1904,8 +1954,64 @@ impl Delivery {
                         }
                     }
                     if let Some(b)=&mut bridge {
+                        if let Some(event) = chunk_event.as_ref() {
+                            let kind = event["type"].as_str().unwrap_or_default();
+                            let initial_bytes = match kind {
+                                "response.content_part.added" | "response.reasoning_summary_part.added" => {
+                                    event["part"]["text"].as_str().map_or(0, str::len)
+                                }
+                                "response.output_item.added" => ["content", "summary"].iter()
+                                    .filter_map(|field| event["item"][*field].as_array())
+                                    .flatten()
+                                    .filter_map(|part| part["text"].as_str())
+                                    .map(str::len)
+                                    .sum(),
+                                _ => 0,
+                            };
+                            if initial_bytes > 0 {
+                                app.activity.record(
+                                    "route-trace",
+                                    super::codex_contract::route_trace_from_context(
+                                        &trace_context,
+                                        "upstream_initial_content",
+                                        json!({"deployment_id":route_id,"upstream_event_type":kind,"initial_bytes":initial_bytes}),
+                                    ),
+                                );
+                            }
+                        }
                         let parts = b.frame(&String::from_utf8_lossy(frame));
+                        let wrapped_text_snapshots = b.take_wrapped_text_snapshots();
+                        if wrapped_text_snapshots > 0 {
+                            app.activity.record(
+                                "route-trace",
+                                super::codex_contract::route_trace_from_context(
+                                    &trace_context,
+                                    "upstream_wrapped_text_snapshot_reconciled",
+                                    json!({"deployment_id":route_id,"count":wrapped_text_snapshots}),
+                                ),
+                            );
+                        }
                         for part in &parts {
+                            if let Some(event) = super::replay::frame_json(part.as_bytes())
+                                && let Some(error) = super::streaming_recovery::stream_chunk_error_payload(&event)
+                                && error["code"] == "upstream_stream_snapshot_mismatch"
+                            {
+                                app.activity.record(
+                                    "route-trace",
+                                    super::codex_contract::route_trace_from_context(
+                                        &trace_context,
+                                        "upstream_stream_snapshot_mismatch",
+                                        json!({
+                                            "deployment_id": route_id,
+                                            "snapshot_kind": error["snapshot_kind"],
+                                            "sent_bytes": error["sent_bytes"],
+                                            "snapshot_bytes": error["snapshot_bytes"],
+                                            "arguments_json_equivalent": error["arguments_json_equivalent"],
+                                            "upstream_event_type": chunk_event.as_ref().map(|event| &event["type"]),
+                                        }),
+                                    ),
+                                );
+                            }
                             observe_bridge_trace_part(
                                 &mut start_buffer_trace,
                                 &app,
@@ -2494,16 +2600,21 @@ impl Delivery {
                     ),
                 };
                 let image_generation_cfg = app.config.read().unwrap().clone();
-                let mut image_generation_failure_request = web_search_request.clone();
-                let image_tool_exhausted = super::image_generation::mark_image_generation_tool_exhaustion(
-                    &app,
-                    &image_generation_cfg,
-                    &model,
-                    &mut image_generation_failure_request,
+                let image_tool_exhausted = (
+                    super::capability_state::request_has_image_generation_tool(&web_search_request)
+                    && {
+                        let mut request = web_search_request.as_ref().clone();
+                        super::image_generation::mark_image_generation_tool_exhaustion(
+                            &app,
+                            &image_generation_cfg,
+                            &model,
+                            &mut request,
+                        )
+                    }
                 ) || super::image_generation::image_generation_tool_all_unsupported_marked(
-                    &image_generation_failure_request,
+                    &web_search_request,
                 ) || super::image_generation::image_generation_tool_exhausted_for_request(
-                    &image_generation_failure_request,
+                    &web_search_request,
                 );
                 let idle_error = code == "upstream_stream_idle_timeout"
                     && super::recovery::record_idle_timeout(&app, &route_id, &web_search_request, compact).is_error();
@@ -2924,7 +3035,7 @@ impl Delivery {
                 let mut payload = if image_generation_forced_request {
                     None
                 } else {
-                    let mut request = image_generation_gate_request.clone();
+                    let mut request = image_generation_gate_request.as_ref().clone();
                     super::image_generation::build_forced_image_generation_payload(
                         &mut request,
                         true,
@@ -3054,7 +3165,7 @@ impl Delivery {
                         )
                     {
                         super::image_generation::remember_image_generation_tool_unsupported_metadata(
-                            &mut image_generation_gate_request,
+                            std::sync::Arc::make_mut(&mut image_generation_gate_request),
                             &key,
                         );
                         if let Some(state) =
@@ -3096,7 +3207,7 @@ impl Delivery {
                         &image_generation_gate_request,
                     ) {
                         super::image_generation::mark_image_generation_all_deployments_unsupported(
-                            &mut image_generation_gate_request,
+                            std::sync::Arc::make_mut(&mut image_generation_gate_request),
                         );
                         image_generation_gate_app.activity.record(
                             "route-trace",
@@ -3153,7 +3264,7 @@ impl Delivery {
                     &image_generation_gate_request,
                 ) {
                     super::image_generation::mark_image_generation_all_deployments_unsupported(
-                        &mut image_generation_gate_request,
+                        std::sync::Arc::make_mut(&mut image_generation_gate_request),
                     );
                 }
                 let message = super::image_generation::image_generation_tool_unavailable_message(
@@ -3233,8 +3344,113 @@ impl Delivery {
 }
 
 #[cfg(test)]
+#[path = "stream_memory_tests.rs"]
+mod stream_memory_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn weak_retry_slots_keep_callbacks_usable_without_retaining_request_roots() {
+        type TestDispatch = std::sync::Arc<
+            dyn Fn(usize) -> std::pin::Pin<Box<dyn Future<Output = Response> + Send>> + Send + Sync,
+        >;
+
+        let streaming_slot = std::sync::Arc::new(StreamingRetrySlot::default());
+        let system_prompt_slot = std::sync::Arc::new(StreamingRetrySlot::default());
+        let dispatch_streaming_slot = streaming_slot.clone();
+        let dispatch_system_prompt_slot = system_prompt_slot.clone();
+        let payload = std::sync::Arc::new("synthetic retry payload".to_owned());
+        let payload_weak = std::sync::Arc::downgrade(&payload);
+        let dispatch_payload = payload.clone();
+        let dispatcher: TestDispatch = std::sync::Arc::new(move |depth| {
+            let streaming_slot = dispatch_streaming_slot.clone();
+            let system_prompt_slot = dispatch_system_prompt_slot.clone();
+            let payload = dispatch_payload.clone();
+            Box::pin(async move {
+                if depth == 0 {
+                    assert!(streaming_slot.get().is_some());
+                    assert!(system_prompt_slot.get().is_some());
+                    let retry = streaming_slot.get().unwrap();
+                    return retry("synthetic-route", Some(json!({"continuation": true})))
+                        .await
+                        .0;
+                }
+                Response::new(Body::from(payload.as_str().to_owned()))
+            })
+        });
+        let make_retry = |dispatch: TestDispatch| -> StreamingRetry {
+            std::sync::Arc::new(move |_route, body_override| {
+                let dispatch = dispatch.clone();
+                let depth = usize::from(body_override.is_some());
+                Box::pin(async move { (dispatch(depth).await, Some("synthetic-route".into())) })
+            })
+        };
+        let streaming_retry = make_retry(dispatcher.clone());
+        let system_prompt_retry = make_retry(dispatcher.clone());
+        assert!(streaming_slot.set(&streaming_retry));
+        assert!(system_prompt_slot.set(&system_prompt_retry));
+        let streaming_retry_weak = std::sync::Arc::downgrade(&streaming_retry);
+        let system_prompt_retry_weak = std::sync::Arc::downgrade(&system_prompt_retry);
+        let streaming_slot_weak = std::sync::Arc::downgrade(&streaming_slot);
+        let system_prompt_slot_weak = std::sync::Arc::downgrade(&system_prompt_slot);
+
+        let stream_callback = streaming_retry.clone();
+        let system_callback = system_prompt_retry.clone();
+        drop(streaming_retry);
+        drop(system_prompt_retry);
+        drop(dispatcher);
+        drop(streaming_slot);
+        drop(system_prompt_slot);
+        drop(payload);
+
+        for callback in [&stream_callback, &system_callback] {
+            let (response, selected) = callback("synthetic-route", None).await;
+            assert_eq!(response.status(), axum::http::StatusCode::OK);
+            assert_eq!(selected.as_deref(), Some("synthetic-route"));
+            let body = axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap();
+            assert_eq!(body.as_ref(), b"synthetic retry payload");
+        }
+        assert!(payload_weak.upgrade().is_some());
+        assert!(streaming_slot_weak.upgrade().unwrap().get().is_some());
+        assert!(system_prompt_slot_weak.upgrade().unwrap().get().is_some());
+
+        drop(stream_callback);
+        assert!(streaming_retry_weak.upgrade().is_none());
+        assert!(streaming_slot_weak.upgrade().unwrap().get().is_none());
+        assert!(system_prompt_slot_weak.upgrade().unwrap().get().is_some());
+        assert!(payload_weak.upgrade().is_some());
+
+        let mut cancelled_stream = Body::from_stream(async_stream::stream! {
+            let _retry_root = system_callback;
+            std::future::pending::<()>().await;
+            yield Ok::<Bytes, io::Error>(Bytes::new());
+        })
+        .into_data_stream();
+        assert!(futures_util::poll!(cancelled_stream.next()).is_pending());
+        assert!(system_prompt_retry_weak.upgrade().is_some());
+        drop(cancelled_stream);
+        assert!(system_prompt_retry_weak.upgrade().is_none());
+        assert!(streaming_slot_weak.upgrade().is_none());
+        assert!(system_prompt_slot_weak.upgrade().is_none());
+        assert!(payload_weak.upgrade().is_none());
+    }
+
+    #[test]
+    fn weak_retry_slot_returns_none_when_unset_or_expired() {
+        let slot = StreamingRetrySlot::default();
+        assert!(slot.get().is_none());
+
+        let retry: StreamingRetry =
+            std::sync::Arc::new(|_, _| Box::pin(async { (Response::new(Body::empty()), None) }));
+        assert!(slot.set(&retry));
+        assert!(slot.get().is_some());
+        drop(retry);
+        assert!(slot.get().is_none());
+    }
 
     #[tokio::test]
     async fn messages_recovery_keepalives_cannot_postpone_the_no_progress_deadline() {

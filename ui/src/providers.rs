@@ -17,8 +17,13 @@ mod api_key_dialog;
 mod auth_challenge;
 #[path = "providers/catalog.rs"]
 mod catalog;
+mod filter;
+#[cfg(test)]
+#[path = "providers/filter_ui_tests.rs"]
+mod filter_ui_tests;
 #[path = "providers/forms.rs"]
 mod forms;
+mod model_text;
 #[path = "providers/probe.rs"]
 mod probe;
 #[path = "providers/projection.rs"]
@@ -56,9 +61,8 @@ pub(crate) struct Providers {
     probe: ProbePanel,
     catalog: catalog::Catalog,
     wizard: Wizard,
-    model_search: String,
-    route_search: String,
-    route_media_filter: routes::RouteMediaFilter,
+    model_search: filter::ModelFilter,
+    route_search: filter::ModelFilter,
     route_index: routes::RouteIndex,
     pending: Vec<u64>,
     enabled_edits: BTreeMap<String, EnabledEdit>,
@@ -111,7 +115,6 @@ pub(crate) struct Providers {
     provider_source_model: String,
     provider_source_routes: bool,
     relay_projection: RelayProjectionCache,
-    pending_provider: String,
     pending_model_name: String,
     open_provider: bool,
     open_routes: bool,
@@ -207,13 +210,6 @@ impl RateColumnFit {
     }
 }
 
-fn matches_query(needle: &str, values: &[&str]) -> bool {
-    needle.is_empty()
-        || values
-            .iter()
-            .any(|value| value.to_lowercase().contains(needle))
-}
-
 struct RelayAccountCell {
     id: String,
     name: String,
@@ -266,7 +262,11 @@ impl Providers {
         for (key, field) in &mut self.key_secrets {
             match field.poll(api) {
                 Some(SecretOutcome::Staged) => {
-                    api.notice(if english { "Saved." } else { "已保存。" });
+                    api.notice(if english {
+                        "Key change staged. Review pending changes to apply it."
+                    } else {
+                        "密钥更改已暂存，请检查待处理更改后应用。"
+                    });
                     self.key_name_drafts.remove(key);
                 }
                 Some(SecretOutcome::Failed) => {
@@ -404,16 +404,6 @@ impl Providers {
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
-        if !self.pending_provider.is_empty()
-            && providers
-                .iter()
-                .any(|provider| text(&provider["id"]) == self.pending_provider)
-        {
-            self.selected_provider.clone_from(&self.pending_provider);
-            self.pending_provider.clear();
-            self.provider_source_model.clear();
-            self.provider_source_routes = false;
-        }
         if !self.pending_model_name.is_empty()
             && let Some(model) = providers
                 .iter()
@@ -941,14 +931,13 @@ impl Providers {
             self.provider_source_model.clear();
             self.provider_source_routes = false;
         }
-        let needle = self.model_search.trim().to_lowercase();
         let slots = projection::key_slots(provider);
         let model_list = self.model_index.get(
             &api.snapshot,
             provider,
-            &needle,
+            &self.model_search,
             &slots,
-            self.route_media_filter,
+            self.model_search.media(),
         );
         // Keep the inspector and bulk actions on exactly the same rows as the
         // table. Losing the active row returns to the provider, not another route.
@@ -987,27 +976,11 @@ impl Providers {
                             let action = if is_login_provider(provider) { "service_provider.delete" } else { "provider.delete" };
                             self.confirm=Some(Confirm::new(provider_delete_message.clone(),action,json!({"provider_id":self.selected_provider})));
                         }
-                        let base = if en { "New provider" } else { "新建供应商" };
                         if kit::tool_button(ui, &lucide::PLUS, if en { "Add provider" } else { "添加供应商" }, !busy).clicked()
                         {
-                            let name = unique_provider_name(
-                                providers
-                                    .iter()
-                                    .map(|provider| text(&provider["display_name"])),
-                                base,
-                            );
-                            self.pending_provider.clone_from(&name);
-                            self.pending.push(api.dispatch_apply(
-                                "providers_models",
-                                "provider.add",
-                                json!({
-                                    "provider": {
-                                        "name": name,
-                                        "models": [],
-                                        "enabled": true,
-                                    }
-                                }),
-                            ));
+                            // A provider needs an endpoint and credentials. Reuse the
+                            // setup flow instead of applying an incomplete global draft.
+                            self.add_provider();
                         }
                     });
                 });
@@ -1077,8 +1050,7 @@ impl Providers {
                             && kit::tool_button(ui, &lucide::COPY, if en { "Duplicate model" } else { "复制模型" }, !busy).clicked()
                             && models.iter().any(|model| text(&model["id"]) == self.selected_model)
                         {
-                            self.pending.push(api.dispatch(
-                                "providers_models",
+                            self.pending.push(api.dispatch_live(
                                 "model.duplicate",
                                 json!({
                                     "provider_id": self.selected_provider,
@@ -1090,6 +1062,7 @@ impl Providers {
                         if kit::tool_button(ui, &lucide::PLUS, if en { "Add model" } else { "添加模型" }, !busy).clicked()
                         {
                             self.model_search.clear();
+                            self.sync_media_filters(filter::MediaFilter::default());
                             let name = unique_model_name(
                                 models
                                     .iter()
@@ -1116,8 +1089,7 @@ impl Providers {
                                 model_payload["api_key_name"] = json!(choice.name);
                             }
                             self.pending_model_name.clone_from(&name);
-                            self.pending.push(api.dispatch(
-                                "providers_models",
+                            self.pending.push(api.dispatch_live(
                                 "model.add",
                                 json!({
                                     "provider_id": self.selected_provider,
@@ -1177,6 +1149,10 @@ impl Providers {
                     let row_height = columns.row_height();
                     let visible_model_ids = &model_list.ids;
                     if model_list.rows.is_empty() {
+                        if let Some(error) = &model_list.error {
+                            ui.colored_label(ui.tokens().destructive, error);
+                            return;
+                        }
                         let message = match (models.is_empty(), en) {
                             (true,true) => "No models", (true,false) => "暂无模型",
                             (false,true) => "No matches. Check the search and type filters.",
@@ -1232,7 +1208,8 @@ impl Providers {
                         (false, true) => "获取",
                         (false, false) => "获取模型",
                     };
-                    let fetch_width = (native_tight_button_width(ui, fetch_label) + 26.).max(76.);
+                    let fetch = kit::Button::secondary(fetch_label).icon(&lucide::DOWNLOAD);
+                    let fetch_width = fetch.measured_width(ui).max(76.);
                     ui.spacing_mut().item_spacing.x = 0.;
                     if !is_login_provider(provider) {
                     native_picker(
@@ -1253,19 +1230,11 @@ impl Providers {
                     ui.add_space(6.);
                     }
                     let fetching = self.catalog.fetching();
-                    let enabled = busy_action_enabled(
+                    let enabled = kit::busy_action_enabled(
                         fetching,
                         api.busy || api.committing,
                     );
-                    if kit::command_button(
-                        ui,
-                        fetch_label,
-                        Some(&lucide::DOWNLOAD),
-                        fetch_width,
-                        enabled,
-                        fetching,
-                    )
-                    .clicked()
+                    if fetch.width(fetch_width).enabled(enabled).busy(fetching).show(ui).clicked()
                         && !fetching
                     {
                         self.catalog.open(
@@ -1356,14 +1325,12 @@ impl Providers {
                 ui.add_space(3.);
                 if enabled != was_enabled {
                     let request = if is_login_provider(provider) {
-                        api.dispatch(
-                            "providers_models",
+                        api.dispatch_live(
                             "service_provider.patch",
                             json!({"provider_id":self.selected_provider,"provider":{"enabled":enabled}}),
                         )
                     } else {
-                        api.dispatch(
-                            "providers_models",
+                        api.dispatch_live(
                             "provider.patch",
                             json!({"provider_id":self.selected_provider,"changes":{"enabled":enabled}}),
                         )
@@ -1389,8 +1356,7 @@ impl Providers {
                                     }),
                                 )
                             } else if is_login_provider(provider) {
-                                api.dispatch(
-                                    "providers_models",
+                                api.dispatch_live(
                                     "service_provider.patch",
                                     json!({
                                         "provider_id":self.selected_provider,
@@ -1398,8 +1364,7 @@ impl Providers {
                                     }),
                                 )
                             } else {
-                                api.dispatch(
-                                    "providers_models",
+                                api.dispatch_live(
                                     "provider.patch",
                                     json!({
                                         "provider_id":self.selected_provider,
@@ -1453,8 +1418,7 @@ impl Providers {
                                         }),
                                     )
                                 } else {
-                                    api.dispatch(
-                                        "providers_models",
+                                    api.dispatch_live(
                                         "provider.patch",
                                         json!({
                                             "provider_id":self.selected_provider,
@@ -1574,15 +1538,7 @@ impl Providers {
                         } else {
                             "打开 WorkBuddy 登录"
                         };
-                        if native_action_button(
-                            ui,
-                            label,
-                            Vec2::new(native_tight_button_width(ui, label).max(72.), 20.),
-                            true,
-                            false,
-                            NativeButtonKind::Secondary,
-                        )
-                        .clicked()
+                        if kit::Button::primary(label).show(ui).clicked()
                         {
                             let id = api.operation(
                                 "providers_models",
@@ -1601,22 +1557,12 @@ impl Providers {
                                 "读取服务模型"
                             };
                             let fetching = self.catalog.fetching();
-                            let enabled = busy_action_enabled(
+                            let enabled = kit::busy_action_enabled(
                                 fetching,
                                 api.busy || api.committing,
                             );
-                            if native_action_button(
-                                ui,
-                                read_label,
-                                Vec2::new(
-                                    (native_tight_button_width(ui, read_label) + 16.).max(72.),
-                                    20.,
-                                ),
-                                enabled,
-                                fetching,
-                                NativeButtonKind::Secondary,
-                            )
-                            .clicked()
+                            if kit::Button::secondary(read_label).icon(&lucide::DOWNLOAD)
+                                .enabled(enabled).busy(fetching).show(ui).clicked()
                                 && !fetching
                             {
                                 self.catalog.open(
@@ -1626,18 +1572,7 @@ impl Providers {
                                 );
                             }
                             let refresh_label = if en { "Refresh" } else { "刷新" };
-                            if native_action_button(
-                                ui,
-                                refresh_label,
-                                Vec2::new(
-                                    native_tight_button_width(ui, refresh_label).max(72.),
-                                    20.,
-                                ),
-                                true,
-                                false,
-                                NativeButtonKind::Secondary,
-                            )
-                            .clicked()
+                            if kit::Button::secondary(refresh_label).show(ui).clicked()
                             {
                                 let id = api.operation(
                                     "providers_models",
@@ -1733,7 +1668,6 @@ impl Providers {
                                 message,
                                 if en { "Delete" } else { "删除" }.to_owned(),
                                 if en { "Close" } else { "关闭" }.to_owned(),
-                                true,
                                 "provider.key_delete",
                                 json!({
                                     "provider_id": self.selected_provider,
@@ -1750,8 +1684,7 @@ impl Providers {
                                     .map(|choice| choice.name.as_str()),
                             );
                             self.pending_key_name = Some((self.selected_provider.clone(), name.clone()));
-                            self.pending.push(api.dispatch(
-                                "providers_models",
+                            self.pending.push(api.dispatch_live(
                                 "provider.key_add",
                                 json!({
                                     "provider_id": self.selected_provider,
@@ -1762,20 +1695,7 @@ impl Providers {
                         if let Some(account) = create_key_account {
                             let label = if en { "New station key" } else { "新建中转站密钥" };
                             let enabled = !controls_busy;
-                            let response = native_compact_button(
-                                ui,
-                                label,
-                                native_tight_button_width(ui, label),
-                                enabled,
-                                13.,
-                            );
-                            response.widget_info(|| {
-                                egui::WidgetInfo::labeled(
-                                    egui::WidgetType::Button,
-                                    enabled,
-                                    if en { "New API key" } else { "新建 API 密钥" },
-                                )
-                            });
+                            let response = kit::Button::secondary(label).enabled(enabled).show(ui);
                             if response.clicked() && enabled {
                                 let raw = raw_relay_account(&api.snapshot, &account.id);
                                 self.api_key_create =
@@ -1889,8 +1809,7 @@ impl Providers {
                                 {
                                     let next = draft.trim().to_owned();
                                     if is_independent {
-                                        self.pending.push(api.dispatch(
-                                            "providers_models",
+                                        self.pending.push(api.dispatch_live(
                                             "provider.key_patch",
                                             json!({
                                                 "provider_id": self.selected_provider,
@@ -2012,18 +1931,7 @@ impl Providers {
                             } else {
                                 "重试清理本机凭据"
                             };
-                            if native_action_button(
-                                ui,
-                                cleanup_label,
-                                Vec2::new(
-                                    native_tight_button_width(ui, cleanup_label).max(72.),
-                                    20.,
-                                ),
-                                true,
-                                false,
-                                NativeButtonKind::Secondary,
-                            )
-                            .clicked()
+                            if kit::Button::secondary(cleanup_label).show(ui).clicked()
                             {
                                 self.pending.push(api.dispatch(
                                     "relay_accounts",
@@ -2148,13 +2056,13 @@ impl Providers {
                                 show_sign_in && text(&raw["login_failure"]) == "session_limit"
                                     && !text(&raw["login_failure_at"]).is_empty()
                             });
-                            let groups_width = native_tight_button_width(ui, groups_label) + 26.;
-                            let mut actions_width = groups_width + 24. + 4.;
+                            let groups = kit::Button::secondary(groups_label).icon(&lucide::FOLDERS);
+                            let mut actions_width = groups.measured_width(ui) + kit::TOOL_SIZE + 4.;
                             if retry_account.is_some() {
-                                actions_width += native_tight_button_width(ui, retry_label) + 4.;
+                                actions_width += kit::button_width(ui, retry_label) + 4.;
                             }
                             if show_sign_in {
-                                actions_width += native_tight_button_width(ui, sign_in_label) + 4.;
+                                actions_width += kit::button_width(ui, sign_in_label) + 4.;
                             }
                             let name_width = (row_width - account_label_width - actions_width - 8.).max(0.);
                             ui.allocate_ui_with_layout(
@@ -2179,15 +2087,7 @@ impl Providers {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.spacing_mut().item_spacing.x = 4.;
-                                if kit::command_button(
-                                    ui,
-                                    groups_label,
-                                    Some(&lucide::FOLDERS),
-                                    groups_width,
-                                    signed && !checking && !signing && self.group.is_none(),
-                                    false,
-                                )
-                                .clicked()
+                                if groups.enabled(signed && !checking && !signing && self.group.is_none()).show(ui).clicked()
                                 {
                                     self.open_group_manager(api, account, en);
                                 }
@@ -2209,26 +2109,12 @@ impl Providers {
                                     ));
                                 }
                                 if let Some(raw) = retry_account
-                                    && native_compact_button(
-                                        ui,
-                                        retry_label,
-                                        native_tight_button_width(ui, retry_label),
-                                        true,
-                                        13.,
-                                    )
-                                    .clicked()
+                                    && kit::Button::secondary(retry_label).show(ui).clicked()
                                 {
                                     self.retry_relay_restore(api, raw);
                                 }
                                 if show_sign_in
-                                    && native_compact_button(
-                                        ui,
-                                        sign_in_label,
-                                        native_tight_button_width(ui, sign_in_label),
-                                        true,
-                                        13.,
-                                    )
-                                    .clicked()
+                                    && kit::Button::primary(sign_in_label).show(ui).clicked()
                                 {
                                     self.start_account_login(api, account, current_station);
                                 }
@@ -2397,7 +2283,7 @@ impl Providers {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.;
                     if !selected_ref.is_empty() {
-                        let enabled = busy_action_enabled(
+                        let enabled = kit::busy_action_enabled(
                             selected_logout_pending,
                             api.committing || api.busy || (action_busy && !selected_logout_pending),
                         );
@@ -2413,7 +2299,7 @@ impl Providers {
                         }
                     }
                     if accounts.len() < 8 {
-                        let enabled = busy_action_enabled(
+                        let enabled = kit::busy_action_enabled(
                             sibling_pending,
                             api.committing || api.busy || (action_busy && !sibling_pending),
                         );
@@ -2457,7 +2343,6 @@ impl Providers {
                     message,
                     if en { "Sign out" } else { "退出登录" }.to_owned(),
                     if en { "Cancel" } else { "取消" }.to_owned(),
-                    true,
                     "service_provider.auth_logout",
                     json!({"provider_id": provider_id, "account_ref": cell.reference}),
                 ));
@@ -2536,18 +2421,15 @@ impl Providers {
         if selected_expired {
             ui.add_space(4.);
             let label = if en { "Sign in again" } else { "重新登录" };
-            let enabled = busy_action_enabled(
+            let enabled = kit::busy_action_enabled(
                 selected_relogin_pending,
                 api.committing || api.busy || (action_busy && !selected_relogin_pending),
             );
-            let response = kit::command_button(
-                ui,
-                label,
-                Some(&lucide::LOG_IN),
-                native_tight_button_width(ui, label) + 26.,
-                enabled,
-                selected_relogin_pending,
-            );
+            let response = kit::Button::primary(label)
+                .icon(&lucide::LOG_IN)
+                .enabled(enabled)
+                .busy(selected_relogin_pending)
+                .show(ui);
             relogin_clicked = response.clicked() && enabled && !selected_relogin_pending;
         }
         if relogin_clicked {
@@ -2767,7 +2649,6 @@ impl Providers {
                 "从本机移除"
             }
             .into(),
-            true,
             "account.delete",
             json!({"id": account.id, "dependency_policy": "detach"}),
         ));
@@ -2821,23 +2702,19 @@ impl Providers {
                     &labels,
                 ));
                 if has_providers && !stacked {
-                    let width = ui.available_width()
-                        - 112.
-                        - crate::form::INPUT_HEIGHT
-                        - 2. * kit::PANEL_GAP;
+                    let width =
+                        ui.available_width() - 112. - 2. * kit::TOOL_SIZE - 3. * kit::PANEL_GAP;
                     self.workspace_filter(ui, active, width, en);
-                    self.media_filter_button(ui, en);
+                    self.filter_help(ui, en);
+                    self.media_filter_button(ui, active, en);
                 }
                 if active == 1 || has_providers {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let label = if en { "Add wizard" } else { "添加向导" };
-                        if ui
-                            .add_sized(
-                                [112., crate::form::INPUT_HEIGHT],
-                                shadcn_egui::components::button::Button::new(label)
-                                    .icon(&lucide::PLUS)
-                                    .size(shadcn_egui::components::button::ButtonSize::Sm),
-                            )
+                        if kit::Button::primary(label)
+                            .icon(&lucide::PLUS)
+                            .width(112.)
+                            .show(ui)
                             .clicked()
                         {
                             self.add_provider();
@@ -2849,9 +2726,10 @@ impl Providers {
         if has_providers && stacked {
             ui.horizontal(|ui| {
                 let width =
-                    ui.available_width() - crate::form::INPUT_HEIGHT - ui.spacing().item_spacing.x;
+                    ui.available_width() - 2. * kit::TOOL_SIZE - 2. * ui.spacing().item_spacing.x;
                 self.workspace_filter(ui, active, width, en);
-                self.media_filter_button(ui, en);
+                self.filter_help(ui, en);
+                self.media_filter_button(ui, active, en);
             });
         }
         ui.add_space(8.);
@@ -2870,46 +2748,83 @@ impl Providers {
                 if en { "Filter routes" } else { "筛选路由" },
             )
         };
-        kit::search_field(ui, ("workspace-filter", active), query, width, hint, en);
+        if kit::search_field(
+            ui,
+            ("workspace-filter", active),
+            &mut query.text,
+            width,
+            hint,
+            en,
+        )
+        .changed()
+        {
+            query.refresh();
+            let media = query.media();
+            self.sync_media_filters(media);
+        }
     }
 
-    fn media_filter_button(&mut self, ui: &mut egui::Ui, en: bool) {
-        use shadcn_egui::components::button::{Button, ButtonSize, ButtonVariant};
-        let filtered = self.route_media_filter != routes::RouteMediaFilter::default();
+    fn sync_media_filters(&mut self, media: filter::MediaFilter) {
+        for query in [&mut self.model_search, &mut self.route_search] {
+            if query.media() != media {
+                query.set_media(media);
+            }
+        }
+    }
+
+    fn filter_help(&self, ui: &mut egui::Ui, en: bool) {
+        let response = kit::tool_button(
+            ui,
+            &lucide::CIRCLE_HELP,
+            if en { "Filter syntax" } else { "筛选语法" },
+            true,
+        );
+        let available = ui.ctx().content_rect().size();
+        egui::Popup::menu(&response)
+            .width((available.x - 24.).clamp(180., 420.))
+            .show(|ui| {
+                crate::scroll::PersistentVertical::new()
+                    .id_salt("filter-help")
+                    .max_height((available.y - 70.).clamp(100., 440.))
+                    .show(ui, |ui| {
+                        ui.label(filter::help(en));
+                    });
+            });
+    }
+
+    fn media_filter_button(&mut self, ui: &mut egui::Ui, active: usize, en: bool) {
+        let query = if active == 0 {
+            &self.model_search
+        } else {
+            &self.route_search
+        };
+        let filtered = query.media() != filter::MediaFilter::default();
         let name = match (en, filtered) {
             (true, false) => "Filter model types",
             (false, false) => "类型筛选",
             (true, true) => "Filter model types (active)",
             (false, true) => "类型筛选（已启用）",
         };
-        let response = ui.add(
-            Button::new(name)
-                .icon(if filtered {
-                    &lucide::FILTER
-                } else {
-                    &lucide::LIST_FILTER
-                })
-                .variant(if filtered {
-                    ButtonVariant::Default
-                } else {
-                    ButtonVariant::Outline
-                })
-                .size(ButtonSize::IconSm),
-        );
-        kit::tooltip(ui, &response, name);
+        let response = kit::filter_menu(ui, filtered, name);
         egui::Popup::menu(&response)
             .width(if en { 196. } else { 168. })
             .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| {
-                let mut hide_images = !self.route_media_filter.include_images;
+                let query = if active == 0 {
+                    &mut self.model_search
+                } else {
+                    &mut self.route_search
+                };
+                let mut media = query.media();
+                let mut hide_images = !media.include_images;
                 native_checkbox(
                     ui,
                     &mut hide_images,
                     if en { "Hide images" } else { "隐藏图片" },
                     true,
                 );
-                self.route_media_filter.include_images = !hide_images;
-                let mut hide_audio_video = !self.route_media_filter.include_audio_video;
+                media.include_images = !hide_images;
+                let mut hide_audio_video = !media.include_audio_video;
                 native_checkbox(
                     ui,
                     &mut hide_audio_video,
@@ -2920,7 +2835,10 @@ impl Providers {
                     },
                     true,
                 );
-                self.route_media_filter.include_audio_video = !hide_audio_video;
+                media.include_audio_video = !hide_audio_video;
+                if media != self.model_search.media() {
+                    self.sync_media_filters(media);
+                }
             });
     }
 
@@ -2954,15 +2872,10 @@ impl Providers {
             );
             ui.add_space(14.);
             let label = empty_provider_wizard_label(english);
-            if native_action_button(
-                ui,
-                label,
-                Vec2::new(native_tight_button_width(ui, label) + 8., 32.),
-                true,
-                false,
-                NativeButtonKind::Primary,
-            )
-            .clicked()
+            if kit::Button::primary(label)
+                .icon(&lucide::PLUS)
+                .show(ui)
+                .clicked()
             {
                 self.add_provider();
             }
@@ -2986,7 +2899,29 @@ impl Providers {
         }
         let mut visible = 0;
         for (name, count) in names {
-            if !matches_query(&self.model_search.trim().to_lowercase(), &[&name]) {
+            let records = providers
+                .iter()
+                .flat_map(|provider| {
+                    provider["models"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter(|model| {
+                            text(&model["model_name"]) == name
+                                && self.model_search.media().includes(model)
+                        })
+                        .map(move |model| (provider, model))
+                })
+                .collect::<Vec<_>>();
+            match self.model_search.matches_group(&records) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    ui.colored_label(ui.tokens().destructive, error);
+                    return;
+                }
+            }
+            if records.is_empty() {
                 continue;
             }
             visible += 1;
@@ -3006,30 +2941,22 @@ impl Providers {
                         } else {
                             ui.small("尚未生效");
                         }
-                        if native_action_button(
-                            ui,
-                            "编辑",
-                            Vec2::new(native_tight_button_width(ui, "编辑").max(72.), 20.),
-                            true,
-                            false,
-                            NativeButtonKind::Secondary,
-                        )
-                        .clicked()
+                        if kit::Button::secondary(if english { "Edit" } else { "编辑" })
+                            .show(ui)
+                            .clicked()
                         {
                             self.editor = Some(Editor::public(&name));
                         }
-                        if native_action_button(
-                            ui,
-                            "删除",
-                            Vec2::new(native_tight_button_width(ui, "删除").max(72.), 20.),
-                            true,
-                            false,
-                            NativeButtonKind::Destructive,
-                        )
-                        .clicked()
+                        if kit::Button::destructive(if english { "Delete" } else { "删除" })
+                            .show(ui)
+                            .clicked()
                         {
                             self.confirm = Some(Confirm::new(
-                                format!("删除公开模型“{name}”的全部线路及回退引用？"),
+                                if english {
+                                    format!("Delete all routes and fallback references for {name}?")
+                                } else {
+                                    format!("删除公开模型“{name}”的全部线路及回退引用？")
+                                },
                                 "public.model_delete",
                                 json!({"public_model":name}),
                             ));
@@ -3047,11 +2974,6 @@ impl Providers {
             });
         }
     }
-}
-
-pub(crate) fn window_focused(ui: &egui::Ui) -> bool {
-    ui.ctx()
-        .input(|input| input.viewport().focused.unwrap_or(true))
 }
 
 fn empty_provider_copy(english: bool) -> (&'static str, &'static str) {
@@ -3336,7 +3258,10 @@ mod control_layout_tests {
         page.selected_model = "img".into();
         page.selected_models.insert("img".into());
         for include in [true, false, true] {
-            page.route_media_filter.include_images = include;
+            page.sync_media_filters(filter::MediaFilter {
+                include_images: include,
+                ..Default::default()
+            });
             let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
                 page.provider_workbench(ui, &mut api, std::slice::from_ref(&provider));
             });
@@ -3444,7 +3369,6 @@ fn delete_models_confirm(
         message,
         if english { "Delete" } else { "删除" }.into(),
         if english { "Cancel" } else { "取消" }.into(),
-        true,
         action,
         payload,
     )
@@ -4030,7 +3954,7 @@ fn rate_text(rate: f64) -> String {
     text
 }
 
-const NATIVE_GRAY_BUTTON_WIDTH: f32 = 72.;
+const INSPECTOR_ACTION_WIDTH: f32 = 72.;
 
 #[cfg(test)]
 fn light_tokens() -> Tokens {
@@ -4163,7 +4087,7 @@ pub(crate) fn native_navigation_link(
     );
     let hovered = enabled && response.hovered();
     let ink = native_navigation_link_ink(ui.tokens(), enabled, hovered);
-    let galley = native_button_galley(
+    let galley = link_galley(
         ui,
         label,
         crate::semibold_font(crate::UI_FONT_SIZE),
@@ -4386,186 +4310,7 @@ fn native_radio_colors(tokens: Tokens, enabled: bool, selected: bool) -> (Color3
     }
 }
 
-pub(crate) fn native_tight_button_width(ui: &egui::Ui, label: &str) -> f32 {
-    let ink = ui.tokens().foreground;
-    let width = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), egui::FontId::proportional(13.), ink)
-        .size()
-        .x;
-    (width + 20.).ceil().max(44.)
-}
-
-fn native_compact_button_width(label: &str) -> f32 {
-    let text_width: f32 = label
-        .chars()
-        .map(|ch| {
-            if ch.is_whitespace() {
-                4.
-            } else if ch as u32 > 0x024f {
-                13.
-            } else {
-                7.5
-            }
-        })
-        .sum();
-    (32. + text_width * 1.15).ceil().max(72.)
-}
-
-fn native_gray_button(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
-    native_compact_button(ui, label, NATIVE_GRAY_BUTTON_WIDTH, enabled, 13.)
-}
-
-pub(crate) fn native_compact_button(
-    ui: &mut egui::Ui,
-    label: &str,
-    width: f32,
-    enabled: bool,
-    _font_size: f32,
-) -> egui::Response {
-    kit::command_button(ui, label, None, width, enabled, false)
-}
-
-pub(crate) fn native_compact_button_busy(
-    ui: &mut egui::Ui,
-    label: &str,
-    width: f32,
-    enabled: bool,
-    busy: bool,
-    _font_size: f32,
-) -> egui::Response {
-    kit::command_button(ui, label, None, width, enabled, busy)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NativeButtonKind {
-    Secondary,
-    Primary,
-    Destructive,
-}
-
-/// A fixed-size AppKit push button. Decision panels use 28 pt high buttons;
-/// compact toolbar and footer actions use 20 pt buttons.
-pub(crate) fn native_action_button(
-    ui: &mut egui::Ui,
-    label: &str,
-    size: Vec2,
-    enabled: bool,
-    busy: bool,
-    kind: NativeButtonKind,
-) -> egui::Response {
-    native_push_button(ui, label, Some(size), enabled, busy, 13., kind, true)
-}
-
-/// A button running its own action stays live while every sibling action is
-/// disabled. Callers pair this with a re-entry guard so a second press is
-/// ignored instead of repeating the work.
-pub(crate) fn busy_action_enabled(own_busy: bool, other_busy: bool) -> bool {
-    own_busy || !other_busy
-}
-
-fn native_push_button(
-    ui: &mut egui::Ui,
-    label: &str,
-    requested_size: Option<Vec2>,
-    enabled: bool,
-    busy: bool,
-    font_size: f32,
-    kind: NativeButtonKind,
-    truncate: bool,
-) -> egui::Response {
-    let tokens = ui.tokens();
-    let font = egui::FontId::proportional(font_size);
-    let auto_width = requested_size.is_none();
-    let text_width = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), font.clone(), tokens.foreground)
-        .size()
-        .x;
-    let requested_size = requested_size.map(|size| {
-        if busy && truncate {
-            Vec2::new(size.x.max(text_width + 36.), size.y)
-        } else {
-            size
-        }
-    });
-    let size = requested_size.unwrap_or_else(|| {
-        Vec2::new(
-            (text_width + 20.).ceil().max(44.) + if busy { 16. } else { 0. },
-            20.,
-        )
-    });
-    let sense = if enabled {
-        egui::Sense::click()
-    } else {
-        egui::Sense::hover()
-    };
-    let (rect, response) = ui.allocate_exact_size(size, sense);
-    let focused = window_focused(ui);
-    let active = enabled || busy;
-    let pressed = response.is_pointer_button_down_on();
-    let (fill, ink) = native_button_colors(
-        tokens,
-        kind,
-        active,
-        focused,
-        enabled && response.hovered(),
-        enabled && pressed,
-    );
-    ui.painter().rect_filled(rect, 6., fill);
-    if response.has_focus() && !response.hovered() {
-        kit::focus_ring(ui, rect.expand(2.), 8.);
-    }
-    if busy {
-        let spinner_size = crate::spinner::SIZE;
-        let gap = crate::spinner::GAP;
-        let max_label_width = if truncate {
-            (rect.width() - 16. - spinner_size - gap).max(0.)
-        } else {
-            f32::INFINITY
-        };
-        let galley = native_button_galley(ui, label, font, ink, max_label_width);
-        let group_width = spinner_size
-            + if label.is_empty() {
-                0.
-            } else {
-                gap + galley.size().x
-            };
-        let left = rect.center().x - group_width / 2.;
-        let spinner_center = egui::pos2(left + spinner_size / 2., rect.center().y);
-        crate::spinner::paint(ui, spinner_center, crate::spinner::SIZE, ink);
-        if !label.is_empty() {
-            ui.painter().galley(
-                egui::pos2(
-                    left + spinner_size + gap,
-                    rect.center().y - galley.size().y / 2.,
-                ),
-                galley,
-                ink,
-            );
-        }
-    } else if auto_width {
-        ui.painter()
-            .text(rect.center(), egui::Align2::CENTER_CENTER, label, font, ink);
-    } else if truncate {
-        let galley = native_button_galley(ui, label, font, ink, (rect.width() - 16.).max(0.));
-        ui.painter().galley(
-            egui::pos2(
-                rect.center().x - galley.size().x / 2.,
-                rect.center().y - galley.size().y / 2.,
-            ),
-            galley,
-            ink,
-        );
-    } else {
-        ui.painter()
-            .text(rect.center(), egui::Align2::CENTER_CENTER, label, font, ink);
-    }
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
-    response
-}
-
-fn native_button_galley(
+fn link_galley(
     ui: &egui::Ui,
     label: &str,
     font: egui::FontId,
@@ -4582,100 +4327,6 @@ fn native_button_galley(
         };
     }
     ui.painter().layout_job(job)
-}
-
-fn native_button_colors(
-    tokens: Tokens,
-    kind: NativeButtonKind,
-    active: bool,
-    focused: bool,
-    hovered: bool,
-    pressed: bool,
-) -> (Color32, Color32) {
-    match kind {
-        NativeButtonKind::Secondary | NativeButtonKind::Destructive => {
-            let fill = if !active {
-                tokens.muted
-            } else if pressed {
-                tokens.control_pressed()
-            } else if hovered {
-                tokens.control_hover()
-            } else {
-                tokens.control()
-            };
-            let ink = if !active {
-                tokens.muted_foreground
-            } else if kind == NativeButtonKind::Destructive {
-                tokens.destructive
-            } else {
-                tokens.foreground
-            };
-            (fill, ink)
-        }
-        NativeButtonKind::Primary => {
-            let fill = if !active {
-                tokens.muted
-            } else if !focused {
-                tokens.selected_unfocused()
-            } else if pressed {
-                tokens.primary_pressed()
-            } else if hovered {
-                tokens.primary_hover()
-            } else {
-                tokens.primary
-            };
-            let ink = if !active {
-                tokens.muted_foreground
-            } else if !focused {
-                tokens.foreground
-            } else {
-                tokens.primary_foreground
-            };
-            (fill, ink)
-        }
-    }
-}
-
-/// An AppKit-style primary push button.
-///
-/// A busy button keeps its emphasized appearance and gains a leading spinner,
-/// while ordinary unavailable actions fall back to the muted bezel.
-pub(crate) fn native_primary_button(
-    ui: &mut egui::Ui,
-    label: &str,
-    enabled: bool,
-    busy: bool,
-) -> egui::Response {
-    native_push_button(
-        ui,
-        label,
-        None,
-        enabled,
-        busy,
-        13.,
-        NativeButtonKind::Primary,
-        false,
-    )
-}
-
-fn native_help_button(ui: &mut egui::Ui, tip: &str) -> egui::Response {
-    let tokens = ui.tokens();
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(20.), egui::Sense::click());
-    let center = rect.center();
-    ui.painter()
-        .circle_stroke(center, 7.5, egui::Stroke::new(1_f32, tokens.ring));
-    ui.painter().text(
-        center,
-        egui::Align2::CENTER_CENTER,
-        "?",
-        egui::FontId::proportional(11.),
-        tokens.muted_foreground,
-    );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Help"));
-    egui::Popup::menu(&response).width(300.).show(|ui| {
-        ui.label(tip);
-    });
-    response
 }
 
 fn native_picker<R>(
@@ -5129,6 +4780,27 @@ mod relay_key_panel_tests {
     use super::*;
 
     #[test]
+    fn relay_model_rate_is_independent_of_route_order() {
+        let provider = json!({"key_states":[{
+            "id":"slot", "name":"gpt-plus",
+            "source":{"kind":"relay", "account_id":"account", "resource_id":"key"}
+        }]});
+        let snapshot = json!({"domains":{"relay_accounts":{"accounts":[{
+            "id":"account",
+            "groups":[{"id":"plus", "name":"gpt-plus", "multiplier":0.02}],
+            "resources":[{"id":"key", "name":"gpt-plus", "group_id":"plus"}]
+        }]}}});
+        let accounts = projection::relay_accounts(&snapshot);
+        let slots = projection::key_slots(&provider);
+        let rows = projection::provided_rows(&provider, &accounts, false);
+        let mut model = json!({"provider_key_id":"slot", "order_mode":"manual", "order":1000});
+        assert_eq!(model_rate(&model, &slots, &rows, None), Some(0.02));
+        assert_eq!(model_rate(&model, &slots, &[], None), None);
+        model["order_mode"] = json!("relay_multiplier");
+        assert_eq!(model_rate(&model, &slots, &rows, None), Some(0.02));
+    }
+
+    #[test]
     fn relay_check_window_reuses_only_settled_observations() {
         let mut account = json!({"login_status":"signed_in", "resource_status":"ready", "login_observed_seconds_ago":5.0});
         assert_eq!(relay_check_status(&account, 60.), None);
@@ -5212,45 +4884,9 @@ mod relay_key_panel_tests {
 }
 
 #[cfg(test)]
-mod native_button_tests {
+mod button_tests {
     use super::*;
     use eframe::egui::{self, Event, PointerButton, Pos2, RawInput, Rect, vec2};
-
-    #[test]
-    fn appkit_push_button_colors_follow_default_secondary_and_destructive_states() {
-        let tokens = light_tokens();
-        assert_eq!(
-            native_button_colors(tokens, NativeButtonKind::Primary, true, true, false, false,),
-            (tokens.primary, tokens.primary_foreground)
-        );
-        assert_eq!(
-            native_button_colors(tokens, NativeButtonKind::Primary, true, true, true, false,),
-            (tokens.primary_hover(), tokens.primary_foreground)
-        );
-        assert_eq!(
-            native_button_colors(tokens, NativeButtonKind::Primary, true, true, true, true,),
-            (tokens.primary_pressed(), tokens.primary_foreground)
-        );
-        assert_eq!(
-            native_button_colors(tokens, NativeButtonKind::Primary, true, false, false, false,),
-            (tokens.selected_unfocused(), tokens.foreground)
-        );
-        assert_eq!(
-            native_button_colors(tokens, NativeButtonKind::Primary, false, true, false, false,),
-            (tokens.muted, tokens.muted_foreground)
-        );
-        assert_eq!(
-            native_button_colors(
-                tokens,
-                NativeButtonKind::Destructive,
-                true,
-                true,
-                false,
-                false,
-            ),
-            (tokens.control(), tokens.destructive)
-        );
-    }
 
     #[test]
     fn toolbar_glyphs_share_the_same_size_even_while_disabled_or_busy() {
@@ -5268,10 +4904,10 @@ mod native_button_tests {
 
     #[test]
     fn own_busy_action_stays_enabled_while_another_action_disables_it() {
-        assert!(busy_action_enabled(true, false));
-        assert!(busy_action_enabled(true, true));
-        assert!(busy_action_enabled(false, false));
-        assert!(!busy_action_enabled(false, true));
+        assert!(kit::busy_action_enabled(true, false));
+        assert!(kit::busy_action_enabled(true, true));
+        assert!(kit::busy_action_enabled(false, false));
+        assert!(!kit::busy_action_enabled(false, true));
     }
 
     #[test]
@@ -5318,16 +4954,11 @@ mod native_button_tests {
                     },
                     |ctx| {
                         egui::CentralPanel::default().show(ctx, |ui| {
-                            let response = native_push_button(
-                                ui,
-                                "Save",
-                                Some(vec2(100., 20.)),
-                                enabled,
-                                true,
-                                13.,
-                                NativeButtonKind::Primary,
-                                true,
-                            );
+                            let response = kit::Button::primary("Save")
+                                .width(100.)
+                                .enabled(enabled)
+                                .busy(true)
+                                .show(ui);
                             rect.set(response.rect);
                             clicked.set(clicked.get() || response.clicked());
                         });

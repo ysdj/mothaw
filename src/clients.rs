@@ -2982,7 +2982,7 @@ fn rust_image_context_command(app: &App) -> (String, Vec<String>) {
     let command = std::env::current_exe()
         .ok()
         .map(|path| path.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "young-router-rust".into());
+        .unwrap_or_else(|| "young-router".into());
     let root = app.runtime.parent().unwrap_or(&app.runtime);
     (
         command,
@@ -8484,7 +8484,7 @@ supports_standalone_web_search = false
         assert!(apply_image_context_mcp_patch(
             &mut config,
             true,
-            "/app/young-router-rust",
+            "/app/young-router",
             &["image-context-mcp".into()],
             ""
         ));
@@ -8492,7 +8492,7 @@ supports_standalone_web_search = false
         assert!(!servers.contains_key("young_router_image_context"));
         assert_eq!(servers["other"]["command"].as_str(), Some("/usr/bin/other"));
         let entry = servers["image_context"].as_table().unwrap();
-        assert_eq!(entry["command"].as_str(), Some("/app/young-router-rust"));
+        assert_eq!(entry["command"].as_str(), Some("/app/young-router"));
         assert_eq!(entry["transport"].as_str(), Some("stdio"));
         assert_eq!(entry["required"].as_bool(), Some(false));
 

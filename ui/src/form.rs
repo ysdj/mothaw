@@ -26,6 +26,11 @@ pub(crate) fn set_language(ctx: &egui::Context, english: bool) {
     ctx.data_mut(|data| data.insert_temp(egui::Id::new("form-language"), english));
 }
 
+pub(crate) fn english(ctx: &egui::Context) -> bool {
+    ctx.data(|data| data.get_temp::<bool>(egui::Id::new("form-language")))
+        .unwrap_or(false)
+}
+
 #[derive(Clone, Copy)]
 enum EditAction {
     Undo,
@@ -172,10 +177,7 @@ pub(crate) fn edit_menu(
                 }
             }
             Err(_) => {
-                let english = ui
-                    .ctx()
-                    .data(|data| data.get_temp::<bool>(egui::Id::new("form-language")))
-                    .unwrap_or(false);
+                let english = english(ui.ctx());
                 ui.colored_label(
                     ui.visuals().error_fg_color,
                     if english {
@@ -208,10 +210,7 @@ pub(crate) fn edit_menu(
         });
     }
     let range = state.cursor.char_range().unwrap_or_default();
-    let english = ui
-        .ctx()
-        .data(|data| data.get_temp::<bool>(egui::Id::new("form-language")))
-        .unwrap_or(false);
+    let english = english(ui.ctx());
     let labels = if english {
         ["Undo", "Redo", "Cut", "Copy", "Paste", "Select all"]
     } else {

@@ -33,7 +33,6 @@ pub(crate) fn web_dialog<T>(
                     header.right_center() - Vec2::new(16., 0.),
                     Vec2::splat(32.),
                 );
-                let response = ui.interact(rect, id.with("close"), egui::Sense::click());
                 ui.scope_builder(
                     egui::UiBuilder::new()
                         .max_rect(egui::Rect::from_min_max(
@@ -48,20 +47,19 @@ pub(crate) fn web_dialog<T>(
                         );
                     },
                 );
-                if response.hovered() || response.has_focus() {
-                    ui.painter().rect_filled(rect, 6., tokens.accent);
-                }
-                shadcn_egui::components::icon::paint_icon(
-                    ui.painter(),
-                    rect.shrink(6.),
+                close = crate::kit::tool_at(
+                    ui,
+                    rect,
+                    id.with("close"),
                     &shadcn_egui::icons::lucide::X,
-                    tokens.muted_foreground,
-                    1.8,
-                );
-                response.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "Close")
-                });
-                close = response.clicked();
+                    if crate::form::english(ctx) {
+                        "Close"
+                    } else {
+                        "关闭"
+                    },
+                    true,
+                )
+                .clicked();
             }
             let content = egui::Rect::from_min_size(
                 header.left_bottom() + Vec2::new(0., 6.),

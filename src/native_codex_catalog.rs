@@ -1,10 +1,9 @@
 use serde_json::Value;
 use std::{
-    collections::HashMap,
     io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -17,6 +16,7 @@ const RELEASE_CATALOG_PATH: &str = "codex-rs/models-manager/models.json";
 const RELEASE_CATALOG_TIMEOUT: Duration = Duration::from_secs(3);
 const RELEASE_CATALOG_FAILURE_TTL: Duration = Duration::from_secs(60);
 const RELEASE_CATALOG_MAX_VERSIONS: usize = 8;
+const INSTALLED_CATALOG_MAX_PATHS: usize = 8;
 const FALLBACK_INSTRUCTIONS: &str = "You are Codex, a coding agent.";
 
 struct ReleaseCatalogCache {
@@ -31,8 +31,66 @@ static RELEASE_CATALOG_CACHE: LazyLock<Mutex<ReleaseCatalogCache>> = LazyLock::n
     })
 });
 type InstalledCatalogKey = (PathBuf, u128, u64);
-static INSTALLED_CATALOG_CACHE: LazyLock<Mutex<HashMap<InstalledCatalogKey, Vec<Value>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+type InstalledCatalogEntry = (InstalledCatalogKey, Arc<Vec<Value>>);
+
+#[derive(Default)]
+struct InstalledCatalogCache {
+    models: Vec<InstalledCatalogEntry>,
+    observations: Vec<(PathBuf, Arc<()>)>,
+}
+
+impl InstalledCatalogCache {
+    fn len(&self) -> usize {
+        self.models.len()
+    }
+
+    // Order attempts before reading metadata: a delayed read is not evidence of
+    // a newer executable, and a real rollback may have an earlier mtime.
+    fn observe(&mut self, binary: &Path) -> Arc<()> {
+        let token = Arc::new(());
+        self.observations.retain(|(path, _)| path != binary);
+        if self.observations.len() == INSTALLED_CATALOG_MAX_PATHS {
+            self.observations.remove(0);
+        }
+        self.observations
+            .push((binary.to_path_buf(), Arc::clone(&token)));
+        token
+    }
+
+    fn publish(
+        &mut self,
+        token: &Arc<()>,
+        key: InstalledCatalogKey,
+        models: &Arc<Vec<Value>>,
+    ) -> Option<InstalledCatalogEntry> {
+        if !self
+            .observations
+            .iter()
+            .any(|(_, current)| Arc::ptr_eq(current, token))
+        {
+            return None;
+        }
+        // Only successful loads consume FIFO capacity. Hand the displaced
+        // catalog back to the caller for destruction outside the mutex.
+        let displaced = self
+            .models
+            .iter()
+            .position(|(cached, _)| cached.0 == key.0)
+            .or_else(|| (self.len() == INSTALLED_CATALOG_MAX_PATHS).then_some(0))
+            .map(|index| self.models.remove(index));
+        if let Some((displaced_key, _)) = &displaced
+            && displaced_key.0 != key.0
+        {
+            self.observations
+                .retain(|(path, _)| path != &displaced_key.0);
+        }
+        self.models.push((key, Arc::clone(models)));
+        displaced
+    }
+}
+
+static INSTALLED_CATALOG_CACHE: LazyLock<Mutex<InstalledCatalogCache>> =
+    LazyLock::new(|| Mutex::new(InstalledCatalogCache::default()));
 
 #[cfg(target_os = "macos")]
 fn package_entrypoint(resources: &Path) -> PathBuf {
@@ -195,29 +253,55 @@ fn installed_cache_key(binary: &Path) -> Option<InstalledCatalogKey> {
     Some((binary.to_path_buf(), modified, metadata.len()))
 }
 
-pub fn cached() -> Vec<Value> {
-    for binary in candidates() {
-        let Some(key) = installed_cache_key(&binary) else {
-            continue;
-        };
-        if let Some(models) = INSTALLED_CATALOG_CACHE
+fn cached_installed_with(
+    cache: &Mutex<InstalledCatalogCache>,
+    binaries: impl IntoIterator<Item = PathBuf>,
+    mut cache_key: impl FnMut(&Path) -> Option<InstalledCatalogKey>,
+    mut load: impl FnMut(&Path) -> Option<Vec<Value>>,
+) -> Vec<Value> {
+    for binary in binaries {
+        let observation = cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(&key)
-        {
-            return models.clone();
+            .observe(&binary);
+        let Some(key) = cache_key(&binary) else {
+            continue;
+        };
+        let cached = {
+            let cache = cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            cache
+                .models
+                .iter()
+                .find(|(cached_key, _)| cached_key == &key)
+                .map(|(_, models)| Arc::clone(models))
+        };
+        if let Some(models) = cached {
+            return models.as_ref().clone();
         }
-        if let Some(models) = run_catalog(&binary)
+        if let Some(models) = load(&binary)
             && !models.is_empty()
         {
-            INSTALLED_CATALOG_CACHE
+            let cached = Arc::new(models.clone());
+            let displaced = cache
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .insert(key, models.clone());
+                .publish(&observation, key, &cached);
+            drop(displaced);
             return models;
         }
     }
     Vec::new()
+}
+
+pub fn cached() -> Vec<Value> {
+    cached_installed_with(
+        &INSTALLED_CATALOG_CACHE,
+        candidates(),
+        installed_cache_key,
+        run_catalog,
+    )
 }
 
 pub(crate) fn catalog_carries_native_profile(path: &Path) -> bool {
@@ -432,6 +516,498 @@ mod tests {
         fs::write(&path, format!("#!/bin/sh\n{script}\n")).unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
         (dir, path)
+    }
+
+    fn installed_models(slug: &str) -> Vec<Value> {
+        vec![serde_json::json!({"slug": slug})]
+    }
+
+    #[test]
+    fn cached_installed_keeps_only_the_current_generation_per_path() {
+        let cache = Mutex::new(Default::default());
+        let binary = PathBuf::from("fixture-codex");
+        for generation in 0..64_u128 {
+            let modified = generation / 2;
+            let len = 100 + (generation % 2) as u64;
+            let expected = installed_models(&format!("generation-{generation}"));
+            assert_eq!(
+                cached_installed_with(
+                    &cache,
+                    [binary.clone()],
+                    |path| Some((path.to_path_buf(), modified, len)),
+                    |_| {
+                        assert!(
+                            cache.try_lock().is_ok(),
+                            "loading must not hold the cache lock"
+                        );
+                        Some(expected.clone())
+                    },
+                ),
+                expected
+            );
+            assert_eq!(cache.lock().unwrap().len(), 1);
+            assert_eq!(
+                cached_installed_with(
+                    &cache,
+                    [binary.clone()],
+                    |path| Some((path.to_path_buf(), modified, len)),
+                    |_| panic!("the current generation should be cached"),
+                ),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn cached_installed_bounds_paths_and_preserves_recent_cache_hits() {
+        let cache = Mutex::new(Default::default());
+        let total = INSTALLED_CATALOG_MAX_PATHS * 3;
+        for index in 0..total {
+            let binary = PathBuf::from(format!("fixture-codex-{index}"));
+            let expected = installed_models(&format!("model-{index}"));
+            assert_eq!(
+                cached_installed_with(
+                    &cache,
+                    [binary],
+                    |path| Some((path.to_path_buf(), 1, 100)),
+                    |_| Some(expected.clone()),
+                ),
+                expected
+            );
+            assert!(cache.lock().unwrap().len() <= INSTALLED_CATALOG_MAX_PATHS);
+        }
+        assert_eq!(cache.lock().unwrap().len(), INSTALLED_CATALOG_MAX_PATHS);
+        for index in total - INSTALLED_CATALOG_MAX_PATHS..total {
+            assert_eq!(
+                cached_installed_with(
+                    &cache,
+                    [PathBuf::from(format!("fixture-codex-{index}"))],
+                    |path| Some((path.to_path_buf(), 1, 100)),
+                    |_| panic!("a recent executable path should still be cached"),
+                ),
+                installed_models(&format!("model-{index}"))
+            );
+        }
+        let mut reloaded = false;
+        assert_eq!(
+            cached_installed_with(
+                &cache,
+                [PathBuf::from("fixture-codex-0")],
+                |path| Some((path.to_path_buf(), 1, 100)),
+                |_| {
+                    reloaded = true;
+                    Some(installed_models("reloaded"))
+                },
+            ),
+            installed_models("reloaded")
+        );
+        assert!(reloaded);
+        assert_eq!(cache.lock().unwrap().len(), INSTALLED_CATALOG_MAX_PATHS);
+    }
+
+    #[test]
+    fn cached_installed_hits_return_independent_model_rows() {
+        let cache = Mutex::new(Default::default());
+        let binary = PathBuf::from("fixture-codex");
+        let mut models = cached_installed_with(
+            &cache,
+            [binary.clone()],
+            |path| Some((path.to_path_buf(), 1, 100)),
+            |_| Some(installed_models("original")),
+        );
+        models[0]["slug"] = serde_json::json!("changed");
+        assert_eq!(
+            cached_installed_with(
+                &cache,
+                [binary],
+                |path| Some((path.to_path_buf(), 1, 100)),
+                |_| panic!("a cache hit must not reload the executable"),
+            ),
+            installed_models("original")
+        );
+    }
+
+    #[test]
+    fn cached_installed_failed_and_empty_loads_retry_and_fall_through() {
+        let cache = Mutex::new(Default::default());
+        let binaries = ["missing", "failed", "empty", "fallback"].map(PathBuf::from);
+        let mut loaded = Vec::new();
+        for _ in 0..2 {
+            assert_eq!(
+                cached_installed_with(
+                    &cache,
+                    binaries.clone(),
+                    |path| {
+                        assert!(
+                            cache.try_lock().is_ok(),
+                            "metadata must be read outside the lock"
+                        );
+                        (path != Path::new("missing")).then(|| (path.to_path_buf(), 1, 100))
+                    },
+                    |path| {
+                        assert!(
+                            cache.try_lock().is_ok(),
+                            "failed loads must also run outside the lock"
+                        );
+                        loaded.push(path.to_path_buf());
+                        match path.to_str().unwrap() {
+                            "failed" => None,
+                            "empty" => Some(Vec::new()),
+                            "fallback" => Some(installed_models("fallback")),
+                            _ => panic!("a missing executable must not be loaded"),
+                        }
+                    },
+                ),
+                installed_models("fallback")
+            );
+        }
+        assert_eq!(
+            loaded,
+            ["failed", "empty", "fallback", "failed", "empty"].map(PathBuf::from)
+        );
+        for binary in ["failed", "empty"].map(PathBuf::from) {
+            assert_eq!(
+                cached_installed_with(
+                    &cache,
+                    [binary.clone()],
+                    |path| Some((path.to_path_buf(), 1, 100)),
+                    |_| Some(installed_models("recovered")),
+                ),
+                installed_models("recovered")
+            );
+            assert_eq!(
+                cached_installed_with(
+                    &cache,
+                    [binary],
+                    |path| Some((path.to_path_buf(), 1, 100)),
+                    |_| panic!("a recovered load should be cached"),
+                ),
+                installed_models("recovered")
+            );
+        }
+        assert!(
+            cached_installed_with(
+                &cache,
+                Vec::new(),
+                |_| panic!("there are no candidates"),
+                |_| panic!("there is nothing to load"),
+            )
+            .is_empty()
+        );
+    }
+
+    fn assert_unsuccessful_candidates_preserve_cached_fallback(unsuccessful: Option<Vec<Value>>) {
+        let cache = Mutex::new(Default::default());
+        let fallback = PathBuf::from("fallback-codex");
+        let binaries: Vec<_> = (0..INSTALLED_CATALOG_MAX_PATHS)
+            .map(|index| PathBuf::from(format!("unsuccessful-codex-{index}")))
+            .chain([fallback.clone()])
+            .collect();
+        let mut fallback_loads = 0;
+        let mut unsuccessful_loads = 0;
+        for traversal in 0..2 {
+            let models = cached_installed_with(
+                &cache,
+                binaries.clone(),
+                |path| Some((path.to_path_buf(), 1, 100)),
+                |path| {
+                    assert!(
+                        cache.try_lock().is_ok(),
+                        "loading must stay outside the lock"
+                    );
+                    if path == fallback {
+                        fallback_loads += 1;
+                        // The second traversal must hit the cache even if reloading
+                        // this otherwise good fallback would transiently fail.
+                        (traversal == 0).then(|| installed_models("fallback"))
+                    } else {
+                        unsuccessful_loads += 1;
+                        unsuccessful.clone()
+                    }
+                },
+            );
+            assert_eq!(
+                fallback_loads, 1,
+                "unsuccessful candidates must not force a fallback reload"
+            );
+            assert_eq!(models, installed_models("fallback"));
+        }
+        assert_eq!(unsuccessful_loads, INSTALLED_CATALOG_MAX_PATHS * 2);
+        assert_eq!(cache.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn cached_installed_failed_candidates_do_not_evict_a_successful_fallback() {
+        assert_unsuccessful_candidates_preserve_cached_fallback(None);
+    }
+
+    #[test]
+    fn cached_installed_empty_candidates_do_not_evict_a_successful_fallback() {
+        assert_unsuccessful_candidates_preserve_cached_fallback(Some(Vec::new()));
+    }
+
+    #[test]
+    fn cached_installed_stale_metadata_observation_cannot_replace_a_newer_generation() {
+        // A newer observation may represent a rollback to an older mtime.
+        for (stale_modified, current_modified) in [(1, 2), (2, 1)] {
+            let cache = Mutex::new(Default::default());
+            let binary = PathBuf::from("fixture-codex");
+            thread::scope(|scope| {
+                let cache = &cache;
+                let binary = &binary;
+                let (observed_tx, observed_rx) = std::sync::mpsc::channel();
+                let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+                let stale = scope.spawn(move || {
+                    cached_installed_with(
+                        cache,
+                        [binary.clone()],
+                        |path| {
+                            assert!(
+                                cache.try_lock().is_ok(),
+                                "metadata must be read outside the lock"
+                            );
+                            let key = (path.to_path_buf(), stale_modified, 100);
+                            observed_tx.send(()).unwrap();
+                            // Pause after observing metadata, before the lookup
+                            // or reservation can take the cache mutex.
+                            resume_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                            Some(key)
+                        },
+                        |_| {
+                            assert!(cache.try_lock().is_ok());
+                            Some(installed_models("stale"))
+                        },
+                    )
+                });
+                observed_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                assert_eq!(
+                    cached_installed_with(
+                        cache,
+                        [binary.clone()],
+                        |path| Some((path.to_path_buf(), current_modified, 100)),
+                        |_| Some(installed_models("current")),
+                    ),
+                    installed_models("current")
+                );
+                resume_tx.send(()).unwrap();
+                assert_eq!(stale.join().unwrap(), installed_models("stale"));
+            });
+            let mut reloaded = false;
+            assert_eq!(
+                cached_installed_with(
+                    &cache,
+                    [binary],
+                    |path| Some((path.to_path_buf(), current_modified, 100)),
+                    |_| {
+                        reloaded = true;
+                        Some(installed_models("current"))
+                    },
+                ),
+                installed_models("current")
+            );
+            assert!(
+                !reloaded,
+                "stale metadata must not remove the newer catalog"
+            );
+            assert_eq!(cache.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn cached_installed_stale_completion_cannot_restore_an_older_generation() {
+        for newer in [None, Some(installed_models("current"))] {
+            let cache = Mutex::new(Default::default());
+            let binary = PathBuf::from("fixture-codex");
+            thread::scope(|scope| {
+                let cache = &cache;
+                let binary = &binary;
+                let (started_tx, started_rx) = std::sync::mpsc::channel();
+                let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+                let stale = scope.spawn(move || {
+                    cached_installed_with(
+                        cache,
+                        [binary.clone()],
+                        |path| Some((path.to_path_buf(), 1, 100)),
+                        |_| {
+                            started_tx.send(()).unwrap();
+                            resume_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                            Some(installed_models("stale"))
+                        },
+                    )
+                });
+                started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                assert_eq!(
+                    cached_installed_with(
+                        cache,
+                        [binary.clone()],
+                        |path| Some((path.to_path_buf(), 2, 100)),
+                        |_| newer.clone(),
+                    ),
+                    newer.clone().unwrap_or_default()
+                );
+                resume_tx.send(()).unwrap();
+                assert_eq!(stale.join().unwrap(), installed_models("stale"));
+            });
+            let mut reloaded = false;
+            assert_eq!(
+                cached_installed_with(
+                    &cache,
+                    [binary],
+                    |path| Some((path.to_path_buf(), 2, 100)),
+                    |_| {
+                        reloaded = true;
+                        Some(installed_models("current"))
+                    },
+                ),
+                installed_models("current")
+            );
+            assert_eq!(reloaded, newer.is_none());
+            assert_eq!(cache.lock().unwrap().len(), 1);
+        }
+    }
+
+    #[test]
+    fn cached_installed_stale_completion_cannot_resurrect_evicted_paths() {
+        for reinsert in [false, true] {
+            let cache = Mutex::new(Default::default());
+            let binary = PathBuf::from("fixture-codex");
+            thread::scope(|scope| {
+                let cache = &cache;
+                let binary = &binary;
+                let (started_tx, started_rx) = std::sync::mpsc::channel();
+                let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+                let stale = scope.spawn(move || {
+                    cached_installed_with(
+                        cache,
+                        [binary.clone()],
+                        |path| Some((path.to_path_buf(), 1, 100)),
+                        |_| {
+                            started_tx.send(()).unwrap();
+                            resume_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                            Some(installed_models("stale"))
+                        },
+                    )
+                });
+                started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                for index in 0..INSTALLED_CATALOG_MAX_PATHS {
+                    cached_installed_with(
+                        cache,
+                        [PathBuf::from(format!("other-codex-{index}"))],
+                        |path| Some((path.to_path_buf(), 1, 100)),
+                        |_| Some(installed_models("other")),
+                    );
+                }
+                if reinsert {
+                    assert_eq!(
+                        cached_installed_with(
+                            cache,
+                            [binary.clone()],
+                            |path| Some((path.to_path_buf(), 1, 100)),
+                            |_| Some(installed_models("current")),
+                        ),
+                        installed_models("current")
+                    );
+                }
+                resume_tx.send(()).unwrap();
+                assert_eq!(stale.join().unwrap(), installed_models("stale"));
+            });
+            assert_eq!(cache.lock().unwrap().len(), INSTALLED_CATALOG_MAX_PATHS);
+            let mut reloaded = false;
+            assert_eq!(
+                cached_installed_with(
+                    &cache,
+                    [binary],
+                    |path| Some((path.to_path_buf(), 1, 100)),
+                    |_| {
+                        reloaded = true;
+                        Some(installed_models("current"))
+                    },
+                ),
+                installed_models("current")
+            );
+            assert_eq!(reloaded, !reinsert);
+            assert_eq!(cache.lock().unwrap().len(), INSTALLED_CATALOG_MAX_PATHS);
+        }
+    }
+
+    #[test]
+    fn cached_installed_stale_reload_cannot_resurrect_an_evicted_successful_path() {
+        let cache = Mutex::new(Default::default());
+        let binary = PathBuf::from("fixture-codex");
+        cached_installed_with(
+            &cache,
+            [binary.clone()],
+            |path| Some((path.to_path_buf(), 1, 100)),
+            |_| Some(installed_models("original")),
+        );
+        for index in 1..INSTALLED_CATALOG_MAX_PATHS {
+            cached_installed_with(
+                &cache,
+                [PathBuf::from(format!("other-codex-{index}"))],
+                |path| Some((path.to_path_buf(), 1, 100)),
+                |_| Some(installed_models("other")),
+            );
+        }
+        thread::scope(|scope| {
+            let cache = &cache;
+            let binary = &binary;
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+            let stale = scope.spawn(move || {
+                cached_installed_with(
+                    cache,
+                    [binary.clone()],
+                    |path| Some((path.to_path_buf(), 2, 100)),
+                    |_| {
+                        assert!(cache.try_lock().is_ok());
+                        started_tx.send(()).unwrap();
+                        resume_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                        Some(installed_models("stale"))
+                    },
+                )
+            });
+            started_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+            cached_installed_with(
+                cache,
+                [PathBuf::from(format!(
+                    "other-codex-{INSTALLED_CATALOG_MAX_PATHS}"
+                ))],
+                |path| Some((path.to_path_buf(), 1, 100)),
+                |_| Some(installed_models("other")),
+            );
+            resume_tx.send(()).unwrap();
+            assert_eq!(stale.join().unwrap(), installed_models("stale"));
+        });
+        assert_eq!(cache.lock().unwrap().len(), INSTALLED_CATALOG_MAX_PATHS);
+        for index in 1..=INSTALLED_CATALOG_MAX_PATHS {
+            assert_eq!(
+                cached_installed_with(
+                    &cache,
+                    [PathBuf::from(format!("other-codex-{index}"))],
+                    |path| Some((path.to_path_buf(), 1, 100)),
+                    |_| panic!("a stale reload must not evict a newer successful catalog"),
+                ),
+                installed_models("other")
+            );
+        }
+        let mut reloaded = false;
+        assert_eq!(
+            cached_installed_with(
+                &cache,
+                [binary],
+                |path| Some((path.to_path_buf(), 2, 100)),
+                |_| {
+                    reloaded = true;
+                    Some(installed_models("current"))
+                },
+            ),
+            installed_models("current")
+        );
+        assert!(
+            reloaded,
+            "the stale reload must not resurrect its evicted path"
+        );
+        assert_eq!(cache.lock().unwrap().len(), INSTALLED_CATALOG_MAX_PATHS);
     }
 
     #[test]

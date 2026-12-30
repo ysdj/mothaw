@@ -987,6 +987,9 @@ fn vision_from_payload(value: &Value) -> Option<bool> {
 
 pub(crate) fn video_from_payload(value: &Value) -> bool {
     if value["generates_video"] == true
+        || value["supported_endpoint_types"]
+            .as_array()
+            .is_some_and(|endpoints| endpoints.iter().any(|endpoint| endpoint == "video-create"))
         || value["type"]
             .as_str()
             .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("video"))
@@ -1116,8 +1119,9 @@ pub(crate) fn image_metadata_from_payload(value: &Value) -> Option<Value> {
     }
     let architecture = &value["architecture"];
     let modalities = &value["modalities"];
-    let outputs = architecture
+    let outputs = value
         .get("output_modalities")
+        .or_else(|| architecture.get("output_modalities"))
         .or_else(|| modalities.get("output"))
         .and_then(Value::as_array)
         .cloned()
@@ -1125,12 +1129,55 @@ pub(crate) fn image_metadata_from_payload(value: &Value) -> Option<Value> {
     let is_image = value["type"]
         .as_str()
         .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("image"))
-        || outputs.iter().any(|item| item == "image")
+        || value["supported_endpoint_types"]
+            .as_array()
+            .is_some_and(|endpoints| {
+                endpoints
+                    .iter()
+                    .any(|endpoint| endpoint == "image-generation")
+            })
+        || outputs.iter().any(|item| {
+            item.get("type")
+                .unwrap_or(item)
+                .as_str()
+                .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("image"))
+        })
         || architecture["modality"]
             .as_str()
             .and_then(|modality| modality.rsplit("->").next())
             .is_some_and(|tail| tail.to_ascii_lowercase().contains("image"));
     is_image.then(|| image_metadata_contract(value))
+}
+
+/// Only output modalities and explicit generation declarations identify task
+/// models. Input vision/audio support alone leaves a chat model eligible.
+pub(crate) fn declared_generation_kind(value: &Value) -> (bool, bool, bool) {
+    let kind = value["type"].as_str().unwrap_or_default().trim();
+    let image = image_metadata_from_payload(value).is_some();
+    let video = video_from_payload(value);
+    let mut audio = kind.eq_ignore_ascii_case("audio");
+    for outputs in [
+        value.get("output_modalities"),
+        value["architecture"].get("output_modalities"),
+        value["modalities"].get("output"),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(Value::as_array)
+    {
+        let declares = |modality: &str| {
+            outputs.iter().any(|item| {
+                item.get("type")
+                    .unwrap_or(item)
+                    .as_str()
+                    .is_some_and(|kind| kind.trim().eq_ignore_ascii_case(modality))
+            })
+        };
+        if !declares("text") {
+            audio |= declares("audio");
+        }
+    }
+    (image || video, video, audio)
 }
 
 fn pi_reasoning_level(value: &str) -> Option<&'static str> {
@@ -1347,14 +1394,15 @@ fn wan_video_family(name: &str) -> bool {
                 continue;
             }
         }
-        if !name[index..].starts_with(SUFFIX) {
-            continue;
-        }
-        index += SUFFIX.len();
-        if family_boundary(name.get(index).copied(), FamilyBoundary::Compact)
-            || separated_version && name.get(index) == Some(&b'(')
-        {
-            return true;
+        for suffix in [SUFFIX, b"-per-second".as_slice()] {
+            if name[index..].starts_with(suffix) {
+                let end = index + suffix.len();
+                if family_boundary(name.get(end).copied(), FamilyBoundary::Compact)
+                    || separated_version && name.get(end) == Some(&b'(')
+                {
+                    return true;
+                }
+            }
         }
     }
     false
@@ -1396,6 +1444,8 @@ fn name_states_generation(value: &str, modality: GenerationModality) -> bool {
     candidates.iter().any(|candidate| match modality {
         GenerationModality::Image => [
             "gpt-image",
+            "image2.6",
+            "seedream",
             "grok-imagine-image",
             "nano-banana",
             "museimage",
@@ -1426,11 +1476,13 @@ fn name_states_generation(value: &str, modality: GenerationModality) -> bool {
                 ("kling", FamilyBoundary::Compact),
                 ("grok-imagine-video", FamilyBoundary::Compact),
                 ("happywan", FamilyBoundary::Punctuation),
+                ("happywanprime", FamilyBoundary::Compact),
                 ("sora", FamilyBoundary::Compact),
                 ("veo", FamilyBoundary::Compact),
                 ("hailuo", FamilyBoundary::Compact),
                 ("cogvideo", FamilyBoundary::Compact),
                 ("pixverse", FamilyBoundary::Extended),
+                ("pixversev", FamilyBoundary::Compact),
                 ("video-upscale", FamilyBoundary::Extended),
                 ("videoupscale", FamilyBoundary::Extended),
             ]
@@ -1440,9 +1492,16 @@ fn name_states_generation(value: &str, modality: GenerationModality) -> bool {
                 || kk_muse_family(candidate)
                 || wan_video_family(candidate)
         }
-        GenerationModality::Audio => ["seedaudio", "seed-audio", "seed_audio"]
-            .iter()
-            .any(|family| bounded_family(candidate, family, FamilyBoundary::Extended)),
+        GenerationModality::Audio => [
+            "seedaudio",
+            "seed-audio",
+            "seed_audio",
+            "muse-audio",
+            "muse_audio",
+            "museaudio",
+        ]
+        .iter()
+        .any(|family| bounded_family(candidate, family, FamilyBoundary::Extended)),
     })
 }
 
@@ -4570,11 +4629,11 @@ mod tests {
             "seedaudiobench-1",
             GenerationModality::Audio
         ));
-        assert!(!name_states_generation(
+        assert!(name_states_generation(
             "muse_audio-2",
             GenerationModality::Audio
         ));
-        assert!(!name_states_generation(
+        assert!(name_states_generation(
             "seedream-5-5",
             GenerationModality::Image
         ));
@@ -4588,6 +4647,8 @@ mod tests {
             "flux-3",
             "flux-3-klein",
             "midjourney-v8.2",
+            "image2.6-pro",
+            "openai/image2.6-pro",
         ] {
             assert_eq!(
                 generation_kind_by_name(name),
@@ -4601,6 +4662,14 @@ mod tests {
             "wan-3.0-video(1080p)(3-15s)",
             "C10-videoUpscale-2K",
             "openai/C10-videoUpscale-2K",
+            "MF-B-HappyWanPrime",
+            "QH-D-HappyWanPrime",
+            "QH-E-HappyWanPrime",
+            "QH-F-HappyWanPrime",
+            "QK-C-HappyWanPrime",
+            "QJ-PixVerseV7",
+            "openai/QJ-PixVerseV7",
+            "wan-3.0-per-second",
         ] {
             assert_eq!(
                 generation_kind_by_name(name),
@@ -4613,6 +4682,84 @@ mod tests {
             generation_kind_by_name("mini-fluxion-chat"),
             (false, false, false)
         );
+        for name in [
+            "notHappyWanPrime",
+            "HappyWanPrimer",
+            "PixVerseVision",
+            "wan-3.0-per-secondly",
+        ] {
+            assert_eq!(
+                generation_kind_by_name(name),
+                (false, false, false),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn generation_metadata_uses_outputs_and_ignores_free_text() {
+        for (metadata, expected) in [
+            (json!({"type":"image"}), (true, false, false)),
+            (
+                json!({"supported_endpoint_types":["openai", "image-generation"]}),
+                (true, false, false),
+            ),
+            (json!({"output_modalities":["image"]}), (true, false, false)),
+            (
+                json!({"output_modalities":[{"type":"IMAGE"}]}),
+                (true, false, false),
+            ),
+            (
+                json!({"architecture":{"output_modalities":["video"]}}),
+                (true, true, false),
+            ),
+            (
+                json!({"supported_endpoint_types":["openai", "video-create", "task-query", "content"]}),
+                (true, true, false),
+            ),
+            (
+                json!({"supported_endpoint_types":["openai"]}),
+                (false, false, false),
+            ),
+            (
+                json!({"modalities":{"output":["audio"]}}),
+                (false, false, true),
+            ),
+            (
+                json!({"description":"支持: 视频 | 分辨率: 720p"}),
+                (false, false, false),
+            ),
+            (
+                json!({"description":"支持：图片 | 分辨率: 2K"}),
+                (false, false, false),
+            ),
+            (
+                json!({"description":"支持: 音频 | 模式: voice_video"}),
+                (false, false, false),
+            ),
+            (
+                json!({"input_modalities":["text", "image", "audio", "video"],"output_modalities":["text"]}),
+                (false, false, false),
+            ),
+            (
+                json!({"input_modalities":["text", "audio"],"output_modalities":["text", "audio"]}),
+                (false, false, false),
+            ),
+            (
+                json!({"supports_vision":true,"supports_audio":true}),
+                (false, false, false),
+            ),
+            (
+                json!({"description":"支持: 视频理解 | 图像输入"}),
+                (false, false, false),
+            ),
+            (
+                json!({"remark":"支持: 视频", "x-young-router-note":"支持: 图片", "description":"支持: 音频"}),
+                (false, false, false),
+            ),
+        ] {
+            assert_eq!(declared_generation_kind(&metadata), expected, "{metadata}");
+        }
     }
 
     #[test]

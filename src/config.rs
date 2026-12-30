@@ -47,6 +47,7 @@ pub struct Route {
     pub retry_order: Option<f64>,
     pub context: Option<u64>,
     pub info: Value,
+    pub(crate) model_mode: Option<ModelMode>,
     pub wire: Wire,
     pub fixed: bool,
     pub(crate) media: AtomicU8,
@@ -119,19 +120,6 @@ pub(crate) fn normalized_model_name(value: &str) -> String {
     normalized
 }
 
-fn contains_family(name: &str, family: &str) -> bool {
-    name.match_indices(family).any(|(start, matched)| {
-        let before = name[..start]
-            .chars()
-            .next_back()
-            .is_none_or(|character| !character.is_ascii_alphanumeric());
-        let after = name[start + matched.len()..]
-            .chars()
-            .next()
-            .is_none_or(|character| !character.is_ascii_alphabetic());
-        before && after
-    })
-}
 #[derive(Default)]
 pub struct Health {
     pub thinking: crate::thinking::Memory,
@@ -255,6 +243,23 @@ pub(crate) enum ModelMode {
 }
 
 impl ModelMode {
+    pub(crate) fn declared(info: &Value, params: &Value) -> Option<Self> {
+        Self::parse(text(&info["mode"]))
+            .or_else(|| Self::parse(text(&params["mode"])))
+            .or_else(|| {
+                let (image, video, audio) = crate::model_contexts::declared_generation_kind(info);
+                if video {
+                    Some(Self::Video)
+                } else if audio {
+                    Some(Self::Audio)
+                } else if image {
+                    Some(Self::Image)
+                } else {
+                    None
+                }
+            })
+    }
+
     pub(crate) fn parse(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
             "chat" | "completion" | "responses" => Some(Self::Chat),
@@ -446,6 +451,19 @@ fn normalize_provider_auth(provider: &mut Value) -> Result<ProviderAuthNormaliza
     })
 }
 
+pub(crate) fn migrate_model_descriptions(models: &mut [Value]) -> bool {
+    let mut changed = false;
+    for model in models {
+        if let Some(info) = model.get_mut("model_info").and_then(Value::as_object_mut)
+            && let Some(description) = info.remove("x-young-router-note")
+        {
+            info.entry("description").or_insert(description);
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn normalize_provider_document(doc: &mut Value) -> Result<bool> {
     let mut changed = false;
     if let Some(providers) = doc.get_mut("providers") {
@@ -479,6 +497,7 @@ fn normalize_provider_document(doc: &mut Value) -> Result<bool> {
         }
     }
     if let Some(Value::Array(models)) = doc.get_mut("model_list") {
+        changed |= migrate_model_descriptions(models);
         for model in models {
             let Some(params) = model.get_mut("litellm_params") else {
                 continue;
@@ -833,62 +852,16 @@ impl Config {
                         .flatten()
                 })
                 .unwrap_or("");
-            let lower = normalized_model_name(&upstream);
-            let video_family = [
-                "seedance",
-                "happywan",
-                "magi",
-                "vidu",
-                "kling",
-                "grok-imagine-video",
-                "muse-video",
-                "musevideo",
-                "muse-podcast",
-                "sora",
-                "veo",
-                "hailuo",
-                "cogvideo",
-                "gemini-omni",
-                "omni-fast",
-                "omni-v2v",
-            ]
-            .iter()
-            .any(|family| contains_family(&lower, family))
-                || crate::model_contexts::minimax_h3_video(&upstream);
-            let image_family = [
-                "seedream",
-                "nano-banana",
-                "gpt-image",
-                "dall-e",
-                "imagen",
-                "grok-imagine-image",
-                "flux-image",
-                "muse-image",
-            ]
-            .iter()
-            .any(|family| contains_family(&lower, family));
-            let audio_family = ["seed-audio", "muse-audio"]
-                .iter()
-                .any(|family| contains_family(&lower, family));
-            let (named_image, named_video, named_audio) =
-                crate::model_contexts::generation_kind_by_name(&upstream);
-            let (image, video, audio) = if let Some(mode) = ModelMode::parse(text(&info["mode"])) {
+            let model_mode = ModelMode::declared(&info, params);
+            let (image, video, audio) = if let Some(mode) = model_mode {
                 mode.media_kind()
             } else {
-                let video = video_family
-                    || named_video
-                    || params["mode"] == "video_generation"
-                    || info["mode"] == "video_generation";
-                let image = image_family
-                    || named_image
-                    || params["mode"] == "image_generation"
-                    || info["mode"] == "image_generation"
-                    || video;
-                let audio = audio_family
-                    || named_audio
-                    || params["mode"] == "audio_generation"
-                    || info["mode"] == "audio_generation";
-                (image, video, audio)
+                let (image, video, audio) =
+                    crate::model_contexts::generation_kind_by_name(&upstream);
+                let (public_image, public_video, public_audio) =
+                    crate::model_contexts::generation_kind_by_name(&name);
+                let video = video || public_video;
+                (image || public_image || video, video, audio || public_audio)
             };
             media_bases.insert(id.clone(), (image, video, audio));
             let inferred_surface = crate::providers::inferred_surface(model);
@@ -977,6 +950,7 @@ impl Config {
                 name: name.into(),
                 stored_model: model.into(),
                 custom_provider: text(&params["custom_llm_provider"]).to_owned(),
+                model_mode,
                 upstream: upstream.into(),
                 gate_model,
                 base: base.trim_end_matches('/').into(),
@@ -1045,7 +1019,7 @@ impl Config {
                 route.video(),
                 route.audio,
             ));
-            if ModelMode::parse(text(&route.info["mode"])).is_some() {
+            if route.model_mode.is_some() {
                 route.media.store(
                     u8::from(base_image) | (u8::from(base_video) << 1),
                     Ordering::Relaxed,
@@ -1734,6 +1708,34 @@ model_list:
             draft.doc["providers"]["ofm"][PROVIDER_AUTH_KEY]["kind"],
             "our_free_model_login"
         );
+    }
+
+    #[test]
+    fn legacy_route_notes_migrate_to_public_descriptions_without_exposing_remarks() {
+        let raw = r#"
+general_settings: {master_key: client}
+providers:
+  demo: {api_base: https://example.test/v1}
+model_list:
+  - model_name: Alpha
+    litellm_params: {model: openai/alpha}
+    model_info: {id: a1b2c3d4, provider: demo, x-young-router-note: Public description, remark: Private remark}
+"#;
+        let config = Config::parse(raw).unwrap();
+        assert!(config.provider_metadata_normalized);
+        let info = &config.doc["model_list"][0]["model_info"];
+        assert_eq!(info["description"], "Public description");
+        assert_eq!(info["remark"], "Private remark");
+        assert!(info.get("x-young-router-note").is_none());
+        let listing = config.listing("/v1/models", false, false);
+        let row = listing["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == "Alpha")
+            .unwrap();
+        assert_eq!(row["description"], "Public description");
+        assert!(row.get("remark").is_none());
     }
 
     #[test]

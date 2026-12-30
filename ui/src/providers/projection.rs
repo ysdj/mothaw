@@ -608,9 +608,6 @@ pub(super) fn model_multiplier(
     slots: &[KeySlot],
     rows: &[ProvidedRow],
 ) -> Option<f64> {
-    if text(&model["order_mode"]) != "relay_multiplier" {
-        return None;
-    }
     let slot = model_slot(model, slots)?;
     let row = slot_for_row(slot, rows)?;
     row.multiplier

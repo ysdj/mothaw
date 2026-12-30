@@ -764,7 +764,7 @@ mod tests {
         let row = |id: &str, note: Option<&str>| {
             let mut model_info = json!({"id": id});
             if let Some(note) = note {
-                model_info["x-young-router-note"] = json!(note);
+                model_info["description"] = json!(note);
             }
             json!({"model_info": model_info})
         };
@@ -774,12 +774,9 @@ mod tests {
         let merged = merge_value(Some(&base), Some(&ours), Some(&theirs))
             .unwrap()
             .unwrap();
+        assert_eq!(merged["model_list"][0]["model_info"]["description"], "here");
         assert_eq!(
-            merged["model_list"][0]["model_info"]["x-young-router-note"],
-            "here"
-        );
-        assert_eq!(
-            merged["model_list"][1]["model_info"]["x-young-router-note"],
+            merged["model_list"][1]["model_info"]["description"],
             "there"
         );
 

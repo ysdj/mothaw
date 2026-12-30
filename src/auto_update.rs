@@ -1054,7 +1054,7 @@ mod platform {
         fn helper_arguments_are_parsed_only_for_the_exact_private_contract() {
             let id = Uuid::new_v4();
             let args = vec![
-                OsString::from("young-router-rust"),
+                OsString::from("young-router"),
                 OsString::from("--install-stable-update"),
                 OsString::from(id.to_string()),
                 OsString::from("42"),

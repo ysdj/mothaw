@@ -776,7 +776,11 @@ pub(super) async fn fetch_with_headers(
     ))
 }
 
-pub(super) async fn fetch_pending(app: &App, pending: &Value) -> Result<Value, Failure> {
+pub(super) async fn fetch_pending(
+    app: &App,
+    session: &str,
+    pending: &Value,
+) -> Result<Value, Failure> {
     let object = pending
         .as_object()
         .ok_or(("domain_error", "The staged provider is unavailable"))?;
@@ -803,7 +807,7 @@ pub(super) async fn fetch_pending(app: &App, pending: &Value) -> Result<Value, F
             .core
             .lock()
             .map_err(|_| ("core_error", "Core unavailable"))?;
-        core.pending_provider_credential(token, Some(&key_name))?
+        core.pending_provider_credential(session, token, Some(&key_name))?
             .ok_or(("domain_error", "The staged API key has no value"))?
     };
     let credential = resolve(credential.trim())?;

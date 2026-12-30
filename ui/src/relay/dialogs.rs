@@ -79,25 +79,19 @@ impl Dialog {
                         let cancel_label = if english { "Cancel" } else { "取消" };
                         ui.add_space(10.);
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if crate::providers::native_primary_button(
-                                ui,
-                                submit,
-                                valid && !dirty && !busy,
-                                busy,
-                            )
-                            .clicked()
+                            if crate::kit::Button::primary(submit)
+                                .enabled(valid && !dirty && !busy)
+                                .busy(busy)
+                                .show(ui)
+                                .clicked()
                             {
                                 *request = self.submit();
                             }
                             ui.add_space(6.);
-                            cancel = crate::providers::native_compact_button(
-                                ui,
-                                cancel_label,
-                                crate::providers::native_tight_button_width(ui, cancel_label),
-                                !busy,
-                                13.,
-                            )
-                            .clicked();
+                            cancel = crate::kit::Button::secondary(cancel_label)
+                                .enabled(!busy)
+                                .show(ui)
+                                .clicked();
                         });
                     });
                     if busy {

@@ -6,6 +6,59 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub(super) const REASONING_TEXT_PLACEHOLDER: &str = "[reasoning text unavailable]";
 pub(super) const REQUIREMENT_TTL_SECONDS: f64 = 6.0 * 3600.0;
 
+/// Request-local operations, never a translated deployment request. Apply on the
+/// source history and again on the target: conversion can discard reasoning
+/// items, while encrypted/agent items must be repaired before that conversion.
+#[derive(Default)]
+pub(super) struct HistoryRepairs {
+    pub strip_encrypted: bool,
+    pub bridge_agent_items: bool,
+    pub reasoning_text: Option<bool>,
+    pub blank_signatures: bool,
+}
+
+impl HistoryRepairs {
+    pub(super) fn apply(&self, body: &mut Value) {
+        if self.strip_encrypted
+            && let Some(repaired) = with_encrypted_replay_stripped(body)
+        {
+            *body = repaired.body;
+        }
+        if self.bridge_agent_items
+            && let Some(repaired) = with_agent_message_items_as_user_messages(body)
+        {
+            *body = repaired.body;
+        }
+        if let Some(include_text_turns) = self.reasoning_text
+            && let Some(repaired) = with_reasoning_text_replay(body, include_text_turns)
+        {
+            *body = repaired;
+        }
+        if self.blank_signatures
+            && let Some(repaired) =
+                super::thinking_signature_replay::with_blanked_thinking_signatures(body)
+        {
+            *body = repaired;
+        }
+    }
+}
+
+/// Only this deployment and wire may reuse the body or learn from its retry.
+/// Keeping one entry per wire also bounds retries when a wire is revisited.
+#[derive(Default)]
+pub(super) struct RetryState {
+    pub body: Option<Value>,
+    pub reasoning_replay_retried: bool,
+    pub reasoning_replay_error_logged: bool,
+    pub thinking_signature_retried: bool,
+    pub thinking_signature_error_logged: bool,
+    pub function_tool_schema_compat_retried: bool,
+    pub function_tool_schema_compat_retry_error_logged: bool,
+    pub xhigh_reasoning_compat_retried: bool,
+    pub xhigh_reasoning_compat_retry_error_logged: bool,
+    pub xhigh_reasoning_compat_original_exception: Option<Value>,
+}
+
 fn now() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

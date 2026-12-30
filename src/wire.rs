@@ -571,6 +571,10 @@ pub fn translate(body: &Value, src: Wire, dst: Wire, model: &str) -> Value {
                 _ => continue,
             };
             if let Some(obj) = f.as_object_mut() {
+                // Messages tool discovery does not provide a hosted Responses search tool.
+                if src == Wire::Messages {
+                    obj.remove("defer_loading");
+                }
                 obj.remove("type");
                 if let Some(schema) = obj.remove("input_schema") {
                     obj.insert("parameters".into(), schema);
@@ -803,7 +807,7 @@ pub fn translate(body: &Value, src: Wire, dst: Wire, model: &str) -> Value {
                 let mut calls = vec![];
                 let mut content = vec![];
                 for block in blocks {
-                    match block["type"].as_str(){Some("tool_use")=>calls.push(json!({"type":"function","id":block["id"],"function":{"name":block["name"],"arguments":block["input"].to_string()}})),Some("tool_result")=>{if !content.is_empty(){msgs.push(json!({"role":m["role"],"content":parts(Value::Array(std::mem::take(&mut content)),dst,"user")}))}msgs.push(json!({"role":"tool","tool_call_id":block["tool_use_id"],"content":parts(block["content"].clone(),dst,"tool")}))},_=>content.push(block.clone())}
+                    match block["type"].as_str(){Some("thinking" | "redacted_thinking")=>{},Some("tool_use")=>calls.push(json!({"type":"function","id":block["id"],"function":{"name":block["name"],"arguments":block["input"].to_string()}})),Some("tool_result")=>{if !content.is_empty(){msgs.push(json!({"role":m["role"],"content":parts(Value::Array(std::mem::take(&mut content)),dst,"user")}))}msgs.push(json!({"role":"tool","tool_call_id":block["tool_use_id"],"content":parts(block["content"].clone(),dst,"tool")}))},_=>content.push(block.clone())}
                 }
                 if !content.is_empty() || !calls.is_empty() {
                     let mut msg = json!({"role":m["role"],"content":if content.is_empty(){Value::Null}else{parts(content.into(),dst,"user")}});
@@ -823,6 +827,12 @@ pub fn translate(body: &Value, src: Wire, dst: Wire, model: &str) -> Value {
 fn parts(mut content: Value, dst: Wire, role: &str) -> Value {
     if let Some(blocks) = content.as_array_mut() {
         for b in blocks {
+            if dst != Wire::Messages
+                && b["type"] == "tool_reference"
+                && let Some(name) = b["tool_name"].as_str()
+            {
+                *b = json!({"type":"text","text":format!("Available tool: {name}")});
+            }
             match b["type"].as_str() {
                 Some("text" | "input_text" | "output_text") => {
                     if dst == Wire::Responses
@@ -1177,6 +1187,94 @@ mod tests {
         assert_eq!(
             chat["messages"][1]["content"][0]["cache_control"]["type"],
             "ephemeral"
+        );
+    }
+    #[test]
+    fn messages_history_thinking_is_not_sent_to_other_protocols() {
+        let body = json!({
+            "model":"public","max_tokens":64,
+            "messages":[
+                {"role":"user","content":"check"},
+                {"role":"assistant","content":[{"type":"thinking","thinking":"prior reasoning","signature":"signed"}]},
+                {"role":"assistant","content":[
+                    {"type":"thinking","thinking":"prior reasoning","signature":"signed"},
+                    {"type":"redacted_thinking","data":"opaque"},
+                    {"type":"text","text":"checking"},
+                    {"type":"tool_use","id":"call_1","name":"check","input":{"thinking":"argument"}}
+                ]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"done"}]}
+            ]
+        });
+        let chat = translate(&body, Wire::Messages, Wire::Chat, "upstream");
+        assert_eq!(chat["messages"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            chat["messages"][1]["content"],
+            json!([{"type":"text","text":"checking"}])
+        );
+        assert_eq!(
+            chat["messages"][1]["tool_calls"][0]["function"]["arguments"],
+            r#"{"thinking":"argument"}"#
+        );
+        assert_eq!(chat["messages"][2]["content"], "done");
+        let responses = translate(&body, Wire::Messages, Wire::Responses, "upstream");
+        assert_eq!(responses["input"].as_array().unwrap().len(), 4);
+        assert_eq!(
+            responses["input"][1]["content"],
+            json!([{"type":"output_text","text":"checking"}])
+        );
+        assert_eq!(responses["input"][2]["type"], "function_call");
+        assert_eq!(
+            responses["input"][2]["arguments"],
+            r#"{"thinking":"argument"}"#
+        );
+        assert_eq!(responses["input"][3]["type"], "function_call_output");
+        assert_eq!(responses["input"][3]["output"], "done");
+        assert_eq!(
+            translate(&body, Wire::Messages, Wire::Messages, "public"),
+            body
+        );
+    }
+    #[test]
+    fn messages_tool_references_become_text_for_other_protocols() {
+        let body = json!({
+            "model":"public","max_tokens":64,
+            "tools":[
+                {"name":"ToolSearch","input_schema":{"type":"object"}},
+                {"name":"SendMessage","input_schema":{"type":"object"},"defer_loading":true}
+            ],
+            "messages":[
+                {"role":"user","content":"load messaging tools"},
+                {"role":"assistant","content":[{"type":"tool_use","id":"search_1","name":"ToolSearch","input":{"query":"messaging"}}]},
+                {"role":"user","content":[{"type":"tool_result","tool_use_id":"search_1","content":[
+                    {"type":"text","text":"Loaded tools"},
+                    {"type":"tool_reference","tool_name":"SendMessage"},
+                    {"type":"tool_reference","tool_name":"mcp__desktop__inspect"}
+                ]}]}
+            ]
+        });
+        let chat = translate(&body, Wire::Messages, Wire::Chat, "upstream");
+        assert_eq!(
+            chat["messages"][2]["content"],
+            json!([
+                {"type":"text","text":"Loaded tools"},
+                {"type":"text","text":"Available tool: SendMessage"},
+                {"type":"text","text":"Available tool: mcp__desktop__inspect"}
+            ])
+        );
+        let responses = translate(&body, Wire::Messages, Wire::Responses, "upstream");
+        assert_eq!(
+            responses["input"][2]["output"],
+            json!([
+                {"type":"input_text","text":"Loaded tools"},
+                {"type":"input_text","text":"Available tool: SendMessage"},
+                {"type":"input_text","text":"Available tool: mcp__desktop__inspect"}
+            ])
+        );
+        assert_eq!(responses["tools"][1]["name"], "SendMessage");
+        assert!(responses["tools"][1].get("defer_loading").is_none());
+        assert_eq!(
+            translate(&body, Wire::Messages, Wire::Messages, "public"),
+            body
         );
     }
     #[test]

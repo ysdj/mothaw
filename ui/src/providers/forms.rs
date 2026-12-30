@@ -73,15 +73,14 @@ impl Editor {
                     ui.label(t(english, "正在保存…", "Saving…"));
                     return;
                 }
-                use shadcn_egui::components::button::{Button, ButtonVariant};
-                if ui
-                    .add(Button::new(t(english, "关闭", "Close")).variant(ButtonVariant::Outline))
+                if crate::kit::Button::secondary(t(english, "关闭", "Close"))
+                    .show(ui)
                     .clicked()
                 {
                     close = true;
                 }
-                if ui
-                    .add(Button::new(t(english, "保存并关闭", "Save and close")))
+                if crate::kit::Button::primary(t(english, "保存并关闭", "Save and close"))
+                    .show(ui)
                     .clicked()
                 {
                     self.form.save.error = None;
@@ -145,7 +144,7 @@ impl PublicEditor {
         if !self.context.trim().is_empty() {
             payload["max_input_tokens"] = context(&self.context, api.english())?;
         }
-        Ok(api.dispatch(DOMAIN, "public.model_patch", payload))
+        Ok(api.dispatch_live("public.model_patch", payload))
     }
 }
 
@@ -168,7 +167,6 @@ pub(super) struct Confirm {
     prompt: String,
     confirm_label: Option<String>,
     cancel_label: Option<String>,
-    destructive: Option<bool>,
     domain: &'static str,
     pub(super) action: &'static str,
     payload: Value,
@@ -190,7 +188,6 @@ impl Confirm {
             prompt,
             confirm_label: None,
             cancel_label: None,
-            destructive: None,
             domain: DOMAIN,
             action,
             payload,
@@ -201,7 +198,6 @@ impl Confirm {
         title: String,
         message: String,
         confirm_label: String,
-        destructive: bool,
         action: &'static str,
         payload: Value,
     ) -> Self {
@@ -210,20 +206,17 @@ impl Confirm {
             prompt: message,
             confirm_label: Some(confirm_label),
             cancel_label: None,
-            destructive: Some(destructive),
             domain: "relay_accounts",
             action,
             payload,
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn with_details(
         title: String,
         message: String,
         confirm_label: String,
         cancel_label: String,
-        destructive: bool,
         action: &'static str,
         payload: Value,
     ) -> Self {
@@ -232,7 +225,6 @@ impl Confirm {
             prompt: message,
             confirm_label: Some(confirm_label),
             cancel_label: Some(cancel_label),
-            destructive: Some(destructive),
             domain: DOMAIN,
             action,
             payload,
@@ -241,9 +233,6 @@ impl Confirm {
 
     pub(super) fn show(&mut self, ctx: &egui::Context, api: &mut Api) -> (bool, Option<u64>) {
         let english = api.english();
-        let destructive = self
-            .destructive
-            .unwrap_or_else(|| self.action.contains("delete") || self.action.contains("remove"));
         let title = self.title.clone().unwrap_or_else(|| {
             let (zh, en) = match self.action {
                 "model.delete" => ("删除路由?", "Delete route?"),
@@ -256,14 +245,10 @@ impl Confirm {
             };
             if english { en } else { zh }.to_owned()
         });
-        let confirm_label = self.confirm_label.clone().unwrap_or_else(|| {
-            if destructive {
-                t(english, "删除", "Delete")
-            } else {
-                t(english, "确认", "Confirm")
-            }
-            .to_owned()
-        });
+        let confirm_label = self
+            .confirm_label
+            .clone()
+            .unwrap_or_else(|| t(english, "删除", "Delete").to_owned());
         let cancel_label = self
             .cancel_label
             .clone()
@@ -287,20 +272,28 @@ impl Confirm {
                     ui.add(egui::Label::new(egui::RichText::new(&message).size(13.)).wrap());
                     ui.add_space(11.);
                 }
-                let answer = decision_buttons(ui, &cancel_label, &confirm_label, !destructive);
-                if answer == DecisionResult::Open
-                    && ui.input(|input| input.key_pressed(egui::Key::Enter))
-                {
-                    DecisionResult::Confirm
-                } else {
-                    answer
-                }
+                decision_buttons(
+                    ui,
+                    &cancel_label,
+                    &confirm_label,
+                    crate::kit::DecisionKind::Destructive,
+                )
             },
         );
         match result {
             DecisionResult::Confirm => (
                 false,
-                Some(api.dispatch(self.domain, self.action, self.payload.take())),
+                Some(match (self.domain, self.action) {
+                    (
+                        DOMAIN,
+                        "public.model_delete"
+                        | "model.delete"
+                        | "model.delete_many"
+                        | "provider.key_delete",
+                    ) => api.dispatch_live(self.action, self.payload.take()),
+                    // Relay operations and provider sign-out have separate owners.
+                    _ => api.dispatch(self.domain, self.action, self.payload.take()),
+                }),
             ),
             DecisionResult::Cancel => (false, None),
             DecisionResult::Open => (true, None),
@@ -315,7 +308,7 @@ impl Confirm {
 fn confirmation_panel_size(ctx: &egui::Context, title: &str, message: &str) -> egui::Vec2 {
     const INSET: f32 = 20.;
     const GAP: f32 = 11.;
-    const ANSWER_HEIGHT: f32 = 28.;
+    const ANSWER_HEIGHT: f32 = crate::kit::ANSWER_HEIGHT;
     const MIN_TEXT_WIDTH: f32 = 220.;
     const MAX_TEXT_WIDTH: f32 = 380.;
     const MAX_TITLE_HEIGHT: f32 = 44.;

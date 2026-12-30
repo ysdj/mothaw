@@ -97,13 +97,18 @@ pub(super) fn upstream_relay_capacity(lower: &str) -> bool {
 }
 
 pub(super) fn upstream_channel_refused(lower: &str) -> bool {
-    contains_any(
-        lower,
-        &[
-            "upstream access forbidden",
-            "upstream authentication failed",
-        ],
-    )
+    let opaque_upstream_refusal = serde_json::from_str::<serde_json::Value>(lower)
+        .ok()
+        .and_then(|body| body["error"]["message"].as_str().map(str::to_owned))
+        .is_some_and(|message| message.trim() == "upstream error: 400");
+    opaque_upstream_refusal
+        || contains_any(
+            lower,
+            &[
+                "upstream access forbidden",
+                "upstream authentication failed",
+            ],
+        )
 }
 
 pub(super) fn upstream_queue_wait(lower: &str) -> bool {
@@ -639,7 +644,12 @@ pub(super) fn trace_reason(status: u16, bytes: &[u8]) -> String {
     {
         return "invalid-audio-data".to_owned();
     }
-    if matches!(status, 400 | 422) && lower.contains("could not be processed by the model") {
+    if matches!(status, 400 | 422)
+        && (lower.contains("could not be processed by the model")
+            || lower.contains(
+                "the request could not be processed. please review your input and try again.",
+            ))
+    {
         return "upstream-request-unprocessable".to_owned();
     }
     if upstream_input_modality_unsupported(status, &lower) {
@@ -734,6 +744,17 @@ mod tests {
 
     #[test]
     fn route_owned_refusals_get_their_original_reasons() {
+        assert_eq!(
+            trace_reason(400, br#"{"type":"error","error":{"type":"invalid_request_error","message":"Upstream error: 400"}}"#),
+            "upstream-channel-refused"
+        );
+        assert_eq!(
+            trace_reason(
+                400,
+                br#"{"error":{"type":"invalid_request_error","message":"max_tokens is required"}}"#
+            ),
+            "other"
+        );
         assert_eq!(
             trace_reason(
                 503,

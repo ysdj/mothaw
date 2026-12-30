@@ -8,7 +8,7 @@ use std::{
 fn stale_parent_pid_exits_zero_before_initialization() {
     let dir = tempfile::tempdir().unwrap();
     let started = Instant::now();
-    let output = Command::new(env!("CARGO_BIN_EXE_young-router-rust"))
+    let output = Command::new(env!("CARGO_BIN_EXE_young-router"))
         .args([
             "--port",
             "0",
@@ -42,7 +42,7 @@ fn parent_watchdog_parent_change_runs_ordered_shutdown() {
     .unwrap();
     let endpoint = dir.path().join("endpoint.json");
     let log = dir.path().join("out.log");
-    let binary = env!("CARGO_BIN_EXE_young-router-rust");
+    let binary = env!("CARGO_BIN_EXE_young-router");
     let script = format!(
         "'{binary}' --port 0 --address 127.0.0.1 --runtime-root '{dir}' --client-home '{dir}' --endpoint-file '{endpoint}' --config '{config}' --parent-pid $$ > '{log}' 2>&1 & pid=$!; echo $pid; i=0; while [ $i -lt 200 ]; do grep -q 'Young Router listening on' '{log}' 2>/dev/null && break; sleep 0.05; i=$((i+1)); done; exit 0",
         dir = dir.path().display(),

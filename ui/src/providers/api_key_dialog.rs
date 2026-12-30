@@ -499,8 +499,7 @@ impl ApiKeyCreateDialog {
                                 };
                                 let create_enabled =
                                     !busy && !self.name.trim().is_empty();
-                                if dialog_button(ui, create_label, true, create_enabled)
-                                    .clicked()
+                                if crate::kit::Button::primary(create_label).enabled(create_enabled).busy(busy).show(ui).clicked()
                                     && create_enabled
                                 {
                                     action = ApiKeyDialogAction::Create {
@@ -511,7 +510,7 @@ impl ApiKeyCreateDialog {
                                         enabled: self.enabled,
                                     };
                                 }
-                                if dialog_button(ui, close_label, false, !busy).clicked()
+                                if crate::kit::Button::secondary(close_label).enabled(!busy).show(ui).clicked()
                                     && !busy
                                 {
                                     action = ApiKeyDialogAction::Close;
@@ -564,22 +563,6 @@ pub(super) fn api_key_create_payload(
         payload["group_id"] = json!(group_id);
     }
     payload
-}
-
-fn dialog_button(ui: &mut egui::Ui, label: &str, primary: bool, enabled: bool) -> egui::Response {
-    let width = crate::providers::native_tight_button_width(ui, label).max(56.);
-    crate::providers::native_action_button(
-        ui,
-        label,
-        Vec2::new(width, 26.),
-        enabled,
-        false,
-        if primary {
-            crate::providers::NativeButtonKind::Primary
-        } else {
-            crate::providers::NativeButtonKind::Secondary
-        },
-    )
 }
 
 fn preview_row(ui: &mut egui::Ui, label: &str, value: &str) {

@@ -346,7 +346,7 @@ pub(super) struct ResponsesDelivery {
     output_budget: Option<u64>,
     bridged: bool,
     tools: super::generation_restore::StreamRestorer,
-    web_search_request: Option<Value>,
+    web_search_request: Option<std::sync::Arc<Value>>,
     image_generation: Option<image_generation::StreamState>,
     image_input_references: HashSet<String>,
     web_search_adapter: ProviderHiddenWebSearchStreamAdapter,
@@ -454,7 +454,7 @@ impl ResponsesDelivery {
             object.insert("recovery_policy".into(), "recovery_cooldown".into());
         }
         let null = Value::Null;
-        let body = self.web_search_request.as_ref().unwrap_or(&null);
+        let body = self.web_search_request.as_deref().unwrap_or(&null);
         let _ = super::recovery::record(
             &app.settings,
             route,
@@ -533,10 +533,11 @@ impl ResponsesDelivery {
         self
     }
 
-    pub(super) fn web_search_request(mut self, request: Value) -> Self {
-        self.web_search_adapter = ProviderHiddenWebSearchStreamAdapter::new(&request);
+    pub(super) fn web_search_request(mut self, request: impl Into<std::sync::Arc<Value>>) -> Self {
+        let request = request.into();
+        self.web_search_adapter = ProviderHiddenWebSearchStreamAdapter::new(request.as_ref());
         self.reasoning_summary = ReasoningSummaryDelivery::new(
-            web_search_native::public_reasoning_is_allowed(Some(&request)),
+            web_search_native::public_reasoning_is_allowed(Some(request.as_ref())),
         );
         self.web_search_request = Some(request);
         self
@@ -935,7 +936,7 @@ impl ResponsesDelivery {
                 && super::codex_contract::message_promises_tool_work(item)
                 && self
                     .web_search_request
-                    .as_ref()
+                    .as_deref()
                     .is_some_and(super::codex_contract::has_automatic_function_tool)
             {
                 // Codex treats commentary alone as a completed turn unless
@@ -1338,7 +1339,7 @@ impl ResponsesDelivery {
         if apply_web_search_sanitizer {
             match web_search_native::sanitize_web_search_stream_chunk(
                 &mut value,
-                self.web_search_request.as_ref(),
+                self.web_search_request.as_deref(),
             ) {
                 ChunkOutcome::Drop => return Vec::new(),
                 ChunkOutcome::Changed => {
@@ -1683,6 +1684,45 @@ impl ResponsesDelivery {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn shared_request_is_retained_once_and_fallback_writes_are_isolated() {
+        let request = std::sync::Arc::new(json!({
+            "model": "Probe",
+            "input": "synthetic request",
+            "tools": [{"type": "image_generation"}]
+        }));
+        let weak = std::sync::Arc::downgrade(&request);
+        let delivery = ResponsesDelivery::new(false, false).web_search_request(request.clone());
+        let mut fallback = request.clone();
+        assert!(std::sync::Arc::ptr_eq(
+            &request,
+            delivery.web_search_request.as_ref().unwrap(),
+        ));
+        assert!(std::sync::Arc::ptr_eq(&request, &fallback));
+        super::super::image_generation::remember_image_generation_tool_unsupported_metadata(
+            std::sync::Arc::make_mut(&mut fallback),
+            "synthetic-deployment",
+        );
+        assert!(!std::sync::Arc::ptr_eq(&request, &fallback));
+        assert!(
+            super::super::image_generation::image_generation_tool_unsupported_metadata_keys(
+                &request,
+            )
+            .is_empty()
+        );
+        assert!(
+            super::super::image_generation::image_generation_tool_unsupported_metadata_keys(
+                &fallback,
+            )
+            .contains("synthetic-deployment")
+        );
+        drop(request);
+        drop(fallback);
+        assert!(weak.upgrade().is_some());
+        drop(delivery);
+        assert!(weak.upgrade().is_none());
+    }
 
     fn frame(value: Value) -> Vec<u8> {
         format!("data: {value}\n\n").into_bytes()

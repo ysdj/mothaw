@@ -269,18 +269,19 @@ fn service_status(ui: &mut egui::Ui, api: &Api, compact: bool) {
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &full));
 }
 
+fn provider_draft_can_apply(api: &Api) -> bool {
+    api.snapshot["drafts"]["providers_models"]["dirty"] == true
+        && api.snapshot["drafts"]["providers_models"]["validation"]["valid"] == true
+        && api.snapshot["disk"]["providers_models"]["changed"] == false
+        && !api.busy
+        && !api.committing
+        && !api.loading
+        && !api.live_saving()
+}
+
 fn logout_button(ui: &mut egui::Ui, english: bool) -> egui::Response {
     let label = if english { "Sign out" } else { "退出登录" };
-    let response = kit::icon_button(
-        ui,
-        &shadcn_egui::icons::lucide::LOG_OUT,
-        label,
-        shadcn_egui::components::button::ButtonSize::IconSm,
-        true,
-        false,
-    );
-    kit::tooltip(ui, &response, label);
-    response
+    kit::tool_button(ui, &shadcn_egui::icons::lucide::LOG_OUT, label, true)
 }
 
 fn section_tabs(ui: &mut egui::Ui, id: &str, selected: &mut usize, labels: &[&str]) {
@@ -521,7 +522,7 @@ impl YoungApp {
                             ui,
                             "login-admin-key",
                             &mut self.password,
-                            width - 44.,
+                            width - kit::BUTTON_HEIGHT - ui.spacing().item_spacing.x,
                             !self.api.busy,
                             "",
                             invalid,
@@ -532,14 +533,7 @@ impl YoungApp {
                         });
                         let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                         let enabled = !self.api.busy && !self.password.is_empty();
-                        let submit = kit::icon_button(
-                            ui,
-                            &shadcn_egui::icons::lucide::ARROW_RIGHT,
-                            if en { "Continue" } else { "继续" },
-                            shadcn_egui::components::button::ButtonSize::Icon,
-                            enabled,
-                            self.api.busy,
-                        );
+                        let submit = kit::login_submit(ui, en, enabled, self.api.busy);
                         if enabled && (submit.clicked() || enter) {
                             self.api.login(std::mem::take(&mut self.password));
                         }
@@ -732,8 +726,8 @@ impl YoungApp {
             }
             "toggle-autostart" => {
                 let enabled = self.api.snapshot["service"]["auto_start_state"] == "enabled";
-                self.api.dispatch(
-                    "service",
+                self.api.dispatch_no_reply(
+                    Some("service"),
                     if enabled {
                         "service.autostart_disable"
                     } else {
@@ -743,19 +737,24 @@ impl YoungApp {
                 );
             }
             "service-start" => {
-                self.api.service("service.start", serde_json::json!({}));
+                self.api
+                    .dispatch_no_reply(None, "service.start", serde_json::json!({}));
             }
             "service-stop" => {
-                self.api.service("service.stop", serde_json::json!({}));
+                self.api
+                    .dispatch_no_reply(None, "service.stop", serde_json::json!({}));
             }
             "service-restart" => {
-                self.api.service("service.restart", serde_json::json!({}));
+                self.api
+                    .dispatch_no_reply(None, "service.restart", serde_json::json!({}));
             }
             "service-reload" => {
-                self.api.service("service.reload", serde_json::json!({}));
+                self.api
+                    .dispatch_no_reply(None, "service.reload", serde_json::json!({}));
             }
             "service-health" => {
-                self.api.service("service.health", serde_json::json!({}));
+                self.api
+                    .dispatch_no_reply(None, "service.health", serde_json::json!({}));
             }
             "show-version" => {
                 self.api
@@ -985,28 +984,46 @@ impl YoungApp {
                     return;
                 }
                 let mut rect = ui.max_rect();
-                let busy = self.api.committing || self.api.initial_loading();
+                let saving = self.api.live_saving();
+                let busy = self.api.committing || self.api.initial_loading() || saving;
                 let staged = self.nav == Nav::Providers
                     && self.api.snapshot["drafts"]["providers_models"]["dirty"] == true;
                 if staged && !busy {
+                    let review = kit::Button::menu_trigger(if english {
+                        "Review changes"
+                    } else {
+                        "检查待处理更改"
+                    });
+                    let width = review.measured_width(ui).min((rect.width() - 38.).max(0.));
                     let button = egui::Rect::from_center_size(
-                        rect.right_center() - Vec2::new(60., 0.),
-                        Vec2::new(120., form::INPUT_HEIGHT),
+                        rect.right_center() - Vec2::new(width * 0.5, 0.),
+                        Vec2::new(width, kit::BUTTON_HEIGHT),
                     );
-                    let apply = ui.place(
-                        button,
-                        shadcn_egui::components::button::Button::new(if english {
-                            "Apply changes"
-                        } else {
-                            "应用暂存更改"
-                        })
-                        .size(shadcn_egui::components::button::ButtonSize::Sm)
-                        .enabled(!self.api.busy),
-                    );
+                    let response = review.enabled(!self.api.busy).at(ui, button, "review-provider-draft");
                     rect.max.x = button.left() - 8.;
-                    if apply.clicked() {
-                        self.api.commit("providers_models", true);
-                    }
+                    egui::Popup::menu(&response).width(340.).show(|ui| {
+                        ui.label(RichText::new(if english {
+                            "Pending provider changes"
+                        } else {
+                            "待处理的供应商更改"
+                        }).semibold());
+                        ui.add(egui::Label::new(if english {
+                            "Main-page edits save automatically. These pending changes belong to an earlier edit, setup flow or secure key update. Finish that flow before applying them here."
+                        } else {
+                            "主界面的普通编辑会自动保存。这些待处理更改来自先前编辑、设置流程或安全密钥更新；请先完成对应流程，再决定是否在此应用。"
+                        }).wrap());
+                        let valid = provider_draft_can_apply(&self.api);
+                        provider_draft_apply_feedback(ui, &self.api, english);
+                        ui.add_space(8.);
+                        if kit::Button::primary(if english {
+                            "Apply pending changes"
+                        } else {
+                            "应用待处理更改"
+                        }).enabled(valid).show(ui).clicked() {
+                            self.api.commit("providers_models", true);
+                            ui.close();
+                        }
+                    });
                 }
                 let service = &self.api.snapshot["service"];
                 let idle;
@@ -1018,7 +1035,9 @@ impl YoungApp {
                         tokens.muted_foreground,
                     );
                     (
-                        if english {
+                        if saving {
+                            if english { "Saving changes…" } else { "正在保存更改…" }
+                        } else if english {
                             "Working…"
                         } else {
                             "正在处理…"
@@ -1107,15 +1126,9 @@ impl YoungApp {
                                 .semibold(),
                             );
                             ui.add_space(8.);
-                            if ui
-                                .add(
-                                    shadcn_egui::components::button::Button::new(if english {
-                                        "Retry"
-                                    } else {
-                                        "重试"
-                                    })
-                                    .icon(&shadcn_egui::icons::lucide::REFRESH_CW),
-                                )
+                            if kit::Button::secondary(if english { "Retry" } else { "重试" })
+                                .icon(&shadcn_egui::icons::lucide::REFRESH_CW)
+                                .show(ui)
                                 .clicked()
                             {
                                 self.api.clear_message();
@@ -1370,9 +1383,71 @@ mod line_tabs_tests {
     }
 }
 
+fn provider_draft_apply_feedback(ui: &mut egui::Ui, api: &Api, english: bool) {
+    if api.loading {
+        ui.label(if english {
+            "Refreshing pending changes…"
+        } else {
+            "正在刷新待处理更改…"
+        });
+    } else if !provider_draft_can_apply(api) {
+        kit::error_text(
+            ui,
+            if english {
+                "Resolve validation errors or external file changes before applying."
+            } else {
+                "请先解决校验错误或外部文件变更，再应用待处理更改。"
+            },
+        );
+    }
+}
+
 #[cfg(test)]
 mod status_navigation_tests {
     use super::*;
+
+    #[test]
+    fn pending_change_refresh_does_not_report_a_validation_error() {
+        let ctx = egui::Context::default();
+        install_style(&ctx);
+        let mut api = Api::new(ctx.clone(), "http://ui-fixture.invalid".into(), None, None);
+        for english in [true, false] {
+            for valid in [true, false] {
+                api.snapshot = serde_json::json!({
+                    "drafts":{"providers_models":{"dirty":true,"validation":{"valid":valid}}},
+                    "disk":{"providers_models":{"changed":false}}
+                })
+                .into();
+                for loading in [true, false] {
+                    api.loading = loading;
+                    let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                        provider_draft_apply_feedback(ui, &api, english);
+                    });
+                    let labels = out
+                        .shapes
+                        .iter()
+                        .filter_map(|shape| match &shape.shape {
+                            egui::Shape::Text(text) => Some(text.galley.text()),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                    let expected = match (loading, valid, english) {
+                        (true, _, true) => Some("Refreshing pending changes…"),
+                        (true, _, false) => Some("正在刷新待处理更改…"),
+                        (false, false, true) => Some(
+                            "Resolve validation errors or external file changes before applying.",
+                        ),
+                        (false, false, false) => {
+                            Some("请先解决校验错误或外部文件变更，再应用待处理更改。")
+                        }
+                        (false, true, _) => None,
+                    };
+                    assert_eq!(labels, expected.into_iter().collect::<Vec<_>>());
+                    assert_eq!(provider_draft_can_apply(&api), valid && !loading);
+                }
+            }
+        }
+    }
 
     #[test]
     fn compact_navigation_and_draft_feedback_fit_the_window_in_both_languages() {
@@ -1413,9 +1488,9 @@ mod status_navigation_tests {
                         })
                 };
                 let apply = text_rect(if english {
-                    "Apply changes"
+                    "Review changes"
                 } else {
-                    "应用暂存更改"
+                    "检查待处理更改"
                 })
                 .expect("draft action");
                 assert!(screen.contains_rect(apply), "{width}: {apply:?}");
@@ -1438,6 +1513,93 @@ mod status_navigation_tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn draft_application_requires_an_explicit_valid_settled_snapshot() {
+        let ctx = egui::Context::default();
+        let mut api = Api::new(ctx, "http://ui-fixture.invalid".into(), None, None);
+        api.loading = false;
+        let good = serde_json::json!({
+            "drafts":{"providers_models":{"dirty":true,"validation":{"valid":true}}},
+            "disk":{"providers_models":{"changed":false}}
+        });
+        api.snapshot = good.clone().into();
+        assert!(provider_draft_can_apply(&api));
+        for (pointer, value) in [
+            ("/drafts/providers_models/dirty", serde_json::json!(false)),
+            (
+                "/drafts/providers_models/validation/valid",
+                serde_json::json!(false),
+            ),
+            (
+                "/drafts/providers_models/validation/valid",
+                serde_json::Value::Null,
+            ),
+            ("/disk/providers_models/changed", serde_json::json!(true)),
+            ("/disk/providers_models/changed", serde_json::Value::Null),
+        ] {
+            let mut snapshot = good.clone();
+            *snapshot.pointer_mut(pointer).unwrap() = value;
+            api.snapshot = snapshot.into();
+            assert!(!provider_draft_can_apply(&api), "{pointer}");
+        }
+        api.snapshot = good.into();
+        api.loading = true;
+        assert!(!provider_draft_can_apply(&api));
+        api.loading = false;
+        api.committing = true;
+        assert!(!provider_draft_can_apply(&api));
+        api.committing = false;
+        api.busy = true;
+        assert!(!provider_draft_can_apply(&api));
+    }
+
+    #[test]
+    fn a_clean_main_page_has_no_manual_apply_or_review_action() {
+        let ctx = egui::Context::default();
+        install_style(&ctx);
+        let mut app = YoungApp::with_api(Api::new(
+            ctx.clone(),
+            "http://ui-fixture.invalid".into(),
+            None,
+            None,
+        ));
+        app.api.loading = false;
+        for english in [true, false] {
+            app.api.snapshot = serde_json::json!({
+                "language":if english {"en"} else {"zh-Hans"},
+                "service":{"state":"stopped","port":12390,"route_count":9},
+                "drafts":{"providers_models":{"dirty":false,"validation":{"valid":true}}},
+                "disk":{"providers_models":{"changed":false}},
+                "domains":{"providers_models":{"providers":[]}}
+            })
+            .into();
+            let out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(990., 620.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| app.app(ui),
+            );
+            for shape in out.shapes {
+                if let egui::Shape::Text(text) = shape.shape {
+                    assert!(!matches!(
+                        text.galley.text(),
+                        "Apply changes"
+                            | "应用暂存更改"
+                            | "Review changes"
+                            | "检查待处理更改"
+                            | "Apply pending changes"
+                            | "应用待处理更改"
+                    ));
+                }
+            }
+            assert!(!app.api.committing, "rendering never applies a draft");
         }
     }
 

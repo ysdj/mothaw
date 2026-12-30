@@ -259,7 +259,9 @@ pub(super) fn recovery_policy_with_retry_after(
             "recovery_cooldown",
         );
     }
-    if matches!(status, 400 | 409 | 422) {
+    // Some relays wrap a transient capacity answer in HTTP 400. Its wording
+    // must be considered before the generic client-error policy.
+    if matches!(status, 400 | 409 | 422) && reason != "upstream-temporary-text" {
         return configured_policy(
             &configured,
             "YOUNG_ROUTER_RECOVERY_POLICY_REQUEST_ERROR",
@@ -1829,6 +1831,7 @@ mod tests {
             retry_order: Some(0.),
             context: None,
             info: json!({"route_key": "route:gemini"}),
+            model_mode: None,
             wire: Wire::Chat,
             fixed: false,
             media: std::sync::atomic::AtomicU8::new(0),
@@ -2070,7 +2073,11 @@ mod tests {
         );
         assert_eq!(
             recovery_policy(400, b"rate limit, please retry later"),
-            "error"
+            "recovery_cooldown"
+        );
+        assert_eq!(
+            recovery_policy(400, b"Service temporarily unavailable"),
+            "recovery_cooldown"
         );
     }
 

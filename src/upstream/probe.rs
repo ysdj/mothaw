@@ -189,8 +189,12 @@ pub(crate) async fn provider_catalog(
     catalog::fetch_with_headers(app, doc, provider_id, api_key_name, headers).await
 }
 
-pub(crate) async fn pending_provider_catalog(app: &App, pending: &Value) -> Result<Value, Failure> {
-    catalog::fetch_pending(app, pending).await
+pub(crate) async fn pending_provider_catalog(
+    app: &App,
+    session: &str,
+    pending: &Value,
+) -> Result<Value, Failure> {
+    catalog::fetch_pending(app, session, pending).await
 }
 
 pub(crate) async fn account_catalog(

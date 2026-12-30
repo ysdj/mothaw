@@ -115,10 +115,14 @@ fn locate(doc: &Value, target: &str) -> Result<(String, String, bool, String), F
     Ok((provider.into(), name, !value.is_empty(), value))
 }
 
-fn provider_secret(core: &crate::core::Core, target: &str) -> Result<(bool, String), Failure> {
+fn provider_secret(
+    core: &crate::core::Core,
+    session: &str,
+    target: &str,
+) -> Result<(bool, String), Failure> {
     if let Some((token, key_name)) = crate::core::Core::pending_secret_target(target)? {
         let value = core
-            .pending_provider_credential(&token, key_name.as_deref())?
+            .pending_provider_credential(session, &token, key_name.as_deref())?
             .unwrap_or_default();
         return Ok((!value.trim().is_empty(), value));
     }
@@ -138,6 +142,7 @@ fn provider_secret(core: &crate::core::Core, target: &str) -> Result<(bool, Stri
 fn descriptor(
     app: &Shared,
     core: &crate::core::Core,
+    session: &str,
     domain: &str,
     field: &str,
     target: Option<String>,
@@ -170,7 +175,7 @@ fn descriptor(
         }
         ("providers_models", "api_key") => {
             let target = target.ok_or(INVALID)?;
-            let (present, value) = provider_secret(core, &target)?;
+            let (present, value) = provider_secret(core, session, &target)?;
             Ok(Descriptor {
                 domain,
                 field,
@@ -303,11 +308,12 @@ fn value_valid(lease: &Lease, value: &str) -> bool {
 fn stage_provider(
     app: &Shared,
     core: &mut crate::core::Core,
+    session: &str,
     target: &str,
     value: &str,
 ) -> Result<bool, Failure> {
     if let Some((token, key_name)) = crate::core::Core::pending_secret_target(target)? {
-        return core.stage_pending_provider_key(app, &token, key_name.as_deref(), value);
+        return core.stage_pending_provider_key(app, session, &token, key_name.as_deref(), value);
     }
     let value = value.trim();
     let mut doc = core.projected()?;
@@ -413,7 +419,7 @@ fn operate(app: &Shared, session: &str, op: &str, p: &Value) -> Result<Value, Fa
         let read = op == "read-capability";
         let (domain, field, target) = capability_request(p, read)?;
         let core = app.core.lock().map_err(|_| INVALID)?;
-        let descriptor = descriptor(app, &core, &domain, &field, target, read)?;
+        let descriptor = descriptor(app, &core, session, &domain, &field, target, read)?;
         let mut sessions = app.admin.sessions.lock().map_err(|_| INVALID)?;
         let now = Instant::now();
         sessions.secrets.retain(|_, lease| lease.expires > now);
@@ -499,7 +505,7 @@ fn operate(app: &Shared, session: &str, op: &str, p: &Value) -> Result<Value, Fa
             lease
         };
         let value = if lease.domain == "providers_models" && lease.field == "api_key" {
-            provider_secret(&core, lease.target.as_deref().ok_or(INVALID)?)?.1
+            provider_secret(&core, session, lease.target.as_deref().ok_or(INVALID)?)?.1
         } else if lease.domain == "relay_accounts"
             && matches!(lease.field.as_str(), "api_key" | "password" | "session")
         {
@@ -573,6 +579,7 @@ fn operate(app: &Shared, session: &str, op: &str, p: &Value) -> Result<Value, Fa
         ("providers_models", "api_key") => stage_provider(
             app,
             &mut core,
+            session,
             lease.target.as_deref().ok_or(INVALID)?,
             &value,
         )?,

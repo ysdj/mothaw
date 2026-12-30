@@ -1,23 +1,31 @@
 # Sourced by dev-loop.sh for the installed macOS application.
-exe=Contents/MacOS/young-router-rust
+bundle_executable() {
+  local name
+  name=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$1/Contents/Info.plist") || return 1
+  [[ $name =~ ^young-router(-[a-z]+)?$ ]] || return 1
+  printf 'Contents/MacOS/%s\n' "$name"
+}
 data="$HOME/.young-router/.litellm-runtime"
 stage_dir= relay_pid= channel= swapped=0
 
 validate_app() {
-  local bundle=$1 signature
+  local bundle=$1 signature exe
+  exe=$(bundle_executable "$bundle") || return 1
   [[ $bundle == *.app && -d $bundle && ! -L $bundle && -f $bundle/$exe && $(realpath "$bundle/$exe") == "$bundle/$exe" ]] || return 1
   [[ $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$bundle/Contents/Info.plist") == young.router.app ]] || return 1
-  [[ $(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$bundle/Contents/Info.plist") == young-router-rust ]] || return 1
   signature=$(codesign -dv --verbose=2 "$bundle" 2>&1) || return 1
   grep -Fxq 'Signature=adhoc' <<<"$signature" && grep -Fxq 'Identifier=young.router.app' <<<"$signature" || return 1
   codesign --verify "$bundle"
 }
 app_pids() {
+  local exe
+  exe=$(bundle_executable "$app") || return 1
   ps -axww -o pid=,uid=,command= | awk -v uid="$UID" -v exe="$app/$exe" '
     $2==uid {pid=$1; sub(/^[[:space:]]*[0-9]+[[:space:]]+[0-9]+[[:space:]]+/,""); if ($0==exe) print pid}'
 }
 owner() {
-  local pid=$1 owners files
+  local pid=$1 owners files exe
+  exe=$(bundle_executable "$app") || return 1
   [[ $pid =~ ^[1-9][0-9]*$ && $pid -gt 1 && $(app_pids) == "$pid" ]] || return 1
   owners=$(lsof -nP -iTCP:"$port" -sTCP:LISTEN -Fp | awk '/^p/{print substr($0,2)}' | sort -u) || return 1
   [[ $owners == "$pid" ]] || return 1
@@ -89,7 +97,8 @@ launch() {
 
 preflight() {
   # Only the read-only config check needs desktop-managed provider bindings.
-  local base=http://127.0.0.1:1/v1
+  local base=http://127.0.0.1:1/v1 exe
+  exe=$(bundle_executable "$stage") || return 1
   YOUNG_ROUTER_OUR_FREE_MODEL_BASE=$base YOUNG_ROUTER_OUR_FREE_MODEL_KEY=preflight-only \
   YOUNG_ROUTER_OUR_FREE_MODEL_KILO_BASE=$base YOUNG_ROUTER_OUR_FREE_MODEL_KILO_KEY=preflight-only \
   YOUNG_ROUTER_WORKBUDDY_AI_BASE=$base YOUNG_ROUTER_WORKBUDDY_BASE=$base \
@@ -109,7 +118,7 @@ rollback() {
   fail "update failed; original app running again as PID $live"
 }
 sync_installed() {
-  local backup=$root/original resources tmp
+  local backup=$root/original resources tmp exe old_exe
   stage_dir=$(mktemp -d "${app%/*}/.young-router.XXXXXX")
   stage=$stage_dir/${app##*/}
   if [[ $action == restore ]]; then
@@ -119,11 +128,23 @@ sync_installed() {
   else
     cp -cR "$app" "$stage"
     resources=$stage/Contents/Resources
+    old_exe=$(bundle_executable "$stage")
+    exe=Contents/MacOS/young-router
+    if [[ $old_exe != "$exe" ]]; then
+      /usr/libexec/PlistBuddy -c "Set :CFBundleExecutable ${exe##*/}" "$stage/Contents/Info.plist"
+      rm -f "$stage/$old_exe"
+    fi
     install -m 755 "$binary" "$stage/$exe"
     install -m 644 src/upstream/NOTICES.md "$resources/NOTICES.md"
     rm -f "$resources/web/bootstrap.js"
-    cp ui/assets/{index.html,NotoSansSC.ttf,OFL.txt} "$resources/web/"
-    if (( web )); then cp ui/dist/{young_router_ui.js,young_router_ui_bg.wasm} "$resources/web/"; fi
+    cp ui/assets/{index.html,OFL.txt} "$resources/web/"
+    if (( web )); then
+      cp ui/dist/{young_router_ui.js,young_router_ui_bg.wasm.gz,NotoSansSC.ttf.gz} "$resources/web/"
+      rm -f "$resources/web/young_router_ui_bg.wasm" "$resources/web/NotoSansSC.ttf"
+    else
+      cp ui/assets/NotoSansSC.ttf "$resources/web/"
+      rm -f "$resources/web/NotoSansSC.ttf.gz"
+    fi
     rm -rf "$resources"/{antigravity-bridge,workbuddy,our-free-model,dsh-vision-router}
     rm -f "$resources"/{our_free_model_worker.mjs,dsh_vision_worker.mjs} "$resources/runtime/bin"/{bun,node,NODE_LICENSE,BUN_VERSION,BUN_LICENSE}
     codesign --force --sign - "$stage"

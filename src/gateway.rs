@@ -1584,6 +1584,7 @@ async fn serve_inner(
             context_window::trace_elided(before, &client_body, change),
         );
     }
+    drop(context_window_before);
     let generation_request = gemini_generation_request
         .or_else(|| (!generation_owned.is_empty()).then(|| client_body.clone()));
     let owned_generation_tools =
@@ -1668,11 +1669,9 @@ async fn serve_inner(
     ));
     let dispatch_audio_refused_shared = dispatch_audio_refused.clone();
     let dispatch_session_replay_shortened = session_replay_shortened;
-    let streaming_retry_slot: std::sync::Arc<std::sync::Mutex<Option<stream::StreamingRetry>>> =
-        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let streaming_retry_slot = std::sync::Arc::new(stream::StreamingRetrySlot::default());
     let dispatch_streaming_retry_slot = streaming_retry_slot.clone();
-    let system_prompt_retry_slot: std::sync::Arc<std::sync::Mutex<Option<stream::StreamingRetry>>> =
-        std::sync::Arc::new(std::sync::Mutex::new(None));
+    let system_prompt_retry_slot = std::sync::Arc::new(stream::StreamingRetrySlot::default());
     let dispatch_system_prompt_retry_slot = system_prompt_retry_slot.clone();
     let announced_response_slot: Option<
         std::sync::Arc<std::sync::Mutex<stream::AnnouncedResponse>>,
@@ -1685,14 +1684,16 @@ async fn serve_inner(
     // outlive it and must not keep a cancelled sibling's log open.
     let dispatch_request_log_slot = std::sync::Arc::downgrade(&request_log_slot);
     let generation_followup_slot: std::sync::Arc<
-        std::sync::OnceLock<generation_runtime::FollowupDispatch>,
+        std::sync::OnceLock<
+            std::sync::Weak<dyn Fn(Value) -> generation_stream::FollowupFuture + Send + Sync>,
+        >,
     > = std::sync::Arc::new(std::sync::OnceLock::new());
     let dispatch_generation_protocol = generation_protocol;
     let dispatch_generation_is_gemini = gemini_client.is_some();
     let dispatch_gemini_client = gemini_client.clone();
     let dispatch_generation_routes = generation_owned.clone();
     let dispatch_generation_request = generation_request.clone();
-    let dispatch_generation_followup = std::sync::Arc::downgrade(&generation_followup_slot);
+    let dispatch_generation_followup = generation_followup_slot.clone();
     let dispatch_gemini_origin = gemini_recovery_origin.clone();
     // Claude retries a stalled stream with a non-streaming Messages request.
     let messages = operation == "messages";
@@ -1721,7 +1722,13 @@ async fn serve_inner(
         && !media
         && !native_operation
         && !search
-        && hedge::cache_allows_race(&name, client_wire, &client_body)
+        && hedge::cache_allows_race(
+            &app.settings,
+            &name,
+            client_wire,
+            &client_body,
+            app.settings.heavy_replay_threshold(),
+        )
         && client_wire != Wire::Images
         && !client_body["litellm_metadata"]["_young_router_head_hedge_attempt"]
             .as_bool()
@@ -1840,15 +1847,9 @@ async fn serve_inner(
                 let mut balance_refused = false;
                 let mut vision_attempted = false;
                 let mut thinking_session = None;
-                let mut reasoning_replay_retried = false;
-                let mut reasoning_replay_error_logged = false;
-                let mut thinking_signature_retried = false;
-                let mut thinking_signature_error_logged = false;
-                let mut encrypted_replay_retried = false;
-                let mut agent_message_items_retried = false;
+                let mut history_repairs = reasoning_replay::HistoryRepairs::default();
                 let mut browser_compatible_headers_retried = false;
                 let mut workbuddy_channel_gate_retried = false;
-                let mut state_replay_retry: Option<Value> = None;
                 let retry_targets =
                     crate::responses_request::RetryTargetConstraints::from_request(&client_body);
                 'groups: while let Some(name) = groups.pop_front() {
@@ -2098,12 +2099,9 @@ async fn serve_inner(
                         session_affinity_deployment_id =
                             app.affinity
                                 .lookup(&app.settings, affinity_session.as_deref(), name);
-                        let affinity_target_order =
-                            crate::responses_request::request_target_order(Some(&client_body));
                         candidates = crate::affinity::prefer(
                             candidates,
                             session_affinity_deployment_id.as_deref(),
-                            affinity_target_order,
                         );
                         session_affinity_applied = session_affinity_deployment_id
                             .as_deref()
@@ -2249,6 +2247,17 @@ async fn serve_inner(
                             }
                         };
                         let route = candidates.remove(index);
+                        // A preceding request can cool the route while this one waits for its slot.
+                        if waited {
+                            recovery::sync_all(&app.settings, &cfg.routes);
+                            if recovery::route_is_cooling(route, Instant::now()) {
+                                drop(permit);
+                                if wait_for_messages_peer {
+                                    deferred_peers.push(route);
+                                }
+                                continue;
+                            }
+                        }
                         // A balance refresh can finish during a previous attempt or a slot wait.
                         if (retrying || waited) && crate::relay::balance::Gate::load(&app).blocks(&cfg, route) {
                             continue;
@@ -2476,13 +2485,10 @@ async fn serve_inner(
                         let mut image_bridge = false;
                         let mut thinking_retry = None;
                         let mut workbuddy_channel_retry: Option<Value> = None;
+                        let mut replay_retries: Vec<(Wire, reasoning_replay::RetryState)> = Vec::new();
+                        let mut attempt_wire = wire;
                         let mut replay_elided = false;
                         let mut forced_choice_retried = false;
-                        let mut function_tool_schema_compat_retried = false;
-                        let mut function_tool_schema_compat_retry_error_logged = false;
-                        let mut xhigh_reasoning_compat_retried = false;
-                        let mut xhigh_reasoning_compat_retry_error_logged = false;
-                        let mut xhigh_reasoning_compat_original_exception: Option<Value> = None;
                         let mut responses_context_truncation_fallback_error_logged = false;
                         let mut responses_context_truncation_fallback_original_exception: Option<
                             Value,
@@ -2555,6 +2561,18 @@ async fn serve_inner(
                         let mut upstream_session_renewed = false;
                         let mut fake_stream_active;
                         'candidate: loop {
+                            if attempt_wire != wire {
+                                request_attempt.select(route, wire);
+                                attempt_wire = wire;
+                            }
+                            let retry_index = replay_retries
+                                .iter()
+                                .position(|(owner, _)| *owner == wire)
+                                .unwrap_or_else(|| {
+                                    replay_retries.push((wire, reasoning_replay::RetryState::default()));
+                                    replay_retries.len() - 1
+                                });
+                            let retry_state = &mut replay_retries[retry_index].1;
                             if !image_bridge
                                 && (video
                                     || matches!(operation, "images/generations" | "images/edits"))
@@ -2720,6 +2738,7 @@ async fn serve_inner(
                             if let Some(override_body) = reasoning_compat_body.take() {
                                 route_body = override_body;
                             }
+                            history_repairs.apply(&mut route_body);
                             if operation == "messages" && wire == Wire::Messages {
                                 wire::group_cached_text_history(&mut route_body, upstream_model);
                             }
@@ -2918,7 +2937,7 @@ async fn serve_inner(
                                 repaired
                             } else if let Some(repaired) = workbuddy_channel_retry.take() {
                                 repaired
-                            } else if let Some(repaired) = state_replay_retry.clone() {
+                            } else if let Some(repaired) = retry_state.body.clone() {
                                 repaired
                             } else if image_bridge {
                                 crate::media::image_request(
@@ -2944,6 +2963,7 @@ async fn serve_inner(
                                     upstream_model,
                                 )
                             };
+                            history_repairs.apply(&mut translated);
                             if responses_chat_bridge_empty_retry_pending {
                                 responses_bridge::append_empty_retry_instruction(&mut translated);
                                 responses_chat_bridge_empty_retry_pending = false;
@@ -3157,7 +3177,7 @@ async fn serve_inner(
                             let reasoning_replay_key = (wire != Wire::Messages)
                                 .then(|| reasoning_replay::requirement_key(&route.id, &translated))
                                 .flatten();
-                            if !reasoning_replay_retried
+                            if !retry_state.reasoning_replay_retried
                                 && reasoning_replay_key
                                     .as_deref()
                                     .is_some_and(|key| reasoning_replay::required(&app, key))
@@ -3190,7 +3210,7 @@ async fn serve_inner(
                             let signature_status = signature_key.as_deref().and_then(|key| {
                                 thinking_signature_replay::requirement_status(&app, key)
                             });
-                            if !thinking_signature_retried
+                            if !retry_state.thinking_signature_retried
                                 && signature_status.as_deref() == Some("unsigned")
                                 && let Some(repaired) =
                                     thinking_signature_replay::with_blanked_thinking_signatures(
@@ -3918,7 +3938,7 @@ async fn serve_inner(
                                     reasoning_compat_body = Some(route_body.clone());
                                 }
                             }
-                            if reasoning_replay_retried && status.is_success() {
+                            if retry_state.reasoning_replay_retried && status.is_success() {
                                 let expires_at = reasoning_replay_key
                                     .as_deref()
                                     .map(|key| reasoning_replay::record_required(&app, key));
@@ -3939,7 +3959,7 @@ async fn serve_inner(
                                     ),
                                 );
                             }
-                            if thinking_signature_retried {
+                            if retry_state.thinking_signature_retried {
                                 if let Some((ttl_seconds, expires_at, record_status)) =
                                     signature_key.as_deref().map(|key| {
                                         thinking_signature_replay::record(
@@ -4695,7 +4715,7 @@ async fn serve_inner(
                                 && !native_operation
                                 && !route_image_only
                                 && !status.is_success()
-                                && !thinking_signature_retried
+                                && !retry_state.thinking_signature_retried
                                 && signature_status.as_deref() != Some("declined")
                                 && thinking_signature_replay::has_signed_thinking(&translated)
                             {
@@ -4718,8 +4738,9 @@ async fn serve_inner(
                                             &translated,
                                         )
                                 {
-                                    thinking_signature_retried = true;
-                                    state_replay_retry = Some(repaired);
+                                    retry_state.thinking_signature_retried = true;
+                                    history_repairs.blank_signatures = true;
+                                    retry_state.body = Some(repaired);
                                     app.activity.record(
                                         "route-trace",
                                         codex_contract::route_trace(
@@ -4752,11 +4773,11 @@ async fn serve_inner(
                                     || context_window_known
                                     || (status == StatusCode::BAD_REQUEST
                                         && reasoning_replay_key.is_some()
-                                        && !reasoning_replay_retried)
-                                    || (!function_tool_schema_compat_retried
+                                        && !retry_state.reasoning_replay_retried)
+                                    || (!retry_state.function_tool_schema_compat_retried
                                         && responses_tool_adapter
                                         && matches!(status.as_u16(), 400 | 422))
-                                    || (!xhigh_reasoning_compat_retried
+                                    || (!retry_state.xhigh_reasoning_compat_retried
                                         && status == StatusCode::BAD_REQUEST)
                                     || crate::responses_request::request_can_attempt_responses_context_truncation_fallback(&client_body))
                             {
@@ -4768,7 +4789,7 @@ async fn serve_inner(
                                     },
                                 };
                                 consumed_error_body = Some(bytes.clone());
-                                if !reasoning_replay_retried
+                                if !retry_state.reasoning_replay_retried
                                     && reasoning_replay_key.is_some()
                                     && reasoning_replay::is_contract_error(status.as_u16(), &bytes)
                                     && let Some(repaired) =
@@ -4777,8 +4798,11 @@ async fn serve_inner(
                                             deepseek_replay,
                                         )
                                 {
-                                    reasoning_replay_retried = true;
-                                    state_replay_retry = Some(repaired);
+                                    retry_state.reasoning_replay_retried = true;
+                                    history_repairs.reasoning_text = Some(
+                                        history_repairs.reasoning_text.unwrap_or(false) || deepseek_replay,
+                                    );
+                                    retry_state.body = Some(repaired);
                                     app.activity.record(
                                         "route-trace",
                                         codex_contract::route_trace(
@@ -4895,7 +4919,7 @@ async fn serve_inner(
                                     forced_choice_retried = true;
                                     continue;
                                 }
-                                if !function_tool_schema_compat_retried
+                                if !retry_state.function_tool_schema_compat_retried
                                     && responses_tool_adapter
                                     && responses_bridge::is_function_tool_schema_compat_error(
                                         status.as_u16(),
@@ -4906,8 +4930,8 @@ async fn serve_inner(
                                             &translated,
                                         )
                                 {
-                                    function_tool_schema_compat_retried = true;
-                                    state_replay_retry = Some(repaired);
+                                    retry_state.function_tool_schema_compat_retried = true;
+                                    retry_state.body = Some(repaired);
                                     app.activity.record(
                                         "route-trace",
                                         codex_contract::route_trace(
@@ -4925,7 +4949,7 @@ async fn serve_inner(
                                     );
                                     continue;
                                 }
-                                if !xhigh_reasoning_compat_retried
+                                if !retry_state.xhigh_reasoning_compat_retried
                                     && let Some(updated) =
                                         crate::responses_request::xhigh_reasoning_compat_retry_body(
                                             &translated,
@@ -4943,10 +4967,10 @@ async fn serve_inner(
                                         status.as_u16(),
                                         &bytes,
                                     );
-                                    xhigh_reasoning_compat_retried = true;
-                                    xhigh_reasoning_compat_original_exception =
+                                    retry_state.xhigh_reasoning_compat_retried = true;
+                                    retry_state.xhigh_reasoning_compat_original_exception =
                                         Some(original_exception.clone());
-                                    state_replay_retry = Some(updated);
+                                    retry_state.body = Some(updated);
                                     app.activity.record(
                                         "route-trace",
                                         codex_contract::route_trace(
@@ -5099,6 +5123,10 @@ async fn serve_inner(
                                         Some(Instant::now());
                                 }
                             }
+                            let stream_health_pending = is_stream && native_gemini.is_none()
+                                && up_headers.get("content-type")
+                                    .and_then(|value| value.to_str().ok())
+                                    .is_some_and(|value| value.contains("text/event-stream"));
                             if status.is_success() && !native_operation {
                                 if let Some(mode) = reasoning_compat_active_mode.take() {
                                     reasoning_compat_finished = true;
@@ -5137,7 +5165,7 @@ async fn serve_inner(
                                 let mut h = route.state.lock().unwrap();
                                 if search {
                                     *route.search_rejected_at.lock().unwrap() = None;
-                                } else {
+                                } else if !stream_health_pending {
                                     h.failed = 0;
                                     h.until = None;
                                     h.network_failure = false;
@@ -5160,7 +5188,8 @@ async fn serve_inner(
                                     &[],
                                 );
                                 drop(h);
-                                recovery::clear(
+                                if !stream_health_pending {
+                                    recovery::clear(
                                     &app.settings,
                                     &cfg.routes,
                                     route,
@@ -5169,7 +5198,8 @@ async fn serve_inner(
                                         body: &client_body,
                                         exception: None,
                                     }),
-                                );
+                                    );
+                                }
                                 if wire != client_wire && !route.fixed {
                                     remember_protocol_fallback(
                                         &app.settings,
@@ -5473,7 +5503,7 @@ async fn serve_inner(
                                 && !route_image_only
                                 && let Some(bytes) = consumed_error_body.as_deref()
                             {
-                                if !encrypted_replay_retried
+                                if !history_repairs.strip_encrypted
                                     && reasoning_replay::is_encrypted_replay_refused(
                                         status.as_u16(),
                                         bytes,
@@ -5486,8 +5516,8 @@ async fn serve_inner(
                                     let dropped_items = outcome.dropped_items;
                                     let dropped_by_type = outcome.dropped_by_type;
                                     let repaired_items = outcome.repaired_items;
-                                    state_replay_retry = Some(outcome.body);
-                                    encrypted_replay_retried = true;
+                                    retry_state.body = Some(outcome.body);
+                                    history_repairs.strip_encrypted = true;
                                     app.activity.record(
                                         "route-trace",
                                         codex_contract::route_trace(
@@ -5508,7 +5538,7 @@ async fn serve_inner(
                                     );
                                     continue;
                                 }
-                                if !agent_message_items_retried
+                                if !history_repairs.bridge_agent_items
                                     && reasoning_replay::is_agent_message_item_refused(
                                         status.as_u16(),
                                         bytes,
@@ -5522,8 +5552,8 @@ async fn serve_inner(
                                     let dropped_empty = bridged.stats["dropped_empty"].clone();
                                     let dropped_encrypted_parts =
                                         bridged.stats["dropped_encrypted_parts"].clone();
-                                    state_replay_retry = Some(bridged.body);
-                                    agent_message_items_retried = true;
+                                    retry_state.body = Some(bridged.body);
+                                    history_repairs.bridge_agent_items = true;
                                     app.activity.record(
                                         "route-trace",
                                         codex_contract::route_trace(
@@ -5546,12 +5576,12 @@ async fn serve_inner(
                                     continue;
                                 }
                             }
-                            if !thinking_signature_error_logged
-                                && thinking_signature_retried
+                            if !retry_state.thinking_signature_error_logged
+                                && retry_state.thinking_signature_retried
                                 && !status.is_success()
                                 && let Some(bytes) = consumed_error_body.as_deref()
                             {
-                                thinking_signature_error_logged = true;
+                                retry_state.thinking_signature_error_logged = true;
                                 app.activity.record(
                                     "route-trace",
                                     codex_contract::route_trace(
@@ -5570,12 +5600,12 @@ async fn serve_inner(
                                     ),
                                 );
                             }
-                            if !reasoning_replay_error_logged
-                                && reasoning_replay_retried
+                            if !retry_state.reasoning_replay_error_logged
+                                && retry_state.reasoning_replay_retried
                                 && !status.is_success()
                                 && let Some(bytes) = consumed_error_body.as_deref()
                             {
-                                reasoning_replay_error_logged = true;
+                                retry_state.reasoning_replay_error_logged = true;
                                 app.activity.record(
                                     "route-trace",
                                     codex_contract::route_trace(
@@ -6101,8 +6131,7 @@ async fn serve_inner(
                                 {
                                     None
                                 } else if status.as_u16() == 429
-                                    || (reason.as_deref() == Some("upstream-temporary-text")
-                                        && !matches!(status.as_u16(), 400 | 409 | 422))
+                                    || reason.as_deref() == Some("upstream-temporary-text")
                                 {
                                     Some(recovery::Failure::RateLimit {
                                         closed_window: recovery::is_quota_window_rate_limit(
@@ -6250,10 +6279,10 @@ async fn serve_inner(
                                         ),
                                     );
                                 }
-                                if function_tool_schema_compat_retried
-                                    && !function_tool_schema_compat_retry_error_logged
+                                if retry_state.function_tool_schema_compat_retried
+                                    && !retry_state.function_tool_schema_compat_retry_error_logged
                                 {
-                                    function_tool_schema_compat_retry_error_logged = true;
+                                    retry_state.function_tool_schema_compat_retry_error_logged = true;
                                     app.activity.record(
                                         "route-trace",
                                         codex_contract::route_trace(
@@ -6275,10 +6304,10 @@ async fn serve_inner(
                                         ),
                                     );
                                 }
-                                if xhigh_reasoning_compat_retried
-                                    && !xhigh_reasoning_compat_retry_error_logged
+                                if retry_state.xhigh_reasoning_compat_retried
+                                    && !retry_state.xhigh_reasoning_compat_retry_error_logged
                                 {
-                                    xhigh_reasoning_compat_retry_error_logged = true;
+                                    retry_state.xhigh_reasoning_compat_retry_error_logged = true;
                                     app.activity.record(
                                         "route-trace",
                                         codex_contract::route_trace(
@@ -6288,7 +6317,7 @@ async fn serve_inner(
                                                 "deployment_id": route.id,
                                                 "deployment_order": route.order,
                                                 "status_code": status.as_u16(),
-                                                "original_exception": xhigh_reasoning_compat_original_exception.clone().unwrap_or(Value::Null),
+                                                "original_exception": retry_state.xhigh_reasoning_compat_original_exception.clone().unwrap_or(Value::Null),
                                                 "exception": trace_details::exception(
                                                     route,
                                                     wire,
@@ -6332,11 +6361,11 @@ async fn serve_inner(
                             }
                             if !status.is_success()
                                 && client_wire == Wire::Responses
-                                && (reasoning_replay_retried || encrypted_replay_retried)
+                                && (history_repairs.reasoning_text.is_some() || history_repairs.strip_encrypted)
                                 && !route_recovery_poll_attempt_body(&client_body)
                                 && let Some(bytes) = consumed_error_body.as_deref()
                             {
-                                let terminal = if reasoning_replay_retried
+                                let terminal = if history_repairs.reasoning_text.is_some()
                                     && reasoning_replay::is_contract_error(status.as_u16(), bytes)
                                 {
                                     Some((
@@ -6346,7 +6375,7 @@ async fn serve_inner(
                                             &name,
                                         ),
                                     ))
-                                } else if encrypted_replay_retried
+                                } else if history_repairs.strip_encrypted
                                     && reasoning_replay::is_encrypted_replay_refused(
                                         status.as_u16(),
                                         bytes,
@@ -6364,7 +6393,6 @@ async fn serve_inner(
                                 };
                                 if let Some((error_type, code, message)) = terminal {
                                     if !candidates.is_empty() || !groups.is_empty() {
-                                        state_replay_retry = Some(translated.clone());
                                         let mut failed = Response::new(Body::from(
                                             consumed_error_body.clone().unwrap_or_default(),
                                         ));
@@ -6406,7 +6434,7 @@ async fn serve_inner(
                             }
                             if !status.is_success()
                                 && client_wire == Wire::Responses
-                                && agent_message_items_retried
+                                && history_repairs.bridge_agent_items
                                 && consumed_error_body.as_deref().is_some_and(|bytes| {
                                     reasoning_replay::is_agent_message_item_refused(
                                         status.as_u16(),
@@ -6415,7 +6443,6 @@ async fn serve_inner(
                                 })
                                 && (!candidates.is_empty() || !groups.is_empty())
                             {
-                                state_replay_retry = Some(translated.clone());
                                 last = Some(
                                     Response::builder()
                                         .status(status)
@@ -6471,22 +6498,12 @@ async fn serve_inner(
                                 .and_then(|v| v.to_str().ok())
                                 .unwrap_or("")
                                 .to_string();
-                            let retry_sticky = retry && session_affinity_applied && messages;
-                            if retry_sticky {
-                                // The failed sticky route was the only selected candidate.
-                                // Its claim excludes it when we reopen the group without affinity.
-                                deferred_peers.retain(|route| route.name != name);
-                                visited.remove(name);
-                                groups.push_front(name);
-                            }
                             if retry && (!candidates.is_empty() || !groups.is_empty()
                                 || balance_refused && !deferred_peers.is_empty()) {
-                                if balance_refused || retry_sticky {
-                                    request_attempt.http_failure(
-                                        status.as_u16(),
-                                        consumed_error_body.as_deref().unwrap_or_default(),
-                                    );
-                                }
+                                request_attempt.http_failure(
+                                    status.as_u16(),
+                                    consumed_error_body.as_deref().unwrap_or_default(),
+                                );
                                 let body = consumed_error_body
                                     .map(Body::from)
                                     .unwrap_or_else(Body::empty);
@@ -6601,9 +6618,8 @@ async fn serve_inner(
                                         .and_then(|request| {
                                             let protocol = generation_protocol?;
                                             let followup = generation_followup
-                                                .upgrade()?
                                                 .get()
-                                                .cloned()?;
+                                                .and_then(std::sync::Weak::upgrade)?;
                                             Some(generation_runtime::StreamAdapter {
                                                 protocol,
                                                 routes: generation_routes.clone(),
@@ -6663,17 +6679,11 @@ async fn serve_inner(
                                             && antigravity::request_allows_empty_chat_stop(
                                                 &client_body,
                                             ),
-                                        streaming_retry: streaming_retry_slot
-                                            .lock()
-                                            .unwrap()
-                                            .clone(),
+                                        streaming_retry: streaming_retry_slot.get(),
                                         system_prompt: system_prompt_state
                                             .clone()
                                             .map(|state| (state, translated.clone())),
-                                        system_prompt_retry: system_prompt_retry_slot
-                                            .lock()
-                                            .unwrap()
-                                            .clone(),
+                                        system_prompt_retry: system_prompt_retry_slot.get(),
                                         audio: client_has_audio.then(|| {
                                             audio::StreamState::new(
                                                 route.id.clone(),
@@ -6770,10 +6780,7 @@ async fn serve_inner(
                                             }
                                         } else {
                                             let allow_retry = !state.injected;
-                                            let retry = system_prompt_retry_slot
-                                                .lock()
-                                                .unwrap()
-                                                .clone();
+                                            let retry = system_prompt_retry_slot.get();
                                             app.activity.record(
                                                 "route-trace",
                                                 codex_contract::route_trace(
@@ -7387,12 +7394,77 @@ async fn serve_inner(
             }
         },
     );
+    // Only the request and its returned work own retries; the dispatcher must
+    // never own the callbacks that capture it.
+    let streaming_retry = if streaming
+        && gemini_client.is_none()
+        && streaming_error_fallback::supports(&client_body)
+        && !streaming_error_fallback::already_attempted(&client_body)
+        && streaming_error_fallback::build_payload(&client_body, client_wire, false).is_some()
+    {
+        let dispatch_retry = dispatch_once.clone();
+        let retry_claims = std::sync::Arc::new(hedge::Claims::default());
+        let retry: stream::StreamingRetry =
+            std::sync::Arc::new(move |failed_route: &str, body_override: Option<Value>| {
+                let dispatch_retry = dispatch_retry.clone();
+                let retry_claims = retry_claims.clone();
+                let failed_route = failed_route.to_owned();
+                Box::pin(async move {
+                    let continuation = body_override.is_some();
+                    let claims = if continuation {
+                        std::sync::Arc::new(hedge::Claims::default())
+                    } else {
+                        retry_claims
+                    };
+                    // The dispatcher already claims the route it selected.  Claiming
+                    // here is idempotent for recursive retries and keeps the failed
+                    // first route excluded on the initial hop.
+                    if !continuation {
+                        claims.try_claim(&failed_route, false);
+                    }
+                    let response =
+                        dispatch_retry(claims.clone(), body_override, false, false).await;
+                    let selected = claims.snapshot().last().cloned();
+                    (response, selected)
+                })
+            });
+        let _ = streaming_retry_slot.set(&retry);
+        Some(retry)
+    } else {
+        None
+    };
+    let system_prompt_retry = if client_wire == Wire::Chat
+        && operation == "chat/completions"
+        && gemini_client.is_none()
+        && streaming_error_fallback::build_payload(&client_body, client_wire, true).is_some()
+    {
+        let dispatch_retry = dispatch_once.clone();
+        let retry: stream::StreamingRetry =
+            std::sync::Arc::new(move |_failed_route: &str, body_override: Option<Value>| {
+                let dispatch_retry = dispatch_retry.clone();
+                Box::pin(async move {
+                    let claims = std::sync::Arc::new(hedge::Claims::default());
+                    let response =
+                        dispatch_retry(claims.clone(), body_override, false, false).await;
+                    let selected = claims.snapshot().last().cloned();
+                    (response, selected)
+                })
+            });
+        let _ = system_prompt_retry_slot.set(&retry);
+        Some(retry)
+    } else {
+        None
+    };
+    let retry_roots = (streaming_retry, system_prompt_retry);
     let generation_followup: generation_runtime::FollowupDispatch = std::sync::Arc::new({
         let dispatch_once = dispatch_once.clone();
+        let retry_roots = retry_roots.clone();
         let generation_is_gemini = dispatch_generation_is_gemini;
         move |body: Value| {
             let dispatch_once = dispatch_once.clone();
+            let retry_roots = retry_roots.clone();
             Box::pin(async move {
+                let _retry_roots = retry_roots;
                 let dispatch_body = body;
                 let response = dispatch_once(
                     std::sync::Arc::new(hedge::Claims::default()),
@@ -7453,60 +7525,7 @@ async fn serve_inner(
             })
         }
     });
-    let _ = generation_followup_slot.set(generation_followup.clone());
-    if streaming
-        && gemini_client.is_none()
-        && streaming_error_fallback::supports(&client_body)
-        && !streaming_error_fallback::already_attempted(&client_body)
-        && streaming_error_fallback::build_payload(&client_body, client_wire, false).is_some()
-    {
-        let dispatch_retry = dispatch_once.clone();
-        let retry_claims = std::sync::Arc::new(hedge::Claims::default());
-        let retry: stream::StreamingRetry =
-            std::sync::Arc::new(move |failed_route: &str, body_override: Option<Value>| {
-                let dispatch_retry = dispatch_retry.clone();
-                let retry_claims = retry_claims.clone();
-                let failed_route = failed_route.to_owned();
-                Box::pin(async move {
-                    let continuation = body_override.is_some();
-                    let claims = if continuation {
-                        std::sync::Arc::new(hedge::Claims::default())
-                    } else {
-                        retry_claims
-                    };
-                    // The dispatcher already claims the route it selected.  Claiming
-                    // here is idempotent for recursive retries and keeps the failed
-                    // first route excluded on the initial hop.
-                    if !continuation {
-                        claims.try_claim(&failed_route, false);
-                    }
-                    let response =
-                        dispatch_retry(claims.clone(), body_override, false, false).await;
-                    let selected = claims.snapshot().last().cloned();
-                    (response, selected)
-                })
-            });
-        *streaming_retry_slot.lock().unwrap() = Some(retry);
-    }
-    if client_wire == Wire::Chat
-        && operation == "chat/completions"
-        && gemini_client.is_none()
-        && streaming_error_fallback::build_payload(&client_body, client_wire, true).is_some()
-    {
-        let dispatch_retry = dispatch_once.clone();
-        let retry: stream::StreamingRetry =
-            std::sync::Arc::new(move |_failed_route: &str, body_override: Option<Value>| {
-                let dispatch_retry = dispatch_retry.clone();
-                Box::pin(async move {
-                    let claims = std::sync::Arc::new(hedge::Claims::default());
-                    let response =
-                        dispatch_retry(claims.clone(), body_override, false, false).await;
-                    let selected = claims.snapshot().last().cloned();
-                    (response, selected)
-                })
-            });
-        *system_prompt_retry_slot.lock().unwrap() = Some(retry);
-    }
+    let _ = generation_followup_slot.set(std::sync::Arc::downgrade(&generation_followup));
     let recovery_eligible = streaming
         && upload.is_none()
         && !direct
@@ -7525,6 +7544,9 @@ async fn serve_inner(
     let deliver_model_name = name.clone();
     let dispatch = {
         let dispatch_once = dispatch_once.clone();
+        // Heartbeats can return the HTTP response before this future finishes.
+        // Keep follow-ups and both retries rooted through deferred dispatch.
+        let generation_followup = generation_followup.clone();
         let primary_request_log_slot = request_log_slot.clone();
         async move {
             let claims = std::sync::Arc::new(hedge::Claims::default());
@@ -7817,6 +7839,8 @@ async fn serve_inner(
             let mut recovery_attempt = 0_u64;
             let recovery_poll_body = client_body.clone();
             let body = async_stream::stream! {
+                let _retry_roots = retry_roots;
+                let _generation_followup = generation_followup;
                 let mut network = network;
                 let mut deadline = deadline;
                 let mut router_cooldown_waits = 0_u32;

@@ -14,6 +14,8 @@ mod auto_stream;
 mod balance;
 #[path = "runtime/browser_compat.rs"]
 mod browser_compat;
+#[path = "runtime/cache_routing.rs"]
+mod cache_routing;
 #[path = "runtime/capability_state.rs"]
 mod capability_state;
 #[path = "runtime/client_import.rs"]
@@ -90,6 +92,8 @@ mod probes;
 mod provider_auth;
 #[path = "runtime/provider_catalog.rs"]
 mod provider_catalog;
+#[path = "runtime/provider_live_edits.rs"]
+mod provider_live_edits;
 #[path = "runtime/provider_wizard_staging.rs"]
 mod provider_wizard_staging;
 #[path = "runtime/provider_workspace.rs"]
@@ -252,7 +256,7 @@ impl Server {
         let path = dir.path().join("router.yaml");
         let settings = dir.path().join("webdav-sync.json");
         let port = port.to_string();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_young-router-rust"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_young-router"));
         command
             .env_remove("YOUNG_ROUTER_HOST_PROXY_KEY_FILE")
             .env_remove("YOUNG_ROUTER_LAUNCH_BACKGROUND_STATE_FILE")
@@ -1528,6 +1532,8 @@ async fn cancelled_responses_close_bridges_and_preserve_explicit_errors() {
     let s = Server::start(&format!(
         "general_settings: {{master_key: client}}\nmodel_list:\n - model_name: Demo\n   litellm_params: {{model: openai/actual, api_base: http://{addr}}}\n   model_info: {{max_concurrency: 1, upstream_protocol_mode: fixed, upstream_url_surface: openai/responses}}\n"
     ));
+    s.apply_runtime_setting("YOUNG_ROUTER_DEPLOYMENT_COOLDOWN_FAILURES", "0")
+        .await;
     for target in ["chat/completions", "messages"] {
         for stream in [false, true] {
             for failed in [false, true] {
@@ -2162,7 +2168,7 @@ async fn webdav_probe_uses_propfind_and_head_without_writing() {
             .to_string(),
         )
         .unwrap();
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_young-router-rust"));
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_young-router"));
         cmd.env_remove("LITELLM_WEBDAV_URL")
             .env_remove("LITELLM_WEBDAV_USERNAME")
             .env_remove("LITELLM_WEBDAV_PASSWORD")
@@ -2249,7 +2255,7 @@ async fn webdav_probe_falls_back_to_get_when_head_is_refused() {
         json!({"url":format!("http://{address}/folder/config.json")}).to_string(),
     )
     .unwrap();
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_young-router-rust"));
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_young-router"));
     cmd.env_remove("LITELLM_WEBDAV_URL")
         .env_remove("LITELLM_WEBDAV_USERNAME")
         .env_remove("LITELLM_WEBDAV_PASSWORD")
@@ -2376,7 +2382,7 @@ async fn webdav_backoff_survives_server_restart_and_bounds_retry_windows() {
         drop(s);
         // A fresh CLI process reads the same state file and must refuse the probe
         // synchronously, before issuing a second request to the server.
-        let output = Command::new(env!("CARGO_BIN_EXE_young-router-rust"))
+        let output = Command::new(env!("CARGO_BIN_EXE_young-router"))
             .env_remove("LITELLM_WEBDAV_URL")
             .env_remove("LITELLM_WEBDAV_USERNAME")
             .env_remove("LITELLM_WEBDAV_PASSWORD")

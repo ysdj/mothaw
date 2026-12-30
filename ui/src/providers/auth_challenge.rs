@@ -9,14 +9,15 @@ use serde_json::{Value, json};
 
 use super::Api;
 use super::viewport::native_child_viewport;
+use crate::kit::{self, BUTTON_HEIGHT, Button, TOOL_SIZE};
 use crate::theme::{ThemeTokens, Tokens};
+use shadcn_egui::icons::lucide;
 
 const WINDOW_SIZE: [f32; 2] = [900., 700.];
 const WINDOW_MIN: [f32; 2] = [720., 560.];
 const HEADER_HEIGHT: f32 = 76.;
 const CODE_ROW_HEIGHT: f32 = 44.;
 const INSET: f32 = 16.;
-const BUTTON_HEIGHT: f32 = 26.;
 
 /// One official-login device-code challenge as returned by Core.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -425,63 +426,6 @@ enum ChallengeAction {
     CopyUrl,
 }
 
-fn window_button_width(ui: &egui::Ui, label: &str, minimum: f32) -> f32 {
-    let ink = ui.tokens().foreground;
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), FontId::proportional(13.), ink);
-    (galley.size().x + 32.).ceil().max(minimum)
-}
-
-fn challenge_button(
-    ui: &mut egui::Ui,
-    rect: Rect,
-    label: &str,
-    enabled: bool,
-    id_salt: &str,
-    role: &str,
-) -> egui::Response {
-    let sense = if enabled {
-        egui::Sense::click()
-    } else {
-        egui::Sense::hover()
-    };
-    let response = ui.interact(
-        rect,
-        Id::new(("provider-auth-button", id_salt, role)),
-        sense,
-    );
-    let tokens = ui.tokens();
-    let fill = if !enabled {
-        tokens.muted
-    } else if response.is_pointer_button_down_on() {
-        tokens.control_pressed()
-    } else if response.hovered() {
-        tokens.control_hover()
-    } else {
-        tokens.control()
-    };
-    ui.painter().rect_filled(rect, 6., fill);
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        label,
-        FontId::proportional(13.),
-        if enabled {
-            tokens.foreground
-        } else {
-            tokens.muted_foreground
-        },
-    );
-    let response = if enabled {
-        response.on_hover_cursor(egui::CursorIcon::PointingHand)
-    } else {
-        response
-    };
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
-    response
-}
-
 fn paint_truncated_line(ui: &egui::Ui, rect: Rect, text: &str, font: FontId, color: Color32) {
     let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width().max(0.));
@@ -491,36 +435,6 @@ fn paint_truncated_line(ui: &egui::Ui, rect: Rect, text: &str, font: FontId, col
         galley,
         color,
     );
-}
-
-fn link_button(ui: &mut egui::Ui, rect: Rect, label: &str, id_salt: &str, role: &str) -> bool {
-    let response = ui.interact(
-        rect,
-        Id::new(("provider-auth-link", id_salt, role)),
-        egui::Sense::click(),
-    );
-    let tokens = ui.tokens();
-    let color = if response.hovered() {
-        tokens.primary_hover()
-    } else {
-        tokens.primary
-    };
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), FontId::proportional(12.), color);
-    let pos = Pos2::new(rect.left(), rect.center().y - galley.size().y / 2.);
-    let width = galley.size().x;
-    ui.painter().galley(pos, galley, color);
-    ui.painter().line_segment(
-        [
-            Pos2::new(pos.x, pos.y + 15.),
-            Pos2::new(pos.x + width, pos.y + 15.),
-        ],
-        Stroke::new(1_f32, color),
-    );
-    let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Link, true, label));
-    response.clicked()
 }
 
 fn status_copy(window: &ChallengeWindow, english: bool, tokens: Tokens) -> (String, Color32, bool) {
@@ -632,9 +546,9 @@ fn web_challenge(ui: &mut egui::Ui, window: &ChallengeWindow, english: bool) -> 
             let copied = window
                 .copied_code_until
                 .is_some_and(|until| Instant::now() < until);
-            if crate::kit::tool_button(
+            if kit::tool_button(
                 ui,
-                &shadcn_egui::icons::lucide::COPY,
+                &lucide::COPY,
                 if english {
                     "Copy code"
                 } else {
@@ -652,23 +566,19 @@ fn web_challenge(ui: &mut egui::Ui, window: &ChallengeWindow, english: bool) -> 
         });
     }
     ui.horizontal(|ui| {
-        let width = (ui.available_width() - ui.spacing().item_spacing.x - 28.).max(1.);
+        let width = (ui.available_width() - ui.spacing().item_spacing.x - TOOL_SIZE).max(1.);
         let url = window.request.verification_uri.as_str();
-        if ui
-            .add_sized(
-                [width, 28.],
-                egui::Label::new(egui::RichText::new(url).underline())
-                    .truncate()
-                    .sense(egui::Sense::click()),
-            )
-            .on_hover_text(url)
+        let (slot, _) =
+            ui.allocate_exact_size(Vec2::new(width, BUTTON_HEIGHT), egui::Sense::hover());
+        let scope = ui.id();
+        if super::native_navigation_link(ui, slot, ("challenge-url", scope), url, url, true)
             .clicked()
         {
             action = ChallengeAction::OpenBrowser;
         }
-        if crate::kit::tool_button(
+        if kit::tool_button(
             ui,
-            &shadcn_egui::icons::lucide::COPY,
+            &lucide::COPY,
             if english { "Copy link" } else { "复制链接" },
             true,
         )
@@ -700,28 +610,19 @@ fn web_challenge(ui: &mut egui::Ui, window: &ChallengeWindow, english: bool) -> 
         } else {
             "在浏览器中打开"
         };
-        if super::native_action_button(
-            ui,
-            label,
-            Vec2::new(super::native_tight_button_width(ui, label), 30.),
-            true,
-            false,
-            super::NativeButtonKind::Primary,
-        )
-        .clicked()
-        {
+        if Button::primary(label).show(ui).clicked() {
             action = ChallengeAction::OpenBrowser;
         }
         let loading = window.reload_request.is_some();
-        if crate::kit::busy_tool_button(
+        if kit::busy_tool_button(
             ui,
-            &shadcn_egui::icons::lucide::REFRESH_CW,
+            &lucide::REFRESH_CW,
             if english { "Reload" } else { "重新加载" },
             !loading,
             loading,
         )
         .clicked()
-            || (!loading && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+            || (!loading && action == ChallengeAction::None && kit::default_enter(ui))
         {
             action = ChallengeAction::Reload;
         }
@@ -746,7 +647,7 @@ fn draw_challenge(
     let mut action = ChallengeAction::None;
     if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
         action = ChallengeAction::Close;
-    } else if ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+    } else if window.reload_request.is_none() && kit::default_enter(ui) {
         action = ChallengeAction::Reload;
     }
 
@@ -761,9 +662,16 @@ fn draw_challenge(
     } else {
         "在浏览器中打开"
     };
-    let close_width = window_button_width(ui, close_label, 76.);
-    let reload_width = window_button_width(ui, reload_label, 104.);
-    let browser_width = window_button_width(ui, browser_label, 76.);
+    let close = Button::secondary(close_label);
+    let loading = window.reload_request.is_some();
+    let reload = Button::secondary(reload_label)
+        .icon(&lucide::REFRESH_CW)
+        .busy(loading)
+        .enabled(!loading);
+    let browser = Button::primary(browser_label);
+    let close_width = close.measured_width(ui).max(76.);
+    let reload_width = reload.measured_width(ui).max(104.);
+    let browser_width = browser.measured_width(ui);
     let button_y = full.top() + (HEADER_HEIGHT - BUTTON_HEIGHT) / 2.;
     let close_rect = Rect::from_min_size(
         Pos2::new(right - close_width, button_y),
@@ -810,22 +718,13 @@ fn draw_challenge(
         Stroke::new(1_f32, tokens.border),
     );
 
-    if challenge_button(ui, close_rect, close_label, true, id_salt, "close").clicked() {
+    if close.at(ui, close_rect, (id_salt, "close")).clicked() {
         action = ChallengeAction::Close;
     }
-    if challenge_button(
-        ui,
-        reload_rect,
-        reload_label,
-        window.reload_request.is_none(),
-        id_salt,
-        "reload",
-    )
-    .clicked()
-    {
+    if reload.at(ui, reload_rect, (id_salt, "reload")).clicked() {
         action = ChallengeAction::Reload;
     }
-    if challenge_button(ui, browser_rect, browser_label, true, id_salt, "browser").clicked() {
+    if browser.at(ui, browser_rect, (id_salt, "browser")).clicked() {
         action = ChallengeAction::OpenBrowser;
     }
 
@@ -870,14 +769,12 @@ fn draw_challenge(
         let copied = window
             .copied_code_until
             .is_some_and(|until| Instant::now() < until);
-        let copy_label = if copied {
-            if english { "Copied" } else { "已复制" }
-        } else if english {
-            "Copy"
-        } else {
-            "复制"
-        };
-        let copy_width = window_button_width(ui, copy_label, 76.);
+        let copy_label = if english { "Copy" } else { "复制" };
+        let copied_label = if english { "Copied" } else { "已复制" };
+        let copy = Button::secondary(if copied { copied_label } else { copy_label });
+        let copy_width = kit::button_width(ui, copied_label)
+            .max(kit::button_width(ui, copy_label))
+            .max(76.);
         let copy_rect = Rect::from_min_size(
             Pos2::new(
                 field_rect.right() + 8.,
@@ -885,7 +782,7 @@ fn draw_challenge(
             ),
             Vec2::new(copy_width, BUTTON_HEIGHT),
         );
-        if challenge_button(ui, copy_rect, copy_label, true, id_salt, "copy-code").clicked() {
+        if copy.at(ui, copy_rect, (id_salt, "copy-code")).clicked() {
             action = ChallengeAction::CopyCode;
         }
         ui.painter().hline(
@@ -960,70 +857,47 @@ fn draw_challenge(
             Stroke::new(1_f32, tokens.border),
             egui::StrokeKind::Inside,
         );
-        let url_inner = url_rect.shrink2(Vec2::new(12., 6.));
-        let mut url_job = egui::text::LayoutJob::simple_singleline(
-            window.request.verification_uri.clone(),
-            FontId::proportional(13.),
-            tokens.primary,
-        );
-        url_job.wrap = egui::text::TextWrapping::truncate_at_width(url_inner.width());
-        let url_galley = ui.painter().layout_job(url_job);
-        let url_pos = Pos2::new(
-            url_inner.left(),
-            url_inner.center().y - url_galley.size().y / 2.,
-        );
-        let url_width = url_galley.size().x;
-        ui.painter().galley(url_pos, url_galley, tokens.primary);
-        ui.painter().line_segment(
-            [
-                Pos2::new(url_pos.x, url_pos.y + url_inner.height() - 1.),
-                Pos2::new(url_pos.x + url_width, url_pos.y + url_inner.height() - 1.),
-            ],
-            Stroke::new(1_f32, tokens.primary),
-        );
-        let url_response = ui.interact(
-            url_rect,
-            Id::new(("provider-auth-url", id_salt)),
-            egui::Sense::click(),
-        );
-        if url_response.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        if url_response.clicked() {
+        let url = window.request.verification_uri.as_str();
+        if super::native_navigation_link(
+            ui,
+            url_rect.shrink2(Vec2::new(12., 0.)),
+            ("provider-auth-url", id_salt),
+            url,
+            url,
+            true,
+        )
+        .clicked()
+        {
             action = ChallengeAction::OpenBrowser;
         }
-        url_response.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::WidgetType::Link,
-                true,
-                window.request.verification_uri.as_str(),
-            )
-        });
         y = url_rect.bottom() + 8.;
 
         let copied_url = window
             .copied_url_until
             .is_some_and(|until| Instant::now() < until);
-        let copy_url_label = if copied_url {
-            if english {
-                "Link copied"
-            } else {
-                "已复制链接"
-            }
-        } else if english {
-            "Copy link"
+        let copy_url_label = if english { "Copy link" } else { "复制链接" };
+        let copied_url_label = if english {
+            "Link copied"
         } else {
-            "复制链接"
+            "已复制链接"
         };
-        let copy_url_width = if english { 74. } else { 58. };
-        let copy_url_rect = Rect::from_min_size(
-            Pos2::new(inner_right - copy_url_width, y),
-            Vec2::new(copy_url_width, 20.),
+        let copy_width =
+            kit::button_width(ui, copied_url_label).max(kit::button_width(ui, copy_url_label));
+        let copy_rect = Rect::from_min_size(
+            Pos2::new(inner_right - copy_width, y),
+            Vec2::new(copy_width, BUTTON_HEIGHT),
         );
-        if link_button(ui, copy_url_rect, copy_url_label, id_salt, "copy-url") {
+        if Button::secondary(if copied_url {
+            copied_url_label
+        } else {
+            copy_url_label
+        })
+        .at(ui, copy_rect, (id_salt, "copy-url"))
+        .clicked()
+        {
             action = ChallengeAction::CopyUrl;
         }
-        y += 26.;
+        y += BUTTON_HEIGHT + 6.;
 
         let (status, color, busy) = status_copy(window, english, tokens);
         let mut status_left = inner_left;
@@ -1247,6 +1121,33 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn challenge_return_does_not_restart_a_pending_reload() {
+        let ctx = egui::Context::default();
+        crate::install_style(&ctx);
+        let mut window = ChallengeWindow::new(request("account-1", "ABCD-1234"));
+        window.reload_request = Some(42);
+        for native in [false, true] {
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(900., 700.))),
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| {
+                assert_eq!(
+                    draw_challenge(ui, &window, true, "account-1", native),
+                    ChallengeAction::None
+                );
+            });
+        }
     }
 
     #[test]

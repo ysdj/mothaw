@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test]
-async fn clearing_a_whitespace_route_note_removes_the_saved_metadata_field() {
+async fn clearing_a_whitespace_route_remark_removes_the_saved_metadata_field() {
     let config = r#"
 general_settings: {master_key: client}
 providers:
@@ -18,7 +18,7 @@ model_list:
     model_info:
       id: '00000001'
       provider: primary
-      x-young-router-note: First route
+      remark: First route
 "#;
     let server = Server::start(config);
     let cookie = server.login_cookie().await;
@@ -36,7 +36,7 @@ model_list:
                     "payload": {
                         "provider_id": "primary",
                         "model_id": "00000001",
-                        "patch": {"note": "   \n  "}
+                        "patch": {"remark": "   \n  "}
                     }
                 }
             }),
@@ -56,15 +56,11 @@ model_list:
     let saved: serde_yaml::Value =
         serde_yaml::from_str(&fs::read_to_string(server.dir.path().join("router.yaml")).unwrap())
             .unwrap();
-    assert!(
-        saved["model_list"][0]["model_info"]
-            .get("x-young-router-note")
-            .is_none()
-    );
+    assert!(saved["model_list"][0]["model_info"].get("remark").is_none());
 }
 
 #[tokio::test]
-async fn route_note_rejects_non_text_and_over_limit_values_without_staging_them() {
+async fn route_remark_rejects_non_text_and_over_limit_values_without_staging_them() {
     let server = Server::start(
         r#"
 general_settings: {master_key: client}
@@ -74,13 +70,13 @@ providers:
 model_list:
   - model_name: sol
     litellm_params: {model: openai/sol, api_base: https://example.test/v1}
-    model_info: {id: '00000001', provider: primary, x-young-router-note: keep}
+    model_info: {id: '00000001', provider: primary, remark: keep}
 "#,
     );
     let cookie = server.login_cookie().await;
     let snapshot = server.ipc(&cookie, "snapshot", json!({})).await;
     let revision = snapshot["result"]["snapshot"]["revision"].as_u64().unwrap();
-    for note in [json!(20260101), json!("x".repeat(2001))] {
+    for remark in [json!(20260101), json!("x".repeat(2001))] {
         let reply = server
             .ipc(
                 &cookie,
@@ -93,7 +89,7 @@ model_list:
                         "payload": {
                             "provider_id":"primary",
                             "model_id":"00000001",
-                            "patch":{"note":note}
+                            "patch":{"remark":remark}
                         }
                     }
                 }),
@@ -102,7 +98,7 @@ model_list:
         assert_eq!(reply["ok"], false, "{reply}");
     }
     let saved = fs::read_to_string(server.dir.path().join("router.yaml")).unwrap();
-    assert!(saved.contains("x-young-router-note: keep"), "{saved}");
+    assert!(saved.contains("remark: keep"), "{saved}");
 }
 
 #[tokio::test]
@@ -235,7 +231,7 @@ async fn a_new_model_stays_unbound_until_the_user_selects_a_provider_key() {
 }
 
 #[tokio::test]
-async fn route_note_preserves_written_text_and_accepts_the_character_limit() {
+async fn route_remark_preserves_written_text_and_accepts_the_character_limit() {
     let server = Server::start(
         r#"
 general_settings: {master_key: client}
@@ -251,7 +247,7 @@ model_list:
     let initial = server.ipc(&cookie, "snapshot", json!({})).await;
     let current = initial["result"]["snapshot"]["revision"].as_u64().unwrap();
     let written = "  第一条备份线路\n2026-01 开通  ";
-    let patch = |revision, note: Value| {
+    let patch = |revision, remark: Value| {
         json!({
             "revision": revision,
             "action": {
@@ -260,7 +256,7 @@ model_list:
                 "payload": {
                     "provider_id":"primary",
                     "model_id":"00000001",
-                    "patch":{"note":note}
+                    "patch":{"remark":remark}
                 }
             }
         })
@@ -271,7 +267,7 @@ model_list:
     assert_eq!(written_reply["ok"], true, "{written_reply}");
     let staged = server.ipc(&cookie, "snapshot", json!({})).await;
     assert_eq!(
-        staged["result"]["snapshot"]["domains"]["providers_models"]["providers"][0]["models"][0]["note"],
+        staged["result"]["snapshot"]["domains"]["providers_models"]["providers"][0]["models"][0]["remark"],
         written,
         "{staged}"
     );
@@ -301,7 +297,16 @@ model_list:
         serde_yaml::from_str(&fs::read_to_string(server.dir.path().join("router.yaml")).unwrap())
             .unwrap();
     assert_eq!(
-        saved["model_list"][0]["model_info"]["x-young-router-note"],
+        saved["model_list"][0]["model_info"]["remark"],
         "y".repeat(2000)
     );
+    let listing = server.catalog().await;
+    let row = listing["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "sol")
+        .unwrap();
+    assert!(row.get("remark").is_none());
+    assert!(row.get("description").is_none());
 }

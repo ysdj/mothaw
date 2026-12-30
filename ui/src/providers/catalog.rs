@@ -5,13 +5,13 @@ use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Stroke, Vec2};
 use super::viewport::ChildViewport;
 use super::wizard::{Service, sync_revision};
 use super::{Api, Value, json, projection};
+use crate::kit;
 use crate::theme::ThemeTokens;
 
 const WINDOW_WIDTH: f32 = 620.;
 const INSET: f32 = 16.;
 const ROW_HEIGHT: f32 = 28.;
 const LIST_TOP: f32 = 134.;
-const FOOTER_BUTTON_HEIGHT: f32 = 24.;
 
 #[derive(Clone)]
 struct ModelOption {
@@ -39,6 +39,7 @@ struct FetchContext {
     api_key_name: String,
     slot_id: String,
     account_ref: String,
+    relay_source: Option<Value>,
 }
 
 struct Chooser {
@@ -58,6 +59,8 @@ pub(super) struct Catalog {
     ignored_requests: Vec<u64>,
     chooser: Option<Chooser>,
     save_request: Option<u64>,
+    import_request: Option<u64>,
+    import_apply_request: Option<u64>,
     last_height: f32,
 }
 
@@ -116,6 +119,52 @@ impl Catalog {
                 }
             }
         }
+        if let Some(id) = self.import_request
+            && let Some(result) = api.take(id)
+        {
+            self.import_request = None;
+            match result {
+                Ok(value) => {
+                    sync_revision(api, &value);
+                    let summary = operation_summary(&value);
+                    if let Some(chooser) = self.chooser.as_mut() {
+                        chooser.context.slot_id = text(&summary["slot_id"]).to_owned();
+                        chooser.context.api_key_name = text(&summary["api_key_name"]).to_owned();
+                    }
+                    self.import_apply_request = Some(api.ipc(
+                        "apply",
+                        json!({"domain":"providers_models","revision":value["revision"]}),
+                    ));
+                }
+                Err(error) => {
+                    if let Some(chooser) = self.chooser.as_mut() {
+                        chooser.saving = false;
+                        chooser.status = Some(error);
+                    }
+                }
+            }
+        }
+        if let Some(id) = self.import_apply_request
+            && let Some(result) = api.take(id)
+        {
+            self.import_apply_request = None;
+            match result {
+                Ok(value) => {
+                    sync_revision(api, &value);
+                    if let Some(chooser) = self.chooser.as_mut() {
+                        chooser.context.relay_source = None;
+                        chooser.saving = false;
+                    }
+                    self.begin_add(api);
+                }
+                Err(error) => {
+                    if let Some(chooser) = self.chooser.as_mut() {
+                        chooser.saving = false;
+                        chooser.status = Some(error);
+                    }
+                }
+            }
+        }
         if let Some(id) = self.save_request
             && let Some(result) = api.take(id)
         {
@@ -164,6 +213,7 @@ impl Catalog {
             api_key_name: String::new(),
             slot_id: String::new(),
             account_ref: String::new(),
+            relay_source: None,
         };
 
         let request = if let Some(operation) = start.service.model_operation() {
@@ -211,22 +261,37 @@ impl Catalog {
             };
             context.key_name.clone_from(&choice.label);
             context.api_key_name.clone_from(&choice.name);
-            context.account_ref.clone_from(&choice.account_id);
+            context.slot_id.clone_from(&choice.slot_id);
             if choice.kind == "relay"
                 && !choice.station_id.is_empty()
                 && !choice.account_id.is_empty()
                 && !choice.resource_id.is_empty()
             {
-                api.operation(
-                    "providers_models",
-                    "provider.fetch_relay_resource_models",
-                    json!({
-                        "provider_id": start.provider_id,
+                if choice.slot_id.is_empty() {
+                    context.api_key_name.clear();
+                    context.relay_source = Some(json!({
+                        "kind": "relay",
                         "station_id": choice.station_id,
                         "account_id": choice.account_id,
                         "resource_id": choice.resource_id,
-                    }),
-                )
+                    }));
+                    api.operation(
+                        "relay_accounts",
+                        "resource.catalog",
+                        json!({"target": format!("{}:{}", choice.account_id, choice.resource_id)}),
+                    )
+                } else {
+                    api.operation(
+                        "providers_models",
+                        "provider.fetch_relay_resource_models",
+                        json!({
+                            "provider_id": start.provider_id,
+                            "station_id": choice.station_id,
+                            "account_id": choice.account_id,
+                            "resource_id": choice.resource_id,
+                        }),
+                    )
+                }
             } else {
                 api.operation(
                     "providers_models",
@@ -243,7 +308,11 @@ impl Catalog {
 
     fn receive_models(&mut self, api: &mut Api, mut context: FetchContext, value: &Value) {
         let en = api.english();
-        let summary = operation_summary(value);
+        let mut summary = operation_summary(value);
+        if context.relay_source.is_some() {
+            summary["operation"] = json!("fetch_models");
+            summary["available"] = json!(summary["models"].is_array());
+        }
         let failed = summary["available"] == false
             || summary["ok"] == false
             || summary["operation"]
@@ -417,6 +486,15 @@ impl Catalog {
         if chooser.saving || chooser.selected.is_empty() {
             return;
         }
+        if let Some(source) = &chooser.context.relay_source {
+            chooser.saving = true;
+            self.import_request = Some(api.operation(
+                "providers_models",
+                "provider.import_relay_key",
+                json!({"provider_id": chooser.context.provider_id, "source": source}),
+            ));
+            return;
+        }
         let provider_id = chooser.context.provider_id.clone();
         let service = chooser.context.service;
         let mut slot_id = chooser.context.slot_id.clone();
@@ -556,17 +634,13 @@ impl Catalog {
                 ui.ctx()
                     .send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
-            if !saving && ui.ctx().input(|input| input.key_pressed(egui::Key::Escape)) {
-                cancel_clicked = true;
+            let popup_open = egui::Popup::is_any_open(ui.ctx());
+            let default_enter = kit::default_enter(ui);
+            let mut full = ui.available_rect_before_wrap();
+            if !native {
+                full.set_height(height);
+                ui.allocate_rect(full, egui::Sense::hover());
             }
-            if !saving
-                && !chooser.selected.is_empty()
-                && ui.ctx().input(|input| input.key_pressed(egui::Key::Enter))
-            {
-                add_clicked = true;
-            }
-
-            let full = ui.available_rect_before_wrap();
             let left = full.left() + INSET;
             let width = (full.width() - INSET * 2.).max(100.);
             let top = full.top();
@@ -597,17 +671,25 @@ impl Catalog {
                 true,
             );
 
-            let search_rect =
-                Rect::from_min_size(Pos2::new(left, top + 62.), Vec2::new(width, 28.));
-            let _search_changed = draw_search_field(
+            let search_rect = Rect::from_min_size(
+                Pos2::new(left, top + 62.),
+                Vec2::new(width, kit::BUTTON_HEIGHT),
+            );
+            draw_search_field(
                 ui,
                 search_rect,
                 &mut chooser.search,
                 !saving,
                 chooser.focus_search,
-                if en { "Search models" } else { "搜索模型" },
+                en,
             );
             chooser.focus_search = false;
+            if !saving && !popup_open && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                cancel_clicked = true;
+            }
+            if !saving && !chooser.selected.is_empty() && default_enter {
+                add_clicked = true;
+            }
 
             let controls_rect =
                 Rect::from_min_size(Pos2::new(left, top + 98.), Vec2::new(width, 28.));
@@ -619,42 +701,32 @@ impl Catalog {
                 .filter(|(_, model)| model_matches(model, &terms))
                 .map(|(index, _)| index)
                 .collect();
-            let all_width = if en { 40. } else { 50. };
-            let invert_width = if en { 59. } else { 50. };
+            let all = kit::Button::secondary(if en { "All" } else { "全选" });
+            let invert = kit::Button::secondary(if en { "Invert" } else { "反选" });
+            let all_width = all.measured_width(ui);
+            let invert_width = invert.measured_width(ui);
             let all_rect = Rect::from_min_size(
-                Pos2::new(controls_rect.left(), controls_rect.center().y - 12.),
-                Vec2::new(all_width, 24.),
+                controls_rect.min,
+                Vec2::new(all_width, controls_rect.height()),
             );
             let invert_rect = Rect::from_min_size(
-                Pos2::new(
-                    controls_rect.left() + all_width + 8.,
-                    controls_rect.center().y - 12.,
-                ),
-                Vec2::new(invert_width, 24.),
+                all_rect.right_top() + Vec2::new(8., 0.),
+                Vec2::new(invert_width, controls_rect.height()),
             );
-            if chooser_button(
-                ui,
-                all_rect,
-                if en { "All" } else { "全选" },
-                "model-chooser-all",
-                !saving && !visible.is_empty(),
-                false,
-            )
-            .clicked()
+            let can_select = !saving && !visible.is_empty();
+            if all
+                .enabled(can_select)
+                .at(ui, all_rect, "model-chooser-all")
+                .clicked()
             {
                 for index in &visible {
                     chooser.selected.insert(chooser.models[*index].id.clone());
                 }
             }
-            if chooser_button(
-                ui,
-                invert_rect,
-                if en { "Invert" } else { "反选" },
-                "model-chooser-invert",
-                !saving && !visible.is_empty(),
-                false,
-            )
-            .clicked()
+            if invert
+                .enabled(can_select)
+                .at(ui, invert_rect, "model-chooser-invert")
+                .clicked()
             {
                 for index in &visible {
                     let id = &chooser.models[*index].id;
@@ -686,7 +758,7 @@ impl Catalog {
                     }
                 ));
             }
-            let count_left = controls_rect.left() + all_width + invert_width + 16.;
+            let count_left = invert_rect.right() + 8.;
             draw_truncated_text(
                 ui,
                 Rect::from_min_size(
@@ -701,7 +773,10 @@ impl Catalog {
                 false,
             );
 
-            let footer_y = full.bottom() - INSET - FOOTER_BUTTON_HEIGHT;
+            let stacked_status =
+                width < 300. && chooser.status.as_ref().is_some_and(|s| !s.is_empty());
+            let footer_y =
+                full.bottom() - INSET - kit::ANSWER_HEIGHT - if stacked_status { 22. } else { 0. };
             let list_rect = Rect::from_min_size(
                 Pos2::new(left, top + LIST_TOP),
                 Vec2::new(width, (footer_y - 16. - (top + LIST_TOP)).max(80.)),
@@ -781,55 +856,46 @@ impl Catalog {
                     });
             }
 
-            let add_width = 33.;
-            let cancel_width = if en { 66. } else { 50. };
+            let add = kit::Button::primary(if en { "Add selected" } else { "添加所选" })
+                .icon(&shadcn_egui::icons::lucide::PLUS)
+                .busy(saving)
+                .enabled(!saving && !chooser.selected.is_empty());
+            let cancel =
+                kit::Button::secondary(if en { "Cancel" } else { "取消" }).enabled(!saving);
+            let cancel_width = cancel.measured_width(ui).max(66.).min((width - 8.) / 2.);
+            let add_width = add.measured_width(ui).min(width - 8. - cancel_width);
             let add_rect = Rect::from_min_size(
                 Pos2::new(full.right() - INSET - add_width, footer_y),
-                Vec2::new(add_width, FOOTER_BUTTON_HEIGHT),
+                Vec2::new(add_width, kit::ANSWER_HEIGHT),
             );
             let cancel_rect = Rect::from_min_size(
                 Pos2::new(add_rect.left() - 8. - cancel_width, footer_y),
-                Vec2::new(cancel_width, FOOTER_BUTTON_HEIGHT),
+                Vec2::new(cancel_width, kit::ANSWER_HEIGHT),
             );
-            if chooser_button(
-                ui,
-                cancel_rect,
-                if en { "Cancel" } else { "取消" },
-                "model-chooser-cancel",
-                !saving,
-                false,
-            )
-            .clicked()
+            if cancel
+                .answer_at(ui, cancel_rect, "model-chooser-cancel")
+                .clicked()
             {
                 cancel_clicked = true;
             }
-            if chooser_button(
-                ui,
-                add_rect,
-                "+",
-                "model-chooser-add",
-                !saving && !chooser.selected.is_empty(),
-                false,
-            )
-            .clicked()
-            {
+            if add.answer_at(ui, add_rect, "model-chooser-add").clicked() {
                 add_clicked = true;
-            }
-            let progress_rect = Rect::from_center_size(
-                Pos2::new(cancel_rect.left() - 10. - 6., cancel_rect.center().y),
-                Vec2::splat(12.),
-            );
-            if saving {
-                ui.put(progress_rect, crate::spinner::Spinner(12.));
             }
             if let Some(status) = &chooser.status
                 && !status.is_empty()
             {
-                let status_right = progress_rect.left() - 8.;
-                let status_rect = Rect::from_min_max(
-                    Pos2::new(left, cancel_rect.top()),
-                    Pos2::new(status_right, cancel_rect.bottom()),
-                );
+                let status_right = cancel_rect.left() - 8.;
+                let status_rect = if !stacked_status {
+                    Rect::from_min_max(
+                        Pos2::new(left, cancel_rect.top()),
+                        Pos2::new(status_right, cancel_rect.bottom()),
+                    )
+                } else {
+                    Rect::from_min_size(
+                        Pos2::new(left, cancel_rect.bottom() + 4.),
+                        Vec2::new(width, 18.),
+                    )
+                };
                 draw_truncated_text(ui, status_rect, status, ui.tokens().muted_foreground, false);
             }
         });
@@ -855,7 +921,7 @@ fn saving_now(chooser: &Option<Chooser>) -> bool {
 
 fn chooser_height(model_count: usize) -> f32 {
     let list_height = ((model_count as f32) * ROW_HEIGHT + 2.).clamp(220., 480.);
-    LIST_TOP + list_height + 16. + FOOTER_BUTTON_HEIGHT + INSET
+    LIST_TOP + list_height + 16. + kit::ANSWER_HEIGHT + INSET
 }
 
 fn search_terms(query: &str) -> Vec<String> {
@@ -901,168 +967,28 @@ fn draw_search_field(
     query: &mut String,
     enabled: bool,
     focus: bool,
-    hint: &str,
-) -> bool {
-    let id = egui::Id::new("provider-model-chooser-search");
-    let focused = ui.memory(|memory| memory.has_focus(id));
-    let fill = if enabled {
-        ui.tokens().background
-    } else {
-        ui.tokens().muted
-    };
-    let hovered = enabled && ui.rect_contains_pointer(rect);
-    ui.painter().rect_filled(rect, 6., fill);
-    ui.painter().rect_stroke(
-        rect,
-        6.,
-        Stroke::new(
-            1.0_f32,
-            if focused && enabled {
-                ui.tokens().ring
-            } else if hovered {
-                ui.tokens().ring
-            } else {
-                ui.tokens().input
-            },
-        ),
-        egui::StrokeKind::Inside,
+    en: bool,
+) -> egui::Response {
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .id_salt("model-chooser-search")
+            .max_rect(rect),
     );
-    let icon = Pos2::new(rect.left() + 15., rect.center().y - 1.);
-    ui.painter().circle_stroke(
-        icon,
-        3.8,
-        Stroke::new(
-            1.2_f32,
-            if enabled {
-                ui.tokens().muted_foreground
-            } else {
-                ui.tokens().muted_foreground
-            },
-        ),
-    );
-    ui.painter().line_segment(
-        [
-            Pos2::new(icon.x + 2.8, icon.y + 2.8),
-            Pos2::new(icon.x + 5.4, icon.y + 5.4),
-        ],
-        Stroke::new(
-            1.2_f32,
-            if enabled {
-                ui.tokens().muted_foreground
-            } else {
-                ui.tokens().muted_foreground
-            },
-        ),
-    );
-    let edit_rect = Rect::from_min_size(
-        Pos2::new(rect.left() + 27., rect.top() + 3.),
-        Vec2::new((rect.width() - 38.).max(10.), rect.height() - 6.),
-    );
-    let mut changed = false;
-    let mut response = ui
-        .scope_builder(
-            egui::UiBuilder::new()
-                .max_rect(edit_rect)
-                .layout(egui::Layout::top_down(egui::Align::Min)),
-            |ui| {
-                ui.add_enabled(
-                    enabled,
-                    egui::TextEdit::singleline(query)
-                        .id(id)
-                        .frame(egui::Frame::NONE)
-                        .margin(egui::Margin::same(0))
-                        .desired_width(edit_rect.width())
-                        .vertical_align(egui::Align::Center)
-                        .hint_text(hint),
-                )
-            },
-        )
-        .inner;
-    crate::form::edit_menu(ui, &mut response, query, false, false);
-    if response.changed() {
-        changed = true;
+    if !enabled {
+        child.disable();
     }
-    response.widget_info(|| {
-        let mut info = egui::WidgetInfo::text_edit(enabled, query.as_str(), query.as_str(), hint);
-        info.label = Some(hint.to_owned());
-        info
-    });
+    let hint = if en { "Search models" } else { "搜索模型" };
+    let response = kit::search_field(
+        &mut child,
+        "provider-model-chooser-search",
+        query,
+        rect.width(),
+        hint,
+        en,
+    );
     if focus && enabled {
         response.request_focus();
     }
-    changed
-}
-
-fn chooser_button(
-    ui: &mut egui::Ui,
-    rect: Rect,
-    label: &str,
-    id: &'static str,
-    enabled: bool,
-    primary: bool,
-) -> egui::Response {
-    let sense = if enabled {
-        egui::Sense::click()
-    } else {
-        egui::Sense::hover()
-    };
-    let response = ui.interact(rect, egui::Id::new(id), sense);
-    let focused = super::window_focused(ui);
-    let fill = if !enabled {
-        ui.tokens().muted
-    } else if primary {
-        if !focused {
-            ui.tokens().selected_unfocused()
-        } else if response.is_pointer_button_down_on() {
-            ui.tokens().primary_pressed()
-        } else if response.hovered() {
-            ui.tokens().primary_hover()
-        } else {
-            ui.tokens().primary
-        }
-    } else if response.is_pointer_button_down_on() {
-        ui.tokens().control_pressed()
-    } else if response.hovered() {
-        ui.tokens().control_hover()
-    } else {
-        ui.tokens().control()
-    };
-    ui.painter().rect_filled(rect, 5.5, fill);
-    if !primary {
-        ui.painter().rect_stroke(
-            rect.shrink(0.5),
-            5.5,
-            Stroke::new(
-                1.0_f32,
-                if enabled {
-                    ui.tokens().input
-                } else {
-                    ui.tokens().border
-                },
-            ),
-            egui::StrokeKind::Inside,
-        );
-    }
-    ui.painter().text(
-        rect.center(),
-        Align2::CENTER_CENTER,
-        label,
-        FontId::proportional(13.),
-        if primary {
-            if !enabled {
-                ui.tokens().muted_foreground
-            } else if !focused {
-                ui.tokens().foreground
-            } else {
-                ui.tokens().primary_foreground
-            }
-        } else if enabled {
-            ui.tokens().foreground
-        } else {
-            ui.tokens().muted_foreground
-        },
-    );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
     response
 }
 
@@ -1114,37 +1040,157 @@ fn catalog_rate(row: &Value) -> Option<f64> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn debug_search_field_shapes() {
-        let ctx = egui::Context::default();
-        crate::install_style(&ctx);
-        let field = Rect::from_min_size(Pos2::new(24., 24.), Vec2::new(280., 28.));
-        let mut query = String::new();
-        let output = ctx.run(
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(360., 100.))),
-                events: vec![egui::Event::PointerMoved(field.center())],
-                ..Default::default()
-            },
-            |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    draw_search_field(ui, field, &mut query, true, false, "Search models");
-                });
+    fn relay_catalog_fixture(bound: bool) -> (Api, Catalog) {
+        let mut api = Api::new(
+            egui::Context::default(),
+            "http://ui-fixture.invalid".into(),
+            None,
+            None,
+        );
+        let keys = if bound {
+            json!([{"id":"slot","name":"Selected","configured":true,
+                "source":{"kind":"relay","station_id":"site","account_id":"account","resource_id":"resource"}}])
+        } else {
+            json!([])
+        };
+        api.snapshot = json!({
+            "language":"en","revision":1,
+            "domains":{
+                "providers_models":{"providers":[{
+                    "id":"demo","api_base":"https://relay.example/v1","relay_station_id":"site","key_states":keys
+                }]},
+                "relay_accounts":{
+                    "stations":[{"id":"site","origin":"https://relay.example","type":"sub2api"}],
+                    "accounts":[{"id":"account","station_id":"site","type":"sub2api",
+                        "resources":[{"id":"resource","name":"Selected","enabled":true}]}]
+                }
+            }
+        }).into();
+        let mut catalog = Catalog::default();
+        catalog.open(
+            "demo",
+            Service::None,
+            if bound {
+                "custom:slot"
+            } else {
+                "relay:account\x1fresource"
             },
         );
-        for clipped in &output.shapes {
-            match &clipped.shape {
-                egui::Shape::Rect(rect) => println!(
-                    "rect={:?} fill={:?} stroke={:?}",
-                    rect.rect, rect.fill, rect.stroke
-                ),
-                egui::Shape::Text(text) => println!(
-                    "text={:?} pos={:?} size={:?}",
-                    text.galley.text(),
-                    text.pos,
-                    text.galley.size()
-                ),
-                _ => {}
+        catalog.poll(&mut api);
+        (api, catalog)
+    }
+
+    #[test]
+    fn unbound_relay_catalog_imports_only_after_model_confirmation() {
+        let (mut api, mut catalog) = relay_catalog_fixture(false);
+        let (fetch_id, context) = catalog.fetch_request.as_ref().unwrap();
+        assert_eq!(
+            context.relay_source.as_ref().unwrap()["resource_id"],
+            "resource"
+        );
+        assert!(context.account_ref.is_empty());
+        assert!(catalog.import_request.is_none());
+        api.insert_test_reply(
+            *fetch_id,
+            Ok(json!({"revision":2,"action_summary":{"models":["Model-A"]}})),
+        );
+        catalog.poll(&mut api);
+        let chooser = catalog
+            .chooser
+            .as_mut()
+            .expect("unbound resource opens the model chooser");
+        assert_eq!(chooser.models[0].id, "Model-A");
+        assert!(catalog.import_request.is_none());
+        catalog.begin_add(&mut api);
+        assert!(
+            catalog.import_request.is_none(),
+            "empty selection does not import a key"
+        );
+        catalog
+            .chooser
+            .as_mut()
+            .unwrap()
+            .selected
+            .insert("Model-A".into());
+        catalog.begin_add(&mut api);
+        let import_id = catalog
+            .import_request
+            .expect("confirmation imports the binding");
+        assert!(catalog.save_request.is_none());
+        api.insert_test_reply(import_id, Ok(json!({"revision":3,"action_summary":{
+            "operation":"provider_relay_key_import","slot_id":"new-slot","api_key_name":"Selected"
+        }})));
+        catalog.poll(&mut api);
+        assert!(catalog.import_request.is_none());
+        assert!(catalog.save_request.is_none());
+        let apply_id = catalog
+            .import_apply_request
+            .expect("materialize before adding models");
+        api.insert_test_reply(apply_id, Ok(json!({"revision":4,"applied":true})));
+        catalog.poll(&mut api);
+        assert!(catalog.import_apply_request.is_none());
+        assert!(catalog.save_request.is_some());
+        let chooser = catalog.chooser.as_ref().unwrap();
+        let payload = Catalog::selected_model_payload(chooser, &chooser.context.slot_id);
+        assert_eq!(payload["models"][0]["provider_key_id"], "new-slot");
+        assert_eq!(payload["models"][0]["api_key_name"], "Selected");
+        assert!(payload["models"][0].get("account_ref").is_none());
+    }
+
+    #[test]
+    fn bound_relay_catalog_reuses_the_slot_without_a_login_account_reference() {
+        let (mut api, mut catalog) = relay_catalog_fixture(true);
+        let (id, context) = catalog.fetch_request.as_ref().unwrap();
+        assert!(context.relay_source.is_none());
+        assert_eq!(context.slot_id, "slot");
+        assert!(context.account_ref.is_empty());
+        api.insert_test_reply(*id, Ok(json!({"revision":2,"action_summary":{
+            "operation":"fetch_models","available":true,"models":["Model-A"],"slot_id":"slot","api_key_name":"Selected"
+        }})));
+        catalog.poll(&mut api);
+        catalog
+            .chooser
+            .as_mut()
+            .unwrap()
+            .selected
+            .insert("Model-A".into());
+        catalog.begin_add(&mut api);
+        assert!(catalog.import_request.is_none());
+        assert!(catalog.save_request.is_some());
+    }
+
+    #[test]
+    fn chooser_filter_preserves_geometry_and_owns_escape() {
+        let ctx = egui::Context::default();
+        crate::install_style(&ctx);
+        let field = Rect::from_min_size(Pos2::new(24., 24.), Vec2::new(252., kit::BUTTON_HEIGHT));
+        for en in [false, true] {
+            let mut query = String::from("model");
+            for frame in 0..2 {
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(320., 100.))),
+                    events: if frame == 1 {
+                        vec![egui::Event::Key {
+                            key: egui::Key::Escape,
+                            physical_key: None,
+                            pressed: true,
+                            repeat: false,
+                            modifiers: egui::Modifiers::NONE,
+                        }]
+                    } else {
+                        vec![]
+                    },
+                    ..Default::default()
+                };
+                let _ = ctx.run_ui(input, |ui| {
+                    let response = draw_search_field(ui, field, &mut query, true, frame == 0, en);
+                    assert_eq!(response.rect, field);
+                    if frame == 1 {
+                        assert!(query.is_empty());
+                        assert!(!ui.input(|input| input.key_pressed(egui::Key::Escape)));
+                        assert!(response.has_focus());
+                    }
+                });
             }
         }
     }
@@ -1160,6 +1206,7 @@ mod tests {
                 api_key_name: String::new(),
                 slot_id: String::new(),
                 account_ref: String::new(),
+                relay_source: None,
             },
             models: vec![ModelOption {
                 id: "gpt-persistent".into(),

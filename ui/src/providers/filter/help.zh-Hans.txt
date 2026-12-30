@@ -1,0 +1,30 @@
+自动识别输入语法，无需选择模式。
+
+关键词（默认）
+gpt -mini -preview
+"带空格的词组"
+
+布尔组合
+((C OR D) AND B)
+支持 AND、OR、NOT、-词和多层括号。
+优先级 NOT > AND > OR，空格默认表示 AND。
+
+正则
+^(gpt|claude)- AND -preview
+(?-i)^GPT
+含 ^、$、反斜杠、.*、.+ 或 | 等明显语法时自动识别为正则。使用 Rust regex 语法，默认忽略大小写。
+
+通配符
+*{image,video}*
+gpt-* -mini
+含 *、?、字符组或 {a,b} 时自动识别为通配符，匹配完整字段。正则标记优先。
+
+代码表达式
+enabled && name.contains("gpt") && order < 1.0
+字段方法、比较及逻辑运算自动识别为 Rhai 布尔表达式。字段包含 name（公开名）、upstream（上游名）、provider（供应商）、key（密钥名）、account（账户引用）、kind（text/image/audio/video）、enabled（启用）、order（顺序）。表达式内的字符串区分大小写。
+
+末尾追加 -type:image 或 -type:audio-video 全局隐藏媒体。输入与勾选项双向同步，并在两个页签间同步。清空恢复全部类型，视觉聊天模型仍保留。
+
+关键词、正则和通配符忽略大小写，搜索公开名、上游名、供应商、密钥名及账户引用。路由按公开模型组匹配，排除词会隐藏包含该词的整个组。
+
+按字面搜索特殊字符或运算符时加引号，例如 "gpt-*"、"OR"。存在歧义时也可显式写 re:、glob:、expr: 或 text:。空的前缀不限制模型。

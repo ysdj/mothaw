@@ -2,7 +2,7 @@ use eframe::egui;
 use serde_json::{Value, json};
 use std::time::Duration;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -11,14 +11,16 @@ use std::{
 };
 
 type Reply = Result<Value, String>;
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Purpose {
     Call,
+    LiveWrite(u64),
     #[cfg(not(target_arch = "wasm32"))]
     OpenWebPage,
     Language,
     Snapshot,
     Dispatch,
+    DispatchNoReply,
     Login,
     Logout,
     Commit,
@@ -33,6 +35,41 @@ struct Completion {
     subscription_expired: bool,
     event_generation: Option<u64>,
     result: Reply,
+}
+
+struct LiveEdit {
+    id: u64,
+    kind: String,
+    payload: Value,
+}
+
+struct LiveFlight {
+    edit: LiveEdit,
+    revision: u64,
+    transport: u64,
+}
+
+struct LiveReadback {
+    id: u64,
+    revision: u64,
+    after_request: u64,
+    result: Value,
+}
+
+struct LiveBatch {
+    instance: String,
+    revision: u64,
+    edits: VecDeque<LiveEdit>,
+    flight: Option<LiveFlight>,
+    readback: Option<LiveReadback>,
+}
+
+#[cfg(test)]
+struct TestRequest {
+    id: u64,
+    path: String,
+    body: Value,
+    purpose: Purpose,
 }
 
 struct LanguageChange {
@@ -61,7 +98,15 @@ pub(crate) struct Api {
     event_generation: Arc<AtomicU64>,
     event_retry_at: Option<web_time::Instant>,
     event_retry_delay: Duration,
-    auto_apply_request: Option<(u64, String)>,
+    auto_apply_requests: HashMap<u64, String>,
+    live_batch: Option<LiveBatch>,
+    // The acknowledged write head is not a materialized snapshot. Keep it
+    // separate so delayed reads cannot regress state or claim a false projection.
+    live_head: Option<(String, u64)>,
+    live_recovery_after: Option<u64>,
+    live_ids: HashSet<u64>,
+    #[cfg(test)]
+    test_requests: Option<Vec<TestRequest>>,
     language_pending: Option<LanguageChange>,
     #[cfg(target_arch = "wasm32")]
     browser_language: String,
@@ -113,6 +158,8 @@ impl Api {
                 .unwrap_or_default()
                 .as_nanos()
         );
+        #[cfg(test)]
+        let test_requests = (origin == "http://ui-fixture.invalid").then(Vec::new);
         let mut api = Self {
             snapshot: Arc::new(Value::Null),
             message: None,
@@ -134,7 +181,13 @@ impl Api {
             event_generation: Arc::new(AtomicU64::new(0)),
             event_retry_at: None,
             event_retry_delay: Duration::from_secs(1),
-            auto_apply_request: None,
+            auto_apply_requests: HashMap::new(),
+            live_batch: None,
+            live_head: None,
+            live_recovery_after: None,
+            live_ids: HashSet::new(),
+            #[cfg(test)]
+            test_requests,
             language_pending: None,
             #[cfg(target_arch = "wasm32")]
             browser_language: eframe::web::storage::local_storage_get("ui.language")
@@ -166,9 +219,17 @@ impl Api {
         self.message = None;
     }
     pub fn take(&mut self, id: u64) -> Option<Reply> {
-        self.replies.remove(&id)
+        let reply = self.replies.remove(&id);
+        if reply.is_some() {
+            self.live_ids.remove(&id);
+        }
+        reply
     }
     pub(crate) fn discard_read(&mut self, id: u64) {
+        // A logical save ID is not a read ID, even when newer transports finish first.
+        if self.live_ids.contains(&id) {
+            return;
+        }
         if self.replies.remove(&id).is_none() && id > self.since {
             self.discarded_reads.insert(id);
         }
@@ -247,17 +308,282 @@ impl Api {
         self.send("/web/login", json!({"password":password}), Purpose::Login);
     }
     pub fn logout(&mut self) {
+        let error = self.live_error(LiveError::SignedOut);
+        self.cancel_live(&error);
         self.busy = true;
         self.send("/web/logout", json!({}), Purpose::Logout);
     }
     pub fn dispatch(&mut self, domain: &str, kind: &str, payload: Value) -> u64 {
-        self.rpc("dispatch",json!({"revision":self.snapshot["revision"],"action":{"domain":domain,"type":kind,"payload":payload}}),Purpose::Dispatch)
+        self.dispatch_command(Some(domain), kind, payload, Purpose::Dispatch)
+    }
+    /// Fire-and-forget commands keep dispatch effects, but have no `take()` owner.
+    pub fn dispatch_no_reply(&mut self, domain: Option<&str>, kind: &str, payload: Value) {
+        self.dispatch_command(domain, kind, payload, Purpose::DispatchNoReply);
+    }
+    fn dispatch_command(
+        &mut self,
+        domain: Option<&str>,
+        kind: &str,
+        payload: Value,
+        purpose: Purpose,
+    ) -> u64 {
+        let mut action = json!({"type":kind,"payload":payload});
+        if let Some(domain) = domain {
+            action["domain"] = domain.into();
+        }
+        self.rpc(
+            "dispatch",
+            json!({"revision":self.snapshot["revision"],"action":action}),
+            purpose,
+        )
     }
     pub fn dispatch_apply(&mut self, domain: &str, kind: &str, payload: Value) -> u64 {
         let id = self.dispatch(domain, kind, payload);
-        self.auto_apply_request = Some((id, domain.to_owned()));
+        self.auto_apply_requests.insert(id, domain.to_owned());
         id
     }
+    /// Keep a reserved logical response ID distinct from IPC IDs for reads and writes.
+    fn reserve_live_id(&mut self) -> u64 {
+        self.seq += 1;
+        let id = self.seq;
+        self.live_ids.insert(id);
+        id
+    }
+
+    fn finish_live(&mut self, id: u64, result: Reply) {
+        self.replies.insert(id, result);
+    }
+
+    /// Fully formed edits from the main provider/route interface only. Wizards,
+    /// imports, secret staging and explicit editors keep their existing lifecycle.
+    /// Never apply a domain draft implicitly, rebase a queued edit, or retry a write.
+    pub fn dispatch_live(&mut self, kind: &str, payload: Value) -> u64 {
+        let id = self.reserve_live_id();
+        let error = if self.login || self.busy || self.snapshot.is_null() {
+            Some(self.live_error(LiveError::SignedOut))
+        } else if self.snapshot["drafts"]["providers_models"]["dirty"] == true {
+            Some(self.live_error(LiveError::Draft))
+        } else if self.live_recovery_after.is_some() {
+            Some(self.live_error(LiveError::Review))
+        } else {
+            None
+        };
+        if let Some(error) = error {
+            self.finish_live(id, Err(error.clone()));
+            self.error(error);
+            return id;
+        }
+        let Some(instance) = self.snapshot["core_instance_id"]
+            .as_str()
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+        else {
+            let error = self.live_error(LiveError::Review);
+            self.finish_live(id, Err(error.clone()));
+            self.error(error);
+            self.refresh();
+            return id;
+        };
+        let Some(revision) = self.snapshot["revision"].as_u64() else {
+            let error = self.live_error(LiveError::Review);
+            self.finish_live(id, Err(error.clone()));
+            self.error(error);
+            self.refresh();
+            return id;
+        };
+        if self.live_batch.is_none()
+            && (projection_revision(&self.snapshot) != Some(revision)
+                || self.live_head.as_ref().is_some_and(|(core, head)| {
+                    core == &instance && Some(*head) > projection_revision(&self.snapshot)
+                }))
+        {
+            let error = self.live_error(LiveError::Review);
+            self.finish_live(id, Err(error.clone()));
+            self.error(error);
+            self.refresh();
+            return id;
+        }
+        let edit = LiveEdit {
+            id,
+            kind: kind.to_owned(),
+            payload,
+        };
+        if let Some(batch) = &mut self.live_batch {
+            if batch.instance != instance {
+                let error = self.live_error(LiveError::Changed);
+                self.cancel_live(&error);
+                self.finish_live(id, Err(error.clone()));
+                self.error(error);
+                return id;
+            }
+            batch.edits.push_back(edit);
+        } else {
+            self.live_batch = Some(LiveBatch {
+                instance,
+                revision,
+                edits: VecDeque::from([edit]),
+                flight: None,
+                readback: None,
+            });
+        }
+        self.notice(self.live_error(LiveError::Saving));
+        self.pump_live();
+        id
+    }
+
+    pub fn live_saving(&self) -> bool {
+        self.live_batch.is_some()
+    }
+
+    fn live_error(&self, state: LiveError) -> String {
+        live_message(state, self.english()).into()
+    }
+
+    fn cancel_live(&mut self, error: &str) {
+        let Some(batch) = self.live_batch.take() else {
+            return;
+        };
+        for edit in batch.edits {
+            self.finish_live(edit.id, Err(error.to_owned()));
+        }
+        if let Some(flight) = batch.flight {
+            self.finish_live(flight.edit.id, Err(error.to_owned()));
+        }
+        if let Some(readback) = batch.readback {
+            self.finish_live(readback.id, Err(error.to_owned()));
+        }
+        self.live_recovery_after = Some(self.seq.saturating_add(1));
+        self.error(error);
+    }
+
+    fn pump_live(&mut self) {
+        let Some(batch) = self.live_batch.as_ref() else {
+            return;
+        };
+        if batch.flight.is_some() || batch.readback.is_some() || batch.edits.is_empty() {
+            return;
+        }
+        if self.login || self.busy {
+            let error = self.live_error(LiveError::SignedOut);
+            self.cancel_live(&error);
+            return;
+        }
+        if self.snapshot["core_instance_id"].as_str() != Some(batch.instance.as_str()) {
+            let error = self.live_error(LiveError::Changed);
+            self.cancel_live(&error);
+            self.refresh();
+            return;
+        }
+        if self.snapshot["drafts"]["providers_models"]["dirty"] == true {
+            let error = self.live_error(LiveError::Draft);
+            self.cancel_live(&error);
+            return;
+        }
+        // Do not adopt a newer snapshot revision into the edit chain. The queued
+        // action carries the last accepted Core write revision so Core's
+        // revision_covers(settings_revision) remains the final stale-write guard.
+        let batch = self.live_batch.as_mut().expect("checked live batch");
+        let edit = batch.edits.pop_front().expect("checked live queue");
+        let revision = batch.revision;
+        let transport = self.rpc(
+            "dispatch",
+            json!({
+                "revision": revision,
+                "apply": true,
+                "action": {"domain":"providers_models","type":edit.kind,"payload":edit.payload}
+            }),
+            Purpose::LiveWrite(edit.id),
+        );
+        self.live_batch.as_mut().expect("live batch remains").flight = Some(LiveFlight {
+            edit,
+            revision,
+            transport,
+        });
+    }
+
+    fn complete_live(&mut self, transport: u64, id: u64, result: Reply) {
+        let Some(batch) = self.live_batch.as_ref() else {
+            return;
+        };
+        if !batch
+            .flight
+            .as_ref()
+            .is_some_and(|flight| flight.edit.id == id && flight.transport == transport)
+        {
+            return;
+        }
+        let sent_revision = batch.flight.as_ref().expect("checked live flight").revision;
+        match result {
+            Ok(value)
+                if value["action_summary"]["applied"] == true
+                    && value["revision"]
+                        .as_u64()
+                        .is_some_and(|revision| revision >= sent_revision) =>
+            {
+                let revision = value["revision"].as_u64().expect("checked revision");
+                let batch = self.live_batch.as_mut().expect("checked live batch");
+                batch.flight = None;
+                batch.revision = revision;
+                self.live_head = Some((batch.instance.clone(), revision));
+                batch.readback = Some(LiveReadback {
+                    id,
+                    revision,
+                    after_request: self.seq.saturating_add(1),
+                    result: value,
+                });
+                self.notice(self.live_error(LiveError::Confirming));
+                self.refresh();
+            }
+            Ok(_) => {
+                let error = self.live_error(LiveError::Unconfirmed);
+                self.cancel_live(&error);
+                self.refresh();
+            }
+            Err(error) => {
+                self.cancel_live(&error);
+                self.refresh();
+            }
+        }
+    }
+
+    fn live_snapshot(&mut self, id: u64) {
+        let Some(batch) = self.live_batch.as_ref() else {
+            return;
+        };
+        if self.snapshot["core_instance_id"].as_str() != Some(batch.instance.as_str()) {
+            let error = self.live_error(LiveError::Changed);
+            self.cancel_live(&error);
+            return;
+        }
+        if self.snapshot["drafts"]["providers_models"]["dirty"] == true {
+            let error = self.live_error(LiveError::Draft);
+            self.cancel_live(&error);
+            return;
+        }
+        let Some(readback) = batch.readback.as_ref() else {
+            return;
+        };
+        if id < readback.after_request
+            || projection_revision(&self.snapshot)
+                .is_none_or(|revision| revision < readback.revision)
+        {
+            return;
+        }
+        // A newer projection can contain unrelated background activity. It is
+        // valid readback, but never a new mutation base: batch.revision remains
+        // the last accepted own response and Core rejects any intervening edit.
+        let batch = self.live_batch.as_mut().expect("checked live batch");
+        let readback = batch.readback.take().expect("checked live readback");
+        let done = batch.edits.is_empty();
+        self.finish_live(readback.id, Ok(readback.result));
+        if done {
+            self.live_batch = None;
+            self.notice(self.live_error(LiveError::Saved));
+        } else {
+            self.notice(self.live_error(LiveError::Saving));
+        }
+    }
+
     pub fn language_choice(&self) -> Option<&str> {
         #[cfg(target_arch = "wasm32")]
         return Some(&self.browser_language);
@@ -306,11 +632,7 @@ impl Api {
     /// Service commands are not a configuration domain: the original sends the
     /// action without one, and the Core contract only accepts the ten domains.
     pub fn service(&mut self, kind: &str, payload: Value) -> u64 {
-        self.rpc(
-            "dispatch",
-            json!({"revision":self.snapshot["revision"],"action":{"type":kind,"payload":payload}}),
-            Purpose::Dispatch,
-        )
+        self.dispatch_command(None, kind, payload, Purpose::Dispatch)
     }
     pub fn operation(&mut self, domain: &str, kind: &str, payload: Value) -> u64 {
         self.rpc(
@@ -343,6 +665,16 @@ impl Api {
     fn send(&mut self, path: &str, body: Value, purpose: Purpose) -> u64 {
         self.seq += 1;
         let id = self.seq;
+        #[cfg(test)]
+        if let Some(requests) = &mut self.test_requests {
+            requests.push(TestRequest {
+                id,
+                path: path.to_owned(),
+                body,
+                purpose,
+            });
+            return id;
+        }
         let ipc = path.is_empty();
         let url = format!("{}/ipc{path}", self.origin);
         let tx = self.tx.clone();
@@ -410,11 +742,16 @@ impl Api {
         id
     }
     fn signed_out(&mut self) {
+        let error = self.live_error(LiveError::SignedOut);
+        let cancelled_save = self.live_batch.is_some();
+        self.cancel_live(&error);
         self.snapshot = Arc::new(Value::Null);
-        self.message = None;
+        self.message = cancelled_save.then_some((true, error));
         self.since = self.seq;
         self.snapshot_id = 0;
-        self.replies.clear();
+        // Keep one terminal reply per logical save even though its transport
+        // predates this authentication epoch. Late completions cannot overwrite it.
+        self.replies.retain(|id, _| self.live_ids.contains(id));
         self.discarded_reads.clear();
         self.login = true;
         self.busy = false;
@@ -427,7 +764,9 @@ impl Api {
         self.event_generation.fetch_add(1, Ordering::AcqRel);
         self.event_retry_at = None;
         self.event_retry_delay = Duration::from_secs(1);
-        self.auto_apply_request = None;
+        self.auto_apply_requests.clear();
+        self.live_head = None;
+        self.live_recovery_after = None;
         self.language_pending = None;
         #[cfg(target_arch = "wasm32")]
         if let Some(window) = web_sys::window() {
@@ -456,7 +795,12 @@ impl Api {
                 continue;
             }
             if unauthorized
-                && (self.token.is_none() || matches!(purpose, Purpose::Subscribe | Purpose::Event))
+                && (self.token.is_none()
+                    || self.live_batch.is_some()
+                    || matches!(
+                        purpose,
+                        Purpose::Subscribe | Purpose::Event | Purpose::LiveWrite(_)
+                    ))
             {
                 self.signed_out();
                 if purpose == Purpose::Login {
@@ -469,6 +813,7 @@ impl Api {
                 continue;
             }
             match purpose {
+                Purpose::LiveWrite(logical_id) => self.complete_live(id, logical_id, result),
                 #[cfg(not(target_arch = "wasm32"))]
                 Purpose::OpenWebPage => match result {
                     Ok(value) => self.ctx.open_url(egui::OpenUrl::new_tab(
@@ -541,18 +886,66 @@ impl Api {
                     self.loading = false;
                     self.snapshot_id = 0;
                     match result {
-                        Ok(mut v) if v["snapshot"]["revision"].is_u64() => {
-                            let next = v["snapshot"].take();
-                            // An older read can arrive after a successful language change.
-                            if next["core_instance_id"] != self.snapshot["core_instance_id"]
-                                || next["revision"].as_u64() >= self.snapshot["revision"].as_u64()
-                            {
+                        Ok(mut value) if value["snapshot"]["revision"].is_u64() => {
+                            let next = value["snapshot"].take();
+                            let instance_changed =
+                                next["core_instance_id"] != self.snapshot["core_instance_id"];
+                            if instance_changed {
+                                let error = self.live_error(LiveError::Changed);
+                                self.cancel_live(&error);
+                                self.live_head = None;
+                            }
+                            let floor = self
+                                .live_head
+                                .as_ref()
+                                .filter(|(instance, _)| {
+                                    next["core_instance_id"].as_str() == Some(instance.as_str())
+                                })
+                                .map(|(_, revision)| *revision);
+                            let old_read = !instance_changed
+                                && (next["revision"].as_u64() < self.snapshot["revision"].as_u64()
+                                    || projection_revision(&next)
+                                        < projection_revision(&self.snapshot))
+                                || floor.is_some_and(|head| {
+                                    projection_revision(&next)
+                                        .is_none_or(|revision| revision < head)
+                                });
+                            if old_read {
+                                // Do not turn a write response into a fabricated projection.
+                                self.refresh_pending = true;
+                            } else {
                                 self.snapshot = Arc::new(next);
+                                if self.live_recovery_after.is_some_and(|after| id >= after)
+                                    && projection_revision(&self.snapshot)
+                                        == self.snapshot["revision"].as_u64()
+                                {
+                                    self.live_recovery_after = None;
+                                }
+                                self.live_snapshot(id);
                             }
                             self.login = false;
                         }
-                        Ok(_) => self.error("服务没有返回有效的配置快照。"),
-                        Err(e) => self.error(e),
+                        Ok(_) => {
+                            if self.live_batch.is_some() {
+                                let error = self.live_error(LiveError::Readback);
+                                self.cancel_live(&error);
+                            } else {
+                                self.error("服务没有返回有效的配置快照。");
+                            }
+                        }
+                        Err(error) => {
+                            if self.live_batch.as_ref().is_some_and(|batch| {
+                                batch
+                                    .readback
+                                    .as_ref()
+                                    .is_some_and(|readback| id >= readback.after_request)
+                            }) {
+                                let message = self.live_error(LiveError::Readback);
+                                self.cancel_live(&message);
+                            } else {
+                                self.error(error);
+                            }
+                        }
                     }
                     if std::mem::take(&mut self.refresh_pending) {
                         self.refresh();
@@ -585,17 +978,11 @@ impl Api {
                         Err(e) => self.error(e),
                     }
                 }
-                Purpose::Dispatch | Purpose::Call => {
-                    if purpose == Purpose::Dispatch {
+                Purpose::Dispatch | Purpose::DispatchNoReply | Purpose::Call => {
+                    if matches!(purpose, Purpose::Dispatch | Purpose::DispatchNoReply) {
                         match &result {
                             Ok(value) => {
-                                let auto_apply = self
-                                    .auto_apply_request
-                                    .as_ref()
-                                    .is_some_and(|(pending, _)| *pending == id);
-                                if auto_apply {
-                                    let (_, domain) =
-                                        self.auto_apply_request.take().expect("auto apply request");
+                                if let Some(domain) = self.auto_apply_requests.remove(&id) {
                                     self.committing = true;
                                     self.rpc(
                                         "apply",
@@ -620,18 +1007,14 @@ impl Api {
                                 }
                             }
                             Err(e) => {
-                                if self
-                                    .auto_apply_request
-                                    .as_ref()
-                                    .is_some_and(|(pending, _)| *pending == id)
-                                {
-                                    self.auto_apply_request = None;
-                                }
+                                self.auto_apply_requests.remove(&id);
                                 self.error(e)
                             }
                         }
                     }
-                    self.replies.insert(id, result);
+                    if purpose != Purpose::DispatchNoReply {
+                        self.replies.insert(id, result);
+                    }
                 }
                 Purpose::Language => {
                     let Some(change) = self.language_pending.take() else {
@@ -667,6 +1050,7 @@ impl Api {
                 }
             }
         }
+        self.pump_live();
         // The response to a language change may arrive just after its event.
         // Compare once the write and any in-flight read have both settled.
         if !self.loading
@@ -833,6 +1217,66 @@ impl Api {
     }
 }
 
+fn projection_revision(snapshot: &Value) -> Option<u64> {
+    snapshot["projected_revision"]
+        .as_u64()
+        .or_else(|| snapshot["revision"].as_u64())
+}
+
+#[derive(Clone, Copy)]
+enum LiveError {
+    Saving,
+    Confirming,
+    Saved,
+    Draft,
+    Review,
+    Changed,
+    SignedOut,
+    Unconfirmed,
+    Readback,
+}
+
+fn live_message(state: LiveError, english: bool) -> &'static str {
+    match (state, english) {
+        (LiveError::Saving, true) => "Saving changes…",
+        (LiveError::Saving, false) => "正在保存更改…",
+        (LiveError::Confirming, true) => "Confirming saved changes…",
+        (LiveError::Confirming, false) => "正在回读已保存的更改…",
+        (LiveError::Saved, true) => "Changes saved.",
+        (LiveError::Saved, false) => "更改已实时保存。",
+        (LiveError::Draft, true) => {
+            "A provider draft is pending. Finish or explicitly discard it before making live edits; it was not applied automatically."
+        }
+        (LiveError::Draft, false) => {
+            "供应商仍有暂存更改。请先完成或明确丢弃草稿，再实时编辑；本次未自动应用草稿。"
+        }
+        (LiveError::Review, true) => {
+            "Refresh and review the latest configuration before saving again. Unsent changes were not applied."
+        }
+        (LiveError::Review, false) => "请刷新并核对最新配置后再保存。尚未发送的更改未应用。",
+        (LiveError::Changed, true) => {
+            "Configuration changed while saving. Remaining changes were not sent; refresh and review before retrying."
+        }
+        (LiveError::Changed, false) => "保存期间配置已变化。剩余更改未发送，请刷新核对后重试。",
+        (LiveError::SignedOut, true) => {
+            "Sign-in state changed. Unsent saves were cancelled; an in-flight write may have completed. Review the configuration after signing in."
+        }
+        (LiveError::SignedOut, false) => {
+            "登录状态已变化，未发送的保存操作已取消；已发送的写入可能已完成，登录后请重新核对配置。"
+        }
+        (LiveError::Unconfirmed, true) => {
+            "The service did not confirm that the edit took effect. Remaining changes were not sent; refresh and review it."
+        }
+        (LiveError::Unconfirmed, false) => "服务未确认本次更改已生效。剩余更改未发送，请刷新核对。",
+        (LiveError::Readback, true) => {
+            "The write may have completed, but its readback failed. Remaining changes were not sent; refresh before editing again."
+        }
+        (LiveError::Readback, false) => {
+            "写入可能已完成，但回读失败。剩余更改未发送，请刷新核对后再编辑。"
+        }
+    }
+}
+
 fn should_refresh_for_event(event: &Value) -> bool {
     event
         .get("event")
@@ -859,15 +1303,16 @@ mod event_tests {
     fn test_api() -> super::Api {
         let mut api = super::Api::new(
             eframe::egui::Context::default(),
-            "http://127.0.0.1:9".into(),
+            "http://ui-fixture.invalid".into(),
             None,
             None,
         );
-        // Keep the constructor's network reply out of the simulated event stream.
+        // Keep fixture completions separate from the constructor's requests.
         (api.tx, api.rx) = std::sync::mpsc::channel();
         api.snapshot = json!({"revision":7,"language":"system","core_instance_id":"test"}).into();
         api.loading = false;
         api.snapshot_id = 0;
+        api.test_requests.as_mut().unwrap().clear();
         api
     }
 
@@ -982,6 +1427,714 @@ mod event_tests {
         assert_eq!(api.seq, requests + 1);
         assert!(api.loading);
     }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn tray_commands_do_not_accumulate_unclaimed_replies() {
+        use super::{Completion, Purpose};
+        let ctx = eframe::egui::Context::default();
+        let mut app = crate::YoungApp::with_api(test_api());
+        app.api.snapshot = json!({
+            "revision":7,"language":"en","core_instance_id":"test",
+            "service":{"auto_start_state":"disabled"}
+        })
+        .into();
+        let actions = [
+            (
+                "toggle-autostart",
+                "service.autostart_enable",
+                Some("service"),
+            ),
+            (
+                "toggle-autostart",
+                "service.autostart_disable",
+                Some("service"),
+            ),
+            ("service-start", "service.start", None),
+            ("service-stop", "service.stop", None),
+            ("service-restart", "service.restart", None),
+            ("service-reload", "service.reload", None),
+            ("service-health", "service.health", None),
+        ];
+        for n in 0..2048 {
+            let (action, kind, domain) = actions[n % actions.len()];
+            std::sync::Arc::make_mut(&mut app.api.snapshot)["service"]["auto_start_state"] =
+                json!(if kind == "service.autostart_disable" {
+                    "enabled"
+                } else {
+                    "disabled"
+                });
+            ctx.data_mut(|data| {
+                data.insert_temp(
+                    eframe::egui::Id::new(crate::tray::ACTION_DATA_KEY),
+                    action.to_owned(),
+                );
+            });
+            app.tray_action(&ctx);
+            let sent = std::mem::take(app.api.test_requests.as_mut().unwrap());
+            assert_eq!(sent.len(), 1);
+            let request = &sent[0];
+            assert!(request.path.is_empty());
+            assert_eq!(request.body["method"], "dispatch");
+            assert_eq!(request.body["params"]["revision"], 7);
+            assert_eq!(request.body["params"]["action"]["type"], kind);
+            assert_eq!(request.body["params"]["action"]["domain"].as_str(), domain);
+            assert_eq!(request.body["params"]["action"]["payload"], json!({}));
+            let result = match n % 3 {
+                0 => Ok(json!({"revision":8})),
+                1 => Ok(json!({"revision":8,"action_summary":{"applied":true}})),
+                _ => Err("synthetic tray failure".into()),
+            };
+            app.api
+                .tx
+                .send(Completion {
+                    id: request.id,
+                    purpose: request.purpose,
+                    unauthorized: false,
+                    subscription_expired: false,
+                    event_generation: None,
+                    result,
+                })
+                .unwrap();
+            app.api.poll();
+            assert_eq!(
+                app.api.message,
+                Some(match n % 3 {
+                    0 => (false, "Operation completed.".into()),
+                    1 => (false, "Changes applied.".into()),
+                    _ => (true, "synthetic tray failure".into()),
+                })
+            );
+            assert!(!app.api.busy && !app.api.committing);
+            let refreshes = std::mem::take(app.api.test_requests.as_mut().unwrap());
+            if n % 3 == 2 {
+                assert!(refreshes.is_empty());
+            } else {
+                assert_eq!(refreshes.len(), 1);
+                let refresh = &refreshes[0];
+                assert_eq!(refresh.purpose, Purpose::Snapshot);
+                assert_eq!(refresh.body["method"], "snapshot");
+                assert!(app.api.loading);
+                complete(
+                    &app.api,
+                    refresh.purpose,
+                    refresh.id,
+                    json!({"snapshot":app.api.snapshot.as_ref()}),
+                );
+                app.api.poll();
+            }
+            assert!(app.api.test_requests.as_ref().unwrap().is_empty());
+            assert!(!app.api.loading);
+            assert_eq!(
+                app.api.replies.len(),
+                0,
+                "unclaimed tray reply at completion {n}"
+            );
+            assert!(app.api.discarded_reads.is_empty());
+            assert!(app.api.auto_apply_requests.is_empty());
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn no_reply_dispatch_authentication_and_late_completions_leave_no_reply_state() {
+        use super::{Completion, Purpose};
+        for native in [false, true] {
+            let mut api = test_api();
+            api.token = native.then(|| "fixture".into());
+            api.dispatch_no_reply(None, "service.health", json!({}));
+            let request = std::mem::take(api.test_requests.as_mut().unwrap())
+                .pop()
+                .unwrap();
+            assert_eq!(request.purpose, Purpose::DispatchNoReply);
+            api.tx
+                .send(Completion {
+                    id: request.id,
+                    purpose: request.purpose,
+                    unauthorized: true,
+                    subscription_expired: false,
+                    event_generation: None,
+                    result: Err("synthetic authorization failure".into()),
+                })
+                .unwrap();
+            api.poll();
+            assert!(api.replies.is_empty());
+            assert!(api.discarded_reads.is_empty());
+            assert!(api.auto_apply_requests.is_empty());
+            if native {
+                assert!(!api.login);
+                assert_eq!(
+                    api.message,
+                    Some((true, "synthetic authorization failure".into()))
+                );
+                api.logout();
+                let logout = std::mem::take(api.test_requests.as_mut().unwrap())
+                    .pop()
+                    .unwrap();
+                assert_eq!(logout.purpose, Purpose::Logout);
+                complete(&api, logout.purpose, logout.id, json!({}));
+                api.poll();
+            }
+            assert!(api.login && api.snapshot.is_null());
+            assert_eq!(api.epoch, 1);
+            for result in [
+                Ok(json!({"revision":8,"action_summary":{"applied":true}})),
+                Err("synthetic late tray failure".into()),
+            ] {
+                api.tx
+                    .send(Completion {
+                        id: request.id,
+                        purpose: request.purpose,
+                        unauthorized: false,
+                        subscription_expired: false,
+                        event_generation: None,
+                        result,
+                    })
+                    .unwrap();
+                api.poll();
+                assert!(api.replies.is_empty());
+                assert!(api.discarded_reads.is_empty());
+                assert!(api.auto_apply_requests.is_empty());
+                assert!(api.test_requests.as_ref().unwrap().is_empty());
+                assert!(api.message.is_none());
+                assert!(api.login && api.snapshot.is_null());
+                assert!(!api.busy && !api.committing && !api.loading);
+                assert_eq!(api.epoch, 1);
+            }
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn awaited_dispatch_service_and_auto_apply_replies_remain_owned_by_callers() {
+        use super::{Completion, Purpose};
+        let mut api = test_api();
+        api.snapshot = json!({"revision":7,"language":"en","core_instance_id":"test"}).into();
+        let mut expected = Vec::new();
+        for n in 0..512 {
+            let id = match n % 3 {
+                0 => api.dispatch("service", "service.autostart_enable", json!({})),
+                1 => api.service("service.health", json!({})),
+                _ => api.dispatch_apply("runtime", "set_setting", json!({})),
+            };
+            let result = if n % 2 == 0 {
+                Ok(json!({"revision":8,"action_summary":{"applied":true}}))
+            } else {
+                Err("synthetic dispatch failure".into())
+            };
+            api.tx
+                .send(Completion {
+                    id,
+                    purpose: Purpose::Dispatch,
+                    unauthorized: false,
+                    subscription_expired: false,
+                    event_generation: None,
+                    result: result.clone(),
+                })
+                .unwrap();
+            expected.push((id, result));
+        }
+        api.poll();
+        assert_eq!(api.replies.len(), expected.len());
+        assert!(api.auto_apply_requests.is_empty());
+        assert!(!api.busy && api.committing);
+        for (id, result) in expected {
+            assert_eq!(api.take(id), Some(result));
+            assert!(api.take(id).is_none());
+        }
+        assert!(api.replies.is_empty());
+        let sent = std::mem::take(api.test_requests.as_mut().unwrap());
+        let applies: Vec<_> = sent
+            .iter()
+            .filter(|r| r.body["method"] == "apply")
+            .collect();
+        assert_eq!(
+            applies.len(),
+            (0..512).filter(|n| n % 3 == 2 && n % 2 == 0).count()
+        );
+        for request in applies {
+            assert_eq!(request.purpose, Purpose::Commit);
+            assert_eq!(
+                request.body["params"],
+                json!({"domain":"runtime","revision":8})
+            );
+            complete(&api, request.purpose, request.id, json!({"applied":true}));
+        }
+        api.poll();
+        assert!(!api.busy && !api.committing);
+        assert!(api.replies.is_empty());
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod live_tests {
+    use super::{Api, Completion, LiveError, Purpose, TestRequest, live_message};
+    use serde_json::{Value, json};
+
+    fn view(instance: &str, revision: u64, projected: u64, dirty: bool) -> Value {
+        json!({
+            "core_instance_id":instance,"revision":revision,"projected_revision":projected,
+            "language":"en","drafts":{"providers_models":{"dirty":dirty}},
+            "domains":{"providers_models":{"providers":[]}}
+        })
+    }
+
+    fn fixture() -> Api {
+        let mut api = Api::new(
+            eframe::egui::Context::default(),
+            "http://ui-fixture.invalid".into(),
+            None,
+            None,
+        );
+        api.snapshot = view("test", 7, 7, false).into();
+        api.loading = false;
+        api.snapshot_id = 0;
+        api.test_requests.as_mut().unwrap().clear();
+        api
+    }
+
+    fn complete(api: &Api, id: u64, purpose: Purpose, result: Result<Value, String>) {
+        api.tx
+            .send(Completion {
+                id,
+                purpose,
+                result,
+                unauthorized: false,
+                subscription_expired: false,
+                event_generation: (purpose == Purpose::Event).then_some(0),
+            })
+            .unwrap();
+    }
+
+    fn requests(api: &mut Api) -> Vec<TestRequest> {
+        std::mem::take(api.test_requests.as_mut().unwrap())
+    }
+
+    fn live_request(api: &mut Api) -> TestRequest {
+        let mut writes = requests(api)
+            .into_iter()
+            .filter(|request| matches!(request.purpose, Purpose::LiveWrite(_)));
+        let write = writes.next().expect("one live transport");
+        assert!(writes.next().is_none(), "live writes must be serialized");
+        write
+    }
+
+    fn accept_write(api: &mut Api, request: &TestRequest, revision: u64) {
+        complete(
+            api,
+            request.id,
+            request.purpose,
+            Ok(json!({
+                "revision":revision,"action_summary":{"applied":true,"operation":"model_patch"}
+            })),
+        );
+        api.poll();
+    }
+
+    fn readback(api: &mut Api, value: Value) {
+        let id = api.snapshot_id;
+        assert!(id != 0);
+        complete(api, id, Purpose::Snapshot, Ok(json!({"snapshot":value})));
+        api.poll();
+    }
+
+    #[test]
+    fn live_saves_serialize_transport_and_readback_without_global_busy() {
+        let mut api = fixture();
+        let first = api.dispatch_live(
+            "model.patch",
+            json!({"model_id":"one","changes":{"enabled":false}}),
+        );
+        let write = live_request(&mut api);
+        assert!(write.id > first);
+        let second = api.dispatch_live(
+            "model.patch",
+            json!({"model_id":"two","changes":{"enabled":true}}),
+        );
+        assert!(second > write.id);
+        assert!(requests(&mut api).is_empty());
+        assert!(api.live_saving());
+        assert!(!api.busy && !api.committing);
+        assert_eq!(write.body["params"]["revision"], 7);
+        assert_eq!(write.body["params"]["apply"], true);
+        assert_eq!(write.body["params"]["action"]["domain"], "providers_models");
+        assert!(write.path.is_empty());
+        accept_write(&mut api, &write, 8);
+        assert!(
+            api.take(first).is_none(),
+            "write acknowledgement is not readback"
+        );
+        assert_eq!(api.snapshot["revision"], 7);
+        assert_eq!(api.snapshot["projected_revision"], 7);
+        assert!(
+            requests(&mut api)
+                .iter()
+                .all(|r| r.body["method"] == "snapshot")
+        );
+        // Edits made while the own write awaits readback still queue on its chain.
+        let third = api.dispatch_live(
+            "model.patch",
+            json!({"model_id":"three","changes":{"enabled":false}}),
+        );
+        assert!(api.take(third).is_none());
+        assert!(requests(&mut api).is_empty());
+        readback(&mut api, view("test", 8, 8, false));
+        assert!(api.take(first).unwrap().is_ok());
+        let next = live_request(&mut api);
+        assert_eq!(next.body["params"]["revision"], 8);
+        assert_eq!(next.body["params"]["action"]["payload"]["model_id"], "two");
+        assert_ne!(write.body["request_id"], next.body["request_id"]);
+        accept_write(&mut api, &next, 9);
+        requests(&mut api);
+        readback(&mut api, view("test", 9, 9, false));
+        assert!(api.take(second).unwrap().is_ok());
+        let next = live_request(&mut api);
+        assert_eq!(next.body["params"]["revision"], 9);
+        accept_write(&mut api, &next, 10);
+        requests(&mut api);
+        readback(&mut api, view("test", 10, 10, false));
+        assert!(api.take(third).unwrap().is_ok());
+        assert!(!api.live_saving() && !api.busy && !api.committing);
+        assert_eq!(api.message, Some((false, "Changes saved.".into())));
+    }
+
+    #[test]
+    fn live_write_head_rejects_stale_materialized_snapshots() {
+        let mut api = fixture();
+        api.refresh();
+        let old_read = api.snapshot_id;
+        requests(&mut api);
+        let id = api.dispatch_live("model.patch", json!({}));
+        let write = live_request(&mut api);
+        accept_write(&mut api, &write, 8);
+        complete(
+            &api,
+            old_read,
+            Purpose::Snapshot,
+            Ok(json!({"snapshot":view("test",8,7,false)})),
+        );
+        api.poll();
+        assert_eq!(api.snapshot["revision"], 7);
+        assert_eq!(api.snapshot["projected_revision"], 7);
+        assert!(api.take(id).is_none());
+        assert!(api.snapshot_id > old_read);
+        readback(&mut api, view("test", 8, 8, false));
+        assert!(api.take(id).unwrap().is_ok());
+        // Later reads cannot regress materialization even if their head is newer.
+        api.refresh();
+        readback(&mut api, view("test", 9, 7, false));
+        assert_eq!(api.snapshot["revision"], 8);
+        assert_eq!(api.snapshot["projected_revision"], 8);
+    }
+
+    #[test]
+    fn live_failures_cancel_dependents_and_never_retry() {
+        let mut api = fixture();
+        let first = api.dispatch_live("model.patch", json!({"model_id":"one"}));
+        let write = live_request(&mut api);
+        let second = api.dispatch_live("model.patch", json!({"model_id":"two"}));
+        complete(
+            &api,
+            write.id,
+            write.purpose,
+            Err("Configuration changed".into()),
+        );
+        api.poll();
+        assert!(api.take(first).unwrap().is_err());
+        assert!(api.take(second).unwrap().is_err());
+        assert!(!api.live_saving());
+        assert!(
+            requests(&mut api)
+                .iter()
+                .all(|request| request.body["method"] == "snapshot")
+        );
+        let blocked = api.dispatch_live("model.patch", json!({}));
+        assert!(api.take(blocked).unwrap().is_err());
+        assert!(requests(&mut api).is_empty());
+        // Recovery reads do not replay either failed or unsent edit.
+        readback(&mut api, view("test", 9, 9, false));
+        assert!(!api.live_saving());
+        assert!(requests(&mut api).is_empty());
+    }
+
+    #[test]
+    fn live_rejects_unapplied_or_invalid_write_confirmations() {
+        for response in [
+            json!({"revision":8}),
+            json!({"revision":8,"action_summary":{"applied":false}}),
+            json!({"revision":6,"action_summary":{"applied":true}}),
+        ] {
+            let mut api = fixture();
+            let id = api.dispatch_live("model.patch", json!({}));
+            let write = live_request(&mut api);
+            complete(&api, write.id, write.purpose, Ok(response));
+            api.poll();
+            assert!(api.take(id).unwrap().is_err());
+            assert!(api.message.as_ref().is_some_and(|(error, _)| *error));
+            assert!(!api.live_saving());
+            assert!(
+                requests(&mut api)
+                    .iter()
+                    .all(|r| r.body["method"] == "snapshot")
+            );
+        }
+    }
+
+    #[test]
+    fn live_external_settings_conflict_does_not_rebase_or_retry_queued_edits() {
+        let mut api = fixture();
+        let first = api.dispatch_live("model.patch", json!({"model_id":"one"}));
+        let write = live_request(&mut api);
+        let second = api.dispatch_live("model.patch", json!({"model_id":"two"}));
+        let third = api.dispatch_live("model.patch", json!({"model_id":"three"}));
+        accept_write(&mut api, &write, 8);
+        requests(&mut api);
+        readback(&mut api, view("test", 9, 9, false));
+        assert!(api.take(first).unwrap().is_ok());
+        let next = live_request(&mut api);
+        assert_eq!(
+            next.body["params"]["revision"], 8,
+            "never adopt external snapshot revision 9"
+        );
+        assert_eq!(next.purpose, Purpose::LiveWrite(second));
+        // Core revision_covers rejects a true intervening settings change.
+        complete(
+            &api,
+            next.id,
+            next.purpose,
+            Err("Configuration changed".into()),
+        );
+        api.poll();
+        assert!(api.take(second).unwrap().is_err());
+        assert!(api.take(third).unwrap().is_err());
+        assert!(!api.live_saving());
+        assert!(
+            requests(&mut api)
+                .iter()
+                .all(|r| r.body["method"] == "snapshot")
+        );
+    }
+
+    #[test]
+    fn live_projection_only_advances_do_not_change_the_own_write_chain() {
+        let mut api = fixture();
+        let first = api.dispatch_live("model.patch", json!({"model_id":"one"}));
+        let write = live_request(&mut api);
+        let second = api.dispatch_live("model.patch", json!({"model_id":"two"}));
+        accept_write(&mut api, &write, 8);
+        requests(&mut api);
+        readback(&mut api, view("test", 9, 9, false));
+        let next = live_request(&mut api);
+        assert_eq!(next.body["params"]["revision"], 8);
+        assert!(api.take(first).unwrap().is_ok());
+        // A background projection bump is tolerated by Core revision_covers.
+        accept_write(&mut api, &next, 10);
+        requests(&mut api);
+        readback(&mut api, view("test", 10, 10, false));
+        assert!(api.take(second).unwrap().is_ok());
+        assert!(!api.live_saving());
+    }
+
+    #[test]
+    fn live_new_core_cancels_every_dependent_and_ignores_late_write() {
+        let mut api = fixture();
+        let first = api.dispatch_live("model.patch", json!({"model_id":"one"}));
+        let write = live_request(&mut api);
+        let second = api.dispatch_live("model.patch", json!({"model_id":"two"}));
+        api.refresh();
+        readback(&mut api, view("replacement", 1, 1, false));
+        assert!(api.take(first).unwrap().is_err());
+        assert!(api.take(second).unwrap().is_err());
+        assert!(!api.live_saving());
+        accept_write(&mut api, &write, 8);
+        assert_eq!(api.snapshot["core_instance_id"], "replacement");
+        assert_eq!(api.snapshot["revision"], 1);
+        assert!(api.live_head.is_none());
+        assert!(
+            requests(&mut api)
+                .iter()
+                .all(|r| !matches!(r.purpose, Purpose::LiveWrite(_)))
+        );
+    }
+
+    #[test]
+    fn live_preserves_own_chain_when_newer_snapshot_arrives_before_write_reply() {
+        let mut api = fixture();
+        let first = api.dispatch_live("model.patch", json!({"model_id":"one"}));
+        let write = live_request(&mut api);
+        let second = api.dispatch_live("model.patch", json!({"model_id":"two"}));
+        api.refresh();
+        readback(&mut api, view("test", 8, 8, false));
+        requests(&mut api);
+        accept_write(&mut api, &write, 8);
+        requests(&mut api);
+        readback(&mut api, view("test", 8, 8, false));
+        assert!(api.take(first).unwrap().is_ok());
+        let next = live_request(&mut api);
+        assert_eq!(next.body["params"]["revision"], 8);
+        assert_eq!(next.purpose, Purpose::LiveWrite(second));
+    }
+
+    #[test]
+    fn live_old_projection_is_never_sent_as_a_new_edit_base() {
+        let mut api = fixture();
+        api.snapshot = view("test", 8, 7, false).into();
+        let id = api.dispatch_live("model.patch", json!({}));
+        assert!(api.take(id).unwrap().is_err());
+        assert!(!api.live_saving());
+        assert!(
+            requests(&mut api)
+                .iter()
+                .all(|r| r.body["method"] == "snapshot")
+        );
+    }
+
+    #[test]
+    fn live_existing_draft_is_not_implicitly_applied() {
+        let mut api = fixture();
+        api.snapshot = view("test", 7, 7, true).into();
+        let id = api.dispatch_live("model.patch", json!({}));
+        assert_eq!(
+            api.take(id).unwrap().unwrap_err(),
+            live_message(LiveError::Draft, true)
+        );
+        assert!(requests(&mut api).is_empty());
+        assert_eq!(api.snapshot["drafts"]["providers_models"]["dirty"], true);
+    }
+
+    #[test]
+    fn live_readback_failure_stops_unsent_writes_and_keeps_error() {
+        let mut api = fixture();
+        let first = api.dispatch_live("model.patch", json!({}));
+        let write = live_request(&mut api);
+        let second = api.dispatch_live("model.patch", json!({}));
+        accept_write(&mut api, &write, 8);
+        requests(&mut api);
+        complete(
+            &api,
+            api.snapshot_id,
+            Purpose::Snapshot,
+            Err("unavailable".into()),
+        );
+        api.poll();
+        assert!(api.take(first).unwrap().unwrap_err().contains("readback"));
+        assert!(api.take(second).unwrap().is_err());
+        assert!(!api.live_saving());
+        assert!(api.message.as_ref().is_some_and(|(error, _)| *error));
+        assert!(requests(&mut api).is_empty());
+    }
+
+    #[test]
+    fn live_logout_and_late_transports_preserve_terminal_logical_replies() {
+        let mut api = fixture();
+        let first = api.dispatch_live("model.patch", json!({}));
+        let write = live_request(&mut api);
+        let second = api.dispatch_live("model.patch", json!({}));
+        // A generic read discard must not suppress a queued mutation's reply.
+        api.discard_read(second);
+        api.logout();
+        let logout = requests(&mut api)
+            .into_iter()
+            .find(|r| r.purpose == Purpose::Logout)
+            .unwrap();
+        complete(&api, logout.id, logout.purpose, Ok(json!({})));
+        complete(
+            &api,
+            write.id,
+            write.purpose,
+            Ok(json!({"revision":8,"action_summary":{"applied":true}})),
+        );
+        api.poll();
+        assert!(api.login && !api.live_saving());
+        assert!(api.take(first).unwrap().is_err());
+        assert!(api.take(second).unwrap().is_err());
+        assert!(api.take(write.id).is_none());
+    }
+
+    #[test]
+    fn live_native_authorization_loss_cancels_every_dependent() {
+        let mut api = fixture();
+        api.token = Some("fixture".into());
+        let first = api.dispatch_live("model.patch", json!({}));
+        let write = live_request(&mut api);
+        let second = api.dispatch_live("model.patch", json!({}));
+        api.tx
+            .send(Completion {
+                id: write.id,
+                purpose: write.purpose,
+                unauthorized: true,
+                subscription_expired: false,
+                event_generation: None,
+                result: Err("unauthorized".into()),
+            })
+            .unwrap();
+        api.poll();
+        assert!(api.login && !api.live_saving());
+        assert!(api.take(first).unwrap().is_err());
+        assert!(api.take(second).unwrap().is_err());
+        assert!(requests(&mut api).is_empty());
+    }
+
+    #[test]
+    fn staged_dispatch_and_operation_stay_separate_from_live_saves() {
+        let mut api = fixture();
+        let first = api.dispatch("providers_models", "model.patch", json!({}));
+        let second = api.operation("providers_models", "provider.add", json!({}));
+        let sent = requests(&mut api);
+        assert_eq!(sent.len(), 2);
+        for request in &sent {
+            assert!(request.body["params"].get("apply").is_none());
+            assert_eq!(request.body["params"]["revision"], 7);
+        }
+        complete(&api, first, Purpose::Dispatch, Ok(json!({"revision":8})));
+        complete(&api, second, Purpose::Call, Ok(json!({"revision":9})));
+        api.poll();
+        assert_eq!(api.take(first).unwrap().unwrap()["revision"], 8);
+        assert_eq!(api.take(second).unwrap().unwrap()["revision"], 9);
+        assert!(!api.live_saving());
+        assert!(
+            api.message
+                .as_ref()
+                .is_none_or(|(_, message)| message != "Changes saved.")
+        );
+    }
+
+    #[test]
+    fn legacy_auto_apply_tracks_both_request_identities() {
+        let mut api = fixture();
+        let first = api.dispatch_apply("runtime", "set_setting", json!({}));
+        let second = api.dispatch_apply("webdav", "patch", json!({}));
+        requests(&mut api);
+        complete(&api, first, Purpose::Dispatch, Ok(json!({"revision":8})));
+        complete(&api, second, Purpose::Dispatch, Ok(json!({"revision":9})));
+        api.poll();
+        let sent = requests(&mut api);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].body["method"], "apply");
+        assert_eq!(
+            sent[0].body["params"],
+            json!({"domain":"runtime","revision":8})
+        );
+        assert_eq!(
+            sent[1].body["params"],
+            json!({"domain":"webdav","revision":9})
+        );
+        assert!(api.auto_apply_requests.is_empty());
+    }
+
+    #[test]
+    fn pending_draft_guard_is_localized_without_product_or_secret_details() {
+        for english in [false, true] {
+            let value = serde_json::to_vec(
+                &json!({"ok":false,"error":{"code":"unapplied_changes","message":"not used"}}),
+            )
+            .unwrap();
+            assert_eq!(
+                super::decode(400, &value, true, english).unwrap_err(),
+                live_message(LiveError::Draft, english)
+            );
+        }
+    }
 }
 
 fn system_prefers_english() -> bool {
@@ -1071,6 +2224,7 @@ fn decode(status: u16, bytes: &[u8], ipc: bool, english: bool) -> Reply {
     if english {
         let message = match error["code"].as_str().unwrap_or_default() {
             "revision_conflict" => "Configuration changed. Refresh and review it before retrying.",
+            "unapplied_changes" => live_message(LiveError::Draft, true),
             "relay_groups_unavailable" => "Refresh the station resources and groups first.",
             "relay_dependencies" => "Routes still use this key. Update those routes first.",
             "relay_write_unconfirmed" => {
@@ -1095,6 +2249,7 @@ fn decode(status: u16, bytes: &[u8], ipc: bool, english: bool) -> Reply {
     }
     let message = match error["code"].as_str().unwrap_or_default() {
         "revision_conflict" => "配置已变化，请刷新并核对后重试。",
+        "unapplied_changes" => live_message(LiveError::Draft, false),
         "relay_groups_unavailable" => "请先刷新站点资源和分组。",
         "relay_dependencies" => "密钥仍被线路使用，请先处理关联线路。",
         "relay_write_unconfirmed" => "站点操作尚未确认，请再次应用以核对结果。",

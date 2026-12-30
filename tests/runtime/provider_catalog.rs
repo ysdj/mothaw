@@ -377,7 +377,7 @@ async fn provider_catalog_publishes_declared_capabilities_and_persists_selected_
         {"id":"model-b","supported_tools":["web_search"]},
         {
             "id":"new-cog",
-            "type":"video",
+            "supported_endpoint_types":["openai", "video-create", "task-query", "content"],
             "supported_reasoning_levels":[{"effort":"persistent"}],
             "model_messages":{"persistent_turn_budget":budget}
         },
@@ -392,6 +392,7 @@ async fn provider_catalog_publishes_declared_capabilities_and_persists_selected_
             "default_parameters":{"quality":"auto"}
         },
         {"id":"model-a","supports_web_search":false},
+        {"id":"unlisted-voice","output_modalities":["audio"]},
         {"id":"model-a","supports_web_search":true},
         {"id":"model-compact","capabilities":{"supports_responses_compaction":true}},
         {"id":"gpt-native","model_info":{"supports_codex_persistent_mode":false}},
@@ -429,7 +430,7 @@ async fn provider_catalog_publishes_declared_capabilities_and_persists_selected_
         .await;
     assert_eq!(fetched["ok"], true, "{fetched}");
     let summary = &fetched["result"]["action_summary"];
-    assert_eq!(summary["models"].as_array().unwrap().len(), 7);
+    assert_eq!(summary["models"].as_array().unwrap().len(), 8);
     assert!(summary.get("video_models").is_none());
     assert!(summary.get("image_models").is_none());
     let cache: Value =
@@ -447,6 +448,7 @@ async fn provider_catalog_publishes_declared_capabilities_and_persists_selected_
     assert_eq!(
         summary["model_capabilities"]["new-cog"],
         json!({
+            "mode":"video_generation",
             "supports_codex_persistent_mode":true,
             "codex_persistent_turn_budget":budget
         })
@@ -471,6 +473,10 @@ async fn provider_catalog_publishes_declared_capabilities_and_persists_selected_
         })
     );
     assert!(summary["model_capabilities"].get("undeclared").is_none());
+    assert_eq!(
+        summary["model_capabilities"]["unlisted-voice"]["mode"],
+        "audio_generation"
+    );
 
     let added = server
         .ipc(
@@ -488,8 +494,15 @@ async fn provider_catalog_publishes_declared_capabilities_and_persists_selected_
                                 "name":"New alias",
                                 "upstream_model":"new-cog",
                                 "api_key_name":"One",
+                                "model_info_extra":summary["model_capabilities"]["new-cog"],
                                 "supports_codex_persistent_mode":true,
                                 "codex_persistent_turn_budget":budget
+                            },
+                            {
+                                "name":"Audio route",
+                                "upstream_model":"unlisted-voice",
+                                "api_key_name":"One",
+                                "model_info_extra":summary["model_capabilities"]["unlisted-voice"]
                             },
                             {
                                 "name":"Web route",
@@ -529,6 +542,14 @@ async fn provider_catalog_publishes_declared_capabilities_and_persists_selected_
             .unwrap_or_else(|| panic!("missing saved model {name}"))
     };
     let persistent = saved_model("New alias");
+    assert_eq!(
+        persistent["model_info"]["mode"].as_str(),
+        Some("video_generation")
+    );
+    assert_eq!(
+        saved_model("Audio route")["model_info"]["mode"].as_str(),
+        Some("audio_generation")
+    );
     assert_eq!(
         persistent["litellm_params"]["model"].as_str(),
         Some("openai/new-cog")

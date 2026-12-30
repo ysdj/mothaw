@@ -290,21 +290,14 @@ fn paint_probe_button(
     enabled: bool,
     arrow: bool,
 ) -> egui::Response {
-    use shadcn_egui::components::button::{Button, ButtonSize, ButtonVariant};
     use shadcn_egui::icons::lucide;
-    let mut button = Button::new(label)
-        .variant(ButtonVariant::Secondary)
-        .size(ButtonSize::Sm)
-        .enabled(enabled)
-        .icon(if busy {
-            &lucide::LOADER_CIRCLE
-        } else {
-            &lucide::SCAN_LINE
-        });
-    if arrow {
-        button = button.icon_end(&lucide::CHEVRON_DOWN);
-    }
-    ui.add(button)
+    let button = if arrow {
+        crate::kit::Button::menu_trigger(label)
+    } else {
+        crate::kit::Button::secondary(label)
+    };
+    let button = button.enabled(enabled).busy(busy).icon(&lucide::SCAN_LINE);
+    button.show(ui)
 }
 
 pub(super) fn probe_action_button(
@@ -342,32 +335,16 @@ pub(super) fn probe_menu_button(
                     item.push_str(" · ");
                     item.push_str(note);
                 }
-                let (rect, response) =
-                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.), Sense::click());
-                let tokens = ui.tokens();
-                let fill = if response.is_pointer_button_down_on() {
-                    tokens.control_pressed()
-                } else if response.hovered() {
-                    tokens.control_hover()
-                } else {
-                    egui::Color32::TRANSPARENT
-                };
-                ui.painter().rect_filled(rect, 4., fill);
-                let elided = crate::kit::truncated_line(
-                    ui,
-                    rect.shrink2(Vec2::new(8., 0.)),
-                    &item,
-                    FontId::proportional(13.),
-                    tokens.foreground,
-                );
-                response.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &item)
+                // Menu choices are not page actions. Let egui's menu layout
+                // own their focus and truncation instead of painting another
+                // family of push buttons here.
+                let response = ui.add(egui::Button::new(&item).truncate());
+                response.ctx.accesskit_node_builder(response.id, |node| {
+                    node.set_role(egui::accesskit::Role::MenuItem);
                 });
-                if elided {
-                    crate::kit::tooltip(ui, &response, &item);
-                }
                 if response.clicked() {
                     selected = Some(kind);
+                    ui.close();
                 }
             }
         });
@@ -1344,10 +1321,17 @@ impl ProbePanel {
         fingerprint: String,
         kind: ProbeKind,
     ) {
+        let key = route_key(provider_id, model_id);
+        if self
+            .routes
+            .get(&key)
+            .is_some_and(|state| state.pending.is_some())
+        {
+            return;
+        }
         self.recommendation = None;
         self.recommendation_checks
             .retain(|check| check.provider_id != provider_id || check.model_id != model_id);
-        let key = route_key(provider_id, model_id);
         let state = self.routes.entry(key).or_default();
         state.result = None;
         state.dropped = true;
@@ -1577,7 +1561,7 @@ impl ProbePanel {
                             egui::Label::new(RichText::new(title).size(13.).semibold()).truncate(),
                         );
                         ui.add_space(12.);
-                        let button_height = 20.;
+                        let button_height = crate::kit::BUTTON_HEIGHT;
                         let editor_height = (ui.available_height() - 14. - button_height).max(120.);
                         egui::Frame::NONE
                             .fill(ui.tokens().background)
@@ -1608,18 +1592,7 @@ impl ProbePanel {
                         let mut close_clicked = false;
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let label = if english { "Close" } else { "关闭" };
-                            close_clicked = crate::providers::native_action_button(
-                                ui,
-                                label,
-                                Vec2::new(
-                                    crate::providers::native_tight_button_width(ui, label).max(70.),
-                                    button_height,
-                                ),
-                                true,
-                                false,
-                                crate::providers::NativeButtonKind::Secondary,
-                            )
-                            .clicked();
+                            close_clicked = crate::kit::Button::secondary(label).show(ui).clicked();
                         });
                         escaped || close_clicked
                     })
@@ -1656,7 +1629,7 @@ impl ProbePanel {
                     ui,
                     if english { "Cancel" } else { "取消" },
                     if english { "Confirm" } else { "确认" },
-                    true,
+                    crate::kit::DecisionKind::Primary,
                 )
             },
         );
@@ -1685,8 +1658,7 @@ impl ProbePanel {
                 if current_surface == recommendation.surface {
                     return;
                 }
-                let id = api.dispatch(
-                    "providers_models",
+                let id = api.dispatch_live(
                     "model.patch",
                     json!({
                         "provider_id": recommendation.provider_id,
@@ -1745,6 +1717,51 @@ fn recommendation_size(message: &str) -> [f32; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_probe_preserves_the_in_flight_request_and_its_view_state() {
+        let mut api = Api::new(
+            egui::Context::default(),
+            "http://127.0.0.1:9".into(),
+            None,
+            None,
+        );
+        let mut panel = ProbePanel::default();
+        let key = route_key("fixture-provider", "fixture-model");
+        panel.routes.insert(
+            key.clone(),
+            RouteProbe {
+                pending: Some(Pending {
+                    id: 9001,
+                    fingerprint: "original".into(),
+                }),
+                result: Some(StoredResult {
+                    fingerprint: "original".into(),
+                    result: json!({"status":"fixture"}),
+                }),
+                dropped: false,
+            },
+        );
+        panel.recommendation_checks.push_back(RecommendationCheck {
+            provider_id: "fixture-provider".into(),
+            model_id: "fixture-model".into(),
+            fingerprint: "original".into(),
+            surface: "openai/chat".into(),
+        });
+        panel.start(
+            &mut api,
+            "fixture-provider",
+            "fixture-model",
+            "replacement".into(),
+            ProbeKind::Full,
+        );
+        let state = &panel.routes[&key];
+        assert_eq!(state.pending.as_ref().unwrap().id, 9001);
+        assert_eq!(state.pending.as_ref().unwrap().fingerprint, "original");
+        assert_eq!(state.result.as_ref().unwrap().result["status"], "fixture");
+        assert!(!state.dropped);
+        assert_eq!(panel.recommendation_checks.len(), 1);
+    }
 
     #[test]
     fn reachability_presentation_uses_native_counts_and_details() {

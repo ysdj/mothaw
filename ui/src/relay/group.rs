@@ -490,7 +490,6 @@ impl GroupSheet {
     // Replacing the body keeps the selection fixed until a decision. The
     // destructive button must be activated explicitly, not by a default Enter.
     fn delete_question(&mut self, ui: &mut Ui, english: bool, close: bool) {
-        use shadcn_egui::components::button::{ButtonSize, ButtonVariant};
         let (keys, models) = self.selected_delete_impact();
         let cancel =
             close || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
@@ -508,17 +507,14 @@ impl GroupSheet {
                 format!("保存时将删除选中的 {keys} 把密钥和关联的 {models} 个模型。保存前可以撤销。")
             });
             ui.add_space(16.);
-            ui.horizontal_wrapped(|ui| {
-                for (label, variant, answer) in [
-                    (if english { "Cancel" } else { "取消" }, ButtonVariant::Secondary, DecisionResult::Cancel),
-                    (if english { "Mark for deletion" } else { "标记删除" }, ButtonVariant::Destructive, DecisionResult::Confirm),
-                ] {
-                    if kit::action_button(ui, label, variant, ButtonSize::Sm, true, false).clicked() {
-                        self.answer_delete(answer);
-                        ui.ctx().request_repaint();
-                    }
-                }
-            });
+            let result = decision_buttons(
+                ui, if english { "Cancel" } else { "取消" },
+                if english { "Mark for deletion" } else { "标记删除" }, kit::DecisionKind::Destructive,
+            );
+            if result != DecisionResult::Open {
+                self.answer_delete(result);
+                ui.ctx().request_repaint();
+            }
         });
     }
 
@@ -934,8 +930,7 @@ impl GroupSheet {
             }
             let escape_pressed = !self.confirm_close && !egui::Popup::is_any_open(&ctx)
                 && ctx.input(|input| input.key_pressed(egui::Key::Escape));
-            let enter_pressed = !self.confirm_close && ctx.memory(|m| m.focused().is_none())
-                && !egui::Popup::is_any_open(&ctx) && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+            let enter_pressed = !self.confirm_close && kit::default_enter(ui);
             if self.confirm_close { ui.disable(); }
             let inset = if stacked { 6. } else { INSET };
             let (full, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::hover());
@@ -1021,7 +1016,7 @@ impl GroupSheet {
             let remove_enabled = editing && !self.selection.selected.is_empty();
             let restore = remove_enabled && self.selected_rows().all(|row| row.deleted);
             let button_rect = |right| egui::Rect::from_center_size(
-                egui::pos2(right - 12., icon_center_y), egui::vec2(24., 24.));
+                egui::pos2(right - kit::TOOL_SIZE / 2., icon_center_y), egui::Vec2::splat(kit::TOOL_SIZE));
             if group_icon_button(ui, button_rect(list_right - 28.), GroupIcon::Add,
                 if english { "Add key" } else { "添加密钥" }, add_enabled).clicked() && add_enabled {
                 self.add_draft(english);
@@ -1280,7 +1275,7 @@ impl GroupSheet {
                 (false, true) => "Show API key", (false, false) => "显示 API 密钥",
             };
             let action_rect = |offset| egui::Rect::from_min_size(
-                egui::pos2(detail_right - offset, value_field_top - 4.), egui::Vec2::splat(24.));
+                egui::pos2(detail_right - offset, value_field_top - 4.), egui::Vec2::splat(kit::TOOL_SIZE));
             if group_icon_button(ui, action_rect(52.), GroupIcon::Reveal(shown), reveal_label, can_read).clicked() && can_read {
                 self.access_key(api, false);
                 ctx.request_repaint();
@@ -1392,15 +1387,15 @@ impl GroupSheet {
                 self.toggle_auto(!self.auto_grouping, english);
             }
             let help_rect = egui::Rect::from_min_size(
-                egui::pos2(left + auto_width + 4., toggle_top),
-                egui::vec2(16., 16.),
+                egui::pos2(left + auto_width + 4., toggle_top + 8. - kit::TOOL_SIZE / 2.),
+                egui::Vec2::splat(kit::TOOL_SIZE),
             );
             let help = if english {
                 "When on, this app rearranges the station's keys by group: one key per group, renamed to that group's name."
             } else {
                 "开启后，本站按中转站的分组重新整理密钥：每个分组只保留一个密钥，并把密钥重命名为该分组的名称。"
             };
-            let help_response = help_mark_button(ui, help_rect);
+            let help_response = kit::help_at(ui, help_rect, "relay-group-help", english);
             show_help_popup(&help_response, help);
 
             let apply_label = match (self.staged && !self.saving, english) {
@@ -1409,16 +1404,17 @@ impl GroupSheet {
                 (false, true) => "Save and Close",
                 (false, false) => "保存并关闭",
             };
-            let apply_width = group_button_width(ui, apply_label);
-            let apply_rect = egui::Rect::from_min_size(
-                egui::pos2(trailing - apply_width, footer_center_y - 12.),
-                egui::vec2(apply_width, 24.),
+            let apply = kit::Button::primary(apply_label).enabled(self.can_save()).busy(self.saving);
+            let apply_width = apply.measured_width(ui);
+            let apply_rect = egui::Rect::from_center_size(
+                egui::pos2(trailing - apply_width / 2., footer_center_y),
+                egui::vec2(apply_width, kit::BUTTON_HEIGHT),
             );
-            let close_label = if english { "Close" } else { "关闭" };
-            let close_width = group_button_width(ui, close_label);
-            let close_rect = egui::Rect::from_min_size(
-                egui::pos2(apply_rect.left() - 8. - close_width, footer_center_y - 12.),
-                egui::vec2(close_width, 24.),
+            let close = kit::Button::secondary(if english { "Close" } else { "关闭" }).enabled(!self.saving);
+            let close_width = close.measured_width(ui);
+            let close_rect = egui::Rect::from_center_size(
+                egui::pos2(apply_rect.left() - 8. - close_width / 2., footer_center_y),
+                egui::vec2(close_width, kit::BUTTON_HEIGHT),
             );
 
             let status = self
@@ -1450,37 +1446,9 @@ impl GroupSheet {
                 .on_hover_text(status);
             }
 
-            if group_push_button(
-                ui,
-                close_rect,
-                close_label,
-                false,
-                !self.saving,
-                "relay-group-close",
-            )
-            .clicked()
-            {
-                close_requested = true;
-            }
-            let apply_enabled = self.can_save();
-            if group_push_button(
-                ui,
-                apply_rect,
-                apply_label,
-                true,
-                apply_enabled,
-                "relay-group-apply",
-            )
-            .clicked()
-                && apply_enabled
-            {
-                self.apply(english);
-            }
-
-            if escape_pressed {
-                close_requested = true;
-            }
-            if enter_pressed && !close_requested {
+            close_requested |= escape_pressed || close.at(ui, close_rect, "relay-group-close").clicked();
+            let apply_clicked = apply.at(ui, apply_rect, "relay-group-apply").clicked();
+            if (apply_clicked || enter_pressed) && !close_requested && !self.confirm_close && !self.confirm_delete {
                 self.apply(english);
             }
             if close_requested && !self.saving {
@@ -1536,7 +1504,7 @@ impl GroupSheet {
                             ui,
                             if english { "Cancel" } else { "取消" },
                             confirm,
-                            self.staged,
+                            kit::DecisionKind::Destructive,
                         )
                     },
                 );
@@ -1925,10 +1893,13 @@ fn group_icon_button(
         GroupIcon::Reveal(true) => &lucide::EYE_OFF,
         GroupIcon::Reveal(false) => &lucide::EYE,
     };
-    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-        kit::tool_button(ui, glyph, label, enabled)
-    })
-    .inner
+    let salt = match icon {
+        GroupIcon::Add => "add",
+        GroupIcon::Remove | GroupIcon::Restore => "delete",
+        GroupIcon::Copy => "copy",
+        GroupIcon::Reveal(_) => "reveal",
+    };
+    kit::tool_at(ui, rect, ("relay-group", salt), glyph, label, enabled)
 }
 
 fn group_picker(
@@ -2027,114 +1998,6 @@ fn group_picker(
     picked
 }
 
-fn group_button_width(ui: &Ui, label: &str) -> f32 {
-    let width = ui
-        .painter()
-        .layout_no_wrap(
-            label.to_owned(),
-            egui::FontId::proportional(13.),
-            ui.tokens().foreground,
-        )
-        .size()
-        .x;
-    width + 24.
-}
-
-fn group_push_button(
-    ui: &mut Ui,
-    rect: egui::Rect,
-    label: &str,
-    primary: bool,
-    enabled: bool,
-    id_salt: &'static str,
-) -> egui::Response {
-    let response = ui.interact(
-        rect,
-        egui::Id::new((id_salt, rect.min.x.to_bits(), rect.min.y.to_bits())),
-        if enabled {
-            egui::Sense::click()
-        } else {
-            egui::Sense::hover()
-        },
-    );
-    let pressed = response.is_pointer_button_down_on();
-    let focused = crate::providers::window_focused(ui);
-    let (fill, text_color) = if primary {
-        if !enabled {
-            (ui.tokens().muted, ui.tokens().muted_foreground)
-        } else if !focused {
-            (ui.tokens().selected_unfocused(), ui.tokens().foreground)
-        } else if pressed {
-            (
-                ui.tokens().primary_pressed(),
-                ui.tokens().primary_foreground,
-            )
-        } else if response.hovered() {
-            (ui.tokens().primary_hover(), ui.tokens().primary_foreground)
-        } else {
-            (ui.tokens().primary, ui.tokens().primary_foreground)
-        }
-    } else {
-        let fill = if !enabled {
-            ui.tokens().muted
-        } else if pressed {
-            ui.tokens().control_pressed()
-        } else if response.hovered() {
-            ui.tokens().control_hover()
-        } else {
-            ui.tokens().control()
-        };
-        let ink = if enabled {
-            ui.tokens().foreground
-        } else {
-            ui.tokens().muted_foreground
-        };
-        (fill, ink)
-    };
-    ui.painter().rect_filled(rect, 6., fill);
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        label,
-        egui::FontId::proportional(13.),
-        text_color,
-    );
-    if response.has_focus() {
-        kit::focus_ring(ui, rect.expand(2.), 6.);
-    }
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
-    response
-}
-
-fn help_mark_button(ui: &mut Ui, rect: egui::Rect) -> egui::Response {
-    let response = ui.interact(
-        rect,
-        egui::Id::new((
-            "relay-group-help",
-            rect.min.x.to_bits(),
-            rect.min.y.to_bits(),
-        )),
-        egui::Sense::click(),
-    );
-    let center = rect.center();
-    let ink = if response.hovered() {
-        ui.tokens().foreground
-    } else {
-        ui.tokens().muted_foreground
-    };
-    ui.painter()
-        .circle_stroke(center, 6.4, egui::Stroke::new(1.1_f32, ink));
-    ui.painter().text(
-        center + egui::vec2(0., -0.4),
-        egui::Align2::CENTER_CENTER,
-        "?",
-        egui::FontId::proportional(9.5),
-        ink,
-    );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, "help"));
-    response
-}
-
 fn show_help_popup(response: &egui::Response, help: &str) {
     egui::Popup::menu(response).width(300.).show(|ui| {
         ui.label(help);
@@ -2180,6 +2043,34 @@ mod ui_behavior_tests {
         sheet.answer_delete(DecisionResult::Confirm);
         sheet.apply(true);
         assert_eq!(sheet.queue.iter().filter(|job| matches!(job, Job::Action("api_key.delete", value) if value["dependency_policy"]=="delete_models")).count(), 2);
+    }
+
+    #[test]
+    fn linked_deletion_ignores_return_and_escape_cancels() {
+        let ctx = egui::Context::default();
+        crate::install_style(&ctx);
+        let mut sheet = group_fixture();
+        sheet.request_remove_selected();
+        for key in [egui::Key::Enter, egui::Key::Escape] {
+            let input = RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(340., 280.),
+                )),
+                events: vec![Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            let _ = ctx.run_ui(input, |ui| sheet.delete_question(ui, true, false));
+            assert_eq!(sheet.confirm_delete, key == egui::Key::Enter);
+            assert!(sheet.rows.iter().all(|row| !row.deleted));
+            assert!(sheet.queue.is_empty() && !sheet.saving);
+        }
     }
 
     #[test]
@@ -2349,7 +2240,8 @@ mod ui_behavior_tests {
     #[test]
     fn relay_help_opens_on_click_instead_of_hover() {
         let ctx = egui::Context::default();
-        let rect = egui::Rect::from_min_size(pos2(20., 20.), egui::vec2(16., 16.));
+        crate::install_style(&ctx);
+        let rect = egui::Rect::from_min_size(pos2(20., 20.), egui::Vec2::splat(kit::TOOL_SIZE));
         let mut popup_id = None;
         let frame = |ctx: &egui::Context, events: Vec<Event>, popup_id: &mut Option<egui::Id>| {
             let _ = ctx.run(
@@ -2363,7 +2255,8 @@ mod ui_behavior_tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        let response = help_mark_button(ui, rect);
+                        let response = kit::help_at(ui, rect, "relay-group-help", true);
+                        assert_eq!(response.rect, rect);
                         *popup_id = Some(egui::Popup::default_response_id(&response));
                         show_help_popup(&response, "Help details");
                     });

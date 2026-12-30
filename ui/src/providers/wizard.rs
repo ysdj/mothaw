@@ -7,9 +7,11 @@ use super::auth_challenge::{AuthChallengeRequest, request_from_summary};
 use super::forms::Confirm;
 use super::viewport::ChildViewport;
 use super::{Api, Value, json};
+use crate::kit::{self, Button};
 use crate::relay::Relay;
 use crate::settings::native_text_field;
 use crate::theme::ThemeTokens;
+use shadcn_egui::icons::lucide;
 
 const WINDOW_WIDTH: f32 = 620.;
 const FORM_WIDTH: f32 = 520.;
@@ -1955,9 +1957,16 @@ impl Wizard {
         let mut action = WizardAction::None;
         let ((), window_closed) = viewport.show(ctx, |ui, native| {
             let mut full = ui.available_rect_before_wrap();
+            // Capture keyboard ownership before a popup or text field can surrender focus.
+            let default_enter = kit::default_enter(ui);
+            let escape = !egui::Popup::is_any_open(ui.ctx())
+                && ui.input(|input| input.key_pressed(egui::Key::Escape));
+            let buttons = self.footer_buttons(api, en, busy);
+            let rows = footer_rows(ui, &buttons, full.width());
+            let extra_height = (rows.len().saturating_sub(1) as f32) * (kit::ANSWER_HEIGHT + 6.);
             if !native {
                 full.set_width(ui.available_width().min(WINDOW_WIDTH));
-                full.set_height(height);
+                full.set_height(height + extra_height);
                 ui.allocate_rect(full, egui::Sense::hover());
             }
             let status_height =
@@ -1967,7 +1976,10 @@ impl Wizard {
                     0.
                 };
             let footer = Rect::from_min_max(
-                Pos2::new(full.left(), full.bottom() - FOOTER_HEIGHT - status_height),
+                Pos2::new(
+                    full.left(),
+                    full.bottom() - FOOTER_HEIGHT - extra_height - status_height,
+                ),
                 full.max,
             );
             let body = Rect::from_min_max(full.min, Pos2::new(full.right(), footer.top()));
@@ -1996,7 +2008,7 @@ impl Wizard {
                     .max_rect(footer)
                     .layout(egui::Layout::top_down(egui::Align::Min)),
             );
-            self.draw_footer(&mut footer_ui, api, en, busy, &mut action);
+            self.draw_footer(&mut footer_ui, &rows, default_enter, escape, &mut action);
         });
 
         if window_closed {
@@ -2172,7 +2184,6 @@ impl Wizard {
                         message,
                         if en { "Sign out" } else { "退出登录" }.to_owned(),
                         if en { "Cancel" } else { "取消" }.to_owned(),
-                        true,
                         "service_provider.auth_logout",
                         json!({"provider_id": self.provider_id}),
                     ));
@@ -2457,21 +2468,12 @@ impl Wizard {
         );
         y += hint_height + 8.;
 
-        let button_width = super::native_tight_button_width(ui, cancel_label).max(72.);
-        let button_rect =
-            Rect::from_min_size(Pos2::new(inner_x, y + 5.), Vec2::new(button_width, 20.));
-        if place(ui, button_rect, |ui| {
-            super::native_action_button(
-                ui,
-                cancel_label,
-                Vec2::new(button_width, 20.),
-                true,
-                false,
-                super::NativeButtonKind::Secondary,
-            )
-        })
-        .clicked()
-        {
+        let cancel = Button::secondary(cancel_label);
+        let slot = Rect::from_min_size(
+            Pos2::new(inner_x, y),
+            Vec2::new(cancel.measured_width(ui).max(72.), 30.),
+        );
+        if cancel.at(ui, slot, "cancel-relay-sign-in").clicked() {
             *action = WizardAction::CancelRelaySignIn;
         }
     }
@@ -2959,10 +2961,21 @@ impl Wizard {
                     "登录新账号"
                 };
                 let refresh_label = if en { "Refresh Resources" } else { "刷新" };
-                let login_width = button_width(ui, login_label, 13.);
-                let refresh_width = button_width(ui, refresh_label, 13.);
+                let login = Button::secondary(login_label)
+                    .icon(&lucide::LOG_IN)
+                    .busy(login_busy);
+                let refresh = Button::secondary(refresh_label)
+                    .icon(&lucide::REFRESH_CW)
+                    .busy(resources_busy);
+                let login_width = login.measured_width(ui);
+                let refresh_width = refresh.measured_width(ui);
                 let actions_width = login_width + refresh_width + 6.;
-                let picker_width = (form_width - actions_width - 10.).max(120.);
+                let stacked = form_width < actions_width + 130.;
+                let picker_width = if stacked {
+                    form_width
+                } else {
+                    form_width - actions_width - 10.
+                };
                 if accounts.len() > 1 {
                     let labels: Vec<String> = accounts
                         .iter()
@@ -2997,46 +3010,44 @@ impl Wizard {
                         }
                     }
                 } else {
-                    ui.painter().text(
-                        Pos2::new(form_x, y + 15.),
-                        Align2::LEFT_CENTER,
-                        relay_account_display_name(account),
+                    kit::truncated_line(
+                        ui,
+                        Rect::from_min_size(Pos2::new(form_x, y), Vec2::new(picker_width, 30.)),
+                        &relay_account_display_name(account),
                         FontId::proportional(13.),
                         ui.tokens().muted_foreground,
                     );
                 }
+                if stacked {
+                    y += 32.;
+                }
+                // Keep both commands reachable even when the sheet is narrower than their full labels.
+                let scale = ((form_width - 6.) / (login_width + refresh_width)).min(1.);
+                let login_width = login_width * scale;
+                let refresh_width = refresh_width * scale;
                 let login_rect = Rect::from_min_size(
                     Pos2::new(form_x + form_width - login_width, y + 2.),
-                    Vec2::new(login_width, 26.),
+                    Vec2::new(login_width, kit::BUTTON_HEIGHT),
                 );
                 let refresh_rect = Rect::from_min_size(
-                    Pos2::new(
-                        form_x + form_width - login_width - refresh_width - 6.,
-                        y + 2.,
-                    ),
-                    Vec2::new(refresh_width, 26.),
+                    Pos2::new(login_rect.left() - refresh_width - 6., y + 2.),
+                    Vec2::new(refresh_width, kit::BUTTON_HEIGHT),
                 );
-                if draw_footer_button(
-                    ui,
-                    login_rect,
-                    login_label,
-                    false,
-                    busy.relay_action_enabled(login_busy, !self.endpoint.trim().is_empty()),
-                    login_busy,
-                )
-                .clicked()
+                if login
+                    .enabled(
+                        busy.relay_action_enabled(login_busy, !self.endpoint.trim().is_empty()),
+                    )
+                    .at(ui, login_rect, "relay-login-another")
+                    .clicked()
                 {
                     *action = WizardAction::RelayLogin;
                 }
-                if draw_footer_button(
-                    ui,
-                    refresh_rect,
-                    refresh_label,
-                    false,
-                    busy.relay_action_enabled(resources_busy, !self.endpoint.trim().is_empty()),
-                    resources_busy,
-                )
-                .clicked()
+                if refresh
+                    .enabled(
+                        busy.relay_action_enabled(resources_busy, !self.endpoint.trim().is_empty()),
+                    )
+                    .at(ui, refresh_rect, "relay-refresh")
+                    .clicked()
                     && !self.relay_account_id.is_empty()
                 {
                     *action = WizardAction::RelayRefresh;
@@ -3160,27 +3171,27 @@ impl Wizard {
                 );
                 let text_height = galley.size().y;
                 let label = if en { "Sign In" } else { "登录" };
-                let top = rect.center().y - (text_height + 12. + 26.) / 2.;
+                let top = rect.center().y - (text_height + 12. + kit::BUTTON_HEIGHT) / 2.;
                 let text_width = galley.size().x;
                 ui.painter().galley(
                     Pos2::new(rect.center().x - text_width / 2., top),
                     galley,
                     ui.tokens().muted_foreground,
                 );
-                let width = button_width(ui, label, 13.).max(60.);
+                let login = Button::primary(label)
+                    .icon(&lucide::LOG_IN)
+                    .busy(login_busy);
+                let width = login.measured_width(ui).max(60.);
                 let button_rect = Rect::from_min_size(
                     Pos2::new(rect.center().x - width / 2., top + text_height + 12.),
-                    Vec2::new(width, 26.),
+                    Vec2::new(width, kit::BUTTON_HEIGHT),
                 );
-                if draw_footer_button(
-                    ui,
-                    button_rect,
-                    label,
-                    true,
-                    busy.relay_action_enabled(login_busy, !self.endpoint.trim().is_empty()),
-                    login_busy,
-                )
-                .clicked()
+                if login
+                    .enabled(
+                        busy.relay_action_enabled(login_busy, !self.endpoint.trim().is_empty()),
+                    )
+                    .at(ui, button_rect, "relay-login")
+                    .clicked()
                 {
                     *action = WizardAction::RelayLogin;
                 }
@@ -3296,43 +3307,45 @@ impl Wizard {
                     }
                 };
                 let status_y = y + 52.;
-                ui.painter().text(
-                    Pos2::new(form_x, status_y + 15.),
-                    Align2::LEFT_CENTER,
+                let (button, command) = match self.official_status.as_str() {
+                    "signed_in" => (
+                        Button::secondary(if en { "Sign out" } else { "退出登录" }),
+                        WizardAction::OfficialLogout,
+                    ),
+                    "authorizing" => (
+                        Button::secondary(if en {
+                            "Stop signing in"
+                        } else {
+                            "停止登录"
+                        }),
+                        WizardAction::OfficialCancel,
+                    ),
+                    _ => (
+                        Button::primary(if en { "Sign in" } else { "登录" }),
+                        WizardAction::OfficialLogin,
+                    ),
+                };
+                let width = button.measured_width(ui).max(72.);
+                let button_rect = Rect::from_min_size(
+                    Pos2::new(form_x + form_width - width, status_y),
+                    Vec2::new(width, 30.),
+                );
+                kit::truncated_line(
+                    ui,
+                    Rect::from_min_size(
+                        Pos2::new(form_x, status_y),
+                        Vec2::new((form_width - width - 8.).max(0.), 30.),
+                    ),
                     status,
                     FontId::proportional(13.),
                     ui.tokens().muted_foreground,
                 );
-                let (label, primary) = if self.official_status == "signed_in" {
-                    (if en { "Sign out" } else { "退出登录" }, false)
-                } else if self.official_status == "authorizing" {
-                    (
-                        if en {
-                            "Stop signing in"
-                        } else {
-                            "停止登录"
-                        },
-                        false,
-                    )
-                } else {
-                    (if en { "Sign in" } else { "登录" }, true)
-                };
-                let width = button_width(ui, label, 13.);
-                let enabled = !wizard_busy;
-                let button_rect = Rect::from_min_size(
-                    Pos2::new(form_x + form_width - width, status_y + 2.),
-                    Vec2::new(width, 26.),
-                );
-                if draw_footer_button(ui, button_rect, label, primary, enabled, false).clicked()
-                    && enabled
+                if button
+                    .enabled(!wizard_busy)
+                    .at(ui, button_rect, command)
+                    .clicked()
                 {
-                    *action = if self.official_status == "signed_in" {
-                        WizardAction::OfficialLogout
-                    } else if self.official_status == "authorizing" {
-                        WizardAction::OfficialCancel
-                    } else {
-                        WizardAction::OfficialLogin
-                    };
+                    *action = command;
                 }
             }
             return;
@@ -3552,10 +3565,26 @@ impl Wizard {
             y += 26.;
         }
 
-        let title_rect = Rect::from_min_size(Pos2::new(form_x, y), Vec2::new(form_width, 22.));
-        ui.painter().text(
-            Pos2::new(title_rect.left(), title_rect.center().y),
-            Align2::LEFT_CENTER,
+        let refresh_label = if en {
+            "Refresh model list"
+        } else {
+            "刷新模型列表"
+        };
+        let refresh = Button::secondary(refresh_label).icon(&lucide::REFRESH_CW);
+        let refresh_width = refresh.measured_width(ui);
+        let refresh_rect = Rect::from_min_size(
+            Pos2::new(form_x + form_width - refresh_width, y),
+            Vec2::new(refresh_width, kit::BUTTON_HEIGHT),
+        );
+        kit::truncated_line(
+            ui,
+            Rect::from_min_size(
+                Pos2::new(form_x, y),
+                Vec2::new(
+                    (form_width - refresh_width - 6.).max(0.),
+                    kit::BUTTON_HEIGHT,
+                ),
+            ),
             if en {
                 "Discovered models"
             } else {
@@ -3564,24 +3593,10 @@ impl Wizard {
             crate::semibold_font(crate::UI_FONT_SIZE),
             ui.tokens().foreground,
         );
-        let refresh_label = if en {
-            "Refresh model list"
-        } else {
-            "刷新模型列表"
-        };
-        let refresh_width = button_width(ui, refresh_label, 13.);
-        let refresh_rect = Rect::from_min_size(
-            Pos2::new(form_x + form_width - refresh_width, title_rect.top()),
-            Vec2::new(refresh_width, 22.),
-        );
-        if draw_link_button(
-            ui,
-            refresh_rect,
-            "refresh-models",
-            refresh_label,
-            !wizard_busy && self.model_operation_target(),
-        )
-        .clicked()
+        if refresh
+            .enabled(!wizard_busy && self.model_operation_target())
+            .at(ui, refresh_rect, "refresh-models")
+            .clicked()
         {
             *action = WizardAction::Refresh;
         }
@@ -3692,12 +3707,15 @@ impl Wizard {
         let mut removed = None;
         for index in 0..self.manual_models.len() {
             let model = self.manual_models[index].clone();
-            let row = Rect::from_min_size(Pos2::new(form_x, y), Vec2::new(form_width, 24.));
+            let name_width = ((form_width - kit::TOOL_SIZE - 12.) * 0.5).min(214.);
+            let row =
+                Rect::from_min_size(Pos2::new(form_x, y), Vec2::new(name_width, kit::TOOL_SIZE));
             let mut checked = self.selected_manual.contains(&model.id);
             let label = model.name.clone();
             // Place the checkbox at the row's own rect: allocated from the
             // body's cursor it stacked at the dialog's top-left instead.
             let response = place(ui, row, |ui| {
+                ui.set_clip_rect(ui.clip_rect().intersect(row));
                 super::native_checkbox(ui, &mut checked, &label, !wizard_busy)
             });
             response.widget_info(|| {
@@ -3715,22 +3733,32 @@ impl Wizard {
                     self.selected_manual.remove(&model.id);
                 }
             }
-            ui.painter().text(
-                Pos2::new(form_x + 220., row.center().y),
-                Align2::LEFT_CENTER,
+            let remove_rect = Rect::from_min_size(
+                Pos2::new(form_x + form_width - kit::TOOL_SIZE, y),
+                Vec2::splat(kit::TOOL_SIZE),
+            );
+            let upstream_rect = Rect::from_min_max(
+                row.right_top() + Vec2::new(6., 0.),
+                remove_rect.left_bottom() - Vec2::new(6., 0.),
+            );
+            kit::truncated_line(
+                ui,
+                upstream_rect,
                 &model.upstream,
                 FontId::proportional(12.),
                 ui.tokens().muted_foreground,
             );
-            let remove_rect = Rect::from_min_size(
-                Pos2::new(form_x + form_width - 44., y + 1.),
-                Vec2::new(44., 22.),
-            );
-            if draw_link_button(
+            let remove_label = if en {
+                format!("Remove {}", model.name)
+            } else {
+                format!("移除{}", model.name)
+            };
+            if kit::tool_at(
                 ui,
                 remove_rect,
                 ("remove-manual-model", model.id),
-                if en { "Remove" } else { "移除" },
+                &lucide::MINUS,
+                &remove_label,
                 !wizard_busy,
             )
             .clicked()
@@ -3814,19 +3842,20 @@ impl Wizard {
                 if en { "Upstream model" } else { "上游模型" },
             );
             y += ROW_PITCH;
-            let add_rect = Rect::from_min_size(Pos2::new(form_x, y - 4.), Vec2::new(140., 22.));
-            if draw_link_button(
-                ui,
-                add_rect,
-                "add-pending-model",
-                if en {
-                    "Add to pending list"
-                } else {
-                    "添加到待选列表"
-                },
-                !wizard_busy,
-            )
-            .clicked()
+            let add = Button::secondary(if en {
+                "Add to pending list"
+            } else {
+                "添加到待选列表"
+            })
+            .icon(&lucide::PLUS);
+            let add_rect = Rect::from_min_size(
+                Pos2::new(form_x, y - 4.),
+                Vec2::new(add.measured_width(ui).min(form_width), kit::BUTTON_HEIGHT),
+            );
+            if add
+                .enabled(!wizard_busy)
+                .at(ui, add_rect, "add-pending-model")
+                .clicked()
             {
                 let name = self.model_name.trim().to_owned();
                 let upstream = self.upstream_model.trim().to_owned();
@@ -3885,8 +3914,11 @@ impl Wizard {
             "打开 WorkBuddy"
         };
         let enabled = busy.workbuddy_action_enabled();
-        let button_width = super::native_tight_button_width(ui, open_label).max(72.)
-            + if workbuddy_busy { 16. } else { 0. };
+        let open = Button::secondary(open_label)
+            .icon(&lucide::EXTERNAL_LINK)
+            .enabled(enabled)
+            .busy(workbuddy_busy);
+        let button_width = open.measured_width(ui).max(72.);
         let status_width = (form_width - button_width - 8.).max(0.);
         paint_truncated_text(
             ui,
@@ -3897,21 +3929,10 @@ impl Wizard {
             Some(16.),
         );
         let button_rect = Rect::from_min_size(
-            Pos2::new(form_x + form_width - button_width, y + 5.),
-            Vec2::new(button_width, 20.),
+            Pos2::new(form_x + form_width - button_width, y),
+            Vec2::new(button_width, 30.),
         );
-        let clicked = place(ui, button_rect, |ui| {
-            super::native_action_button(
-                ui,
-                open_label,
-                Vec2::new(button_width, 20.),
-                enabled,
-                workbuddy_busy,
-                super::NativeButtonKind::Secondary,
-            )
-        })
-        .clicked();
-        if clicked && enabled {
+        if open.at(ui, button_rect, "open-workbuddy").clicked() {
             *action = WizardAction::WorkBuddyLogin;
         }
         y += 30. + 10.;
@@ -3979,16 +4000,16 @@ impl Wizard {
         let processing = busy.is_processing();
         let sign_in_active = busy.is_sign_in_active();
         let mut buttons = vec![FooterButton {
-            label: if en { "Close" } else { "关闭" }.to_owned(),
-            primary: false,
+            label: if en { "Close" } else { "关闭" },
+            role: FooterRole::Navigation,
             enabled: busy.close_enabled(),
             busy: false,
             action: WizardAction::Close,
         }];
         if self.step != Step::Provider || sign_in_active {
             buttons.push(FooterButton {
-                label: if en { "Back" } else { "返回" }.to_owned(),
-                primary: false,
+                label: if en { "Back" } else { "返回" },
+                role: FooterRole::Navigation,
                 enabled: busy.back_enabled(),
                 busy: false,
                 action: WizardAction::Back,
@@ -4000,9 +4021,8 @@ impl Wizard {
                     "Finish without models"
                 } else {
                     "不添加模型"
-                }
-                .to_owned(),
-                primary: false,
+                },
+                role: FooterRole::Alternative,
                 enabled: busy.finish_enabled() && self.model_operation_target(),
                 busy: processing,
                 action: WizardAction::FinishWithoutModels,
@@ -4021,9 +4041,8 @@ impl Wizard {
                     "Save provider only"
                 } else {
                     "仅保存供应商"
-                }
-                .to_owned(),
-                primary: false,
+                },
+                role: FooterRole::Alternative,
                 enabled: busy.finish_enabled(),
                 busy: processing,
                 action: WizardAction::FinishProviderOnly,
@@ -4045,9 +4064,8 @@ impl Wizard {
                     "Next"
                 } else {
                     "下一步"
-                }
-                .to_owned(),
-                primary: true,
+                },
+                role: FooterRole::Submit,
                 enabled: busy.primary_enabled(
                     self.step == Step::Model
                         && self.generic_model_step()
@@ -4067,54 +4085,29 @@ impl Wizard {
     fn draw_footer(
         &self,
         ui: &mut egui::Ui,
-        api: &Api,
-        en: bool,
-        busy: WizardBusyState,
+        rows: &[Vec<(&FooterButton, f32)>],
+        default_enter: bool,
+        escape: bool,
         action: &mut WizardAction,
     ) {
-        let skipped = self.key_step_skipped(api);
-        let primary_hidden = busy.is_sign_in_active()
-            || (self.step == Step::Keys && skipped && self.error.is_none());
-        let model_needs_pick = self.step == Step::Model
-            && self.generic_model_step()
-            && self.selected_model_count() == 0;
         let rect = ui.max_rect();
         ui.painter().rect_filled(rect, 0., ui.tokens().background);
-        // While a dropdown is open, Escape and Enter belong to the popup:
-        // closing it must not close the wizard or advance the step.
-        let popup_open = egui::Popup::is_any_open(ui.ctx());
-        if !popup_open
-            && ui.ctx().input(|input| input.key_pressed(egui::Key::Escape))
-            && busy.close_enabled()
-        {
-            *action = WizardAction::Close;
-        }
-        if !popup_open
-            && ui.ctx().input(|input| input.key_pressed(egui::Key::Enter))
-            && !primary_hidden
-            && busy.primary_enabled(model_needs_pick)
-        {
-            *action = if self.step == Step::Keys && skipped {
-                WizardAction::FinishProviderOnly
-            } else {
-                WizardAction::Advance
-            };
-        }
-        let buttons = self.footer_buttons(api, en, busy);
-        let widths: Vec<f32> = buttons
-            .iter()
-            .map(|button| button_width(ui, &button.label, 13.))
-            .collect();
-        let total = widths.iter().sum::<f32>() + 6. * (buttons.len().saturating_sub(1) as f32);
-        let inset = if rect.width() < 470. { 8. } else { 20. };
-        let actions_left = rect.right() - inset - total;
+        let inset = footer_inset(rect.width());
+        let actions_height =
+            FOOTER_HEIGHT + (rows.len().saturating_sub(1) as f32) * (kit::ANSWER_HEIGHT + 6.);
+        let actions_left = |row: &[(&FooterButton, f32)]| {
+            rect.right()
+                - inset
+                - row.iter().map(|(_, width)| width).sum::<f32>()
+                - 6. * row.len().saturating_sub(1) as f32
+        };
         if let Some(status) = self.error.as_deref().or(self.login_failure.as_deref()) {
             let status_rect = Rect::from_min_max(
                 rect.min + Vec2::new(inset, 0.),
-                if rect.height() > FOOTER_HEIGHT + 1. {
-                    rect.max - Vec2::new(inset, FOOTER_HEIGHT)
+                if rect.height() > actions_height + 1. {
+                    rect.max - Vec2::new(inset, actions_height)
                 } else {
-                    Pos2::new(actions_left - 6., rect.bottom())
+                    Pos2::new(actions_left(&rows[0]) - 6., rect.bottom())
                 },
             );
             let format = egui::text::TextFormat {
@@ -4142,29 +4135,34 @@ impl Wizard {
                     ui.tokens().destructive,
                 );
         }
-        let mut x = actions_left;
-        let y = rect.bottom() - (FOOTER_HEIGHT + 28.) / 2.;
-        for (button, width) in buttons.iter().zip(widths) {
-            let button_rect = Rect::from_min_size(Pos2::new(x, y), Vec2::new(width, 28.));
-            if draw_footer_button(
-                ui,
-                button_rect,
-                &button.label,
-                button.primary,
-                button.enabled,
-                button.busy,
-            )
-            .clicked()
-                && button.enabled
-            {
-                *action = button.action;
+        let mut y = rect.bottom() - actions_height + (FOOTER_HEIGHT - kit::ANSWER_HEIGHT) / 2.;
+        for row in rows {
+            let mut x = actions_left(row);
+            for &(button, width) in row {
+                let slot =
+                    Rect::from_min_size(Pos2::new(x, y), Vec2::new(width, kit::ANSWER_HEIGHT));
+                let response =
+                    button
+                        .control()
+                        .answer_at(ui, slot, ("wizard-footer", button.action));
+                // Never override a body control or an explicit choice with the default.
+                if response.clicked()
+                    || (button.enabled
+                        && ui.is_enabled()
+                        && *action == WizardAction::None
+                        && ((escape && button.action == WizardAction::Close)
+                            || (default_enter && button.role == FooterRole::Submit)))
+                {
+                    *action = button.action;
+                }
+                x += width + 6.;
             }
-            x += width + 6.;
+            y += kit::ANSWER_HEIGHT + 6.;
         }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum WizardAction {
     None,
     Close,
@@ -4182,12 +4180,55 @@ enum WizardAction {
     FinishProviderOnly,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FooterRole {
+    Navigation,
+    Alternative,
+    Submit,
+}
+
 struct FooterButton {
-    label: String,
-    primary: bool,
+    label: &'static str,
+    role: FooterRole,
     enabled: bool,
     busy: bool,
     action: WizardAction,
+}
+
+impl FooterButton {
+    fn control(&self) -> Button<'static> {
+        match self.role {
+            FooterRole::Navigation => Button::secondary(self.label),
+            FooterRole::Alternative => Button::secondary(self.label).busy(self.busy),
+            FooterRole::Submit => Button::primary(self.label).busy(self.busy),
+        }
+        .enabled(self.enabled)
+    }
+}
+
+fn footer_inset(width: f32) -> f32 {
+    if width < 470. { 8. } else { 20. }
+}
+
+/// Wrap complete actions, not their labels. The last row stays right aligned.
+fn footer_rows<'a>(
+    ui: &egui::Ui,
+    buttons: &'a [FooterButton],
+    width: f32,
+) -> Vec<Vec<(&'a FooterButton, f32)>> {
+    let available = (width - 2. * footer_inset(width)).max(0.);
+    let mut rows = vec![Vec::new()];
+    let mut used = 0.;
+    for button in buttons {
+        let width = button.control().measured_width(ui).max(72.).min(available);
+        if used > 0. && used + width > available {
+            rows.push(Vec::new());
+            used = 0.;
+        }
+        rows.last_mut().unwrap().push((button, width));
+        used += width + 6.;
+    }
+    rows
 }
 
 fn required(en: bool) -> String {
@@ -4401,111 +4442,6 @@ fn draw_segmented(
             .enabled(enabled),
     );
     (active != selected).then_some(active)
-}
-
-fn button_width(ui: &egui::Ui, label: &str, font_size: f32) -> f32 {
-    let galley = ui.painter().layout_no_wrap(
-        label.to_owned(),
-        FontId::proportional(font_size),
-        ui.tokens().foreground,
-    );
-    (galley.size().x + 38.).max(72.)
-}
-
-fn draw_footer_button(
-    ui: &mut egui::Ui,
-    rect: Rect,
-    label: &str,
-    primary: bool,
-    enabled: bool,
-    busy: bool,
-) -> egui::Response {
-    let sense = if enabled {
-        egui::Sense::click()
-    } else {
-        egui::Sense::hover()
-    };
-    let response = ui.interact(rect, egui::Id::new(("wizard-footer", label)), sense);
-    let focused = super::window_focused(ui);
-    let active = enabled || busy;
-    let fill = if primary {
-        if !active {
-            ui.tokens().muted
-        } else if !focused {
-            ui.tokens().selected_unfocused()
-        } else if response.is_pointer_button_down_on() {
-            ui.tokens().primary_pressed()
-        } else if response.hovered() {
-            ui.tokens().primary_hover()
-        } else {
-            ui.tokens().primary
-        }
-    } else if !active {
-        ui.tokens().muted
-    } else if response.is_pointer_button_down_on() {
-        ui.tokens().control_pressed()
-    } else if response.hovered() {
-        ui.tokens().control_hover()
-    } else {
-        ui.tokens().control()
-    };
-    ui.painter().rect_filled(rect, 6., fill);
-    let ink = if primary {
-        if !active {
-            ui.tokens().muted_foreground
-        } else if !focused {
-            ui.tokens().foreground
-        } else {
-            ui.tokens().primary_foreground
-        }
-    } else if active {
-        ui.tokens().foreground
-    } else {
-        ui.tokens().muted_foreground
-    };
-    if busy {
-        let font = FontId::proportional(13.);
-        let galley = ui.painter().layout_no_wrap(label.to_owned(), font, ink);
-        let group_width = crate::spinner::SIZE + crate::spinner::GAP + galley.size().x;
-        let left = rect.center().x - group_width / 2.;
-        crate::spinner::paint(
-            ui,
-            Pos2::new(left + crate::spinner::SIZE / 2., rect.center().y),
-            crate::spinner::SIZE,
-            ink,
-        );
-        ui.painter().galley(
-            Pos2::new(
-                left + crate::spinner::SIZE + crate::spinner::GAP,
-                rect.center().y - galley.size().y / 2.,
-            ),
-            galley,
-            ink,
-        );
-    } else {
-        ui.painter().text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            label,
-            FontId::proportional(13.),
-            ink,
-        );
-    }
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
-    response
-}
-
-/// A link-style action. `salt` must be unique among the links alive in one
-/// frame: egui keeps one rect per id, so a shared id (the label, as before)
-/// made every row after the first unclickable.
-fn draw_link_button(
-    ui: &mut egui::Ui,
-    rect: Rect,
-    salt: impl std::hash::Hash,
-    label: &str,
-    enabled: bool,
-) -> egui::Response {
-    super::native_navigation_link(ui, rect, ("wizard-link", salt), label, label, enabled)
 }
 
 fn operation_summary(value: &Value) -> Value {
@@ -5834,7 +5770,14 @@ mod tests {
             .iter()
             .find(|button| button.action == WizardAction::Advance)
             .unwrap();
-        assert!(finish.primary && finish.enabled && finish.busy);
+        assert!(finish.role == FooterRole::Submit && finish.enabled && finish.busy);
+        assert_eq!(
+            buttons
+                .iter()
+                .filter(|b| b.role == FooterRole::Submit)
+                .count(),
+            1
+        );
 
         let fetch = WizardBusyState::from_parts(Some(&Job::FetchModels), false, false, false);
         let no_pick = Wizard {
@@ -5991,6 +5934,57 @@ mod tests {
     }
 
     #[test]
+    fn wizard_footer_wraps_without_changing_geometry_while_saving() {
+        let ctx = egui::Context::default();
+        crate::install_style(&ctx);
+        let api = test_api("en");
+        let wizard = Wizard {
+            kind: Kind::Api,
+            key_path: KeyPath::Manual,
+            mode: Mode::New,
+            step: Step::Model,
+            provider_id: "provider-a".into(),
+            staged_pending_key: true,
+            selected_models: ["model-a".into()].into_iter().collect(),
+            ..Wizard::default()
+        };
+        for en in [false, true] {
+            for width in [272., 327., 620.] {
+                let _ = ctx.run_ui(Default::default(), |ui| {
+                    let layout = |busy| {
+                        let buttons = wizard.footer_buttons(&api, en, busy);
+                        let rows = footer_rows(ui, &buttons, width);
+                        let available = width - 2. * footer_inset(width);
+                        assert_eq!(rows.iter().map(Vec::len).sum::<usize>(), 4);
+                        assert_eq!(rows.len() == 1, width == 620.);
+                        for row in &rows {
+                            let occupied = row.iter().map(|(_, w)| w).sum::<f32>()
+                                + 6. * row.len().saturating_sub(1) as f32;
+                            assert!(occupied <= available);
+                            assert!(
+                                row.iter()
+                                    .all(|(button, w)| *w >= button.control().measured_width(ui))
+                            );
+                        }
+                        rows.iter()
+                            .map(|row| row.iter().map(|(_, w)| *w).collect::<Vec<_>>())
+                            .collect::<Vec<_>>()
+                    };
+                    assert_eq!(
+                        layout(WizardBusyState::default()),
+                        layout(WizardBusyState::from_parts(
+                            Some(&Job::AddModels),
+                            false,
+                            false,
+                            false
+                        ))
+                    );
+                });
+            }
+        }
+    }
+
+    #[test]
     fn busy_footer_button_draws_the_shared_spinner_and_remains_pressable() {
         fn click(enabled: bool) -> (bool, egui::Rect) {
             let ctx = egui::Context::default();
@@ -6006,14 +6000,23 @@ mod tests {
                     },
                     |ctx| {
                         egui::CentralPanel::default().show(ctx, |ui| {
-                            let response = draw_footer_button(
-                                ui,
-                                Rect::from_min_size(Pos2::new(40., 24.), Vec2::new(120., 20.)),
-                                "Finish",
-                                true,
+                            let response = FooterButton {
+                                label: "Finish",
+                                role: FooterRole::Submit,
                                 enabled,
-                                true,
+                                busy: true,
+                                action: WizardAction::Advance,
+                            }
+                            .control()
+                            .answer_at(
+                                ui,
+                                Rect::from_min_size(
+                                    Pos2::new(40., 24.),
+                                    Vec2::new(120., kit::ANSWER_HEIGHT),
+                                ),
+                                "finish",
                             );
+                            assert_eq!(response.rect.height(), kit::ANSWER_HEIGHT);
                             rect.set(response.rect);
                             clicked.set(clicked.get() || response.clicked());
                         });
@@ -6053,13 +6056,21 @@ mod tests {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let _ = draw_footer_button(
+                    let _ = FooterButton {
+                        label: "Finish",
+                        role: FooterRole::Submit,
+                        enabled: true,
+                        busy: true,
+                        action: WizardAction::Advance,
+                    }
+                    .control()
+                    .answer_at(
                         ui,
-                        Rect::from_min_size(Pos2::new(40., 24.), Vec2::new(120., 20.)),
-                        "Finish",
-                        true,
-                        true,
-                        true,
+                        Rect::from_min_size(
+                            Pos2::new(40., 24.),
+                            Vec2::new(120., kit::ANSWER_HEIGHT),
+                        ),
+                        "finish",
                     );
                 });
             },
@@ -6078,7 +6089,7 @@ mod tests {
         assert!(loader);
         assert!(
             label.is_some_and(|x| x > 40. + 60. - 20.),
-            "the label shifts right to leave room for the leading spinner"
+            "the label must leave room for the leading spinner"
         );
     }
 
@@ -6112,7 +6123,9 @@ mod tests {
                     .frame(egui::Frame::NONE)
                     .show(ctx, |ui| {
                         let mut action = WizardAction::None;
-                        wizard.draw_footer(ui, &api, true, busy, &mut action);
+                        let buttons = wizard.footer_buttons(&api, true, busy);
+                        let rows = footer_rows(ui, &buttons, ui.max_rect().width());
+                        wizard.draw_footer(ui, &rows, false, false, &mut action);
                     });
             },
         );
@@ -6575,7 +6588,7 @@ mod tests {
         };
 
         let first = frame(Vec::new(), &mut action);
-        let refresh = text_center(&first, "Refresh model list").expect("refresh link");
+        let refresh = text_center(&first, "Refresh model list").expect("refresh command");
         let model = text_center(&first, "catalog-model").expect("model checkbox");
         let _ = frame(vec![egui::Event::PointerMoved(refresh)], &mut action);
         action = WizardAction::None;
@@ -6901,13 +6914,10 @@ mod tests {
                             );
                             let mut footer_ui =
                                 ui.new_child(egui::UiBuilder::new().max_rect(footer));
-                            wizard.draw_footer(
-                                &mut footer_ui,
-                                api,
-                                true,
-                                WizardBusyState::default(),
-                                &mut action,
-                            );
+                            let buttons =
+                                wizard.footer_buttons(api, true, WizardBusyState::default());
+                            let rows = footer_rows(&footer_ui, &buttons, footer.width());
+                            wizard.draw_footer(&mut footer_ui, &rows, false, false, &mut action);
                         });
                 },
             )

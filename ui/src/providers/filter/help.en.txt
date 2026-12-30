@@ -1,0 +1,30 @@
+Syntax is detected automatically. No mode selection is needed.
+
+Keyword (default)
+gpt -mini -preview
+"exact phrase"
+
+Boolean queries
+((C OR D) AND B)
+AND, OR, NOT, -, and nested parentheses.
+Precedence is NOT > AND > OR. Space means AND.
+
+Regex
+^(gpt|claude)- AND -preview
+(?-i)^GPT
+Anchors, backslashes, .*, .+ and alternation identify regex patterns. Rust regex syntax, case-insensitive by default.
+
+Wildcard
+*{image,video}*
+gpt-* -mini
+Wildcards, character classes and {a,b} are detected automatically. Matches a whole field. Regex markers take precedence.
+
+Code expression
+enabled && name.contains("gpt") && order < 1.0
+Field methods, comparisons and logic identify Rhai boolean expressions. Fields include name, upstream, provider, key, account, kind, enabled and order. kind is text, image, audio or video. Expression strings are case-sensitive.
+
+Append -type:image or -type:audio-video to hide media globally. Input and checkboxes update each other across tabs. Clearing restores all types. Vision chat remains visible.
+
+Keywords, regex and wildcards search public names, upstream models, providers, key names and account references, ignoring case. Routes match whole public-model groups. Excluding a term hides any group containing that term.
+
+Quote literal special characters or operator words, for example "gpt-*" or "OR". Explicit re:, glob:, expr: and text: prefixes can disambiguate patterns. An empty prefix does not restrict models.

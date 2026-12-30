@@ -22,7 +22,7 @@ pub struct Model {
     mode: Option<String>,
     mode_initialized: bool,
     mode_conflict: bool,
-    remarks: Vec<String>,
+    descriptions: Vec<String>,
     persistent: bool,
     budget: Option<Value>,
     input_modalities: Option<Vec<String>>,
@@ -448,7 +448,7 @@ impl Config {
             });
             let entry = &mut models[position].1;
             let display_model = r.display_model();
-            let explicit_mode = crate::config::ModelMode::parse(text(&r.info["mode"]));
+            let explicit_mode = r.model_mode;
             let route_mode = explicit_mode.map(|mode| mode.mode().to_owned());
             if !entry.mode_initialized {
                 entry.mode = route_mode;
@@ -464,9 +464,11 @@ impl Config {
             {
                 entry.upstream_models.push(display_model.to_owned());
             }
-            let remark = text(&r.info["x-young-router-note"]);
-            if !remark.is_empty() && !entry.remarks.iter().any(|value| value == remark) {
-                entry.remarks.push(remark.to_owned());
+            let description = text(&r.info["description"]);
+            if !description.is_empty()
+                && !entry.descriptions.iter().any(|value| value == description)
+            {
+                entry.descriptions.push(description.to_owned());
             }
             let relay_gpt = display_model
                 .rsplit('/')
@@ -1580,8 +1582,8 @@ impl Config {
                 "created": 1677610602,
                 "owned_by": "openai"
             });
-            if !anthropic && !m.remarks.is_empty() {
-                row["remark"] = json!(m.remarks.join("\n"));
+            if !anthropic && !m.descriptions.is_empty() {
+                row["description"] = json!(m.descriptions.join("\n"));
             }
             let lower_name = name.to_ascii_lowercase();
             let generation_only_name = generation_only(name);
@@ -2382,6 +2384,114 @@ model_list:
         assert_eq!(row("manual-video")["conversation"], false);
         assert_eq!(row("manual-embedding")["mode"], "embedding");
         assert_eq!(row("manual-embedding")["conversation"], false);
+    }
+
+    #[test]
+    fn generation_metadata_and_channel_names_are_consistent_across_catalogs() {
+        let mut doc = json!({
+            "general_settings":{"master_key":"client"},
+            "providers":{"local":{"api_base":"http://127.0.0.1:9/v1","api_keys":[{"name":"default","value":"fixture"}]}},
+            "model_list":[]
+        });
+        let cases = [
+            ("MF-B-HappyWanPrime", json!({}), "video_generation"),
+            ("QJ-PixVerseV7", json!({}), "video_generation"),
+            ("wan-3.0-per-second", json!({}), "video_generation"),
+            ("image2.6-pro", json!({}), "image_generation"),
+            (
+                "new-picture",
+                json!({"output_modalities":["image"]}),
+                "image_generation",
+            ),
+            (
+                "new-voice",
+                json!({"output_modalities":[{"type":"audio"}]}),
+                "audio_generation",
+            ),
+            ("MF-MuseAudio2", json!({}), "audio_generation"),
+            ("seedream-5-5", json!({}), "image_generation"),
+            ("new-clip", json!({"type":"video"}), "video_generation"),
+            (
+                "new-task",
+                json!({"supported_endpoint_types":["openai", "video-create"]}),
+                "video_generation",
+            ),
+            (
+                "vision-chat",
+                json!({"input_modalities":["text","image","audio","video"],"output_modalities":["text"],"description":"支持: 视频", "remark":"支持: 图片"}),
+                "chat",
+            ),
+            (
+                "audio-chat",
+                json!({"output_modalities":["text","audio"]}),
+                "chat",
+            ),
+            (
+                "manual-chat",
+                json!({"mode":"chat","description":"支持: 视频"}),
+                "chat",
+            ),
+        ];
+        for (index, (name, info, _)) in cases.iter().enumerate() {
+            let mut info = info.clone();
+            info["provider"] = json!("local");
+            info["api_key_name"] = json!("default");
+            doc["model_list"].as_array_mut().unwrap().push(json!({
+                "model_name":name,
+                "litellm_params":{"model":format!("openai/{name}"),"order":index + 1},
+                "model_info":info
+            }));
+        }
+        let config = Config::parse(&serde_yaml::to_string(&doc).unwrap()).unwrap();
+        let openai = config.listing_inner_with_native("/v1/models", false, false, false, true, &[]);
+        for (name, _, mode) in &cases {
+            let row = openai["data"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["id"] == *name)
+                .unwrap();
+            let route = config
+                .routes
+                .iter()
+                .find(|route| route.name == *name)
+                .unwrap();
+            let chat = *mode == "chat";
+            assert_eq!(row["conversation"] == false, !chat, "{name}: {row}");
+            assert_eq!(
+                !route.image() && !route.video() && !route.audio,
+                chat,
+                "{name}"
+            );
+            if !chat {
+                assert_eq!(row["mode"], *mode, "{name}");
+            }
+        }
+        for (path, codex) in [
+            ("/codex/models", true),
+            ("/v1/models", true),
+            ("/api/model_selector/cc", false),
+        ] {
+            let listing = config.listing_inner_with_native(path, codex, false, true, false, &[]);
+            let rows = if codex {
+                &listing["models"]
+            } else {
+                &listing["model_selector_config"][0]["models"]
+            }
+            .as_array()
+            .unwrap();
+            let names: Vec<_> = rows
+                .iter()
+                .filter_map(|row| row[if codex { "slug" } else { "id" }].as_str())
+                .collect();
+            assert_eq!(names.len(), 3, "{path}: {names:?}");
+            assert!(
+                names
+                    .iter()
+                    .all(|name| ["vision-chat", "audio-chat", "manual-chat"].contains(name)),
+                "{path}: {names:?}"
+            );
+        }
     }
 
     #[test]

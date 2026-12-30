@@ -17,6 +17,118 @@ fn config(models: &[&str]) -> String {
 }
 
 #[tokio::test]
+async fn generation_models_are_excluded_from_agent_catalogs_and_managed_codex_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut doc: Value = serde_yaml::from_str(&config(&[
+        "MF-B-HappyWanPrime",
+        "QH-D-HappyWanPrime",
+        "QH-E-HappyWanPrime",
+        "QH-F-HappyWanPrime",
+        "QK-C-HappyWanPrime",
+        "QJ-PixVerseV7",
+        "wan-3.0-per-second",
+        "image2.6-pro",
+        "new-voice",
+        "vision-chat",
+        "manual-chat",
+    ]))
+    .unwrap();
+    let rows = doc["model_list"].as_array_mut().unwrap();
+    for (index, row) in rows.iter_mut().enumerate() {
+        row["model_info"]["id"] = json!(format!("{index:08x}"));
+    }
+    rows[8]["model_info"]["output_modalities"] = json!(["audio"]);
+    rows[9]["model_info"]["input_modalities"] = json!(["text", "image", "audio", "video"]);
+    rows[9]["model_info"]["output_modalities"] = json!(["text"]);
+    rows[9]["model_info"]["description"] = json!("支持: 视频");
+    rows[9]["model_info"]["remark"] = json!("支持: 图片");
+    rows[10]["model_info"]["mode"] = json!("chat");
+    rows[10]["model_info"]["description"] = json!("支持: 视频");
+    fs::write(
+        dir.path().join("router.yaml"),
+        serde_yaml::to_string(&doc).unwrap(),
+    )
+    .unwrap();
+    let codex = dir.path().join(".codex");
+    fs::create_dir_all(&codex).unwrap();
+    let catalog_path = codex.join("model-catalog.json");
+    fs::write(
+        codex.join("config.toml"),
+        format!(
+            "model_catalog_json = {:?}\n",
+            catalog_path.to_string_lossy()
+        ),
+    )
+    .unwrap();
+    let server = Server::launch(dir);
+    let expected = ["vision-chat", "manual-chat"];
+    for (path, agent, key, field) in [
+        ("/codex/models", "", "models", "slug"),
+        ("/v1/models?client_version=0.180.0", "", "models", "slug"),
+        ("/models?client_version=0.180.0", "", "models", "slug"),
+        ("/v1/models", "codex_cli_rs/0.180.0", "data", "id"),
+        ("/api/model_selector/cc", "", "selector", "id"),
+    ] {
+        let response = server
+            .http
+            .get(format!("{}{path}", server.base))
+            .bearer_auth("client")
+            .header("user-agent", agent)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{path}");
+        let listing: Value = response.json().await.unwrap();
+        let names: Vec<_> = if key == "selector" {
+            &listing["model_selector_config"][0]["models"]
+        } else {
+            &listing[key]
+        }
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row[field].as_str())
+        .collect();
+        assert_eq!(names.len(), expected.len(), "{path}: {names:?}");
+        assert!(
+            names.iter().all(|name| expected.contains(name)),
+            "{path}: {names:?}"
+        );
+    }
+    let ordinary = server.catalog().await;
+    assert_eq!(ordinary["data"].as_array().unwrap().len(), 11);
+    for row in ordinary["data"].as_array().unwrap() {
+        let name = row["id"].as_str().unwrap();
+        assert_eq!(
+            row["conversation"] == false,
+            !expected.contains(&name),
+            "{name}: {row}"
+        );
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(6), async {
+        loop {
+            if !catalog_path.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                continue;
+            }
+            let managed: Value = serde_json::from_slice(&fs::read(&catalog_path).unwrap()).unwrap();
+            let names: Vec<_> = managed["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|row| row["slug"].as_str())
+                .collect();
+            if names.len() == expected.len() && names.iter().all(|name| expected.contains(name)) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("managed Codex catalog should contain only chat models");
+}
+
+#[tokio::test]
 async fn startup_refresh_with_context_hook_reports_success() {
     let server = Server::start(&config(&["model"]));
     let cookie = server.login_cookie().await;

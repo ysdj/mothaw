@@ -1206,10 +1206,10 @@ providers:
 model_list:
   - model_name: grok-4.7
     litellm_params: {model: openai/grok-4.7}
-    model_info: {provider: relay, api_key_name: primary, x-young-router-note: "Prefer the fast deployment"}
+    model_info: {provider: relay, api_key_name: primary, description: "Prefer the fast deployment"}
   - model_name: grok-4.7
     litellm_params: {model: openai/grok-4.7-high}
-    model_info: {provider: relay, api_key_name: primary, x-young-router-note: "Prefer the resilient deployment"}
+    model_info: {provider: relay, api_key_name: primary, description: "Prefer the resilient deployment"}
   - model_name: gemini-nano-banana-3
     litellm_params: {model: openai/gemini-nano-banana-3}
     model_info: {provider: relay, api_key_name: primary}
@@ -1290,7 +1290,7 @@ model_list:
     );
     assert_eq!(chat["default_reasoning_level"], "medium");
     assert_eq!(
-        chat["remark"],
+        chat["description"],
         "Prefer the fast deployment\nPrefer the resilient deployment"
     );
     let anthropic = server
@@ -1309,7 +1309,9 @@ model_list:
         .iter()
         .find(|row| row["id"] == "grok-4.7")
         .unwrap();
+    assert!(anthropic_chat.get("description").is_none());
     assert!(anthropic_chat.get("remark").is_none());
+    assert!(chat.get("remark").is_none());
 
     let image = row("gemini-nano-banana-3");
     assert_eq!(image["context_window"], 131072);

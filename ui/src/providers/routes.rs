@@ -1,15 +1,15 @@
 use crate::theme::ThemeTokens;
 use eframe::egui::{self, Color32, Margin, RichText, Vec2};
 
+use super::filter::MediaFilter;
+use super::model_text::{ModelTextEdit, ModelTextKind};
 use super::probe;
-use super::viewport::ChildViewport;
 use super::{
-    Api, Confirm, Providers, Value, describe_table_row, display, json, native_compact_button,
-    native_compact_button_width, native_field_label, native_gray_button, native_help_button,
+    Api, Confirm, Providers, Value, describe_table_row, display, json, native_field_label,
     projection, table, table_frame, table_selected_ink, text,
 };
 use crate::SemiboldText;
-use crate::settings::native_text_area;
+use shadcn_egui::icons::lucide;
 
 use crate::kit::{self, TABLE_HEADER_HEIGHT, TABLE_ROW_HEIGHT};
 use std::sync::{Arc, Weak};
@@ -46,39 +46,8 @@ fn route_table_row_keys(
 pub(super) struct RouteIndex {
     source: Weak<Value>,
     query: String,
-    media: RouteMediaFilter,
+    media: MediaFilter,
     data: Arc<RouteData>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct RouteMediaFilter {
-    pub(super) include_images: bool,
-    pub(super) include_audio_video: bool,
-}
-
-impl Default for RouteMediaFilter {
-    fn default() -> Self {
-        Self {
-            include_images: true,
-            include_audio_video: true,
-        }
-    }
-}
-
-impl RouteMediaFilter {
-    pub(super) fn includes(self, model: &Value) -> bool {
-        let mode = text(&model["model_info_extra"]["mode"]);
-        let audio_video = model["serves_video"] == true
-            || model["serves_audio"] == true
-            || matches!(
-                mode,
-                "video_generation" | "audio_generation" | "audio_speech" | "audio_transcription"
-            );
-        let image = !audio_video
-            && (model["serves_images"] == true
-                || matches!(mode, "image_generation" | "image_edit"));
-        (!image || self.include_images) && (!audio_video || self.include_audio_video)
-    }
 }
 
 #[derive(Default)]
@@ -87,6 +56,7 @@ struct RouteData {
     groups: Vec<(String, Vec<usize>)>,
     keys: Vec<String>,
     rows: Vec<RouteRow>,
+    error: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -101,12 +71,13 @@ impl RouteIndex {
         snapshot: &Arc<Value>,
         providers: &[Value],
         query: &str,
-        media: RouteMediaFilter,
+        media: MediaFilter,
     ) -> Arc<RouteData> {
         let source = Arc::downgrade(snapshot);
         if self.source.ptr_eq(&source) && self.query == query && self.media == media {
             return self.data.clone();
         }
+        let query = super::filter::ModelFilter::new(query);
         let mut order = Vec::new();
         for (provider, entry) in providers.iter().enumerate() {
             if let Some(models) = entry["models"].as_array() {
@@ -152,23 +123,22 @@ impl RouteIndex {
             });
             groups[position].1.push(index);
         }
-        let needle = query.trim().to_lowercase();
-        if !needle.is_empty() {
-            groups.retain(|(name, indices)| {
-                super::matches_query(&needle, &[name])
-                    || indices.iter().any(|&index| {
-                        let (provider, model) = routes[index];
-                        super::matches_query(
-                            &needle,
-                            &[
-                                text(&model["upstream_model"]),
-                                text(&provider["display_name"]),
-                                text(&model["api_key_name"]),
-                                text(&model["account_ref"]),
-                            ],
-                        )
-                    })
-            });
+        let mut error = query.error().map(str::to_owned);
+        groups.retain(|(_, indices)| {
+            let records = indices
+                .iter()
+                .map(|&index| routes[index])
+                .collect::<Vec<_>>();
+            match query.matches_group(&records) {
+                Ok(matched) => matched,
+                Err(message) => {
+                    error = Some(message);
+                    false
+                }
+            }
+        });
+        if error.is_some() {
+            groups.clear();
         }
         let keys = route_table_row_keys(&groups, &routes);
         let mut rows = Vec::with_capacity(keys.len());
@@ -177,13 +147,14 @@ impl RouteIndex {
             rows.extend(indices.iter().copied().map(RouteRow::Model));
         }
         self.source = source;
-        self.query = query.to_owned();
+        self.query = query.text.clone();
         self.media = media;
         self.data = Arc::new(RouteData {
             order,
             groups,
             keys,
             rows,
+            error,
         });
         self.data.clone()
     }
@@ -204,6 +175,38 @@ mod route_row_style_tests {
     use super::{route_public_model_row_key, route_table_row_keys};
 
     #[test]
+    fn boolean_queries_and_exclusions_apply_to_whole_public_groups() {
+        use std::sync::Arc;
+        let snapshot = Arc::new(serde_json::json!({"providers":[
+            {"display_name":"Alpha", "models":[
+                {"id":"a","model_name":"B","upstream_model":"C"},
+                {"id":"c","model_name":"E","upstream_model":"other"}
+            ]},
+            {"display_name":"Beta", "models":[
+                {"id":"b","model_name":"B","upstream_model":"D-mini"}
+            ]}
+        ]}));
+        let mut index = super::RouteIndex::default();
+        for (query, expected) in [
+            ("((C OR D) AND B)", vec!["route-public-model:B", "a", "b"]),
+            ("-mini", vec!["route-public-model:E", "c"]),
+            ("glob:C AND B", vec!["route-public-model:B", "a", "b"]),
+            ("re:^C$ AND B", vec!["route-public-model:B", "a", "b"]),
+            ("expr: 1", vec![]),
+            ("re:[", vec![]),
+        ] {
+            let list = index.get(
+                &snapshot,
+                snapshot["providers"].as_array().unwrap(),
+                query,
+                super::MediaFilter::default(),
+            );
+            assert_eq!(list.keys, expected, "{query}");
+            assert_eq!(list.error.is_some(), query == "expr: 1" || query == "re:[");
+        }
+    }
+
+    #[test]
     fn media_filters_show_all_by_default_and_refresh_the_cached_rows() {
         let snapshot = std::sync::Arc::new(serde_json::json!({"providers":[{"models":[
             {"id":"chat","model_name":"chat","model_info_extra":{"mode":"chat"}},
@@ -214,7 +217,7 @@ mod route_row_style_tests {
             {"id":"vision","model_name":"vision","model_info_extra":{"mode":"chat"},"supports_vision":true}
         ]}]}));
         let mut index = super::RouteIndex::default();
-        let mut media = super::RouteMediaFilter::default();
+        let mut media = super::MediaFilter::default();
         let providers = snapshot["providers"].as_array().unwrap();
         assert_eq!(index.get(&snapshot, providers, "", media).order.len(), 6);
         assert_eq!(
@@ -261,7 +264,7 @@ mod route_row_style_tests {
                 source,
                 source["providers"].as_array().unwrap(),
                 query,
-                super::RouteMediaFilter::default(),
+                super::MediaFilter::default(),
             )
         };
         let data = get(&mut index, &snapshot, "中转");
@@ -336,76 +339,7 @@ fn pending_route_add_id() -> egui::Id {
     egui::Id::new("providers-route-add-pending")
 }
 
-fn public_note_control_width(label: &str) -> f32 {
-    let text: f32 = label.chars().fold(0.0, |width, character| {
-        if character.is_whitespace() {
-            width + 4.0
-        } else if character as u32 > 0x024f {
-            width + 13.0
-        } else {
-            width + 7.5
-        }
-    });
-    (32.0 + text * 1.15).ceil().max(72.0)
-}
-
-fn public_note_button(ui: &mut egui::Ui, label: &str, enabled: bool, primary: bool) -> bool {
-    let sense = if enabled {
-        egui::Sense::click()
-    } else {
-        egui::Sense::hover()
-    };
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(public_note_control_width(label), 20.0), sense);
-    let focused = super::window_focused(ui);
-    let fill = if !enabled {
-        ui.tokens().muted
-    } else if primary {
-        if !focused {
-            ui.tokens().selected_unfocused()
-        } else if response.is_pointer_button_down_on() {
-            ui.tokens().primary_pressed()
-        } else if response.hovered() {
-            ui.tokens().primary_hover()
-        } else {
-            ui.tokens().primary
-        }
-    } else if response.is_pointer_button_down_on() {
-        ui.tokens().control_pressed()
-    } else if response.hovered() {
-        ui.tokens().control_hover()
-    } else {
-        ui.tokens().control()
-    };
-    let ink = if !enabled {
-        ui.tokens().muted_foreground
-    } else if primary {
-        if focused {
-            ui.tokens().primary_foreground
-        } else {
-            ui.tokens().foreground
-        }
-    } else {
-        ui.tokens().foreground
-    };
-    ui.painter().rect_filled(rect, 6.0, fill);
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        label,
-        egui::FontId::proportional(13.0),
-        ink,
-    );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
-    response.clicked()
-        || (enabled
-            && response.has_focus()
-            && ui.input(|input| {
-                input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::Space)
-            }))
-}
-
-fn public_note_footer(
+pub(super) fn model_text_footer(
     ui: &mut egui::Ui,
     english: bool,
     saving: bool,
@@ -423,47 +357,27 @@ fn public_note_footer(
         })
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.set_min_height(30.0);
-                ui.spacing_mut().item_spacing.x = 6.0;
-                if saving {
-                    ui.add(egui::Label::new(
-                        RichText::new(if english {
-                            "Saving…"
-                        } else {
-                            "正在保存…"
-                        })
-                        .size(13.0)
-                        .color(ui.tokens().muted_foreground),
-                    ));
-                } else {
-                    ui.add_space(1.0);
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 0.0;
-                    if public_note_button(
-                        ui,
-                        if english {
-                            "Save and Close"
-                        } else {
-                            "保存并关闭"
-                        },
-                        !saving && save_enabled,
-                        true,
-                    ) {
-                        save_clicked = true;
-                    }
-                    ui.add_space(6.0);
-                    if public_note_button(
-                        ui,
-                        if english { "Close" } else { "关闭" },
-                        !saving,
-                        false,
-                    ) {
-                        close_clicked = true;
-                    }
-                });
-            });
+            ui.allocate_ui_with_layout(
+                Vec2::new(ui.available_width(), 30.),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.;
+                    save_clicked = kit::Button::primary(if english {
+                        "Save and Close"
+                    } else {
+                        "保存并关闭"
+                    })
+                    .enabled(!saving && save_enabled)
+                    .busy(saving)
+                    .show(ui)
+                    .clicked();
+                    close_clicked =
+                        kit::Button::secondary(if english { "Close" } else { "关闭" })
+                            .enabled(!saving)
+                            .show(ui)
+                            .clicked();
+                },
+            );
         });
     (close_clicked, save_clicked)
 }
@@ -479,6 +393,7 @@ pub(super) struct RouteEditState {
     pub(super) order_base: String,
     pub(super) concurrency: String,
     pub(super) concurrency_base: String,
+    pub(super) remark: ModelTextEdit,
     pub(super) error: Option<String>,
 }
 
@@ -496,18 +411,13 @@ pub(super) struct PublicEditState {
     name_base: String,
     context: String,
     context_base: String,
-    note: String,
-    note_base: String,
-    note_open: bool,
-    note_was_open: bool,
-    note_pending: Option<u64>,
-    note_error: Option<String>,
+    description: ModelTextEdit,
     drag: Option<RouteDrag>,
     pending_public_name: String,
 }
 
 impl PublicEditState {
-    fn sync(&mut self, name: &str, context: Option<u64>, note: &str) {
+    fn sync(&mut self, name: &str, context: Option<u64>, description: &str) {
         if self.target != name {
             self.pending_public_name.clear();
             self.drag = None;
@@ -516,12 +426,7 @@ impl PublicEditState {
             self.name_base = name.to_owned();
             self.context = context.map(|value| value.to_string()).unwrap_or_default();
             self.context_base = self.context.clone();
-            self.note = note.to_owned();
-            self.note_base = self.note.clone();
-            self.note_open = false;
-            self.note_was_open = false;
-            self.note_pending = None;
-            self.note_error = None;
+            self.description.reset(description);
             return;
         }
         if self.name == self.name_base && self.name_base != name {
@@ -533,10 +438,7 @@ impl PublicEditState {
             self.context.clone_from(&context);
             self.context_base = context;
         }
-        if !self.note_open && self.note == self.note_base && self.note_base != note {
-            self.note = note.to_owned();
-            self.note_base = self.note.clone();
-        }
+        self.description.sync(description);
     }
 }
 
@@ -583,20 +485,20 @@ pub(super) fn context_labels(
     )
 }
 
-fn public_model_note(providers: &[Value], public_name: &str) -> String {
-    let mut notes = Vec::new();
+fn public_model_description(providers: &[Value], public_name: &str) -> String {
+    let mut descriptions = Vec::new();
     for provider in providers {
         for model in provider["models"].as_array().into_iter().flatten() {
             if text(&model["model_name"]) != public_name {
                 continue;
             }
-            let note = text(&model["note"]);
-            if !note.is_empty() && !notes.contains(&note) {
-                notes.push(note);
+            let description = text(&model["description"]);
+            if !description.is_empty() && !descriptions.contains(&description) {
+                descriptions.push(description);
             }
         }
     }
-    notes.join("\n")
+    descriptions.join("\n")
 }
 
 impl RouteEditState {
@@ -624,6 +526,7 @@ impl RouteEditState {
             self.order_base = order;
             self.concurrency.clone_from(&concurrency);
             self.concurrency_base = concurrency;
+            self.remark.reset(text(&model["remark"]));
             self.error = None;
             return;
         }
@@ -654,155 +557,7 @@ impl RouteEditState {
             self.concurrency.clone_from(&concurrency);
             self.concurrency_base = concurrency;
         }
-    }
-}
-
-impl PublicEditState {
-    fn show_note(&mut self, ctx: &egui::Context, api: &mut Api) {
-        if !self.note_open {
-            self.note_was_open = false;
-            return;
-        }
-        let opening = !self.note_was_open;
-        self.note_was_open = true;
-        if let Some(id) = self.note_pending
-            && let Some(result) = api.take(id)
-        {
-            self.note_pending = None;
-            match result {
-                Ok(_) => {
-                    self.note_base.clone_from(&self.note);
-                    self.note_open = false;
-                    self.note_was_open = false;
-                    return;
-                }
-                Err(error) => self.note_error = Some(error),
-            }
-        }
-        let english = api.english();
-        let mut viewport = ChildViewport::new(
-            "public-model-note",
-            "public-model-note",
-            if english {
-                "Public Model Note"
-            } else {
-                "公开模型备注"
-            },
-            [520., 320.],
-            [420., 260.],
-            true,
-        );
-        viewport.margin = [0, 0];
-        let mut close_clicked = false;
-        let ((), window_closed) = viewport.show(ctx, |ui, _native| {
-            if ui.ctx().input(|input| input.key_pressed(egui::Key::Escape)) {
-                close_clicked = true;
-            }
-            ui.spacing_mut().item_spacing = Vec2::ZERO;
-            let footer_height = 46.0;
-            let body_height = (ui.available_height() - footer_height).max(0.0);
-            let full_width = ui.available_width();
-            let saving = self.note_pending.is_some();
-            let label = if english { "Note" } else { "备注" };
-            let placeholder = if english {
-                "Public model note"
-            } else {
-                "公开模型备注"
-            };
-            ui.allocate_ui_with_layout(
-                Vec2::new(full_width, body_height),
-                egui::Layout::top_down(egui::Align::LEFT),
-                |ui| {
-                    crate::scroll::PersistentVertical::new()
-                        .id_salt(("public-model-note-body", self.target.as_str()))
-                        .max_height(body_height)
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            egui::Frame::NONE
-                                .fill(ui.tokens().background)
-                                .inner_margin(Margin::same(24))
-                                .show(ui, |ui| {
-                                    let content_width = ui.available_width().max(80.0);
-                                    let label_galley = ui.painter().layout(
-                                        label.to_owned(),
-                                        egui::FontId::proportional(13.0),
-                                        ui.tokens().foreground,
-                                        content_width,
-                                    );
-                                    let error_height =
-                                        self.note_error.as_deref().map_or(0.0, |error| {
-                                            14.0 + ui
-                                                .painter()
-                                                .layout(
-                                                    error.to_owned(),
-                                                    egui::FontId::proportional(12.0),
-                                                    ui.tokens().destructive,
-                                                    content_width,
-                                                )
-                                                .size()
-                                                .y
-                                        });
-                                    let inner_height = (body_height - 48.0).max(0.0);
-                                    let field_height =
-                                        (inner_height - error_height - label_galley.size().y - 5.0)
-                                            .clamp(108.0, 320.0);
-                                    ui.set_min_width(content_width);
-                                    ui.add(
-                                        egui::Label::new(RichText::new(label).semibold())
-                                            .truncate()
-                                            .halign(egui::Align::Min),
-                                    );
-                                    ui.add_space(5.0);
-                                    let response = native_text_area(
-                                        ui,
-                                        ("public-model-note-input", self.target.as_str()),
-                                        &mut self.note,
-                                        content_width,
-                                        field_height,
-                                        !saving,
-                                        self.note_error.is_some(),
-                                        false,
-                                        placeholder,
-                                    );
-                                    if opening {
-                                        response.request_focus();
-                                    }
-                                    if let Some(error) = &self.note_error {
-                                        ui.add_space(14.0);
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(error)
-                                                    .size(12.0)
-                                                    .color(ui.tokens().destructive),
-                                            )
-                                            .wrap(),
-                                        );
-                                    }
-                                });
-                        });
-                },
-            );
-            let (close, save) =
-                public_note_footer(ui, english, saving, self.note != self.note_base);
-            close_clicked |= close;
-            if save {
-                self.note_error = None;
-                self.note_pending = Some(api.dispatch_apply(
-                    "providers_models",
-                    "public.model_patch",
-                    json!({
-                        "public_model": self.target,
-                        "changes": {"note": self.note},
-                    }),
-                ));
-            }
-        });
-        if close_clicked || window_closed {
-            self.note.clone_from(&self.note_base);
-            self.note_error = None;
-            self.note_open = false;
-            self.note_was_open = false;
-        }
+        self.remark.sync(text(&model["remark"]));
     }
 }
 
@@ -997,8 +752,8 @@ impl Providers {
         let data = self.route_index.get(
             &api.snapshot,
             providers,
-            &self.route_search,
-            self.route_media_filter,
+            &self.route_search.text,
+            self.route_search.media(),
         );
         let routes = route_values(&data.order, providers);
         let context = ui.ctx().clone();
@@ -1071,7 +826,7 @@ impl Providers {
                 .and_then(|(_, indices)| indices.iter().position(|index| *index == selected))
         });
         let complete = active_group.is_some_and(|(name, members)| {
-            self.route_media_filter == RouteMediaFilter::default()
+            self.route_search.media() == MediaFilter::default()
                 || public_group(providers, name).count == members.len()
         });
         let can_move_up = complete && active_group_index.is_some_and(|index| index > 0);
@@ -1119,7 +874,8 @@ impl Providers {
                             ui.add_space(6.);
                             let count = data.rows.len() - groups.len();
                             let summary = if english { format!("{count} in {} groups", groups.len()) } else { format!("{count} 条 · {} 组", groups.len()) };
-                            let room = (ui.available_width() - 144.).max(0.);
+                            let tools_width = 5. * kit::TOOL_SIZE + 4. * 4.;
+                            let room = (ui.available_width() - tools_width - 8.).max(0.);
                             if room > 32. {
                                 let (rect, response) = ui.allocate_exact_size(Vec2::new(room, 22.), egui::Sense::hover());
                                 if kit::truncated_line(ui, rect, &summary, egui::FontId::proportional(12.), ui.tokens().muted_foreground) {
@@ -1130,44 +886,32 @@ impl Providers {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.spacing_mut().item_spacing.x = 4.;
-                                    if kit::tool_button(ui, &shadcn_egui::icons::lucide::LOCATE_FIXED,
+                                    if kit::tool_button(ui, &lucide::LOCATE_FIXED,
                                         if english { "Show selection" } else { "定位选中项" }, !active_route_row_key.is_empty()).clicked() {
                                         self.route_rows.reveal_active();
                                     }
-                                    if route_action_button(ui, "↓", can_move_down, english).clicked()
+                                    if kit::tool_button(ui, &lucide::ARROW_DOWN, if english { "Move down" } else { "下移" }, can_move_down).clicked()
                                         && let Some((public_model, route_ids, moved_id)) = move_plan(1)
                                     {
-                                        self.pending.push(api.dispatch(
-                        "providers_models",
+                                        self.pending.push(api.dispatch_live(
                         "routes.reorder_group",
                         json!({"public_model":public_model,"route_ids":route_ids,"moved_id":moved_id}),
                     ));
                                     }
-                                    if route_action_button(ui, "↑", can_move_up, english).clicked()
+                                    if kit::tool_button(ui, &lucide::ARROW_UP, if english { "Move up" } else { "上移" }, can_move_up).clicked()
                                         && let Some((public_model, route_ids, moved_id)) = move_plan(-1)
                                     {
-                                        self.pending.push(api.dispatch(
-                        "providers_models",
+                                        self.pending.push(api.dispatch_live(
                         "routes.reorder_group",
                         json!({"public_model":public_model,"route_ids":route_ids,"moved_id":moved_id}),
                     ));
                                     }
-                                    if (!self.selected_public.is_empty()
-                                        || selected_route_index.is_some())
-                                        && route_action_button(ui, "−", true, english).clicked()
+                                    // Shift and Command can highlight several rows. The inspector and
+                                    // delete action both own the active row, not the highlighted range.
+                                    if let Some(target) = RouteDelete::active(&self.selected_public, selected_route_index, &routes)
+                                        && kit::tool_button(ui, &lucide::MINUS, target.label(english), true).clicked()
                                     {
-                                        if !self.selected_public.is_empty() {
-                                            let name = self.selected_public.clone();
-                                            let count = public_group(providers, &name).count;
-                                            self.confirm = Some(delete_public_model_confirm(
-                                                &name, count, english,
-                                            ));
-                                        } else if let Some(index) = selected_route_index {
-                                            let (provider, model) = routes[index];
-                                            self.confirm = Some(delete_route_confirm(
-                                                provider, model, english,
-                                            ));
-                                        }
+                                        self.confirm = Some(target.confirm(providers, english));
                                     }
                                     let route_add_pending = ui.ctx().data(|data| {
                                         data.get_temp::<PendingRouteAdd>(pending_route_add_id())
@@ -1175,7 +919,7 @@ impl Providers {
                                     });
                                     if !providers.is_empty()
                                         && !route_add_pending
-                                        && route_action_button(ui, "+", true, english).clicked()
+                                        && kit::tool_button(ui, &lucide::PLUS, if english { "Add route" } else { "添加路由" }, true).clicked()
                                     {
                                         let target_provider = selected_route_index
                                             .and_then(|index| {
@@ -1257,12 +1001,11 @@ impl Providers {
                                             model["provider_key_id"] = json!(key_id);
                                             model["api_key_name"] = json!(key_name);
                                         }
-                                        let request = api.dispatch(
-                                            "providers_models",
-                                            "model.add_many",
+                                        let request = api.dispatch_live(
+                                            "model.add",
                                             json!({
                                                 "provider_id": target_provider_id,
-                                                "models": [model],
+                                                "model": model,
                                             }),
                                         );
                                         ui.ctx().data_mut(|data| {
@@ -1277,6 +1020,7 @@ impl Providers {
                                             );
                                         });
                                         self.route_search.clear();
+                                        self.sync_media_filters(MediaFilter::default());
                                         self.selected_provider = target_provider_id;
                                         self.selected_public.clear();
                                         self.selected_model.clear();
@@ -1324,7 +1068,11 @@ impl Providers {
                         let third_right = second_right + columns[2];
                         let body_height = (table_height - TABLE_HEADER_HEIGHT - 2.).max(100.);
                         if groups.is_empty() {
-                            let label = match (self.route_search.trim().is_empty() && self.route_media_filter == RouteMediaFilter::default(), english) {
+                            if let Some(error) = &data.error {
+                                ui.colored_label(ui.tokens().destructive, error);
+                                return;
+                            }
+                            let label = match (self.route_search.is_empty(), english) {
                                 (true,true) => "No routes configured", (true,false) => "尚未配置路由",
                                 (false,true) => "No matching routes", (false,false) => "没有匹配的路由",
                             };
@@ -1460,8 +1208,9 @@ impl Providers {
         let group = public_group(providers, public_name);
         let complete = group.count == indices.len();
         let custom_context = group.custom;
-        let note = public_model_note(providers, public_name);
-        self.public_edit.sync(public_name, custom_context, &note);
+        let description = public_model_description(providers, public_name);
+        self.public_edit
+            .sync(public_name, custom_context, &description);
 
         let model_contexts = &api.snapshot["domains"]["providers_models"]["model_contexts"];
         let context_record = public_context_record(model_contexts, saved_public_name);
@@ -1612,8 +1361,7 @@ impl Providers {
                     } else if next != self.public_edit.name_base {
                         self.public_edit.name_base.clone_from(&next);
                         self.public_edit.pending_public_name.clone_from(&next);
-                        self.pending.push(api.dispatch(
-                            "providers_models",
+                        self.pending.push(api.dispatch_live(
                             "public.model_patch",
                             json!({
                                 "public_model": public_name,
@@ -1644,7 +1392,7 @@ impl Providers {
                 );
                 ui.add_space(6.);
                 let control_width = (content_width - PUBLIC_FIELD_LABEL_WIDTH - 6.).max(20.);
-                let field_width = (control_width - 26.).max(20.);
+                let field_width = (control_width - kit::TOOL_SIZE - 6.).max(20.);
                 let salt = format!("public-edit-context:{public_name}");
                 let response = crate::settings::native_text_field(
                     ui,
@@ -1676,8 +1424,7 @@ impl Providers {
                         None
                     };
                     if let Some(value) = value {
-                        self.pending.push(api.dispatch(
-                            "providers_models",
+                        self.pending.push(api.dispatch_live(
                             "public.model_patch",
                             json!({
                                 "public_model": public_name,
@@ -1691,51 +1438,25 @@ impl Providers {
                         .clone_from(&self.public_edit.context_base);
                 }
                 ui.add_space(6.);
-                native_help_button(ui, &context_tip);
+                kit::help_button(ui, &context_tip, english);
             },
         );
 
         ui.add_space(4.);
-        ui.allocate_ui_with_layout(
-            Vec2::new(content_width, 26.),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.spacing_mut().item_spacing.x = 0.;
-                native_field_label(
-                    ui,
-                    if english { "Note" } else { "备注" },
-                    PUBLIC_FIELD_LABEL_WIDTH,
-                    26.,
-                );
-                ui.add_space(6.);
-                let note_width = (content_width
-                    - PUBLIC_FIELD_LABEL_WIDTH
-                    - 6.
-                    - super::NATIVE_GRAY_BUTTON_WIDTH
-                    - 6.)
-                    .max(1.);
-                let note_label = if note.trim().is_empty() {
-                    RichText::new(if english { "Not set" } else { "未填写" })
-                        .color(ui.tokens().muted_foreground)
-                } else {
-                    RichText::new(&note)
-                };
-                let value = crate::kit::value_label(ui, note_label, note_width, 26.);
-                if note.contains('\n') || value.rect.width() >= note_width - 1. {
-                    kit::tooltip(ui, &value, &note);
-                }
-                ui.add_space(6.);
-                if native_gray_button(ui, if english { "Edit" } else { "编辑" }, !controls_busy)
-                    .clicked()
-                {
-                    self.public_edit.note_open = true;
-                    self.public_edit.note.clone_from(&note);
-                    self.public_edit.note_base.clone_from(&note);
-                    self.public_edit.note_error = None;
-                }
-            },
+        self.public_edit.description.row(
+            ui,
+            ModelTextKind::Description,
+            &description,
+            PUBLIC_FIELD_LABEL_WIDTH,
+            english,
+            !controls_busy,
         );
-        self.public_edit.show_note(ui.ctx(), api);
+        self.public_edit.description.show(
+            ui.ctx(),
+            api,
+            ModelTextKind::Description,
+            json!(self.public_edit.target),
+        );
         ui.add_space(6.);
         draw_divider(ui, content_width);
         ui.add_space(6.);
@@ -1769,30 +1490,33 @@ impl Providers {
             )
         };
         let batch_label = if english { "Test all" } else { "批量测速" };
-        let batch_width = native_compact_button_width(batch_label);
-        let mut start_batch = false;
-        ui.allocate_ui_with_layout(
-            Vec2::new(content_width, 24.),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.spacing_mut().item_spacing.x = 0.;
-                let heading_width = (content_width - batch_width - 6.).max(1.);
-                ui.add_sized(
-                    [heading_width, 24.],
-                    egui::Label::new(
-                        RichText::new(heading)
-                            .size(13.)
-                            .semibold()
-                            .color(ui.tokens().muted_foreground),
-                    )
-                    .truncate(),
-                );
-                ui.add_space(6.);
-                start_batch =
-                    native_compact_button(ui, batch_label, batch_width, !unavailable, 13.)
-                        .clicked();
-            },
-        );
+        let batch = kit::Button::secondary(batch_label)
+            .icon(&lucide::SCAN_LINE)
+            .enabled(!unavailable)
+            .busy(progress);
+        let batch_width = batch.measured_width(ui);
+        let start_batch = ui
+            .allocate_ui_with_layout(
+                Vec2::new(content_width, kit::BUTTON_HEIGHT),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 0.;
+                    let heading_width = (content_width - batch_width - 6.).max(1.);
+                    ui.add_sized(
+                        [heading_width, kit::BUTTON_HEIGHT],
+                        egui::Label::new(
+                            RichText::new(heading)
+                                .size(13.)
+                                .semibold()
+                                .color(ui.tokens().muted_foreground),
+                        )
+                        .truncate(),
+                    );
+                    ui.add_space(6.);
+                    batch.show(ui).clicked()
+                },
+            )
+            .inner;
         if start_batch {
             self.start_public_speed_batch(api, public_name, indices, routes);
         }
@@ -1906,7 +1630,7 @@ impl Providers {
                                 grip_rect,
                                 grip_id,
                                 if draggable {
-                                    egui::Sense::click_and_drag()
+                                    egui::Sense::drag()
                                 } else {
                                     egui::Sense::hover()
                                 },
@@ -1918,7 +1642,7 @@ impl Providers {
                             };
                             grip.widget_info(|| {
                                 egui::WidgetInfo::labeled(
-                                    egui::WidgetType::Button,
+                                    egui::WidgetType::Other,
                                     draggable,
                                     drag_label.as_str(),
                                 )
@@ -1928,12 +1652,22 @@ impl Providers {
                             } else if draggable && grip.hovered() {
                                 ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
                             }
-                            ui.painter().text(
-                                grip_rect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                "⠿",
-                                egui::FontId::proportional(16.),
+                            ui.ctx().accesskit_node_builder(grip.id, |node| {
+                                node.set_role_description(if english {
+                                    "Reorder handle"
+                                } else {
+                                    "排序拖柄"
+                                });
+                            });
+                            if grip.has_focus() && !grip.hovered() {
+                                kit::focus_ring(ui, grip_rect.shrink(2.), 4.);
+                            }
+                            shadcn_egui::components::icon::paint_icon(
+                                ui.painter(),
+                                egui::Rect::from_center_size(grip_rect.center(), Vec2::splat(16.)),
+                                &lucide::GRIP_VERTICAL,
                                 ui.tokens().muted_foreground,
+                                shadcn_egui::Theme::current(ui.ctx()).metrics.icon_stroke,
                             );
 
                             let label_font = egui::FontId::proportional(13.);
@@ -2067,8 +1801,7 @@ impl Providers {
         }
         if let Some((from, to)) = reorder_request {
             if let Some((route_ids, moved_id)) = reorder_route_ids(routes, indices, from, to) {
-                self.pending.push(api.dispatch(
-                    "providers_models",
+                self.pending.push(api.dispatch_live(
                     "routes.reorder_group",
                     json!({
                         "public_model": public_name,
@@ -2168,7 +1901,6 @@ fn delete_public_model_confirm(name: &str, count: usize, english: bool) -> Confi
         } else {
             "取消".into()
         },
-        true,
         "public.model_delete",
         json!({"public_model":name}),
     )
@@ -2558,7 +2290,6 @@ fn delete_route_confirm(provider: &Value, model: &Value, english: bool) -> Confi
         } else {
             "取消".into()
         },
-        true,
         "model.delete",
         json!({
             "provider_id":text(&provider["id"]),
@@ -2567,23 +2298,44 @@ fn delete_route_confirm(provider: &Value, model: &Value, english: bool) -> Confi
     )
 }
 
-fn route_action_button(ui: &mut egui::Ui, label: &str, enabled: bool, en: bool) -> egui::Response {
-    use shadcn_egui::icons::lucide;
-    let (icon, name) = match label {
-        "↑" => (&lucide::ARROW_UP, if en { "Move up" } else { "上移" }),
-        "↓" => (&lucide::ARROW_DOWN, if en { "Move down" } else { "下移" }),
-        "−" => (
-            &lucide::MINUS,
-            if en {
-                "Delete selection"
-            } else {
-                "删除所选项"
-            },
-        ),
-        "+" => (&lucide::PLUS, if en { "Add route" } else { "添加路由" }),
-        _ => unreachable!(),
-    };
-    kit::tool_button(ui, icon, name, enabled)
+enum RouteDelete<'a> {
+    PublicModel(&'a str),
+    Route {
+        provider: &'a Value,
+        model: &'a Value,
+    },
+}
+
+impl<'a> RouteDelete<'a> {
+    fn active(
+        public: &'a str,
+        index: Option<usize>,
+        routes: &[(&'a Value, &'a Value)],
+    ) -> Option<Self> {
+        if !public.is_empty() {
+            return Some(Self::PublicModel(public));
+        }
+        let &(provider, model) = routes.get(index?)?;
+        Some(Self::Route { provider, model })
+    }
+
+    fn label(&self, english: bool) -> &'static str {
+        match (self, english) {
+            (Self::PublicModel(_), true) => "Delete the active public model and all its routes",
+            (Self::PublicModel(_), false) => "删除当前公开模型及其全部路由",
+            (Self::Route { .. }, true) => "Delete the active route",
+            (Self::Route { .. }, false) => "删除当前路由",
+        }
+    }
+
+    fn confirm(self, providers: &[Value], english: bool) -> Confirm {
+        match self {
+            Self::PublicModel(name) => {
+                delete_public_model_confirm(name, public_group(providers, name).count, english)
+            }
+            Self::Route { provider, model } => delete_route_confirm(provider, model, english),
+        }
+    }
 }
 
 fn display_number(value: f64) -> String {
@@ -2614,6 +2366,93 @@ pub(super) fn protocol_label(surface: &str, _english: bool) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delete_tool_matches_active_row_even_with_a_range_selected() {
+        let providers = [json!({"id":"p","display_name":"Station","models":[
+            {"id":"one","model_name":"Alpha","upstream_model":"A1"},
+            {"id":"two","model_name":"Alpha","upstream_model":"A2","enabled":false},
+            {"id":"three","model_name":"alpha","upstream_model":"A3"}
+        ]})];
+        let p = &providers[0];
+        let routes = [(p, &p["models"][0]), (p, &p["models"][1])];
+        let groups = [(String::from("Alpha"), vec![0, 1])];
+        let keys = route_table_row_keys(&groups, &routes);
+        let mut panel = Providers::default();
+        panel.route_rows.sync(&keys[0]);
+        let active = panel.route_rows.click(&keys, "two", egui::Modifiers::SHIFT);
+        panel.select_route_table_key(&active, &routes, &groups);
+        assert_eq!(panel.route_rows.selected.len(), 3);
+        let index = routes
+            .iter()
+            .position(|(_, model)| model["id"] == panel.selected_model);
+        let target = RouteDelete::active(&panel.selected_public, index, &routes).unwrap();
+        assert_eq!(target.label(true), "Delete the active route");
+        assert_eq!(target.label(false), "删除当前路由");
+        let confirm = target.confirm(&providers, true);
+        assert_eq!(
+            confirm.action_payload(),
+            ("model.delete", &json!({"model_id":"two","provider_id":"p"}))
+        );
+        assert!(confirm.copy().1.contains("A2"));
+
+        panel.select_route_table_key(&keys[0], &routes, &groups);
+        let target = RouteDelete::active(&panel.selected_public, None, &routes).unwrap();
+        assert!(target.label(true).contains("all its routes"));
+        assert!(target.label(false).contains("全部路由"));
+        let confirm = target.confirm(&providers, true);
+        assert_eq!(
+            confirm.action_payload(),
+            ("public.model_delete", &json!({"public_model":"Alpha"}))
+        );
+        assert!(confirm.copy().1.contains("all 2 routes"));
+        assert!(RouteDelete::active("", None, &routes).is_none());
+    }
+
+    #[test]
+    fn note_footer_keeps_actions_in_place_while_saving() {
+        let ctx = egui::Context::default();
+        crate::install_style(&ctx);
+        ctx.enable_accesskit();
+        for english in [false, true] {
+            let mut positions = None;
+            for saving in [false, true] {
+                let output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(296., 80.),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        assert_eq!(model_text_footer(ui, english, saving, true), (false, false));
+                        assert!(ui.min_rect().right() <= 297.);
+                    },
+                );
+                let tree = output.platform_output.accesskit_update.unwrap();
+                let labels = if english {
+                    ["Save and Close", "Close"]
+                } else {
+                    ["保存并关闭", "关闭"]
+                };
+                let bounds = labels.map(|label| {
+                    let (_, node) = tree
+                        .nodes
+                        .iter()
+                        .find(|(_, node)| node.label() == Some(label))
+                        .unwrap();
+                    assert_eq!(node.is_disabled(), saving);
+                    assert_eq!(node.is_busy(), saving && label == labels[0]);
+                    let rect = node.bounds().unwrap();
+                    assert_eq!(rect.y1 - rect.y0, f64::from(kit::BUTTON_HEIGHT));
+                    rect
+                });
+                assert!(bounds[1].x1 < bounds[0].x0);
+                assert_eq!(*positions.get_or_insert(bounds), bounds);
+            }
+        }
+    }
 
     #[test]
     fn protocol_labels_match_original_menu_titles() {
@@ -2904,19 +2743,19 @@ mod tests {
     #[test]
     fn public_edit_state_preserves_dirty_drafts_and_clears_rename_on_target_change() {
         let mut state = PublicEditState::default();
-        state.sync("Alpha", Some(128_000), "Original note");
+        state.sync("Alpha", Some(128_000), "Original description");
         assert_eq!(state.name, "Alpha");
         assert_eq!(state.context, "128000");
-        assert_eq!(state.note, "Original note");
+        assert_eq!(state.description.value, "Original description");
 
         state.name = "Beta".into();
         state.context = "64000".into();
-        state.note_open = true;
-        state.note = "Draft note".into();
-        state.sync("Alpha", Some(128_000), "Updated note");
+        state.description.open = true;
+        state.description.value = "Draft description".into();
+        state.sync("Alpha", Some(128_000), "Updated description");
         assert_eq!(state.name, "Beta");
         assert_eq!(state.context, "64000");
-        assert_eq!(state.note, "Draft note");
+        assert_eq!(state.description.value, "Draft description");
 
         state.pending_public_name = "Beta".into();
         state.drag = Some(RouteDrag {
@@ -2930,10 +2769,10 @@ mod tests {
         assert!(state.context.is_empty());
         assert!(state.pending_public_name.is_empty());
         assert!(state.drag.is_none());
-        assert_eq!(state.note, "Other model");
-        assert!(!state.note_open);
-        state.sync("Beta", None, "Refreshed note");
-        assert_eq!(state.note, "Refreshed note");
+        assert_eq!(state.description.value, "Other model");
+        assert!(!state.description.open);
+        state.sync("Beta", None, "Refreshed description");
+        assert_eq!(state.description.value, "Refreshed description");
     }
 
     #[test]
@@ -2957,30 +2796,36 @@ mod tests {
     }
 
     #[test]
-    fn public_model_notes_combine_distinct_routes_including_disabled_ones() {
+    fn public_model_descriptions_combine_distinct_routes_including_disabled_ones() {
         let providers = [
             json!({"models":[
-                {"model_name":"Alpha","note":"First"},
-                {"model_name":"Alpha","note":"First"},
-                {"model_name":"alpha","note":"Different case"}
+                {"model_name":"Alpha","description":"First"},
+                {"model_name":"Alpha","description":"First"},
+                {"model_name":"alpha","description":"Different case"}
             ]}),
             json!({"enabled":false,"models":[
-                {"model_name":"Alpha","note":"Second","enabled":false},
-                {"model_name":"Alpha","note":""}
+                {"model_name":"Alpha","description":"Second","enabled":false},
+                {"model_name":"Alpha","description":""}
             ]}),
         ];
-        assert_eq!(public_model_note(&providers, "Alpha"), "First\nSecond");
-        assert_eq!(public_model_note(&providers, "alpha"), "Different case");
-        assert_eq!(public_model_note(&providers, "Missing"), "");
+        assert_eq!(
+            public_model_description(&providers, "Alpha"),
+            "First\nSecond"
+        );
+        assert_eq!(
+            public_model_description(&providers, "alpha"),
+            "Different case"
+        );
+        assert_eq!(public_model_description(&providers, "Missing"), "");
     }
 
     #[test]
-    fn note_is_shown_in_public_settings_and_absent_from_route_settings() {
+    fn description_is_shown_in_public_settings_and_absent_from_route_settings() {
         for width in [320., 500.] {
             let ctx = egui::Context::default();
             crate::install_style(&ctx);
             let provider = json!({"id":"demo","display_name":"Demo","models":[{
-                "id":"route-1","model_name":"Alpha","upstream_model":"alpha-upstream","note":"Shared note"
+                "id":"route-1","model_name":"Alpha","upstream_model":"alpha-upstream","description":"Shared description","remark":"Private remark"
             }]});
             let model = &provider["models"][0];
             let mut api = Api::new(ctx.clone(), "http://127.0.0.1:9".into(), None, None);
@@ -3015,9 +2860,16 @@ mod tests {
                     true,
                 );
             }));
-            assert!(public.iter().any(|text| text == "Note"), "{public:?}");
             assert!(
-                public.iter().any(|text| text == "Shared note"),
+                public.iter().any(|text| text == "Description"),
+                "{public:?}"
+            );
+            assert!(
+                public.iter().any(|text| text == "Shared description"),
+                "{public:?}"
+            );
+            assert!(
+                !public.iter().any(|text| text == "Private remark"),
                 "{public:?}"
             );
             let route = texts(ctx.run_ui(input(), |ui| {
@@ -3034,7 +2886,12 @@ mod tests {
             assert!(
                 !route
                     .iter()
-                    .any(|text| text == "Note" || text == "Shared note"),
+                    .any(|text| text == "Description" || text == "Shared description"),
+                "{route:?}"
+            );
+            assert!(route.iter().any(|text| text == "Remark"), "{route:?}");
+            assert!(
+                route.iter().any(|text| text == "Private remark"),
                 "{route:?}"
             );
         }

@@ -10,7 +10,7 @@ pub(super) struct ModelIndex {
     source: Weak<Value>,
     provider: String,
     query: String,
-    media: super::routes::RouteMediaFilter,
+    media: super::filter::MediaFilter,
     data: Arc<ModelList>,
 }
 
@@ -23,6 +23,7 @@ pub(super) enum ModelRow {
 pub(super) struct ModelList {
     pub rows: Vec<ModelRow>,
     pub ids: Vec<String>,
+    pub error: Option<String>,
 }
 
 impl ModelIndex {
@@ -30,15 +31,15 @@ impl ModelIndex {
         &mut self,
         snapshot: &Arc<Value>,
         provider: &Value,
-        query: &str,
+        query: &super::filter::ModelFilter,
         slots: &[super::projection::KeySlot],
-        media: super::routes::RouteMediaFilter,
+        media: super::filter::MediaFilter,
     ) -> Arc<ModelList> {
         let source = Arc::downgrade(snapshot);
         let provider_id = text(&provider["id"]);
         if self.source.ptr_eq(&source)
             && self.provider == provider_id
-            && self.query == query
+            && self.query == query.text
             && self.media == media
         {
             return self.data.clone();
@@ -49,14 +50,20 @@ impl ModelIndex {
             .as_array()
             .map(Vec::as_slice)
             .unwrap_or_default();
+        let mut data = ModelList::default();
+        data.error = query.error().map(str::to_owned);
         for (index, model) in models.iter().enumerate() {
-            if !media.includes(model)
-                || !super::matches_query(
-                    query,
-                    &[text(&model["upstream_model"]), text(&model["model_name"])],
-                )
-            {
+            if !media.includes(model) {
                 continue;
+            }
+            match query.matches(provider, model) {
+                Ok(true) => {}
+                Ok(false) => continue,
+                Err(error) => {
+                    data.error = Some(error);
+                    groups.clear();
+                    break;
+                }
             }
             let group = super::projection::model_group_id(model, slots);
             let position = *positions.entry(group.clone()).or_insert_with(|| {
@@ -73,7 +80,6 @@ impl ModelIndex {
                 .and_then(|id| slots.iter().position(|slot| slot.id == id))
                 .map_or(usize::MAX, |position| position + 1)
         });
-        let mut data = ModelList::default();
         for (group, items) in groups {
             data.rows.push(ModelRow::Group(group));
             for index in items {
@@ -83,7 +89,7 @@ impl ModelIndex {
         }
         self.source = source;
         self.provider = provider_id.to_owned();
-        self.query = query.to_owned();
+        self.query = query.text.clone();
         self.media = media;
         self.data = Arc::new(data);
         self.data.clone()

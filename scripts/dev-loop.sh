@@ -5,11 +5,10 @@ export PATH="$HOME/.cargo/bin:$PATH"
 cargo=${CARGO:-cargo}
 case ${1:-} in
   check)
-    bash scripts/prune-build-cache.sh
     "$cargo" fmt --all -- --check
     "$cargo" fmt --manifest-path ui/Cargo.toml -- --check
     exec "$cargo" check --locked ;;
-  test) shift; bash scripts/prune-build-cache.sh; exec "$cargo" test --locked "$@" ;;
+  test) shift; exec "$cargo" test --locked "$@" ;;
 esac
 
 fail() { echo "$*" >&2; exit 1; }
@@ -104,7 +103,7 @@ current() {
   pid=$(<"$pidfile")
   [[ $pid =~ ^[1-9][0-9]*$ && $pid -gt 1 ]] || return 1
   cmd=$(ps -ww -p "$pid" -o command=) || return 1
-  [[ $cmd == *"/young-router-rust --runtime-root $runtime --client-home $client --config $config "* ]] || return 1
+  [[ $cmd == *"/young-router --runtime-root $runtime --client-home $client --config $config "* ]] || return 1
   echo "$pid"
 }
 stop_gateway() {
@@ -141,7 +140,6 @@ start_gateway() {
 
 build() {
   local args=() artifacts check_pid
-  bash scripts/prune-build-cache.sh
   if [[ $action != restore ]]; then
     "$cargo" run --locked --quiet --manifest-path src/upstream/check/Cargo.toml --target-dir target/upstream-check &
     check_pid=$!
@@ -151,13 +149,13 @@ build() {
     wait "$check_pid"
     export YOUNG_ROUTER_UPSTREAMS_CHECKED=1
     if (( web )); then sh scripts/build-web.sh; fi
-    args+=(--bin young-router-rust)
+    args+=(--bin young-router)
     if (( ! isolated || desktop )) || [[ $action == desktop ]]; then args+=(--features desktop); fi
   fi
   if [[ $action != prepare ]]; then args+=(--example dev_socket); fi
   artifacts=$("$cargo" build --locked "${args[@]}" --message-format=json-render-diagnostics |
     jq -r 'select(.reason=="compiler-artifact" and .executable) | [.target.name,.executable] | @tsv')
-  binary=$(awk -F '\t' '$1=="young-router-rust" {print $2}' <<<"$artifacts")
+  binary=$(awk -F '\t' '$1=="young-router" {print $2}' <<<"$artifacts")
   [[ $action == restore || -x $binary ]] || fail 'missing Cargo executable'
   if [[ $action != prepare ]]; then
     helper=$(awk -F '	' '$1=="dev_socket" {print $2}' <<<"$artifacts")

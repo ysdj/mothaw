@@ -621,25 +621,24 @@ pub(crate) fn rejected_ids<'a>(replayed: &'a [String], response: &Value) -> Vec<
 }
 
 pub(crate) fn prefer<'a>(
-    routes: Vec<&'a crate::config::Route>,
+    mut routes: Vec<&'a crate::config::Route>,
     sticky: Option<&str>,
-    target_order: Option<f64>,
 ) -> Vec<&'a crate::config::Route> {
     let Some(sticky) = sticky else { return routes };
-    let selected_order = target_order.or_else(|| {
-        routes
-            .iter()
-            .filter_map(|route| route.retry_order)
-            .min_by(f64::total_cmp)
-    });
-    let Some(selected_order) = selected_order else {
+    let Some(selected_order) = routes
+        .iter()
+        .map(|route| route.order)
+        .min_by(f64::total_cmp)
+    else {
         return routes;
     };
-    if let Some(route) = routes
+    // Constraints have already filtered these candidates. Affinity changes
+    // preference within the lowest dispatch tier, never eligibility or retries.
+    if let Some(index) = routes
         .iter()
-        .find(|route| route.id == sticky && route.retry_order == Some(selected_order))
+        .position(|route| route.id == sticky && route.order == selected_order)
     {
-        return vec![*route];
+        routes[..=index].rotate_right(1);
     }
     routes
 }
@@ -727,18 +726,18 @@ mod tests {
     }
 
     #[test]
-    fn sticky_preference_narrows_to_the_selected_order_tier() {
-        let routes = [
-            test_route("a", crate::wire::Wire::Chat),
-            test_route("b", crate::wire::Wire::Chat),
-        ];
-        let preferred = prefer(routes.iter().collect(), Some("b"), None);
+    fn sticky_preference_preserves_candidates_and_stable_peer_order() {
+        let mut routes =
+            ["a", "b", "c", "fallback", "last"].map(|id| test_route(id, crate::wire::Wire::Chat));
+        routes[3].order = 2.;
+        routes[4].order = 3.;
+        let preferred = prefer(routes.iter().collect(), Some("c"));
         assert_eq!(
             preferred
                 .iter()
                 .map(|route| route.id.as_str())
                 .collect::<Vec<_>>(),
-            ["b"]
+            ["c", "a", "b", "fallback", "last"]
         );
     }
 
@@ -747,30 +746,62 @@ mod tests {
         let mut warm = test_route("warm", crate::wire::Wire::Responses);
         warm.order = 2.;
         warm.retry_order = Some(2.);
-        let mut cheap = test_route("cheap", crate::wire::Wire::Responses);
-        cheap.order = 0.;
-        cheap.retry_order = Some(0.);
-        let preferred = prefer(vec![&cheap, &warm], Some("warm"), None);
+        let cheap = test_route("cheap", crate::wire::Wire::Responses);
+        let preferred = prefer(vec![&cheap, &warm], Some("warm"));
         assert_eq!(preferred[0].id, "cheap");
         assert_eq!(preferred.len(), 2);
     }
 
     #[test]
-    fn explicit_target_order_can_select_a_higher_tier_sticky_route() {
-        let mut fallback = test_route("fallback", crate::wire::Wire::Responses);
-        fallback.order = 2.;
-        fallback.retry_order = Some(2.);
-        let mut cheap = test_route("cheap", crate::wire::Wire::Responses);
-        cheap.order = 0.;
-        cheap.retry_order = Some(0.);
-        let preferred = prefer(vec![&cheap, &fallback], Some("fallback"), Some(2.));
+    fn preference_uses_actual_order_not_retry_order_defaults_or_precedence() {
+        for (cheap_retry_order, warm_retry_order) in [
+            (Some(1.), Some(0.5)),
+            (Some(2.), Some(0.)),
+            (None, Some(0.)),
+        ] {
+            let mut cheap = test_route("cheap", crate::wire::Wire::Chat);
+            cheap.retry_order = cheap_retry_order;
+            let mut warm = test_route("warm", crate::wire::Wire::Chat);
+            warm.order = 0.5;
+            warm.retry_order = warm_retry_order;
+            let preferred = prefer(vec![&cheap, &warm], Some("warm"));
+            assert_eq!(
+                preferred
+                    .iter()
+                    .map(|route| route.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["cheap", "warm"]
+            );
+        }
+    }
+
+    #[test]
+    fn preference_only_reorders_the_already_filtered_candidates() {
+        let mut routes =
+            ["peer", "sticky", "fallback"].map(|id| test_route(id, crate::wire::Wire::Responses));
+        for route in &mut routes {
+            route.order = 2.;
+        }
+        routes[2].order = 3.;
+        let preferred = prefer(routes.iter().collect(), Some("sticky"));
         assert_eq!(
             preferred
                 .iter()
                 .map(|route| route.id.as_str())
                 .collect::<Vec<_>>(),
-            ["fallback"]
+            ["sticky", "peer", "fallback"]
         );
+        for sticky in [None, Some("excluded")] {
+            let unchanged = prefer(routes.iter().collect(), sticky);
+            assert_eq!(
+                unchanged
+                    .iter()
+                    .map(|route| route.id.as_str())
+                    .collect::<Vec<_>>(),
+                ["peer", "sticky", "fallback"]
+            );
+        }
+        assert!(prefer(Vec::new(), Some("sticky")).is_empty());
     }
 
     fn test_route(id: &str, wire: crate::wire::Wire) -> crate::config::Route {
@@ -788,6 +819,7 @@ mod tests {
             retry_order: Some(0.),
             context: None,
             info: serde_json::json!({}),
+            model_mode: None,
             wire,
             fixed: false,
             media: std::sync::atomic::AtomicU8::new(0),

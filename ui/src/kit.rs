@@ -3,7 +3,12 @@
 use std::hash::Hash;
 
 use eframe::egui::{self, Color32, Context, FontId, Rect, Response, RichText, Sense, Ui, Vec2};
-use shadcn_egui::components::button::{Button, ButtonSize, ButtonVariant};
+mod button;
+pub(crate) use button::{
+    ANSWER_HEIGHT, BUTTON_HEIGHT, Button, DecisionKind, TOOL_SIZE, busy_action_enabled,
+    busy_tool_button, button_width, default_enter, filter_menu, help_at, help_button, login_submit,
+    tool_at, tool_button,
+};
 use shadcn_egui::components::input::{Input, InputVariant};
 use shadcn_egui::components::label::description;
 use shadcn_egui::components::select::Select;
@@ -136,81 +141,6 @@ pub(crate) fn scroll_body<R>(ui: &mut Ui, id_salt: impl Hash, add: impl FnOnce(&
         .auto_shrink([false, false])
         .show(ui, |ui| page_body(ui, add))
         .inner
-}
-
-/// Busy state controls the glyph. The caller owns availability.
-pub(crate) fn action_button(
-    ui: &mut Ui,
-    label: &str,
-    variant: ButtonVariant,
-    size: ButtonSize,
-    enabled: bool,
-    busy: bool,
-) -> Response {
-    let mut button = Button::new(label)
-        .variant(variant)
-        .size(size)
-        .enabled(enabled);
-    if busy {
-        button = button.icon(&lucide::LOADER_CIRCLE);
-    }
-    ui.add(button)
-}
-
-pub(crate) fn command_button(
-    ui: &mut Ui,
-    label: &str,
-    icon: Option<&Icon>,
-    width: f32,
-    enabled: bool,
-    busy: bool,
-) -> Response {
-    let mut button = Button::new(label)
-        .variant(ButtonVariant::Secondary)
-        .size(ButtonSize::Sm)
-        .enabled(enabled);
-    if busy {
-        button = button.icon(&lucide::LOADER_CIRCLE);
-    } else if let Some(icon) = icon {
-        button = button.icon(icon);
-    }
-    ui.add_sized([width, crate::form::INPUT_HEIGHT], button)
-}
-
-/// A square icon-only shadcn button. `accessible` is its name for assistive
-/// technology; wrap it in [`tooltip`] to show that name on hover.
-pub(crate) fn icon_button(
-    ui: &mut Ui,
-    icon: &Icon,
-    accessible: &str,
-    size: ButtonSize,
-    enabled: bool,
-    busy: bool,
-) -> Response {
-    let glyph: &Icon = if busy { &lucide::LOADER_CIRCLE } else { icon };
-    ui.add(
-        Button::new(accessible)
-            .icon(glyph)
-            .variant(ButtonVariant::Ghost)
-            .size(size)
-            .enabled(enabled),
-    )
-}
-
-pub(crate) fn tool_button(ui: &mut Ui, icon: &Icon, name: &str, enabled: bool) -> Response {
-    busy_tool_button(ui, icon, name, enabled, false)
-}
-
-pub(crate) fn busy_tool_button(
-    ui: &mut Ui,
-    icon: &Icon,
-    name: &str,
-    enabled: bool,
-    busy: bool,
-) -> Response {
-    let response = icon_button(ui, icon, name, ButtonSize::IconXs, enabled, busy);
-    tooltip(ui, &response, name);
-    response
 }
 
 /// The shadcn tooltip for a control, showing `text` while the pointer rests
@@ -387,19 +317,24 @@ pub(crate) fn search_field(
         },
         1.8,
     );
-    if ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+    if ui.is_enabled()
+        && ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::F))
+    {
         response.request_focus();
     }
-    if !value.is_empty() {
+    if ui.is_enabled() && !value.is_empty() {
         let name = if en { "Clear filter" } else { "清除筛选" };
-        let clear = ui.place(
-            Rect::from_center_size(rect.right_center() - Vec2::new(14., 0.), Vec2::splat(24.)),
-            Button::new(name)
-                .icon(&lucide::X)
-                .size(ButtonSize::IconXs)
-                .variant(ButtonVariant::Ghost),
+        let clear = tool_at(
+            ui,
+            Rect::from_center_size(
+                rect.right_center() - Vec2::new(14., 0.),
+                Vec2::splat(TOOL_SIZE),
+            ),
+            (response.id, "clear"),
+            &lucide::X,
+            name,
+            ui.is_enabled(),
         );
-        tooltip(ui, &clear, name);
         if clear.clicked()
             || ((response.has_focus() || response.lost_focus())
                 && ui
@@ -596,27 +531,6 @@ pub(crate) fn aligned_line(
         ink,
     );
     elided
-}
-
-/// A quiet inline link in the primary ink.
-pub(crate) fn link(ui: &mut Ui, label: &str, enabled: bool) -> Response {
-    let tokens = ui.tokens();
-    let ink = if enabled {
-        tokens.primary
-    } else {
-        tokens.muted_foreground
-    };
-    let response = ui.add(
-        egui::Label::new(RichText::new(label).color(ink).underline()).sense(if enabled {
-            Sense::click()
-        } else {
-            Sense::hover()
-        }),
-    );
-    if enabled && response.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    response
 }
 
 pub(crate) fn table_frame<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {

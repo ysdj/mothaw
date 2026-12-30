@@ -80,7 +80,7 @@ async fn configured_status_reports_human_readable_cli_output() {
         .to_string(),
     )
     .unwrap();
-    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_young-router-rust"))
+    let output = tokio::process::Command::new(env!("CARGO_BIN_EXE_young-router"))
         .args(["webdav-status", "--runtime-root"])
         .arg(dir.path())
         .arg("--config")
@@ -221,7 +221,7 @@ async fn cli_push_pull_and_sync_print_the_original_human_summaries() {
     .unwrap();
 
     let run = |action: &str| {
-        tokio::process::Command::new(env!("CARGO_BIN_EXE_young-router-rust"))
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_young-router"))
             .arg(action)
             .arg("--runtime-root")
             .arg(dir.path())
@@ -382,7 +382,7 @@ async fn cli_push_pull_and_sync_print_the_original_human_summaries() {
         json!({"url": remote_url}).to_string(),
     )
     .unwrap();
-    let remote_push = tokio::process::Command::new(env!("CARGO_BIN_EXE_young-router-rust"))
+    let remote_push = tokio::process::Command::new(env!("CARGO_BIN_EXE_young-router"))
         .args(["webdav-push", "--runtime-root"])
         .arg(other.path())
         .arg("--config")
@@ -894,7 +894,7 @@ async fn pull_does_not_rewrite_a_store_that_only_differs_in_observations() {
     )
     .unwrap();
 
-    let push = tokio::process::Command::new(env!("CARGO_BIN_EXE_young-router-rust"))
+    let push = tokio::process::Command::new(env!("CARGO_BIN_EXE_young-router"))
         .args(["webdav-push", "--runtime-root"])
         .arg(dir.path())
         .arg("--config")
@@ -914,7 +914,7 @@ async fn pull_does_not_rewrite_a_store_that_only_differs_in_observations() {
     let before = fs::read(&relay_path).unwrap();
     let modified = fs::metadata(&relay_path).unwrap().modified().unwrap();
 
-    let pull = tokio::process::Command::new(env!("CARGO_BIN_EXE_young-router-rust"))
+    let pull = tokio::process::Command::new(env!("CARGO_BIN_EXE_young-router"))
         .args(["webdav-pull", "--runtime-root"])
         .arg(dir.path())
         .arg("--config")
@@ -986,7 +986,7 @@ async fn explicit_pull_replaces_a_non_object_local_relay_document() {
     )
     .unwrap();
 
-    let push = tokio::process::Command::new(env!("CARGO_BIN_EXE_young-router-rust"))
+    let push = tokio::process::Command::new(env!("CARGO_BIN_EXE_young-router"))
         .args(["webdav-push", "--runtime-root"])
         .arg(dir.path())
         .arg("--config")
@@ -1001,7 +1001,7 @@ async fn explicit_pull_replaces_a_non_object_local_relay_document() {
     );
 
     fs::write(&relay_path, "[]").unwrap();
-    let pull = tokio::process::Command::new(env!("CARGO_BIN_EXE_young-router-rust"))
+    let pull = tokio::process::Command::new(env!("CARGO_BIN_EXE_young-router"))
         .args(["webdav-pull", "--runtime-root"])
         .arg(dir.path())
         .arg("--config")

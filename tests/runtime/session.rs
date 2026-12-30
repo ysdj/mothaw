@@ -16,6 +16,21 @@ async fn fixture_orders(
     first_order: usize,
     second_order: usize,
 ) -> (Server, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+    fixture_order_config(
+        enabled,
+        Some(first_order as f64),
+        Some(second_order as f64),
+        |_| {},
+    )
+    .await
+}
+
+async fn fixture_order_config(
+    enabled: bool,
+    first_order: Option<f64>,
+    second_order: Option<f64>,
+    configure: impl FnOnce(&mut Value),
+) -> (Server, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
     let calls = Arc::new(Mutex::new(Vec::new()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -33,23 +48,25 @@ async fn fixture_orders(
         )
         .with_state(calls.clone());
     let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
-    let raw = format!(
-        concat!(
-            "general_settings: {{master_key: client}}\n",
-            "model_list:\n",
-            "  - model_name: Probe\n",
-            "    litellm_params: {{model: openai/actual, api_key: key-a, api_base: http://{addr}/a/v1, order: {first_order}}}\n",
-            "    model_info: {{id: a1b2c3d4, upstream_url_surface: openai/chat, upstream_protocol_mode: fixed}}\n",
-            "  - model_name: Probe\n",
-            "    litellm_params: {{model: openai/actual, api_key: key-b, api_base: http://{addr}/b/v1, order: {second_order}}}\n",
-            "    model_info: {{id: b1b2c3d4, upstream_url_surface: openai/chat, upstream_protocol_mode: fixed}}\n",
-        ),
-        addr = addr,
-        first_order = first_order,
-        second_order = second_order,
-    );
+    let routes: Vec<_> = [("a", "a1b2c3d4", first_order), ("b", "b1b2c3d4", second_order)]
+        .into_iter()
+        .map(|(route, id, order)| {
+            let mut entry = json!({
+                "model_name":"Probe",
+                "litellm_params":{"model":"openai/actual", "api_key":format!("key-{route}"),
+                    "api_base":format!("http://{addr}/{route}/v1")},
+                "model_info":{"id":id,"upstream_url_surface":"openai/chat","upstream_protocol_mode":"fixed"}
+            });
+            if let Some(order) = order {
+                entry["litellm_params"]["order"] = json!(order);
+            }
+            entry
+        })
+        .collect();
+    let mut config = json!({"general_settings":{"master_key":"client"},"model_list":routes});
+    configure(&mut config);
     let dir = tempfile::tempdir().unwrap();
-    fs::write(dir.path().join("router.yaml"), raw).unwrap();
+    fs::write(dir.path().join("router.yaml"), config.to_string()).unwrap();
     fs::write(
         dir.path().join("runtime-settings.env"),
         format!(
@@ -165,6 +182,110 @@ async fn cache_bound_replay_returns_to_the_lowest_order_route() {
         json!({"b1b2c3d4": ["rs_from_b"]})
     );
     task.abort();
+}
+
+#[tokio::test]
+async fn missing_order_affinity_uses_dispatch_default_not_retry_default() {
+    warm_route_respects_actual_order(None, Some(0.5), 1., 0.5, |_| {}).await;
+}
+
+#[tokio::test]
+async fn conflicting_order_affinity_uses_model_info_without_overriding_retry_constraints() {
+    warm_route_respects_actual_order(Some(2.), Some(0.), 2., 0., |config| {
+        config["model_list"][0]["model_info"]["order"] = json!(0);
+        config["model_list"][1]["model_info"]["order"] = json!(1);
+    })
+    .await;
+}
+
+async fn warm_route_respects_actual_order(
+    first_order: Option<f64>,
+    second_order: Option<f64>,
+    first_retry_order: f64,
+    second_retry_order: f64,
+    configure: impl FnOnce(&mut Value),
+) {
+    let (server, calls, task) =
+        fixture_order_config(true, first_order, second_order, configure).await;
+    let body = json!({"model":"Probe","messages":[{"role":"user","content":"hi"}]});
+    let mut targeted = body.clone();
+    targeted["_target_order"] = json!(second_retry_order);
+    assert_eq!(
+        ask_body(&server, Some("order-session"), targeted.clone()).await["choices"][0]["message"]["content"],
+        "b"
+    );
+    assert_eq!(
+        ask_body(&server, Some("order-session"), body.clone()).await["choices"][0]["message"]["content"],
+        "a"
+    );
+    let filter = last_filter_trace(&server);
+    assert_eq!(
+        filter["session_affinity_deployment_id"], "b1b2c3d4",
+        "{filter}"
+    );
+    assert_eq!(filter["session_affinity_applied"], false, "{filter}");
+    assert_eq!(
+        deployment_ids(&filter["selected_candidates"]),
+        ["a1b2c3d4", "b1b2c3d4"]
+    );
+    assert_eq!(filter["selected_candidates"][0]["order"], json!(0.));
+    assert_eq!(
+        ask_body(&server, Some("order-session"), targeted.clone()).await["choices"][0]["message"]["content"],
+        "b"
+    );
+    targeted["_target_order"] = json!(first_retry_order);
+    assert_eq!(
+        ask_body(&server, Some("order-session"), targeted.clone()).await["choices"][0]["message"]["content"],
+        "a"
+    );
+    let mut excluded = body.clone();
+    excluded["_excluded_deployment_ids"] = json!(["a1b2c3d4"]);
+    assert_eq!(
+        ask_body(&server, Some("order-session"), excluded).await["choices"][0]["message"]["content"],
+        "b"
+    );
+    let mut verified = body;
+    verified["_young_router_verified_fallback_deployment_ids"] = json!(["a1b2c3d4"]);
+    assert_eq!(
+        ask_body(&server, Some("order-session"), verified).await["choices"][0]["message"]["content"],
+        "a"
+    );
+    targeted["_excluded_deployment_ids"] = json!(["a1b2c3d4"]);
+    let denied = server
+        .http
+        .post(format!("{}/v1/chat/completions", server.base))
+        .bearer_auth("client")
+        .header("session_id", "order-session")
+        .json(&targeted)
+        .send()
+        .await
+        .unwrap();
+    assert!(!denied.status().is_success());
+    let _ = denied.bytes().await.unwrap();
+    let filter = last_filter_trace(&server);
+    assert!(
+        deployment_ids(&filter["after_constraints"]).is_empty(),
+        "{filter}"
+    );
+    assert_eq!(*calls.lock().unwrap(), ["b", "a", "b", "a", "b", "a"]);
+    task.abort();
+}
+
+fn last_filter_trace(server: &Server) -> Value {
+    super::responses_request::route_trace_records(server)
+        .into_iter()
+        .rev()
+        .find(|record| record["event"] == "filter_deployments")
+        .expect("request records candidate filtering")
+}
+
+fn deployment_ids(deployments: &Value) -> Vec<&str> {
+    deployments
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|deployment| deployment["id"].as_str().unwrap())
+        .collect()
 }
 
 #[tokio::test]
@@ -646,8 +767,7 @@ async fn a_failed_sticky_route_clears_affinity_and_still_reaches_its_peer() {
         ask(&server, Some("stable-session")).await["choices"][0]["message"]["content"],
         "a"
     );
-    // Once sticky, the selected order tier is narrowed to that deployment.
-    // Its refusal stays within that tier rather than jumping to another one.
+    // A warm route must leave eligible peers available for this same request.
     let peer = server
         .http
         .post(format!("{}/v1/chat/completions", server.base))
@@ -660,20 +780,880 @@ async fn a_failed_sticky_route_clears_affinity_and_still_reaches_its_peer() {
         .send()
         .await
         .unwrap();
-    assert!(peer.status().is_client_error() || peer.status().is_server_error());
-    assert_eq!(*calls.lock().unwrap(), vec!["a", "a"]);
+    assert_eq!(peer.status(), StatusCode::OK);
+    assert_eq!(
+        peer.json::<Value>().await.unwrap()["choices"][0]["message"]["content"],
+        "b"
+    );
+    assert_eq!(*calls.lock().unwrap(), vec!["a", "a", "b"]);
     let stored = runtime_document(
         &server
             .dir
             .path()
             .join(".litellm-runtime/session-deployment-affinity.json"),
     );
+    assert_eq!(
+        stored["session=stable-session model=Probe"]["deployment_id"],
+        "b1b2c3d4"
+    );
+    let records = super::logs::request_records(&server);
     assert!(
-        stored
-            .get("session=stable-session model=Probe")
-            .is_none_or(|entry| entry["deployment_id"] != "b1b2c3d4")
+        records
+            .iter()
+            .any(|record| record["deployment_id"] == "a1b2c3d4"
+                && record["status"] == "failure"
+                && record["error"]["status_code"] == 503),
+        "{records:?}"
     );
     task.abort();
+}
+
+#[tokio::test]
+async fn xhigh_repair_failover_uses_the_peer_upstream_model() {
+    xhigh_repair_owner_fallback("openai/chat", false).await;
+}
+
+#[tokio::test]
+async fn xhigh_repair_failover_uses_the_peer_wire() {
+    xhigh_repair_owner_fallback("openai/responses", false).await;
+}
+
+#[tokio::test]
+async fn xhigh_repair_does_not_leak_into_same_deployment_protocol_fallback() {
+    xhigh_repair_owner_fallback("openai/chat", true).await;
+}
+
+#[tokio::test]
+async fn retry_state_xhigh_protocol_fallback_has_its_own_high_retry() {
+    retry_state_xhigh_wire_fallback("protocol", false, false).await;
+}
+
+#[tokio::test]
+async fn retry_state_xhigh_protocol_fallback_streams_its_high_retry() {
+    retry_state_xhigh_wire_fallback("protocol", true, false).await;
+}
+
+#[tokio::test]
+async fn retry_state_xhigh_chat_refuses_high_only_once() {
+    retry_state_xhigh_wire_fallback("protocol", false, true).await;
+}
+
+#[tokio::test]
+async fn retry_state_xhigh_schema_bridge_has_its_own_high_retry() {
+    retry_state_xhigh_wire_fallback("schema", false, false).await;
+}
+
+#[tokio::test]
+async fn retry_state_xhigh_web_search_bridge_has_its_own_high_retry() {
+    retry_state_xhigh_wire_fallback("web_search", false, false).await;
+}
+
+async fn retry_state_xhigh_wire_fallback(
+    trigger: &'static str,
+    stream: bool,
+    repeat_refusal: bool,
+) {
+    let calls = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let capture = calls.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upstream = Router::new().fallback(move |uri: Uri, Json(body): Json<Value>| {
+        let capture = capture.clone();
+        async move {
+            let path = uri.path().to_owned();
+            capture.lock().unwrap().push((path.clone(), body.clone()));
+            let responses = path.ends_with("/responses");
+            let effort = if responses {
+                &body["reasoning"]["effort"]
+            } else {
+                &body["reasoning_effort"]
+            };
+            if path.starts_with("/a/") && (effort == "xhigh" || (!responses && repeat_refusal)) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error":{"message":
+                    "level xhigh not supported, valid levels: low, medium, high"}})),
+                )
+                    .into_response();
+            }
+            if path.starts_with("/a/") && responses {
+                let (status, message) = match trigger {
+                    "schema" => (
+                        StatusCode::BAD_REQUEST,
+                        "Invalid Responses API request: expected string, received array",
+                    ),
+                    "web_search" => (
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request_error: unknown tool web_search",
+                    ),
+                    _ => (StatusCode::NOT_FOUND, "Not Found"),
+                };
+                return (status, Json(json!({"error":{"message":message}}))).into_response();
+            }
+            super::reasoning_signature::retry_state_reply(
+                responses,
+                body["stream"] == true,
+                if path.starts_with("/a/") {
+                    "same deployment winner"
+                } else {
+                    "peer winner"
+                },
+            )
+        }
+    });
+    let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let server = super::reasoning_signature::retry_state_server(
+        json!({
+        "general_settings":{"master_key":"client"}, "model_list":[
+            {"model_name":"RetryState", "litellm_params":{"model":"openai/actual-a", "api_key":"synthetic-a",
+                "api_base":format!("http://{addr}/a/v1"), "order":0},
+                "model_info":{"id":"a1111111", "upstream_url_surface":if trigger == "protocol" {"openai/chat"} else {"openai/responses"},
+                    "upstream_protocol_mode":if trigger == "protocol" {"fallback"} else {"fixed"},
+                    "supported_upstream_url_surfaces":["openai/responses","openai/chat"]}},
+            {"model_name":"RetryState", "litellm_params":{"model":"openai/actual-b", "api_key":"synthetic-b",
+                "api_base":format!("http://{addr}/b/v1"), "order":1},
+                "model_info":{"id":"b2222222", "upstream_url_surface":"openai/responses","upstream_protocol_mode":"fixed"}}
+        ]}),
+        &[],
+    );
+    let mut body = json!({"model":"RetryState", "stream":stream, "request_id":"synthetic-xhigh-wire",
+        "reasoning":{"effort":"xhigh"}, "input":[
+            {"role":"user","content":"synthetic start"},
+            {"type":"function_call","call_id":"call_synthetic","name":"first","arguments":"{}"},
+            {"type":"function_call_output","call_id":"call_synthetic","output":"synthetic result"},
+            {"role":"user","content":"synthetic continue"}],
+        "tools":[{"type":"function","name":"first","parameters":{"type":"object","properties":{}}},
+            {"type":"function","name":"second","parameters":{"type":"object","properties":{}}}]
+    });
+    if trigger == "web_search" {
+        body["tools"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"web_search"}));
+    }
+    let response = server
+        .http
+        .post(format!("{}/v1/responses", server.base))
+        .bearer_auth("client")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    let observed = calls.lock().unwrap().clone();
+    let expected_paths = vec![
+        "/a/v1/responses",
+        "/a/v1/responses",
+        "/a/v1/chat/completions",
+        "/a/v1/chat/completions",
+    ];
+
+    assert_eq!(
+        observed
+            .iter()
+            .map(|(path, _)| path.as_str())
+            .collect::<Vec<_>>(),
+        expected_paths,
+        "each new wire is eligible for one compatibility retry, even on the same deployment"
+    );
+    for (index, (path, sent)) in observed.iter().enumerate() {
+        let responses = path.ends_with("/responses");
+        assert_eq!(
+            sent["model"],
+            if index == 4 { "actual-b" } else { "actual-a" }
+        );
+        assert_eq!(sent.get("input").is_some(), responses);
+        assert_eq!(sent.get("messages").is_some(), !responses);
+        assert_eq!(
+            if responses {
+                &sent["reasoning"]["effort"]
+            } else {
+                &sent["reasoning_effort"]
+            },
+            if index % 2 == 0 { "xhigh" } else { "high" }
+        );
+        let names: Vec<_> = sent["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|tool| tool["type"] == "function")
+            .map(|tool| {
+                if responses {
+                    tool["name"].as_str().unwrap()
+                } else {
+                    tool["function"]["name"].as_str().unwrap()
+                }
+            })
+            .collect();
+        assert_eq!(names, ["first", "second"]);
+        let history = if responses {
+            &sent["input"]
+        } else {
+            &sent["messages"]
+        };
+        assert_eq!(history.as_array().unwrap().len(), 4);
+        assert_eq!(history[0]["role"], "user");
+        assert_eq!(
+            if responses {
+                &history[1]["call_id"]
+            } else {
+                &history[1]["tool_calls"][0]["id"]
+            },
+            "call_synthetic"
+        );
+        assert_eq!(
+            if responses {
+                &history[2]["call_id"]
+            } else {
+                &history[2]["tool_call_id"]
+            },
+            "call_synthetic"
+        );
+        assert_eq!(history[3]["role"], "user");
+        if !responses {
+            assert!(
+                sent["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|tool| tool["type"] == "function")
+            );
+        }
+    }
+    if repeat_refusal {
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(response.json::<Value>().await.unwrap()["error"].is_object());
+    } else {
+        super::reasoning_signature::retry_state_assert_reply(
+            response,
+            stream,
+            "same deployment winner",
+        )
+        .await;
+    }
+    super::reasoning_signature::retry_state_assert_attempts(
+        &server,
+        if repeat_refusal {
+            &[("a1111111", "failure"), ("a1111111", "failure")]
+        } else {
+            &[("a1111111", "failure"), ("a1111111", "success")]
+        },
+        4,
+        "a1111111",
+        "chat",
+    )
+    .await;
+    let traces = super::responses_request::route_trace_records(&server);
+    let repairs: Vec<_> = traces
+        .iter()
+        .filter(|row| row["event"] == "xhigh_reasoning_compat_retry_start")
+        .collect();
+    assert_eq!(
+        repairs.len(),
+        2,
+        "one high retry per rejecting wire, no retry loop"
+    );
+    assert!(
+        repairs
+            .iter()
+            .all(|row| row["deployment_id"] == "a1111111" && row["to_effort"] == "high")
+    );
+    let bridge_event = match trigger {
+        "schema" => "responses_chat_bridge_retry_start",
+        "web_search" => "responses_chat_bridge_native_web_search_fallback_start",
+        _ => "responses_chat_bridge_preemptive_start",
+    };
+    assert_eq!(
+        traces
+            .iter()
+            .filter(|row| row["event"] == bridge_event)
+            .count(),
+        1
+    );
+    task.abort();
+}
+
+async fn xhigh_repair_owner_fallback(peer_surface: &str, protocol_fallback: bool) {
+    let calls = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let captured = calls.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upstream = Router::new().fallback(move |uri: Uri, Json(body): Json<Value>| {
+        let route = uri.path().split('/').nth(1).unwrap().to_owned();
+        let attempt = {
+            let mut calls = captured.lock().unwrap();
+            calls.push((uri.path().to_owned(), body.clone()));
+            calls.iter().filter(|(path, _)| path.starts_with("/a/")).count()
+        };
+        async move {
+            let responses = uri.path().ends_with("/responses");
+            let expected_model = if route == "a" { "actual-a" } else { "actual-b" };
+            if body["model"] != expected_model {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error":{"message":"wrong deployment model"}})),
+                )
+                    .into_response();
+            }
+            if (responses && (body.get("input").is_none() || body.get("messages").is_some()))
+                || (!responses && (body.get("messages").is_none() || body.get("input").is_some()))
+            {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error":{"message":"wrong wire request shape"}})),
+                )
+                    .into_response();
+            }
+            if route == "a" && attempt == 2 {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error":{"message":"level xhigh not supported, valid levels: low, medium, high"}})),
+                )
+                    .into_response();
+            }
+            if route == "a" && attempt == 3 {
+                return (
+                    if protocol_fallback { StatusCode::NOT_FOUND } else { StatusCode::SERVICE_UNAVAILABLE },
+                    Json(json!({"error":{"message":"synthetic repaired attempt unavailable"}})),
+                )
+                    .into_response();
+            }
+            if responses {
+                Json(json!({
+                    "id":"resp-ok", "object":"response", "status":"completed",
+                    "output":[{"type":"message","role":"assistant","status":"completed",
+                        "content":[{"type":"output_text","text":route}]}]
+                }))
+                .into_response()
+            } else {
+                Json(json!({
+                    "id":"chat-ok",
+                    "choices":[{"index":0,"message":{"role":"assistant","content":route},"finish_reason":"stop"}]
+                }))
+                .into_response()
+            }
+        }
+    });
+    let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("router.yaml"),
+        json!({
+            "general_settings":{"master_key":"client"},
+            "model_list":[
+                {"model_name":"Probe",
+                    "litellm_params":{"model":"openai/actual-a","api_key":"key-a","api_base":format!("http://{addr}/a/v1"),"order":0},
+                    "model_info":{"id":"a1b2c3d4","upstream_url_surface":"openai/chat",
+                        "upstream_protocol_mode":if protocol_fallback { "fallback" } else { "fixed" }}},
+                {"model_name":"Probe",
+                    "litellm_params":{"model":"openai/actual-b","api_key":"key-b","api_base":format!("http://{addr}/b/v1"),"order":1},
+                    "model_info":{"id":"b1b2c3d4","upstream_url_surface":peer_surface,"upstream_protocol_mode":"fixed"}}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("runtime-settings.env"),
+        concat!(
+            "YOUNG_ROUTER_SESSION_DEPLOYMENT_AFFINITY=1\n",
+            "YOUNG_ROUTER_STREAM_HEDGE_ENABLED=0\n",
+            "YOUNG_ROUTER_SAME_DEPLOYMENT_RETRIES=0\n",
+        ),
+    )
+    .unwrap();
+    let server = Server::launch(dir);
+    let post = |body: Value| {
+        server
+            .http
+            .post(format!("{}/v1/responses", server.base))
+            .bearer_auth("client")
+            .header("session_id", "repair-owner")
+            .json(&body)
+            .send()
+    };
+    let warm = post(json!({"model":"Probe","input":"hi"})).await.unwrap();
+    assert_eq!(warm.status(), StatusCode::OK);
+    assert_eq!(
+        warm.json::<Value>().await.unwrap()["output"][0]["content"][0]["text"],
+        "a"
+    );
+    let affinity_file = server
+        .dir
+        .path()
+        .join(".litellm-runtime/session-deployment-affinity.json");
+    let affinity_key = "session=repair-owner model=Probe";
+    assert_eq!(
+        runtime_document(&affinity_file)[affinity_key]["deployment_id"],
+        "a1b2c3d4"
+    );
+
+    let response = post(json!({"model":"Probe","input":"hi","reasoning":{"effort":"xhigh"}}))
+        .await
+        .unwrap();
+    let status = response.status();
+    let reply: Value = response.json().await.unwrap();
+    let calls = calls.lock().unwrap().clone();
+    let first_path = if protocol_fallback {
+        "/a/v1/responses"
+    } else {
+        "/a/v1/chat/completions"
+    };
+    let last_path = if protocol_fallback {
+        "/a/v1/chat/completions"
+    } else if peer_surface == "openai/responses" {
+        "/b/v1/responses"
+    } else {
+        "/b/v1/chat/completions"
+    };
+    assert_eq!(
+        calls
+            .iter()
+            .map(|(path, _)| path.as_str())
+            .collect::<Vec<_>>(),
+        [first_path, first_path, first_path, last_path]
+    );
+    for (_, body) in &calls[..3] {
+        assert_eq!(body["model"], "actual-a");
+    }
+    let first_effort = if protocol_fallback {
+        &calls[1].1["reasoning"]["effort"]
+    } else {
+        &calls[1].1["reasoning_effort"]
+    };
+    let repaired_effort = if protocol_fallback {
+        &calls[2].1["reasoning"]["effort"]
+    } else {
+        &calls[2].1["reasoning_effort"]
+    };
+    assert_eq!(first_effort, "xhigh");
+    assert_eq!(
+        repaired_effort, "high",
+        "the compatibility retry must stay on A"
+    );
+    let last = &calls[3].1;
+    assert_eq!(
+        last["model"],
+        if protocol_fallback {
+            "actual-a"
+        } else {
+            "actual-b"
+        },
+        "fallback must translate the selected deployment's model"
+    );
+    if last_path.ends_with("/responses") {
+        assert!(
+            last.get("input").is_some(),
+            "Responses fallback must have input"
+        );
+        assert!(
+            last.get("messages").is_none(),
+            "Chat shape must not leak into Responses"
+        );
+        assert_eq!(last["reasoning"]["effort"], "xhigh");
+    } else {
+        assert!(
+            last.get("messages").is_some(),
+            "Chat fallback must have messages"
+        );
+        assert!(
+            last.get("input").is_none(),
+            "Responses shape must not leak into Chat"
+        );
+        assert_eq!(last["reasoning_effort"], "xhigh");
+    }
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["status"], "completed", "{reply}");
+    assert_eq!(
+        reply["output"][0]["content"][0]["text"],
+        if protocol_fallback { "a" } else { "b" }
+    );
+    let filter = last_filter_trace(&server);
+    assert_eq!(filter["session_affinity_deployment_id"], "a1b2c3d4");
+    assert_eq!(
+        deployment_ids(&filter["selected_candidates"]),
+        ["a1b2c3d4", "b1b2c3d4"]
+    );
+    assert_eq!(
+        runtime_document(&affinity_file)[affinity_key]["deployment_id"],
+        if protocol_fallback {
+            "a1b2c3d4"
+        } else {
+            "b1b2c3d4"
+        }
+    );
+    let traces = super::responses_request::route_trace_records(&server);
+    assert_eq!(
+        traces
+            .iter()
+            .filter(
+                |record| record["event"] == "xhigh_reasoning_compat_retry_start"
+                    && record["deployment_id"] == "a1b2c3d4"
+                    && record["to_effort"] == "high"
+            )
+            .count(),
+        1
+    );
+    if !protocol_fallback {
+        assert_eq!(
+            traces
+                .iter()
+                .filter(|record| record["event"] == "deployment_failover_marked"
+                    && record["deployment_id"] == "a1b2c3d4"
+                    && record["exception"]["status_code"] == 503)
+                .count(),
+            1
+        );
+    }
+    task.abort();
+}
+
+#[tokio::test]
+async fn messages_affinity_returns_to_lower_order_after_cooldown() {
+    messages_affinity_lifecycle(1).await;
+}
+
+#[tokio::test]
+async fn messages_affinity_keeps_same_order_peer_warm_after_cooldown() {
+    messages_affinity_lifecycle(0).await;
+}
+
+async fn messages_affinity_lifecycle(second_order: usize) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let failing = Arc::new(AtomicBool::new(false));
+    let captured = calls.clone();
+    let fail = failing.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upstream = Router::new().fallback(move |uri: Uri| {
+        let calls = captured.clone();
+        let failing = fail.clone();
+        async move {
+            let route = uri.path().split('/').nth(1).unwrap().to_owned();
+            calls.lock().unwrap().push(route.clone());
+            if route == "a" && failing.load(Ordering::SeqCst) {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({"error": {
+                        "type":"overloaded_error", "message":"synthetic upstream unavailable"
+                    }})),
+                )
+                    .into_response();
+            }
+            messages_reply(&route, false)
+        }
+    });
+    let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let server = session_messages_server(addr, second_order, "5");
+    for expected in ["a", "b", "b"] {
+        if expected == "b" && calls.lock().unwrap().len() == 1 {
+            failing.store(true, Ordering::SeqCst);
+        }
+        let reply = session_messages_request(&server, "messages-lifecycle", false, 32)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reply.status(), StatusCode::OK);
+        let body: Value = reply.json().await.unwrap();
+        assert_eq!(body["content"][0]["text"], expected, "{body}");
+        assert_eq!(body["stop_reason"], "end_turn");
+        if calls.lock().unwrap().len() == 3 {
+            let filter = last_filter_trace(&server);
+            assert_eq!(filter["session_affinity_applied"], true, "{filter}");
+            assert_eq!(
+                deployment_ids(&filter["selected_candidates"]),
+                ["a1b2c3d4", "b1b2c3d4"]
+            );
+            let affinity = runtime_document(
+                &server
+                    .dir
+                    .path()
+                    .join(".litellm-runtime/session-deployment-affinity.json"),
+            );
+            assert_eq!(
+                affinity["session=messages-lifecycle model=Probe"]["deployment_id"],
+                "b1b2c3d4"
+            );
+            // A is already healthy again; only its recorded cooldown can skip it.
+            failing.store(false, Ordering::SeqCst);
+        }
+    }
+    assert_eq!(*calls.lock().unwrap(), ["a", "a", "b", "b"]);
+    let cooling = last_filter_trace(&server);
+    assert_eq!(
+        deployment_ids(&cooling["deployment_cooldown_deployments"]),
+        ["a1b2c3d4"]
+    );
+    assert_eq!(
+        deployment_ids(&cooling["selected_candidates"]),
+        ["b1b2c3d4"]
+    );
+    let cooldowns = runtime_document(
+        &server
+            .dir
+            .path()
+            .join(".litellm-runtime/deployment-cooldowns.json"),
+    );
+    let until = cooldowns["cooldowns"]["id:a1b2c3d4"]["cooldown_until"]
+        .as_f64()
+        .unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    assert!(
+        until > now,
+        "cooldown must still be active for the preceding turn: {cooldowns}"
+    );
+    // Follow the persisted deadline instead of assuming a tiny sleep expires it.
+    tokio::time::sleep(std::time::Duration::from_secs_f64(until - now + 0.05)).await;
+    let reply = session_messages_request(&server, "messages-lifecycle", false, 32)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::OK);
+    let reply: Value = reply.json().await.unwrap();
+    let expected = if second_order == 0 { "b" } else { "a" };
+    assert_eq!(reply["content"][0]["text"], expected, "{reply}");
+    let filter = last_filter_trace(&server);
+    assert_eq!(filter["deployment_cooldown_filtered"], false, "{filter}");
+    assert_eq!(
+        filter["session_affinity_applied"],
+        second_order == 0,
+        "{filter}"
+    );
+    assert_eq!(filter["selected_candidates"].as_array().unwrap().len(), 2);
+    assert_eq!(calls.lock().unwrap().last().unwrap(), expected);
+    let records = super::logs::request_records(&server);
+    assert!(
+        records
+            .iter()
+            .any(|record| record["deployment_id"] == "a1b2c3d4"
+                && record["status"] == "failure"
+                && record["error"]["status_code"] == 503),
+        "{records:?}"
+    );
+    task.abort();
+}
+
+fn session_messages_server(
+    addr: std::net::SocketAddr,
+    second_order: usize,
+    cooldown: &str,
+) -> Server {
+    let routes: Vec<_> = [("a", "a1b2c3d4", 0), ("b", "b1b2c3d4", second_order)]
+        .into_iter()
+        .map(|(route, id, order)| {
+            json!({
+                "model_name":"Probe",
+                "litellm_params":{"model":"anthropic/actual", "api_key":format!("key-{route}"),
+                    "api_base":format!("http://{addr}/{route}"), "order":order},
+                "model_info":{"id":id, "upstream_url_surface":"anthropic",
+                    "upstream_protocol_mode":"fixed", "max_concurrency":1}
+            })
+        })
+        .collect();
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("router.yaml"),
+        json!({
+            "general_settings":{"master_key":"client"}, "model_list":routes
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("runtime-settings.env"),
+        format!(
+            concat!(
+                "YOUNG_ROUTER_SESSION_DEPLOYMENT_AFFINITY=1\n",
+                "YOUNG_ROUTER_STREAM_HEDGE_ENABLED=0\n",
+                "YOUNG_ROUTER_DEPLOYMENT_COOLDOWN_FAILURES=1\n",
+                "YOUNG_ROUTER_DEPLOYMENT_COOLDOWN_SECONDS={}\n",
+                "YOUNG_ROUTER_SAME_DEPLOYMENT_RETRIES=0\n",
+                "YOUNG_ROUTER_FIRST_FRAME_TIMEOUT_SECONDS=10\n",
+                "YOUNG_ROUTER_STREAM_START_TIMEOUT_SECONDS=15\n",
+                "YOUNG_ROUTER_REQUEST_TIMEOUT_SECONDS=20\n",
+            ),
+            cooldown
+        ),
+    )
+    .unwrap();
+    Server::launch(dir)
+}
+
+fn session_messages_request(
+    server: &Server,
+    session: &str,
+    stream: bool,
+    max_tokens: u64,
+) -> reqwest::RequestBuilder {
+    server
+        .http
+        .post(format!("{}/v1/messages", server.base))
+        .bearer_auth("client")
+        .header("session_id", session)
+        .json(
+            &json!({"model":"Probe", "max_tokens":max_tokens, "stream":stream,
+            "messages":[{"role":"user", "content":"hi"}]}),
+        )
+}
+
+fn messages_reply(route: &str, stream: bool) -> axum::response::Response {
+    let message = json!({"id":format!("msg_{route}"), "type":"message", "role":"assistant",
+        "model":"actual", "content":[{"type":"text","text":route}], "stop_reason":"end_turn",
+        "usage":{"input_tokens":1, "output_tokens":1}});
+    if !stream {
+        return Json(message).into_response();
+    }
+    let start = json!({"type":"message_start", "message":{
+        "id":format!("msg_{route}"), "type":"message", "role":"assistant", "model":"actual",
+        "content":[], "usage":{"input_tokens":1, "output_tokens":0}}});
+    let delta = json!({"type":"content_block_delta", "index":0, "delta":{"type":"text_delta","text":route}});
+    ([ ("content-type", "text/event-stream") ], format!(concat!(
+        "event: message_start\ndata: {}\n\n",
+        "event: content_block_start\ndata: {{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{{\"type\":\"text\",\"text\":\"\"}}}}\n\n",
+        "event: content_block_delta\ndata: {}\n\n",
+        "event: content_block_stop\ndata: {{\"type\":\"content_block_stop\",\"index\":0}}\n\n",
+        "event: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"output_tokens\":1}}}}\n\n",
+        "event: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+    ), start, delta)).into_response()
+}
+
+#[tokio::test]
+async fn saturated_sticky_route_keeps_non_streaming_peer_and_rechecks_cooldown_after_wait() {
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let (release_a, _) = tokio::sync::watch::channel(false);
+    let (release_b, _) = tokio::sync::watch::channel(false);
+    let state = (calls.clone(), release_a.clone(), release_b.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upstream = Router::new().fallback(move |uri: Uri, Json(body): Json<Value>| {
+        let (calls, release_a, release_b) = state.clone();
+        async move {
+            let route = uri.path().split('/').nth(1).unwrap().to_owned();
+            let marker = body["max_tokens"].as_u64().unwrap();
+            calls.lock().unwrap().push(format!("{route}:{marker}"));
+            if marker == 2 || marker == 3 {
+                let mut release = if marker == 2 {
+                    release_a.subscribe()
+                } else {
+                    release_b.subscribe()
+                };
+                release.wait_for(|released| *released).await.unwrap();
+                if marker == 2 {
+                    return (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "synthetic upstream unavailable",
+                    )
+                        .into_response();
+                }
+            }
+            messages_reply(&route, body["stream"] == true)
+        }
+    });
+    let upstream_task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let server = session_messages_server(addr, 1, "30");
+    let warm = session_messages_request(&server, "saturated-session", false, 1)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        warm.json::<Value>().await.unwrap()["content"][0]["text"],
+        "a"
+    );
+    let holder_a = tokio::spawn(session_messages_request(&server, "hold-a", false, 2).send());
+    wait_for_session_state("A occupies its slot", || {
+        calls.lock().unwrap().contains(&"a:2".to_owned())
+    })
+    .await;
+    let peer = session_messages_request(&server, "saturated-session", false, 4)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(peer.status(), StatusCode::OK);
+    assert_eq!(
+        peer.json::<Value>().await.unwrap()["content"][0]["text"],
+        "b"
+    );
+    let holder_b = tokio::spawn(session_messages_request(&server, "hold-b", false, 3).send());
+    wait_for_session_state("B occupies its slot", || {
+        calls.lock().unwrap().contains(&"b:3".to_owned())
+    })
+    .await;
+    let waiting = tokio::spawn(
+        async {
+            let request = session_messages_request(&server, "saturated-session", true, 5);
+            async move {
+                let response = request.send().await.unwrap();
+                let status = response.status();
+                (status, response.text().await.unwrap())
+            }
+        }
+        .await,
+    );
+    let concurrency_file = server
+        .dir
+        .path()
+        .join(".litellm-runtime/deployment-concurrency.json");
+    wait_for_session_state("stream waits for both saturated deployments", || {
+        let document = runtime_document(&concurrency_file);
+        ["id:a1b2c3d4", "id:b1b2c3d4"].iter().all(|id| {
+            document["waiters"]
+                .as_object()
+                .is_some_and(|waiters| waiters.values().any(|waiter| waiter["deployment"] == *id))
+        })
+    })
+    .await;
+    release_a.send(true).unwrap();
+    let failed = holder_a.await.unwrap().unwrap();
+    assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let _ = failed.bytes().await.unwrap();
+    let only_b_waiting = || {
+        let document = runtime_document(&concurrency_file);
+        let waiters = document["waiters"].as_object().unwrap();
+        waiters.len() == 1
+            && waiters
+                .values()
+                .all(|waiter| waiter["deployment"] == "id:b1b2c3d4")
+            && document["leases"]
+                .as_object()
+                .unwrap()
+                .values()
+                .all(|lease| lease["deployment"] != "id:a1b2c3d4")
+    };
+    wait_for_session_state(
+        "cooled A releases its waited slot and only B stays queued",
+        || waiting.is_finished() || only_b_waiting(),
+    )
+    .await;
+    assert!(
+        !waiting.is_finished(),
+        "waiting request must not send to cooling A"
+    );
+    assert!(only_b_waiting());
+    assert_eq!(*calls.lock().unwrap(), ["a:1", "a:2", "b:4", "b:3"]);
+    release_b.send(true).unwrap();
+    let held = holder_b.await.unwrap().unwrap();
+    assert_eq!(held.status(), StatusCode::OK);
+    let _ = held.bytes().await.unwrap();
+    let (status, stream) = waiting.await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{stream}");
+    assert!(stream.contains("message_stop"), "{stream}");
+    assert!(stream.contains("\"text\":\"b\""), "{stream}");
+    assert!(!stream.contains("\"text\":\"a\""), "{stream}");
+    assert_eq!(*calls.lock().unwrap(), ["a:1", "a:2", "b:4", "b:3", "b:5"]);
+    upstream_task.abort();
+}
+
+async fn wait_for_session_state(description: &str, mut ready: impl FnMut() -> bool) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !ready() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect(description);
 }
 
 #[tokio::test]

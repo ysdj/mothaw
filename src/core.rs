@@ -44,7 +44,7 @@ pub struct Core {
     probe_seq: u64,
     pending_probes: std::collections::HashMap<String, u64>,
     action_summaries: serde_json::Map<String, Value>,
-    pending_provider_keys: Vec<(String, Vec<(String, String)>)>,
+    pending_provider_keys: Vec<PendingProviderKey>,
     listing_windows: std::collections::BTreeMap<String, std::collections::BTreeMap<String, u64>>,
     listing_lanes: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
     disk: DiskTracker,
@@ -115,6 +115,40 @@ const CONFLICT: Failure = (
 const IO: Failure = ("persistence_error", "Cannot read or save configuration");
 const BAD: Failure = ("invalid_request", "Invalid operation parameters");
 const INVALID_EDITOR: Failure = ("invalid_editor", "The requested editor is unavailable");
+const UNAPPLIED_PROVIDER_CHANGES: Failure = (
+    "unapplied_changes",
+    "Apply or discard provider changes before making this edit",
+);
+pub(crate) const IMMEDIATE_PROVIDER_ACTIONS: &[&str] = &[
+    "model_patch",
+    "patch_model",
+    "model_add",
+    "add_model",
+    "model_duplicate",
+    "model_delete",
+    "delete_model",
+    "model_delete_many",
+    "delete_models",
+    "model_move_provider",
+    "public_model_patch",
+    "public_models_patch",
+    "public_model_delete",
+    "public_models_delete",
+    "delete_public_model",
+    "routes_reorder_group",
+    "route_reorder_group",
+    "provider_patch",
+    "patch_provider",
+    "service_provider_patch",
+    "service_patch_provider",
+    "provider_key_add",
+    "provider_key_patch",
+    "provider_key_delete",
+    "provider_delete",
+    "delete_provider",
+    "service_provider_delete",
+    "service_delete_provider",
+];
 const SECRET_INVALID: Failure = (
     "invalid_secret",
     "The requested secret field is unavailable",
@@ -132,6 +166,14 @@ const DOMAIN_REQUIRED: Failure = ("invalid_domain", "A settings domain is requir
 const WIZARD_KEY_TARGET_PREFIX: &str = "__wizard_provider__";
 const API_KEY_TARGET_SEPARATOR: char = '\x1f';
 const MAX_PENDING_PROVIDER_KEYS: usize = 4;
+const PENDING_PROVIDER_KEY_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
+struct PendingProviderKey {
+    token: String,
+    session: String,
+    values: Vec<(String, String)>,
+    expires_at: std::time::Instant,
+}
 const LAUNCH_BACKGROUND_STATE_FILE_ENV: &str = "YOUNG_ROUTER_LAUNCH_BACKGROUND_STATE_FILE";
 const CONFIG_DOMAINS: [&str; 10] = [
     "providers_models",
@@ -478,20 +520,24 @@ fn provider_action_failure(error: &anyhow::Error) -> Failure {
     }
 }
 
-fn pending_provider_token(action: &Value) -> String {
+fn pending_provider_token(action: &Value) -> Result<Option<String>, Failure> {
     let payload = &action["payload"];
     let provider = payload
         .get("provider")
         .filter(|value| value.is_object())
         .unwrap_or(payload);
-    let value = provider
+    let Some(value) = provider
         .get("pending_api_key")
-        .or_else(|| payload.get("pending_api_key"));
-    value
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim()
-        .to_owned()
+        .or_else(|| payload.get("pending_api_key"))
+    else {
+        return Ok(None);
+    };
+    let token = value
+        .as_str()
+        .map(str::trim)
+        .filter(|token| !token.is_empty() && token.chars().count() <= 128)
+        .ok_or(("domain_error", "The staged API key is unavailable"))?;
+    Ok(Some(token.to_owned()))
 }
 
 fn is_runtime_secret_setting(key: &str) -> bool {
@@ -506,6 +552,26 @@ pub(crate) fn normalize_action_name(value: &str) -> String {
         .trim()
         .replace(['-', '.', '/'], "_")
         .to_ascii_lowercase()
+}
+
+// Shared by the public IPC validator and Core's direct/native entry point.
+// Reject before any adapter can turn a dispatch into a background job or a
+// cross-domain operation. Omitting the opt-in preserves the staging contract.
+pub(crate) fn immediate_provider_dispatch(params: &Value) -> Result<bool, Failure> {
+    match params.get("apply") {
+        None => return Ok(false),
+        Some(Value::Bool(true)) => {}
+        Some(_) => return Err(BAD),
+    }
+    let action = &params["action"];
+    let operation = normalize_action_name(action["type"].as_str().ok_or(BAD)?);
+    if action["domain"] != "providers_models"
+        || params["revision"].as_u64().is_none()
+        || !IMMEDIATE_PROVIDER_ACTIONS.contains(&operation.as_str())
+    {
+        return Err(BAD);
+    }
+    Ok(true)
 }
 
 fn canonical_domain_name(raw: &str) -> Option<&'static str> {
@@ -1243,7 +1309,6 @@ impl Core {
         match domain {
             "providers_models" => {
                 self.reload_service_config(app)?;
-                self.clear_pending_provider_keys();
                 Ok(true)
             }
             "runtime" => {
@@ -1584,6 +1649,7 @@ impl Core {
     pub(crate) fn stage_pending_provider_key(
         &mut self,
         app: &App,
+        session: &str,
         token: &str,
         key_name: Option<&str>,
         value: &str,
@@ -1592,22 +1658,47 @@ impl Core {
             .map(Self::validate_api_key_name)
             .transpose()?
             .unwrap_or_default();
-        if let Some((_, staged)) = self
+        self.expire_pending_provider_keys();
+        let expires_at = std::time::Instant::now() + PENDING_PROVIDER_KEY_TTL;
+        if let Some(staged) = self
             .pending_provider_keys
             .iter_mut()
-            .find(|(candidate, _)| candidate == token)
+            .find(|staged| staged.token == token)
         {
-            if let Some((_, existing)) = staged.iter_mut().find(|(name, _)| name == &key_name) {
+            // Capabilities can predate another session claiming this token.
+            // Recheck ownership at staging, not only at capability issuance.
+            if staged.session != session {
+                return Err(SECRET_INVALID);
+            }
+            staged.expires_at = expires_at;
+            if let Some((_, existing)) =
+                staged.values.iter_mut().find(|(name, _)| name == &key_name)
+            {
                 *existing = value.to_owned();
             } else {
-                staged.push((key_name, value.to_owned()));
+                staged.values.push((key_name, value.to_owned()));
             }
         } else {
-            self.pending_provider_keys
-                .push((token.to_owned(), vec![(key_name, value.to_owned())]));
+            self.pending_provider_keys.push(PendingProviderKey {
+                token: token.to_owned(),
+                session: session.to_owned(),
+                values: vec![(key_name, value.to_owned())],
+                expires_at,
+            });
         }
-        while self.pending_provider_keys.len() > MAX_PENDING_PROVIDER_KEYS {
-            self.pending_provider_keys.remove(0);
+        while self
+            .pending_provider_keys
+            .iter()
+            .filter(|pending| pending.session == session)
+            .count()
+            > MAX_PENDING_PROVIDER_KEYS
+        {
+            let oldest = self
+                .pending_provider_keys
+                .iter()
+                .position(|pending| pending.session == session)
+                .expect("owned pending credential");
+            self.pending_provider_keys.remove(oldest);
         }
         self.advance_settings_revision(1);
         app.activity.publish(self.rev, "provider.secret");
@@ -1615,17 +1706,15 @@ impl Core {
     }
     pub(crate) fn pending_provider_credential(
         &self,
+        session: &str,
         token: &str,
         key_name: Option<&str>,
     ) -> Result<Option<String>, Failure> {
         let key_name = key_name.map(Self::validate_api_key_name).transpose()?;
-        let Some((_, staged)) = self
-            .pending_provider_keys
-            .iter()
-            .find(|(candidate, _)| candidate == token)
-        else {
+        let Some(pending) = self.pending_provider_key(session, token)? else {
             return Ok(None);
         };
+        let staged = &pending.values;
         let mut value = key_name.as_ref().and_then(|name| {
             staged
                 .iter()
@@ -1640,29 +1729,51 @@ impl Core {
         }
         Ok(value.filter(|value| !value.trim().is_empty()))
     }
-    pub(crate) fn pending_provider_create_value(&self, token: &str) -> Option<String> {
-        self.pending_provider_keys
-            .iter()
-            .find(|(candidate, _)| candidate == token)
-            .map(|(_, staged)| {
-                staged
-                    .first()
-                    .map(|(_, value)| value.clone())
-                    .unwrap_or_default()
-            })
+    fn pending_provider_key(
+        &self,
+        session: &str,
+        token: &str,
+    ) -> Result<Option<&PendingProviderKey>, Failure> {
+        let pending = self.pending_provider_keys.iter().find(|pending| {
+            pending.token == token && pending.expires_at > std::time::Instant::now()
+        });
+        if pending.is_some_and(|pending| pending.session != session) {
+            return Err(SECRET_INVALID);
+        }
+        Ok(pending)
     }
-    pub(crate) fn consume_pending_provider_key(&mut self, token: &str) {
+    fn expire_pending_provider_keys(&mut self) {
+        let now = std::time::Instant::now();
         self.pending_provider_keys
-            .retain(|(candidate, _)| candidate != token);
+            .retain(|pending| pending.expires_at > now);
     }
-    pub(crate) fn discard_pending_provider_key(&mut self, token: &str) -> bool {
+    pub(crate) fn pending_provider_create_value(
+        &self,
+        session: &str,
+        token: &str,
+    ) -> Result<Option<String>, Failure> {
+        Ok(self
+            .pending_provider_key(session, token)?
+            .and_then(|pending| pending.values.first().map(|(_, value)| value.clone())))
+    }
+    pub(crate) fn consume_pending_provider_key(&mut self, session: &str, token: &str) {
+        self.pending_provider_keys
+            .retain(|pending| pending.token != token || pending.session != session);
+    }
+    pub(crate) fn discard_pending_provider_key(
+        &mut self,
+        session: &str,
+        token: &str,
+    ) -> Result<bool, Failure> {
+        self.expire_pending_provider_keys();
+        self.pending_provider_key(session, token)?;
         let before = self.pending_provider_keys.len();
-        self.pending_provider_keys
-            .retain(|(candidate, _)| candidate != token);
-        self.pending_provider_keys.len() != before
+        self.consume_pending_provider_key(session, token);
+        Ok(self.pending_provider_keys.len() != before)
     }
-    pub(crate) fn clear_pending_provider_keys(&mut self) {
-        self.pending_provider_keys.clear();
+    fn clear_pending_provider_keys(&mut self, session: &str) {
+        self.pending_provider_keys
+            .retain(|pending| pending.session != session);
     }
     pub(crate) fn remember_listing_windows(
         &mut self,
@@ -1687,6 +1798,7 @@ impl Core {
         true
     }
     pub(crate) fn discard_session(&mut self, session: &str) {
+        self.clear_pending_provider_keys(session);
         self.clients.discard_session(session);
         self.webdav_editors
             .retain(|_, editor| editor.session != session);
@@ -1848,6 +1960,139 @@ impl Core {
         }
         Ok(())
     }
+    fn require_clean_provider_edit(&self) -> Result<(), Failure> {
+        // Unbound wizard credentials are expiring input, not an applicable
+        // provider draft. Only actual document changes block an immediate edit.
+        if self.domain_dirty("providers_models") {
+            return Err(UNAPPLIED_PROVIDER_CHANGES);
+        }
+        Ok(())
+    }
+
+    // A main-page edit never enters the shared staging area. Build the complete
+    // candidate, including linked credentials, before touching durable or live
+    // state. Choosing a remote relay resource still uses explicit staging and
+    // Apply: its acquisition owner is asynchronous and must stay outside Core.
+    fn dispatch_provider_immediately(
+        &mut self,
+        app: &App,
+        action: &Value,
+    ) -> Result<Value, Failure> {
+        self.require_clean_provider_edit()?;
+        self.validate_provider_commit(app)?;
+        let operation = normalize_action_name(action["type"].as_str().ok_or(BAD)?);
+        let mut action = action.clone();
+        action["type"] = if operation == "delete_models" {
+            "model_delete_many".into()
+        } else {
+            operation.clone().into()
+        };
+        let before = self.projected()?;
+        let mut doc = before.clone();
+        let mut summary = providers::dispatch(&mut doc, &action, None)
+            .map_err(|error| provider_action_failure(&error))?;
+        let deleting = matches!(
+            operation.as_str(),
+            "provider_delete"
+                | "delete_provider"
+                | "service_provider_delete"
+                | "service_delete_provider"
+        );
+        if deleting
+            && self
+                .relay
+                .prepare_provider_release(&app.file, &before, &doc)?
+                .is_some()
+        {
+            return Err((
+                "invalid_request",
+                "This provider deletion also changes relay accounts; use the provider deletion workflow",
+            ));
+        }
+        let required = required_immediate_relay_bindings(&before, &doc);
+        if !required.is_empty() {
+            if self.relay.dirty() {
+                return Err((
+                    "unapplied_changes",
+                    "Apply or discard relay changes before using a linked key",
+                ));
+            }
+            let credentials = self.relay.materialization_credentials(&app.file)?;
+            materialize_immediate_relay_bindings(&mut doc, &required, &credentials)?;
+        }
+        providers::rebuild_route_keys(&mut doc);
+        let (raw, disabled) = self.render_projected(doc)?;
+        app.ensure_managed_workers_for_text(&raw);
+        let prepared = (|| {
+            let cfg = Config::parse(&raw).map_err(|_| INVALID)?;
+            self.validate_provider_commit(app)?;
+            let revision = self.rev.checked_add(1).ok_or(BAD)?;
+            let side = app.file.with_extension("disabled-models.yaml");
+            let mut files = vec![ProviderEditFile::prepare(
+                side,
+                self.disabled.as_deref().map(str::as_bytes),
+                disabled.as_deref().map(str::as_bytes),
+            )?];
+            if self.metadata_loaded {
+                let path = app.admin.core_state_path();
+                let baseline = regular_file_bytes(path).map_err(|_| IO)?;
+                let mut metadata = self.metadata_document(app, None);
+                metadata["revision"] = revision.into();
+                files.push(ProviderEditFile::prepare(
+                    path.to_path_buf(),
+                    baseline.as_deref(),
+                    Some(metadata.to_string().as_bytes()),
+                )?);
+            }
+            // Check the whole baseline again after preparing every destination.
+            // In particular, an unavailable metadata target must not commit the
+            // provider document and then make run() report a failed operation.
+            // The main document is the commit point. Recovery never rewrites
+            // it, so startup's already-parsed configuration stays authoritative.
+            files.push(ProviderEditFile::prepare(
+                app.file.clone(),
+                Some(self.original.as_bytes()),
+                Some(raw.as_bytes()),
+            )?);
+            ProviderEditFile::commit_all(&app.file, &mut files)?;
+            Ok(cfg)
+        })();
+        let cfg = match prepared {
+            Ok(cfg) => cfg,
+            Err(error) => {
+                self.restore_committed_workers(app);
+                return Err(error);
+            }
+        };
+        let deleted_auth = deleting.then(|| {
+            (
+                summary["auth_kind"]
+                    .as_str()
+                    .unwrap_or("api_key")
+                    .to_owned(),
+                summary["provider_id"]
+                    .as_str()
+                    .map(|provider_id| providers::provider_account_refs(&before, provider_id))
+                    .unwrap_or_default(),
+            )
+        });
+        self.invalidate_probes(&cfg);
+        self.original = raw;
+        self.disabled = disabled;
+        self.publish_config(app, cfg);
+        if let Some((kind, references)) = deleted_auth {
+            app.provider_auth
+                .cleanup_deleted_provider(&kind, &references);
+        }
+        if !summary.is_object() {
+            summary = json!({"operation": operation});
+        }
+        summary["applied"] = true.into();
+        self.record_action_summary("providers_models", summary.clone());
+        app.activity.publish(self.rev, "dispatch");
+        Ok(json!({"revision":self.rev,"action_summary":summary}))
+    }
+
     pub fn accept_sync(
         &mut self,
         app: &App,
@@ -1888,6 +2133,9 @@ impl Core {
                 row["model_info"]["x-young-router-model-enabled"] = false.into();
                 doc["model_list"].as_array_mut().ok_or(INVALID)?.push(row);
             }
+        }
+        if let Some(rows) = doc["model_list"].as_array_mut() {
+            crate::config::migrate_model_descriptions(rows);
         }
         providers::project_inline_providers(&mut doc);
         Ok(doc)
@@ -2322,16 +2570,45 @@ impl Core {
             else {
                 return false;
             };
-            next.routes.iter().any(|r| {
-                r.id == id
-                    && r.key == before.key
+            next.routes.iter().find(|r| r.id == id).is_some_and(|r| {
+                // Dispatch rebuilds this display label for every row, including
+                // untouched routes on the first edit. Its parsed endpoint/key
+                // effects still participate below (including legacy host hints).
+                let same_info = match (r.info.as_object(), before.info.as_object()) {
+                    (Some(after), Some(before)) => {
+                        after
+                            .iter()
+                            .filter(|(key, _)| key.as_str() != "route_key")
+                            .count()
+                            == before
+                                .iter()
+                                .filter(|(key, _)| key.as_str() != "route_key")
+                                .count()
+                            && after.iter().all(|(key, value)| {
+                                key == "route_key" || before.get(key) == Some(value)
+                            })
+                    }
+                    _ => r.info == before.info,
+                };
+                r.key == before.key
                     && r.base == before.base
                     && r.stored_model == before.stored_model
                     && r.upstream == before.upstream
                     && r.wire == before.wire
                     && r.fixed == before.fixed
-                    && r.info == before.info
+                    && r.model_mode == before.model_mode
+                    && r.image() == before.image()
+                    && r.video() == before.video()
+                    && r.audio == before.audio
+                    && same_info
                     && r.name == before.name
+                    // Context probes start at the smallest declared window in
+                    // the public group, not just this deployment's own limit.
+                    && old.as_ref().and_then(|config| {
+                        config.routes.iter().filter(|route| route.name == before.name)
+                            .filter_map(|route| route.context).min()
+                    }) == next.routes.iter().filter(|route| route.name == r.name)
+                        .filter_map(|route| route.context).min()
             })
         };
         self.pending_probes.retain(|id, _| unchanged(id));
@@ -2413,6 +2690,16 @@ impl Core {
         method: &str,
         p: &Value,
     ) -> Result<Value, Failure> {
+        self.expire_pending_provider_keys();
+        if method == "dispatch" && immediate_provider_dispatch(p)? {
+            reject_plaintext_secret_dispatch(&p["action"])?;
+            if !self.revision_is_current(&p["revision"]) {
+                return Err(CONFLICT);
+            }
+            // This path persists metadata together with the provider files and
+            // must not run the fallible post-publication metadata write below.
+            return self.dispatch_provider_immediately(app, &p["action"]);
+        }
         let before_revision = self.rev;
         let before_intent = self.service_intent.clone();
         let mut result = self.run_inner(app, session, method, p);
@@ -3688,7 +3975,7 @@ impl Core {
                     operation.as_str(),
                     "cancel" | "reset" | "reload" | "restore_defaults"
                 ) {
-                    self.clear_pending_provider_keys();
+                    self.clear_pending_provider_keys(session);
                     self.draft = None;
                     self.staged_disabled = None;
                     self.pending_probes.clear();
@@ -3711,10 +3998,21 @@ impl Core {
                         .as_str()
                         .unwrap_or_default()
                         .trim();
-                    self.discard_pending_provider_key(token);
+                    self.discard_pending_provider_key(session, token)?;
                     self.advance_settings_revision(1);
                     app.activity.publish(self.rev, method);
                     return Ok(json!({"revision":self.rev}));
+                }
+                let commits_provider = matches!(
+                    operation.as_str(),
+                    "provider_delete"
+                        | "delete_provider"
+                        | "service_provider_delete"
+                        | "service_delete_provider"
+                        | "provider_relay_key_delete"
+                );
+                if commits_provider {
+                    self.require_clean_provider_edit()?;
                 }
                 let mut doc = self.projected()?;
                 if operation == "provider_relay_key_delete" {
@@ -3810,18 +4108,17 @@ impl Core {
                 }
                 let pending_add = matches!(operation.as_str(), "provider_add" | "add_provider");
                 let pending_token = if pending_add {
-                    pending_provider_token(&action)
+                    pending_provider_token(&action)?
                 } else {
-                    String::new()
-                };
-                let pending_credential = if pending_token.is_empty() {
                     None
-                } else {
-                    Some(
-                        self.pending_provider_create_value(&pending_token)
-                            .ok_or(("domain_error", "The staged API key is unavailable"))?,
-                    )
                 };
+                let pending_credential = pending_token
+                    .as_deref()
+                    .map(|token| {
+                        self.pending_provider_create_value(session, token)?
+                            .ok_or(("domain_error", "The staged API key is unavailable"))
+                    })
+                    .transpose()?;
                 if operation == "provider_select_relay_station" {
                     let provider_id = action["payload"]["provider_id"]
                         .as_str()
@@ -4032,8 +4329,8 @@ impl Core {
                 } else {
                     self.stage_projected_with_app(Some(app), doc)?;
                 }
-                if pending_add && !pending_token.is_empty() {
-                    self.consume_pending_provider_key(&pending_token);
+                if let Some(token) = pending_token {
+                    self.consume_pending_provider_key(session, &token);
                 }
                 let mut result = json!({"revision":self.rev});
                 if summary.is_object() {
@@ -4092,7 +4389,7 @@ impl Core {
                 self.staged_disabled = None;
                 self.original = s;
                 self.draft = None;
-                self.clear_pending_provider_keys();
+                self.clear_pending_provider_keys(session);
                 self.invalidate_probes(&cfg);
                 self.publish(app, cfg);
                 json!({"revision":self.rev})
@@ -4181,10 +4478,13 @@ impl Core {
     fn restore_committed_workers(&self, app: &App) {
         app.reconcile_managed_workers_for_text(&self.original);
     }
-    fn publish(&mut self, app: &App, mut cfg: Config) {
-        cfg.set_runtime_config(&app.file);
+    fn publish(&mut self, app: &App, cfg: Config) {
         self.pending_probes.clear();
         self.probe_overlay.clear();
+        self.publish_config(app, cfg);
+    }
+    fn publish_config(&mut self, app: &App, mut cfg: Config) {
+        cfg.set_runtime_config(&app.file);
         app.reconcile_managed_workers_for_document(&cfg.doc);
         *app.config.write().unwrap() = Arc::new(cfg);
         self.advance_settings_revision(1);
@@ -4193,11 +4493,417 @@ impl Core {
     }
 }
 
+// Only newly introduced slots and newly used bindings require materialization.
+// An unused, unresolved slot already on disk is not part of an ordinary edit.
+fn required_immediate_relay_bindings(
+    before: &Value,
+    after: &Value,
+) -> Vec<(String, providers::ProviderKeyRecord)> {
+    let mut required = Vec::new();
+    for (provider_name, provider) in after["providers"].as_object().into_iter().flatten() {
+        for key in providers::provider_key_records(provider_name, provider) {
+            if key.source["kind"] != "relay" || !key.value.trim().is_empty() {
+                continue;
+            }
+            let previous = before["providers"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(name, _)| {
+                    *name == provider_name || after["providers"].get(*name).is_none()
+                })
+                .find_map(|(name, provider)| {
+                    providers::provider_key_records(name, provider)
+                        .into_iter()
+                        .find(|old| old.id == key.id && old.source == key.source)
+                        .map(|old| (name, old))
+                });
+            let affected = previous.is_none_or(|(name, old)| {
+                let previous_uses = immediate_relay_binding_uses(before, name, &old);
+                immediate_relay_binding_uses(after, provider_name, &key)
+                    .iter()
+                    .any(|(id, enabled)| {
+                        previous_uses
+                            .get(id)
+                            .is_none_or(|was_enabled| *enabled && !was_enabled)
+                    })
+            });
+            if affected {
+                required.push((provider_name.clone(), key));
+            }
+        }
+    }
+    required
+}
+
+fn immediate_relay_binding_uses(
+    doc: &Value,
+    provider_name: &str,
+    key: &providers::ProviderKeyRecord,
+) -> BTreeMap<String, bool> {
+    let records = providers::provider_key_records(provider_name, &doc["providers"][provider_name]);
+    doc["model_list"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter_map(|(index, row)| {
+            let info = &row["model_info"];
+            if info["provider"] != provider_name || providers::unbound_model(info) {
+                return None;
+            }
+            let id = providers::scalar_string(&info["x-young-router-provider-key-id"]);
+            let name = providers::scalar_string(&info["api_key_name"]);
+            let selected = records
+                .iter()
+                .find(|record| !id.trim().is_empty() && record.id == id.trim())
+                .or_else(|| {
+                    records
+                        .iter()
+                        .find(|record| !name.trim().is_empty() && record.name == name.trim())
+                })?;
+            if selected.id != key.id || selected.source != key.source {
+                return None;
+            }
+            let id = providers::scalar_string(&info["id"]);
+            let id = if id.trim().is_empty() {
+                format!("route-{index}")
+            } else {
+                id.trim().to_owned()
+            };
+            Some((
+                id,
+                doc["providers"][provider_name]["enabled"] != false
+                    && info["x-young-router-model-enabled"] != false
+                    && row["enabled"] != false,
+            ))
+        })
+        .collect()
+}
+
+fn materialize_immediate_relay_bindings(
+    doc: &mut Value,
+    required: &[(String, providers::ProviderKeyRecord)],
+    credentials: &std::collections::HashMap<(String, String), String>,
+) -> Result<(), Failure> {
+    let failure = (
+        "relay_binding_failed",
+        "A linked relay binding could not be resolved locally",
+    );
+    for (provider_name, key) in required {
+        let provider = &mut doc["providers"][provider_name];
+        let mut selected = provider.clone();
+        let slots = selected["x-young-router-relay-keys"]["slots"]
+            .as_array_mut()
+            .ok_or(failure)?;
+        slots.retain(|slot| slot["id"] == key.id || slot["api_key_name"] == key.name);
+        if slots.len() != 1 {
+            return Err(failure);
+        }
+        let mut candidate = json!({"providers": {provider_name: selected}});
+        providers::materialize_relay_bindings(&mut candidate, credentials, true)
+            .map_err(|_| failure)?;
+        let mut selected = candidate["providers"][provider_name].take();
+        provider["api_keys"] = selected["api_keys"].take();
+        provider["api_key"] = selected["api_key"].take();
+        let updated = selected["x-young-router-relay-keys"]["slots"][0].take();
+        let slot = provider["x-young-router-relay-keys"]["slots"]
+            .as_array_mut()
+            .and_then(|slots| {
+                slots
+                    .iter_mut()
+                    .find(|slot| slot["id"] == key.id || slot["api_key_name"] == key.name)
+            })
+            .ok_or(failure)?;
+        *slot = updated;
+    }
+    Ok(())
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ProviderEditJournalFile {
+    path: std::path::PathBuf,
+    baseline: Option<Vec<u8>>,
+    next: Option<Vec<u8>>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ProviderEditJournal {
+    version: u8,
+    files: Vec<ProviderEditJournalFile>,
+}
+
+impl ProviderEditJournal {
+    fn path(config: &std::path::Path) -> Result<std::path::PathBuf, Failure> {
+        std::path::absolute(config)
+            .map(|path| path.with_extension("provider-edit.json"))
+            .map_err(|_| IO)
+    }
+
+    fn begin(config: &std::path::Path, files: &[ProviderEditFile]) -> Result<Self, Failure> {
+        use std::io::Write;
+        let journal = Self {
+            version: 1,
+            files: files
+                .iter()
+                .map(|file| {
+                    Ok(ProviderEditJournalFile {
+                        path: std::path::absolute(&file.path).map_err(|_| IO)?,
+                        baseline: file.baseline.clone(),
+                        next: file.next.clone(),
+                    })
+                })
+                .collect::<Result<_, Failure>>()?,
+        };
+        journal.validate(config)?;
+        let path = Self::path(config)?;
+        let parent = path.parent().ok_or(IO)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(|_| IO)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            temporary
+                .as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|_| IO)?;
+        }
+        serde_json::to_writer(&mut temporary, &journal).map_err(|_| IO)?;
+        temporary.flush().map_err(|_| IO)?;
+        temporary.as_file().sync_all().map_err(|_| IO)?;
+        // Never replace an unresolved transaction, including an interrupted
+        // recovery. Both snapshots are private and durable before any removal.
+        temporary.persist_noclobber(&path).map_err(|_| IO)?;
+        fs::File::open(parent)
+            .and_then(|directory| directory.sync_all())
+            .map_err(|_| IO)?;
+        Ok(journal)
+    }
+
+    fn validate(&self, config: &std::path::Path) -> Result<(), Failure> {
+        let config = std::path::absolute(config).map_err(|_| IO)?;
+        let side = config.with_extension("disabled-models.yaml");
+        let journal = Self::path(&config)?;
+        if self.version != 1 || !(2..=3).contains(&self.files.len()) {
+            return Err(IO);
+        }
+        let main = self.files.last().ok_or(IO)?;
+        if self.files[0].path != side
+            || main.path != config
+            || main.baseline.is_none()
+            || main.next.is_none()
+            || self.files.iter().enumerate().any(|(index, file)| {
+                !file.path.is_absolute()
+                    || file.path == journal
+                    || self.files[..index]
+                        .iter()
+                        .any(|previous| previous.path == file.path)
+            })
+        {
+            return Err(IO);
+        }
+        Ok(())
+    }
+
+    fn finish(config: &std::path::Path) -> Result<(), Failure> {
+        let path = Self::path(config)?;
+        fs::remove_file(&path).map_err(|_| IO)?;
+        if let Some(parent) = path.parent() {
+            let _ = fs::File::open(parent).and_then(|directory| directory.sync_all());
+        }
+        Ok(())
+    }
+
+    fn recover(config: &std::path::Path) -> Result<(), Failure> {
+        let Some(bytes) = regular_file_bytes(&Self::path(config)?).map_err(|_| IO)? else {
+            return Ok(());
+        };
+        let journal: Self = serde_json::from_slice(&bytes).map_err(|_| IO)?;
+        journal.validate(config)?;
+        let main = journal.files.last().ok_or(IO)?;
+        let current = regular_file_bytes(&main.path).map_err(|_| IO)?;
+        let committed = if current == main.next && main.next != main.baseline {
+            true
+        } else if current == main.baseline {
+            false
+        } else {
+            // An external writer owns these bytes. Keep the recovery record
+            // rather than replacing that edit with either historical version.
+            return Err(CONFLICT);
+        };
+        let mut failure = None;
+        for file in journal.files[..journal.files.len() - 1].iter().rev() {
+            let restored = (|| {
+                let current = regular_file_bytes(&file.path).map_err(|_| IO)?;
+                let target = if committed {
+                    &file.next
+                } else {
+                    &file.baseline
+                };
+                if &current == target {
+                    return Ok(());
+                }
+                if current != file.baseline && current != file.next {
+                    return Err(CONFLICT);
+                }
+                ProviderEditFile::prepare(file.path.clone(), current.as_deref(), target.as_deref())?
+                    .commit()
+            })();
+            if let Err(error) = restored {
+                // Restore every safe destination even if another was edited
+                // externally. Keep the journal until recovery fully succeeds.
+                failure.get_or_insert(error);
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        Self::finish(config)
+    }
+}
+
+// Prepared replacements keep both versions on the destination filesystem, so
+// rollback does not depend on allocating or writing another temporary file
+// after a later destination has failed. Never replace an intervening external
+// edit while rolling back our own bytes.
+struct ProviderEditFile {
+    path: std::path::PathBuf,
+    baseline: Option<Vec<u8>>,
+    next: Option<Vec<u8>>,
+    staged: Option<tempfile::NamedTempFile>,
+    previous: Option<tempfile::NamedTempFile>,
+    committed: bool,
+}
+
+impl ProviderEditFile {
+    fn prepare(
+        path: std::path::PathBuf,
+        baseline: Option<&[u8]>,
+        next: Option<&[u8]>,
+    ) -> Result<Self, Failure> {
+        let mut file = Self {
+            path,
+            baseline: baseline.map(<[u8]>::to_vec),
+            next: next.map(<[u8]>::to_vec),
+            staged: None,
+            previous: None,
+            committed: false,
+        };
+        file.check_baseline()?;
+        if baseline != next {
+            file.staged = next.map(|bytes| file.prepare_bytes(bytes)).transpose()?;
+            file.previous = baseline
+                .map(|bytes| file.prepare_bytes(bytes))
+                .transpose()?;
+        }
+        Ok(file)
+    }
+
+    fn prepare_bytes(&self, bytes: &[u8]) -> Result<tempfile::NamedTempFile, Failure> {
+        use std::io::Write;
+        let parent = self.path.parent().ok_or(IO)?;
+        crate::runtime_store::create_private_dir(parent).map_err(|_| IO)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(parent).map_err(|_| IO)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            temporary
+                .as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|_| IO)?;
+        }
+        temporary.write_all(bytes).map_err(|_| IO)?;
+        temporary.as_file().sync_all().map_err(|_| IO)?;
+        Ok(temporary)
+    }
+
+    fn check_baseline(&self) -> Result<(), Failure> {
+        if regular_file_bytes(&self.path).map_err(|_| IO)? == self.baseline {
+            Ok(())
+        } else {
+            Err(CONFLICT)
+        }
+    }
+
+    fn commit(&mut self) -> Result<(), Failure> {
+        self.check_baseline()?;
+        if self.baseline == self.next {
+            return Ok(());
+        }
+        if let Some(temporary) = self.staged.take() {
+            temporary.persist(&self.path).map_err(|_| IO)?;
+        } else {
+            fs::remove_file(&self.path).map_err(|_| IO)?;
+        }
+        self.committed = true;
+        self.sync_parent();
+        Ok(())
+    }
+
+    fn commit_all(config: &std::path::Path, files: &mut [Self]) -> Result<(), Failure> {
+        for file in files.iter() {
+            file.check_baseline()?;
+        }
+        ProviderEditJournal::begin(config, files)?;
+        let committed = (|| {
+            for file in files.iter_mut() {
+                file.commit()?;
+            }
+            ProviderEditJournal::finish(config)
+        })();
+        if let Err(error) = committed {
+            let rollback = Self::rollback_all(files);
+            if rollback.is_ok() {
+                let _ = ProviderEditJournal::finish(config);
+            }
+            return Err(rollback.err().unwrap_or(error));
+        }
+        Ok(())
+    }
+
+    fn rollback_all(files: &mut [Self]) -> Result<(), Failure> {
+        let mut failure = None;
+        for file in files.iter_mut().rev() {
+            if let Err(error) = file.rollback() {
+                // A conflict on one destination must not prevent restoring the
+                // other files that still contain exactly our committed bytes.
+                failure.get_or_insert(error);
+            }
+        }
+        failure.map_or(Ok(()), Err)
+    }
+
+    fn rollback(&mut self) -> Result<(), Failure> {
+        if !self.committed {
+            return Ok(());
+        }
+        if regular_file_bytes(&self.path).map_err(|_| IO)? != self.next {
+            return Err(CONFLICT);
+        }
+        if let Some(temporary) = self.previous.take() {
+            temporary.persist(&self.path).map_err(|_| IO)?;
+        } else {
+            fs::remove_file(&self.path).map_err(|_| IO)?;
+        }
+        self.committed = false;
+        self.sync_parent();
+        Ok(())
+    }
+
+    fn sync_parent(&self) {
+        if let Some(parent) = self.path.parent() {
+            let _ = fs::File::open(parent).and_then(|directory| directory.sync_all());
+        }
+    }
+}
+
 pub(crate) fn revision_covers(revision: Option<u64>, current: u64, settings_revision: u64) -> bool {
     revision == Some(current)
         || revision.is_some_and(|revision| revision >= settings_revision && revision <= current)
 }
 pub fn read_disabled(path: &std::path::Path) -> Result<Option<String>, Failure> {
+    // Startup calls this before Core loads its metadata or starts serving. The
+    // main document is unchanged by recovery; only its companion files move.
+    ProviderEditJournal::recover(path)?;
     let path = path.with_extension("disabled-models.yaml");
     if path.is_symlink() {
         return Err(IO);
@@ -4236,6 +4942,381 @@ pub fn validate_disabled(raw: Option<&str>) -> Result<(), Failure> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_edit_rollback_attempts_all_safe_restorations_after_a_failure() {
+        for unreadable in [false, true] {
+            let root = tempfile::tempdir().unwrap();
+            let mut files: Vec<_> = (0..3)
+                .map(|index| {
+                    let path = root.path().join(index.to_string());
+                    fs::write(&path, b"before").unwrap();
+                    ProviderEditFile::prepare(path, Some(b"before"), Some(b"after")).unwrap()
+                })
+                .collect();
+            for file in &mut files {
+                file.commit().unwrap();
+            }
+            if unreadable {
+                fs::remove_file(&files[1].path).unwrap();
+                fs::create_dir(&files[1].path).unwrap();
+            } else {
+                fs::write(&files[1].path, b"external edit").unwrap();
+            }
+            let error = ProviderEditFile::rollback_all(&mut files).unwrap_err();
+            assert_eq!(error, if unreadable { IO } else { CONFLICT });
+            assert_eq!(fs::read(&files[0].path).unwrap(), b"before");
+            assert_eq!(fs::read(&files[2].path).unwrap(), b"before");
+            assert!(!files[0].committed);
+            assert!(!files[2].committed);
+            if unreadable {
+                assert!(files[1].path.is_dir());
+            } else {
+                assert_eq!(fs::read(&files[1].path).unwrap(), b"external edit");
+            }
+        }
+    }
+
+    #[test]
+    fn provider_edit_interruption_child() {
+        let Some(root) = std::env::var_os("YOUNG_ROUTER_PROVIDER_EDIT_TEST_ROOT") else {
+            return;
+        };
+        let root = std::path::PathBuf::from(root);
+        let config = root.join("router.yaml");
+        let side = config.with_extension("disabled-models.yaml");
+        let original = fs::read_to_string(&config).unwrap();
+        let disabled = read_disabled(&config).unwrap();
+        let core = Core::new(original.clone(), disabled.clone());
+        let mut doc = core.projected().unwrap();
+        providers::dispatch(
+            &mut doc,
+            &json!({"type":"model.patch","payload":{
+                "provider_id":"Demo","model_id":"abcdef01","changes":{"enabled":true}
+            }}),
+            None,
+        )
+        .unwrap();
+        let (raw, next_disabled) = core.render_projected(doc).unwrap();
+        assert!(next_disabled.is_none());
+        let metadata = root.join("core-state.json");
+        let mut files = vec![
+            ProviderEditFile::prepare(side, disabled.as_deref().map(str::as_bytes), None).unwrap(),
+            ProviderEditFile::prepare(
+                metadata,
+                Some(br#"{"version":1,"revision":0}"#),
+                Some(br#"{"version":1,"revision":1}"#),
+            )
+            .unwrap(),
+            ProviderEditFile::prepare(
+                config.clone(),
+                Some(original.as_bytes()),
+                Some(raw.as_bytes()),
+            )
+            .unwrap(),
+        ];
+        let interrupt: usize = std::env::var("YOUNG_ROUTER_PROVIDER_EDIT_TEST_STEP")
+            .unwrap()
+            .parse()
+            .unwrap();
+        ProviderEditJournal::begin(&config, &files).unwrap();
+        if interrupt == 0 {
+            std::process::exit(77);
+        }
+        for (index, file) in files.iter_mut().enumerate() {
+            file.commit().unwrap();
+            if interrupt == index + 1 {
+                std::process::exit(77);
+            }
+        }
+        ProviderEditJournal::finish(&config).unwrap();
+        std::process::exit(77);
+    }
+
+    #[test]
+    fn interrupted_provider_edits_recover_disabled_routes_and_metadata() {
+        for step in 0..=4 {
+            let root = tempfile::tempdir().unwrap();
+            let config = root.path().join("router.yaml");
+            fs::write(&config, "providers:\n  Demo:\n    api_base: http://127.0.0.1:9/v1\n    api_keys: [{name: Main, value: fixture}]\nmodel_list: []\n").unwrap();
+            fs::write(
+                config.with_extension("disabled-models.yaml"),
+                r#"disabled_model_list:
+  - model_name: Public
+    litellm_params: {model: openai/actual}
+    model_info: {id: abcdef01, provider: Demo, api_key_name: Main}
+"#,
+            )
+            .unwrap();
+            fs::write(
+                root.path().join("core-state.json"),
+                br#"{"version":1,"revision":0}"#,
+            )
+            .unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "core::tests::provider_edit_interruption_child",
+                    "--nocapture",
+                ])
+                .env("YOUNG_ROUTER_PROVIDER_EDIT_TEST_ROOT", root.path())
+                .env("YOUNG_ROUTER_PROVIDER_EDIT_TEST_STEP", step.to_string())
+                .stdout(std::process::Stdio::null())
+                .status()
+                .unwrap();
+            assert_eq!(status.code(), Some(77), "step {step}");
+            let before = fs::read_to_string(&config).unwrap();
+            let disabled = read_disabled(&config).unwrap();
+            assert_eq!(fs::read_to_string(&config).unwrap(), before);
+            let core = Core::new(before.clone(), disabled);
+            assert_eq!(
+                core.projected().unwrap()["model_list"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1,
+                "step {step}"
+            );
+            assert_eq!(
+                Config::parse(&before).unwrap().routes.len(),
+                usize::from(step >= 3)
+            );
+            let metadata: Value =
+                serde_json::from_slice(&fs::read(root.path().join("core-state.json")).unwrap())
+                    .unwrap();
+            assert_eq!(metadata["revision"], u64::from(step >= 3));
+            assert!(!ProviderEditJournal::path(&config).unwrap().exists());
+            assert_eq!(read_disabled(&config).unwrap(), core.disabled);
+        }
+    }
+
+    #[test]
+    fn probe_invalidation_preserves_derived_labels_but_rejects_changed_inputs() {
+        let baseline = json!({
+            "general_settings":{"master_key":"fixture"},
+            "providers":{"fixture":{"api_base":"http://127.0.0.1:9/v1",
+                "api_keys":[{"name":"Main","value":"fixture-key"}]}},
+            "model_list":[
+                {"model_name":"Public","litellm_params":{"model":"openai/actual"},
+                    "model_info":{"id":"abcdef01","provider":"fixture","api_key_name":"Main","max_input_tokens":32768}},
+                {"model_name":"Public","litellm_params":{"model":"openai/actual"},
+                    "model_info":{"id":"abcdef02","provider":"fixture","api_key_name":"Main","max_input_tokens":16384}}
+            ]
+        });
+        for (pointer, value) in [
+            (
+                "/providers/fixture/api_base",
+                json!("http://127.0.0.1:8/v1"),
+            ),
+            (
+                "/providers/fixture/api_keys/0/value",
+                json!("fixture-new-key"),
+            ),
+            ("/providers/fixture/enabled", json!(false)),
+            (
+                "/model_list/0/litellm_params/model",
+                json!("openai/changed"),
+            ),
+            (
+                "/model_list/0/litellm_params/mode",
+                json!("image_generation"),
+            ),
+            ("/model_list/0/model_name", json!("Renamed")),
+            ("/model_list/0/model_info/id", json!("abcdef03")),
+            (
+                "/model_list/0/model_info/upstream_url_surface",
+                json!("openai/responses"),
+            ),
+            (
+                "/model_list/0/model_info/upstream_protocol_mode",
+                json!("fixed"),
+            ),
+            (
+                "/model_list/0/model_info/reference_fingerprint",
+                json!({"model":"actual","values":{}}),
+            ),
+            (
+                "/model_list/0/model_info/precision_reference",
+                json!({"fingerprint":{"cells":{"fixture":1}}}),
+            ),
+            ("/model_list/0/model_info/max_input_tokens", json!(65536)),
+            ("/model_list/1/model_info/max_input_tokens", json!(8192)),
+        ] {
+            let mut core = Core::new(serde_yaml::to_string(&baseline).unwrap(), None);
+            let complete = core.begin_probe("abcdef01");
+            let result = json!({"available":true,"detail":"fixture-completed"});
+            assert_eq!(core.finish_probe("abcdef01", complete, &result), Ok(true));
+            let pending = core.begin_probe("abcdef01");
+            let mut normalized = baseline.clone();
+            providers::rebuild_route_keys(&mut normalized);
+            let config = Config::parse(&serde_yaml::to_string(&normalized).unwrap()).unwrap();
+            core.invalidate_probes(&config);
+            assert!(
+                core.probe_current("abcdef01", pending),
+                "normalization before {pointer}"
+            );
+            assert_eq!(core.probe_overlay.get("abcdef01"), Some(&result));
+            // Set a new field as well as replacing existing fields without
+            // normalizing any unrelated model metadata for this test.
+            let (parent, field) = pointer.rsplit_once('/').unwrap();
+            normalized.pointer_mut(parent).unwrap()[field] = value;
+            let config = Config::parse(&serde_yaml::to_string(&normalized).unwrap()).unwrap();
+            core.invalidate_probes(&config);
+            assert!(!core.probe_current("abcdef01", pending), "{pointer}");
+            assert!(!core.probe_overlay.contains_key("abcdef01"), "{pointer}");
+        }
+    }
+
+    #[test]
+    fn a_legacy_route_key_that_changes_the_resolved_endpoint_invalidates_the_probe() {
+        let mut document = json!({
+            "general_settings":{"master_key":"fixture"},"providers":{},
+            "model_list":[{"model_name":"Public","litellm_params":{"model":"openai/actual"},
+                "model_info":{"id":"abcdef01","route_key":"host=os.environ"}}]
+        });
+        let mut core = Core::new(serde_yaml::to_string(&document).unwrap(), None);
+        assert!(core.probe_config().unwrap().routes[0].base.is_empty());
+        let pending = core.begin_probe("abcdef01");
+        providers::rebuild_route_keys(&mut document);
+        let config = Config::parse(&serde_yaml::to_string(&document).unwrap()).unwrap();
+        assert!(!config.routes[0].base.is_empty());
+        core.invalidate_probes(&config);
+        assert!(!core.probe_current("abcdef01", pending));
+    }
+
+    #[test]
+    fn pending_wizard_credentials_expire_without_becoming_a_provider_draft() {
+        let mut core = Core::new("providers: {}\nmodel_list: []\n".into(), None);
+        for (session, token) in [("owner", "wizard-fixture"), ("other", "other-wizard")] {
+            core.pending_provider_keys.push(PendingProviderKey {
+                token: token.into(),
+                session: session.into(),
+                values: vec![("Main".into(), "fixture".into())],
+                expires_at: std::time::Instant::now() + PENDING_PROVIDER_KEY_TTL,
+            });
+        }
+        assert!(core.require_clean_provider_edit().is_ok());
+        assert!(!core.domain_dirty("providers_models"));
+        assert_eq!(
+            core.pending_provider_credential("owner", "wizard-fixture", Some("Main"))
+                .unwrap()
+                .as_deref(),
+            Some("fixture")
+        );
+        assert_eq!(
+            core.pending_provider_credential("other", "wizard-fixture", Some("Main")),
+            Err(SECRET_INVALID)
+        );
+        assert_eq!(
+            core.pending_provider_create_value("other", "wizard-fixture"),
+            Err(SECRET_INVALID)
+        );
+        assert_eq!(
+            core.discard_pending_provider_key("other", "wizard-fixture"),
+            Err(SECRET_INVALID)
+        );
+        assert_eq!(core.pending_provider_keys.len(), 2);
+        core.pending_provider_keys[0].expires_at = std::time::Instant::now();
+        assert!(
+            core.pending_provider_credential("owner", "wizard-fixture", Some("Main"))
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            core.pending_provider_create_value("owner", "wizard-fixture")
+                .unwrap()
+                .is_none()
+        );
+        core.expire_pending_provider_keys();
+        assert_eq!(core.pending_provider_keys.len(), 1);
+        assert_eq!(
+            core.pending_provider_create_value("other", "other-wizard")
+                .unwrap()
+                .as_deref(),
+            Some("fixture")
+        );
+        assert_eq!(
+            PENDING_PROVIDER_KEY_TTL,
+            std::time::Duration::from_secs(600)
+        );
+        for (action, expected) in [
+            (
+                json!({"payload":{"pending_api_key":"wizard-fixture"}}),
+                Ok(Some("wizard-fixture".into())),
+            ),
+            (
+                json!({"payload":{"provider":{"pending_api_key":"wizard-fixture"}}}),
+                Ok(Some("wizard-fixture".into())),
+            ),
+            (json!({"payload":{}}), Ok(None)),
+            (
+                json!({"payload":{"pending_api_key":""}}),
+                Err(("domain_error", "The staged API key is unavailable")),
+            ),
+            (
+                json!({"payload":{"pending_api_key":null}}),
+                Err(("domain_error", "The staged API key is unavailable")),
+            ),
+        ] {
+            assert_eq!(pending_provider_token(&action), expected);
+        }
+        core.discard_session("owner");
+        assert_eq!(core.pending_provider_keys.len(), 1);
+        core.discard_session("other");
+        assert!(core.pending_provider_keys.is_empty());
+        assert!(core.require_clean_provider_edit().is_ok());
+    }
+
+    #[test]
+    fn immediate_materialization_resolves_only_a_newly_used_slot() {
+        let before = json!({
+            "providers":{"Relay":{"api_base":"http://127.0.0.1:9/v1","api_keys":[{"name":"Main","value":"fixture-main"}],
+                "x-young-router-relay-keys":{"version":1,"slots":[
+                    {"id":"chosen","api_key_name":"Chosen","source":{"kind":"relay","station_id":"station","account_id":"account","resource_id":"newapi-21"}},
+                    {"id":"unused","api_key_name":"Unused","source":{"kind":"relay","station_id":"station","account_id":"account","resource_id":"newapi-22"}}
+                ]}}},
+            "model_list":[{"model_name":"Public","litellm_params":{"model":"openai/actual"},"model_info":{"id":"abcdef01","provider":"Relay","api_key_name":"Main"}}]
+        });
+        assert!(required_immediate_relay_bindings(&before, &before).is_empty());
+        let mut after = before.clone();
+        after["model_list"][0]["model_info"]["api_key_name"] = "Chosen".into();
+        after["model_list"][0]["model_info"]["x-young-router-provider-key-id"] = "chosen".into();
+        let required = required_immediate_relay_bindings(&before, &after);
+        assert_eq!(required.len(), 1);
+        assert_eq!(required[0].1.id, "chosen");
+        let unresolved = after.clone();
+        assert!(
+            materialize_immediate_relay_bindings(&mut after, &required, &Default::default())
+                .is_err()
+        );
+        assert_eq!(after, unresolved);
+        let credentials = std::collections::HashMap::from([
+            (
+                ("account".into(), "newapi-21".into()),
+                "fixture-chosen".into(),
+            ),
+            (
+                ("account".into(), "newapi-22".into()),
+                "fixture-unused".into(),
+            ),
+        ]);
+        materialize_immediate_relay_bindings(&mut after, &required, &credentials).unwrap();
+        let records = providers::provider_key_records("Relay", &after["providers"]["Relay"]);
+        assert!(
+            records
+                .iter()
+                .any(|key| key.id == "chosen" && key.value == "fixture-chosen")
+        );
+        assert!(
+            records
+                .iter()
+                .any(|key| key.id == "unused" && key.value.is_empty())
+        );
+        assert_eq!(
+            after["providers"]["Relay"]["x-young-router-relay-keys"],
+            before["providers"]["Relay"]["x-young-router-relay-keys"]
+        );
+    }
 
     #[test]
     fn cached_snapshot_tracks_head_and_returns_an_isolated_value() {

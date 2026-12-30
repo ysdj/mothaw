@@ -4,12 +4,29 @@ build = "../build.rs"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
+
+# Standalone UI tests do not inherit the desktop crate's debug profile.
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "packed"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
+
 [lib]
 crate-type = ["rlib", "cdylib"]
 [dependencies]
 chrono = "0.4"
 image = { version = "0.25", default-features = false, features = ["png"] }
 serde_json = "1"
+regex = "1.13"
+globset = "0.4"
+pest = "2"
+pest_derive = "2"
+rhai = { version = "1", features = ["sync"] }
 toml = "0.9"
 base64 = "0.22"
 rfd = "0.15"

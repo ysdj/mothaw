@@ -387,7 +387,7 @@ model_list:
     litellm_params: {model: openai/managed, api_base: os.environ/YR_MANAGED_WORKER}
 "#;
     fs::write(&config, source).unwrap();
-    let mut command = Command::new(env!("CARGO_BIN_EXE_young-router-rust"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_young-router"));
     command
         .arg("models")
         .arg("--config")

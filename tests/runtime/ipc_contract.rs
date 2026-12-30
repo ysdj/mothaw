@@ -210,6 +210,109 @@ async fn web_ui_requires_a_live_session_for_product_details_and_assets() {
 }
 
 #[tokio::test]
+async fn packed_ui_assets_negotiate_encoding_only_for_live_sessions() {
+    use std::io::Write;
+
+    let assets = tempfile::tempdir().unwrap();
+    let raw = (0..=255u8)
+        .cycle()
+        .take(256 * 1024 + 23)
+        .collect::<Vec<_>>();
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(&raw).unwrap();
+    let packed = encoder.finish().unwrap();
+    for name in ["young_router_ui_bg.wasm.gz", "NotoSansSC.ttf.gz"] {
+        fs::write(assets.path().join(name), &packed).unwrap();
+    }
+    let server = Server::start_with_env(
+        include_str!("../../config.example.yaml"),
+        &[(
+            "YOUNG_ROUTER_WEB_ASSETS".into(),
+            assets.path().display().to_string(),
+        )],
+    );
+    let url = format!("{}/ui/young_router_ui_bg.wasm", server.base);
+    let cookie = server.login_cookie().await;
+    let get = |url: &str| server.http.get(url).header("cookie", &cookie);
+    for (name, mime) in [
+        ("young_router_ui_bg.wasm", "application/wasm"),
+        ("NotoSansSC.ttf", "font/ttf"),
+    ] {
+        let asset = format!("{}/ui/{name}", server.base);
+        let anonymous = server
+            .http
+            .get(&asset)
+            .header("accept-encoding", "gzip")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(anonymous.status(), 404);
+        assert_eq!(anonymous.text().await.unwrap(), CORE_NOT_FOUND);
+        for (encoding, compressed) in [
+            ("gzip", true),
+            ("br, *;q=1", true),
+            ("identity", false),
+            ("gzip;q=0, *;q=1", false),
+        ] {
+            let response = get(&asset)
+                .header("accept-encoding", encoding)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let headers = response.headers();
+            assert_eq!(headers["content-type"], mime);
+            assert_eq!(headers["x-content-type-options"], "nosniff");
+            assert_eq!(headers["cache-control"], "no-store");
+            assert_eq!(headers["vary"], "Accept-Encoding");
+            if compressed {
+                assert_eq!(headers["content-encoding"], "gzip");
+                assert_eq!(response.content_length(), Some(packed.len() as u64));
+                assert!(response.bytes().await.unwrap().as_ref() == packed.as_slice());
+            } else {
+                assert!(!headers.contains_key("content-encoding"));
+                assert!(response.bytes().await.unwrap().as_ref() == raw.as_slice());
+            }
+        }
+        assert_eq!(
+            get(&format!("{asset}.gz")).send().await.unwrap().status(),
+            404
+        );
+    }
+    let raw_path = assets.path().join("young_router_ui_bg.wasm");
+    fs::write(&raw_path, b"newer").unwrap();
+    let response = get(&url)
+        .header("accept-encoding", "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.content_length(), Some(5));
+    assert!(!response.headers().contains_key("content-encoding"));
+    assert_eq!(response.bytes().await.unwrap(), "newer");
+    fs::remove_file(raw_path).unwrap();
+    let missing = get(&format!("{}/ui/young_router_ui.js", server.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing.status(), 404);
+    let logout = server
+        .http
+        .post(format!("{}/ipc/web/logout", server.base))
+        .header("cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout.status(), 200);
+    let expired = get(&url)
+        .header("accept-encoding", "gzip")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(expired.status(), 404);
+    assert_eq!(expired.text().await.unwrap(), CORE_NOT_FOUND);
+}
+
+#[tokio::test]
 async fn inline_ui_only_accepts_hex_cdn_revisions() {
     let valid = "0123456789abcdef0123456789abcdef01234567";
     for (value, expected) in [(valid, valid), ("</script>", ""), ("abcd", "")] {

@@ -1,5 +1,6 @@
 use crate::Api;
 use crate::SemiboldText;
+use crate::kit;
 use crate::theme::{SUCCESS, ThemeTokens, WARNING};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use eframe::egui::{self, RichText};
@@ -116,15 +117,15 @@ fn package_action_state(
         pending_import,
         pending_export,
         busy: other_busy || pending_inspect || pending_import || pending_export,
-        inspect_enabled: crate::providers::busy_action_enabled(
+        inspect_enabled: kit::busy_action_enabled(
             pending_inspect,
             other_busy || pending_import || pending_export,
         ),
-        import_enabled: crate::providers::busy_action_enabled(
+        import_enabled: kit::busy_action_enabled(
             pending_import,
             other_busy || pending_inspect || pending_export,
         ),
-        export_enabled: crate::providers::busy_action_enabled(
+        export_enabled: kit::busy_action_enabled(
             pending_export,
             other_busy || pending_inspect || pending_import,
         ),
@@ -154,10 +155,6 @@ fn warning(ui: &mut egui::Ui, text: &str) {
         .show(ui, |ui| {
             ui.add(egui::Label::new(RichText::new(text).size(13.).color(WARNING)).wrap());
         });
-}
-
-fn primary_button(ui: &mut egui::Ui, label: &str, enabled: bool, pending: bool) -> bool {
-    crate::providers::native_primary_button(ui, label, enabled, pending).clicked()
 }
 
 fn status_label(ui: &mut egui::Ui, status: &Status) {
@@ -217,20 +214,18 @@ impl SectionList<'_> {
                         .wrap(),
                     );
                     if self.change_file
-                        && crate::providers::native_compact_button_busy(
-                            ui,
-                            localized(self.english, "Choose another…", "重新选择…"),
-                            crate::providers::native_tight_button_width(
-                                ui,
-                                localized(self.english, "Choose another…", "重新选择…"),
-                            ),
-                            crate::providers::busy_action_enabled(
-                                self.change_busy,
-                                self.change_other_busy,
-                            ),
+                        && kit::Button::secondary(localized(
+                            self.english,
+                            "Choose another…",
+                            "重新选择…",
+                        ))
+                        .icon(&shadcn_egui::icons::lucide::FOLDER_OPEN)
+                        .enabled(kit::busy_action_enabled(
                             self.change_busy,
-                            13.,
-                        )
+                            self.change_other_busy,
+                        ))
+                        .busy(self.change_busy)
+                        .show(ui)
                         .clicked()
                         && !self.change_busy
                     {
@@ -250,14 +245,10 @@ impl SectionList<'_> {
                         } else {
                             localized(self.english, "Select all", "全选")
                         };
-                        if crate::providers::native_compact_button(
-                            ui,
-                            label,
-                            crate::providers::native_tight_button_width(ui, label),
-                            !self.selection_disabled && available_count > 0,
-                            13.,
-                        )
-                        .clicked()
+                        if kit::Button::secondary(label)
+                            .enabled(!self.selection_disabled && available_count > 0)
+                            .show(ui)
+                            .clicked()
                         {
                             for index in 0..SECTIONS.len() {
                                 self.selected[index] = !all && self.available[index];
@@ -553,44 +544,36 @@ impl Packages {
         } else {
             format!("导入会替换以下未保存的更改：{labels}")
         };
-        let mut cancel = false;
-        let mut confirm = false;
-        egui::Modal::new(egui::Id::new("package-import-confirm")).show(ui.ctx(), |ui| {
-            ui.set_max_width((ui.ctx().content_rect().width() - 48.).clamp(120., 420.));
-            ui.label(
-                egui::RichText::new(localized(en, "Import", "导入"))
-                    .size(crate::UI_FONT_SIZE)
-                    .semibold(),
-            );
-            ui.add_space(8.);
-            ui.label(message);
-            ui.add_space(12.);
-            ui.horizontal_wrapped(|ui| {
-                let cancel_label = localized(en, "Cancel", "取消");
-                if crate::providers::native_compact_button(
-                    ui,
-                    cancel_label,
-                    crate::providers::native_tight_button_width(ui, cancel_label),
-                    true,
-                    13.,
-                )
-                .clicked()
-                {
-                    cancel = true;
-                }
-                if crate::providers::native_primary_button(
-                    ui,
-                    localized(en, "Import selected", "导入所选项"),
-                    true,
-                    false,
-                )
-                .clicked()
-                {
-                    confirm = true;
-                }
+        let modal =
+            egui::Modal::new(egui::Id::new("package-import-confirm")).show(ui.ctx(), |ui| {
+                ui.set_max_width((ui.ctx().content_rect().width() - 48.).clamp(120., 420.));
+                ui.label(
+                    egui::RichText::new(localized(en, "Import", "导入"))
+                        .size(crate::UI_FONT_SIZE)
+                        .semibold(),
+                );
+                ui.add_space(8.);
+                ui.label(message);
+                ui.add_space(12.);
+                let cancel = kit::Button::secondary(localized(en, "Cancel", "取消"));
+                let replace =
+                    kit::Button::destructive(localized(en, "Replace and import", "覆盖并导入"));
+                let room = ui.available_width();
+                let half = (room - ui.spacing().item_spacing.x) * 0.5;
+                let width = if half >= cancel.measured_width(ui).max(replace.measured_width(ui)) {
+                    half
+                } else {
+                    room
+                };
+                ui.horizontal_wrapped(|ui| {
+                    let cancel = cancel.answer(ui, width).clicked();
+                    let confirm = replace.answer(ui, width).clicked();
+                    (cancel, confirm)
+                })
+                .inner
             });
-        });
-        if cancel {
+        let (cancel, confirm) = modal.inner;
+        if cancel || modal.should_close() {
             self.confirming = false;
         } else if confirm {
             let preview = self.preview.clone();
@@ -657,12 +640,13 @@ impl Packages {
                 }
                 .show(ui);
                 action_row(ui, |ui| {
-                    export_clicked = primary_button(
-                        ui,
-                        localized(en, "Export selected", "导出所选项"),
-                        export_enabled && selected_count > 0,
-                        pending_export_action,
-                    );
+                    export_clicked =
+                        kit::Button::primary(localized(en, "Export selected", "导出所选项"))
+                            .icon(&shadcn_egui::icons::lucide::DOWNLOAD)
+                            .enabled(export_enabled && selected_count > 0)
+                            .busy(pending_export_action)
+                            .show(ui)
+                            .clicked();
                     if let Some(status) = &status {
                         status_label(ui, status);
                     }
@@ -750,12 +734,16 @@ impl Packages {
                                 });
                             }
                             action_row(ui, |ui| {
-                                import_clicked = primary_button(
-                                    ui,
-                                    localized(en, "Import selected", "导入所选项"),
-                                    import_enabled && selected_count > 0,
-                                    pending_import_action,
-                                );
+                                import_clicked = kit::Button::primary(localized(
+                                    en,
+                                    "Import selected",
+                                    "导入所选项",
+                                ))
+                                .icon(&shadcn_egui::icons::lucide::UPLOAD)
+                                .enabled(import_enabled && selected_count > 0)
+                                .busy(pending_import_action)
+                                .show(ui)
+                                .clicked();
                                 if let Some(status) = &status {
                                     status_label(ui, status);
                                 }
@@ -873,19 +861,18 @@ fn help_slot(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     });
 }
 
-fn action_button_width(ui: &egui::Ui, label: &str) -> f32 {
-    crate::providers::native_tight_button_width(ui, label)
-}
-
 /// The chosen file slot: a read-only box that takes the row's leftover width,
 /// exactly like the value cell it stands in for.
 fn file_value_box(ui: &mut egui::Ui, text: &str, width: f32) {
-    let (rect, _) = ui.allocate_exact_size(egui::Vec2::new(width, 26.), egui::Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(
+        egui::Vec2::new(width, crate::form::INPUT_HEIGHT),
+        egui::Sense::hover(),
+    );
     ui.painter().add(egui::epaint::RectShape::new(
         rect,
-        4.,
+        kit::radius(ui.ctx(), shadcn_egui::style::Rung::Md),
         ui.tokens().background,
-        egui::Stroke::new(1.0_f32, ui.tokens().border),
+        egui::Stroke::new(kit::hairline(ui.ctx()), ui.tokens().border),
         egui::StrokeKind::Inside,
     ));
     let mut inner = ui.new_child(
@@ -937,23 +924,14 @@ fn import_intro(
                     );
                     ui.add_space(6.);
                 }
-                let choose = localized(en, "Choose file…", "选择文件…");
-                let choose_width = action_button_width(ui, choose) + 26.;
-                let reserved = choose_width + 6.;
-                let width = (ui.available_width() - reserved).max(60.);
+                let choose = kit::Button::secondary(localized(en, "Choose file…", "选择文件…"))
+                    .icon(&shadcn_egui::icons::lucide::FOLDER_OPEN)
+                    .enabled(choose_enabled)
+                    .busy(pending);
+                let width = (ui.available_width() - choose.measured_width(ui) - 6.).max(0.);
                 file_value_box(ui, localized(en, "No file selected", "未选择文件"), width);
                 ui.add_space(6.);
-                if crate::kit::command_button(
-                    ui,
-                    choose,
-                    Some(&shadcn_egui::icons::lucide::FOLDER_OPEN),
-                    choose_width,
-                    choose_enabled,
-                    pending,
-                )
-                .clicked()
-                    && !pending
-                {
+                if choose.show(ui).clicked() && !pending {
                     *changed_file = true;
                 }
             });
@@ -1014,6 +992,61 @@ mod tests {
                         },
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn replacing_a_draft_needs_an_explicit_decision_and_escape_cancels() {
+        for (language, label, width) in [
+            ("en", "Replace and import", 296.),
+            ("zh-Hans", "覆盖并导入", 640.),
+        ] {
+            let ctx = egui::Context::default();
+            crate::install_style(&ctx);
+            ctx.enable_accesskit();
+            let mut api = Api::new(ctx.clone(), "http://127.0.0.1:9".into(), None, None);
+            api.snapshot = json!({"language":language}).into();
+            let mut preview = preview(None);
+            preview.replaces_draft[0] = true;
+            let mut packages = Packages {
+                preview: Some(preview),
+                confirming: true,
+                ..Default::default()
+            };
+            for key in [None, Some(egui::Key::Enter), Some(egui::Key::Escape)] {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 600.),
+                    )),
+                    events: key
+                        .map(|key| egui::Event::Key {
+                            key,
+                            pressed: true,
+                            physical_key: None,
+                            repeat: false,
+                            modifiers: egui::Modifiers::NONE,
+                        })
+                        .into_iter()
+                        .collect(),
+                    ..Default::default()
+                };
+                let output = ctx.run_ui(input, |ui| packages.show_confirmation(ui, &mut api));
+                if key == Some(egui::Key::Enter) {
+                    let tree = output.platform_output.accesskit_update.unwrap();
+                    let (_, node) = tree
+                        .nodes
+                        .iter()
+                        .find(|(_, node)| node.label() == Some(label))
+                        .unwrap();
+                    let bounds = node.bounds().unwrap();
+                    assert!(bounds.x0 >= 0. && bounds.x1 <= f64::from(width));
+                    assert_eq!(bounds.y1 - bounds.y0, f64::from(kit::ANSWER_HEIGHT));
+                }
+                assert_eq!(packages.confirming, key != Some(egui::Key::Escape));
+                assert!(packages.pending.is_none());
+                assert_eq!(packages.import_view(), ImportView::Review);
             }
         }
     }

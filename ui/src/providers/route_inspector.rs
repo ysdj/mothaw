@@ -1,12 +1,13 @@
+use crate::kit;
 use crate::theme::ThemeTokens;
 use eframe::egui::{self, RichText, Vec2};
 
+use super::model_text::ModelTextKind;
 use super::probe::{self, ProbeKind};
 use super::routes::protocol_label;
 use super::{
-    Api, Providers, Value, json, model_rate, native_checkbox, native_field_label,
-    native_gray_button, native_help_button, native_input, native_picker, projection, rate_text,
-    text,
+    Api, Providers, Value, json, model_rate, native_checkbox, native_field_label, native_input,
+    native_picker, projection, rate_text, text,
 };
 impl Providers {
     pub(super) fn route_inspector(
@@ -144,8 +145,7 @@ impl Providers {
                         && !self.enabled_edits.contains_key(&enabled_key),
                 );
                 if enabled != was_enabled {
-                    let request = api.dispatch(
-                        "providers_models",
+                    let request = api.dispatch_live(
                         "model.patch",
                         json!({
                             "provider_id":provider_id,
@@ -232,8 +232,7 @@ impl Providers {
             {
                 let name = self.route_edit.name.trim().to_owned();
                 self.route_edit.name_base.clone_from(&name);
-                self.pending.push(api.dispatch(
-                    "providers_models",
+                self.pending.push(api.dispatch_live(
                     "model.patch",
                     json!({
                         "provider_id":provider_id,
@@ -314,8 +313,7 @@ impl Providers {
             } else {
                 json!(selected_mode)
             };
-            self.pending.push(api.dispatch(
-                "providers_models",
+            self.pending.push(api.dispatch_live(
                 "model.patch",
                 json!({
                     "provider_id":provider_id,
@@ -334,7 +332,7 @@ impl Providers {
                 english,
             );
             ui.allocate_ui_with_layout(
-                Vec2::new(ui.available_width(), 24.),
+                Vec2::new(ui.available_width(), kit::BUTTON_HEIGHT),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
                     native_field_label(
@@ -345,11 +343,13 @@ impl Providers {
                             "公开上下文"
                         },
                         label_width,
-                        24.,
+                        kit::BUTTON_HEIGHT,
                     );
-                    let room = (ui.available_width() - super::NATIVE_GRAY_BUTTON_WIDTH - 32.).max(1.);
-                    crate::kit::value_label(ui, declared_label, room, 24.);
-                    if native_gray_button(ui, if english { "Set" } else { "设置" }, true)
+                    let room = (ui.available_width() - super::INSPECTOR_ACTION_WIDTH - kit::TOOL_SIZE - 2. * ui.spacing().item_spacing.x).max(1.);
+                    kit::value_label(ui, declared_label, room, kit::BUTTON_HEIGHT);
+                    if kit::Button::secondary(if english { "Set" } else { "设置" })
+                        .width(super::INSPECTOR_ACTION_WIDTH)
+                        .show(ui)
                         .on_hover_text(if english {
                             "Change this model's context in the public model's own settings"
                         } else {
@@ -363,7 +363,7 @@ impl Providers {
                         self.public_return_model = id.to_owned();
                         self.open_routes = true;
                     }
-                    native_help_button(
+                    kit::help_button(
                         ui,
                         &format!(
                             "{}\n{}",
@@ -378,6 +378,7 @@ impl Providers {
                                 "未设置公开上下文时，将使用本应用为该模型解析出的窗口。"
                             }
                         ),
+                        english,
                     );
                 },
             );
@@ -428,8 +429,7 @@ impl Providers {
                     },
                 );
                 if destination != provider_id {
-                    self.pending.push(api.dispatch(
-                        "providers_models",
+                    self.pending.push(api.dispatch_live(
                         "model.move_provider",
                         json!({
                             "provider_id":provider_id,
@@ -539,8 +539,7 @@ impl Providers {
                         && let Some(choice) = choices.iter().find(|choice| choice.0 == selected)
                     {
                         if selected.starts_with("account:") {
-                            self.pending.push(api.dispatch(
-                                "providers_models",
+                            self.pending.push(api.dispatch_live(
                                 "model.patch",
                                 json!({
                                     "provider_id":provider_id,
@@ -553,8 +552,7 @@ impl Providers {
                                 }),
                             ));
                         } else if selected == "" {
-                            self.pending.push(api.dispatch(
-                                "providers_models",
+                            self.pending.push(api.dispatch_live(
                                 "model.patch",
                                 json!({
                                     "provider_id":provider_id,
@@ -567,6 +565,9 @@ impl Providers {
                                 }),
                             ));
                         } else if choice.2.is_empty() && selected.starts_with("relay:") {
+                            // Selecting a remote credential is an explicit staged flow.
+                            // Apply acquires it outside Core and must never be triggered
+                            // implicitly by an unrelated main-page edit.
                             self.pending.push(api.dispatch(
                                 "providers_models",
                                 "model.select_relay_resource",
@@ -579,8 +580,7 @@ impl Providers {
                                 }),
                             ));
                         } else {
-                            self.pending.push(api.dispatch(
-                                "providers_models",
+                            self.pending.push(api.dispatch_live(
                                 "model.patch",
                                 json!({
                                     "provider_id":provider_id,
@@ -624,8 +624,7 @@ impl Providers {
             {
                 let upstream = self.route_edit.upstream.trim().to_owned();
                 self.route_edit.upstream_base.clone_from(&upstream);
-                self.pending.push(api.dispatch(
-                    "providers_models",
+                self.pending.push(api.dispatch_live(
                     "model.patch",
                     json!({
                         "provider_id":provider_id,
@@ -636,6 +635,22 @@ impl Providers {
             }
         });
         ui.add_space(2.);
+
+        self.route_edit.remark.row(
+            ui,
+            ModelTextKind::Remark,
+            text(&model["remark"]),
+            label_width,
+            english,
+            !controls_busy,
+        );
+        self.route_edit.remark.show(
+            ui.ctx(),
+            api,
+            ModelTextKind::Remark,
+            json!({"provider_id": provider_id, "model_id": id}),
+        );
+        ui.add_space(4.);
 
         if let Some(tokens) = model["upstream_context_window"].as_u64() {
             ui.allocate_ui_with_layout(
@@ -685,8 +700,7 @@ impl Providers {
                         Ok(order) if order.is_finite() => {
                             self.route_edit.order_base = self.route_edit.order.trim().to_owned();
                             self.route_edit.error = None;
-                            self.pending.push(api.dispatch(
-                                "providers_models",
+                            self.pending.push(api.dispatch_live(
                                 "model.patch",
                                 json!({
                                     "provider_id":provider_id,
@@ -738,8 +752,7 @@ impl Providers {
                                 "order":manual,
                             })
                         };
-                        self.pending.push(api.dispatch(
-                            "providers_models",
+                        self.pending.push(api.dispatch_live(
                             "model.patch",
                             json!({
                                 "provider_id":provider_id,
@@ -790,8 +803,7 @@ impl Providers {
                     let raw = self.route_edit.concurrency.trim();
                     if raw.is_empty() {
                         self.route_edit.concurrency_base.clear();
-                        self.pending.push(api.dispatch(
-                            "providers_models",
+                        self.pending.push(api.dispatch_live(
                             "model.patch",
                             json!({
                                 "provider_id":provider_id,
@@ -805,8 +817,7 @@ impl Providers {
                                 self.route_edit
                                     .concurrency_base
                                     .clone_from(&value.to_string());
-                                self.pending.push(api.dispatch(
-                                    "providers_models",
+                                self.pending.push(api.dispatch_live(
                                     "model.patch",
                                     json!({
                                         "provider_id":provider_id,
@@ -840,13 +851,14 @@ impl Providers {
                     },
                     true,
                 );
-                native_help_button(
+                kit::help_button(
                     ui,
                     if english {
                         "Inherit the global concurrency limit"
                     } else {
                         "继承全局并发上限"
                     },
+                    english,
                 );
                 if follow != was_follow {
                     let changes = if follow {
@@ -858,8 +870,7 @@ impl Providers {
                                 .unwrap_or(inherited_concurrency),
                         })
                     };
-                    self.pending.push(api.dispatch(
-                        "providers_models",
+                    self.pending.push(api.dispatch_live(
                         "model.patch",
                         json!({
                             "provider_id":provider_id,
@@ -958,8 +969,7 @@ impl Providers {
                         },
                     );
                     if selected != mode {
-                        self.pending.push(api.dispatch(
-                            "providers_models",
+                        self.pending.push(api.dispatch_live(
                             "model.patch",
                             json!({
                                 "provider_id":provider_id,
@@ -997,7 +1007,8 @@ impl Providers {
                         ui,
                         format!("route-protocol-surface:{id}"),
                         protocol_label(surface, english),
-                        (ui.available_width() - 26.).max(120.),
+                        (ui.available_width() - kit::TOOL_SIZE - ui.spacing().item_spacing.x)
+                            .max(120.),
                         |ui| {
                             for option in ["openai/responses", "openai/chat", "anthropic"] {
                                 ui.selectable_value(
@@ -1008,17 +1019,17 @@ impl Providers {
                             }
                         },
                     );
-                    native_help_button(
+                    kit::help_button(
                         ui,
                         if english {
                             "Choose the upstream protocol surface"
                         } else {
                             "选择上游接口协议"
                         },
+                        english,
                     );
                     if selected != surface {
-                        self.pending.push(api.dispatch(
-                            "providers_models",
+                        self.pending.push(api.dispatch_live(
                             "model.patch",
                             json!({
                                 "provider_id":provider_id,

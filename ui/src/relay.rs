@@ -308,19 +308,7 @@ impl Relay {
                     } else {
                         "取消登录"
                     };
-                    if crate::providers::native_action_button(
-                        ui,
-                        label,
-                        egui::vec2(
-                            crate::providers::native_tight_button_width(ui, label).max(72.),
-                            20.,
-                        ),
-                        true,
-                        false,
-                        crate::providers::NativeButtonKind::Secondary,
-                    )
-                    .clicked()
-                    {
+                    if crate::kit::Button::secondary(label).show(ui).clicked() {
                         cancel = true;
                     }
                 }
@@ -451,11 +439,12 @@ impl Relay {
         if self.mirror_next.is_some() && self.sign_in_active() {
             let modal = egui::Modal::new(egui::Id::new("relay-station-browser")).show(ctx, |ui| {
                 self.show_mirror(ui, api, english);
-                ui.button(if english {
+                crate::kit::Button::secondary(if english {
                     "Cancel sign-in"
                 } else {
                     "取消登录"
                 })
+                .show(ui)
                 .clicked()
             });
             if modal.inner || modal.should_close() {
@@ -492,6 +481,7 @@ impl Relay {
                 let stacked = available < row_width;
                 let preferred = if stacked { 380. } else { row_width };
                 ui.set_width(available.min(preferred));
+                let default_pressed = crate::kit::default_enter(ui);
                 ui.add(
                     egui::Label::new(
                         RichText::new(if english {
@@ -522,61 +512,25 @@ impl Relay {
                 };
                 ui.with_layout(layout, |ui| {
                     ui.spacing_mut().item_spacing = egui::Vec2::splat(spacing);
-                    if crate::providers::native_action_button(
-                        ui,
-                        if english {
-                            "Session Only"
-                        } else {
-                            "仅记住登录态"
-                        },
-                        egui::vec2(width, 28.),
-                        true,
-                        false,
-                        crate::providers::NativeButtonKind::Secondary,
-                    )
-                    .clicked()
+                    if crate::kit::Button::secondary(if english { "Session Only" } else { "仅记住登录态" }).answer(ui, width).clicked()
                     {
                         answer = Some(RememberChoice::SessionOnly);
                     }
-                    if crate::providers::native_action_button(
-                        ui,
-                        if english {
-                            "Remember Password"
-                        } else {
-                            "记住密码"
-                        },
-                        egui::vec2(width, 28.),
-                        true,
-                        false,
-                        crate::providers::NativeButtonKind::Primary,
-                    )
-                    .clicked()
+                    if crate::kit::Button::primary(if english { "Remember Password" } else { "记住密码" }).answer(ui, width).clicked()
                     {
                         answer = Some(RememberChoice::Remember);
                     }
-                    if crate::providers::native_action_button(
-                        ui,
-                        if english {
-                            "Remember Password and Auto-Group"
-                        } else {
-                            "记住密码并自动分组"
-                        },
-                        egui::vec2(width, 28.),
-                        true,
-                        false,
-                        crate::providers::NativeButtonKind::Secondary,
-                    )
-                    .clicked()
+                    if crate::kit::Button::secondary(if english { "Remember Password and Auto-Group" } else { "记住密码并自动分组" }).answer(ui, width).clicked()
                     {
                         answer = Some(RememberChoice::RememberAndAutoGroup);
                     }
                 });
+                if answer.is_none() && default_pressed {
+                    answer = Some(RememberChoice::Remember);
+                }
             });
         if answer.is_none() && ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
             answer = Some(RememberChoice::SessionOnly);
-        }
-        if answer.is_none() && ctx.input(|input| input.key_pressed(egui::Key::Enter)) {
-            answer = Some(RememberChoice::Remember);
         }
         if let Some(choice) = answer {
             self.remember_prompt = None;
@@ -1125,8 +1079,30 @@ mod tests {
         );
         assert!((answers[1].0.left() - answers[0].0.right() - 8.).abs() < 0.1);
         assert!((answers[2].0.left() - answers[1].0.right() - 8.).abs() < 0.1);
+        // The shared recipe paints the inset fill and border separately.
+        // Sample the fill at each button's center, not the transparent border.
+        let fills: Vec<_> = answers
+            .iter()
+            .map(|(rect, _)| {
+                output
+                    .shapes
+                    .iter()
+                    .rev()
+                    .find_map(|clipped| match &clipped.shape {
+                        egui::Shape::Rect(shape)
+                            if shape.fill.a() > 0
+                                && shape.rect.height() <= crate::kit::ANSWER_HEIGHT
+                                && shape.rect.contains(rect.center()) =>
+                        {
+                            Some(shape.fill)
+                        }
+                        _ => None,
+                    })
+                    .expect("answer surface fill")
+            })
+            .collect();
         assert_eq!(
-            answers.iter().map(|(_, fill)| *fill).collect::<Vec<_>>(),
+            fills,
             vec![tokens.control(), tokens.primary, tokens.control()]
         );
         let modal_surface = output

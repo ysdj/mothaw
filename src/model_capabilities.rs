@@ -261,6 +261,9 @@ fn persistent_catalog_capabilities(model: &Value) -> Option<Value> {
 /// Capabilities published for one standard provider catalog record.
 pub(crate) fn catalog_capabilities(item: &Value) -> Map<String, Value> {
     let mut capabilities = web_search_and_compaction(item);
+    if let Some(mode) = crate::config::ModelMode::declared(item, &Value::Null) {
+        capabilities.insert("mode".into(), mode.mode().into());
+    }
     if let Some(Value::Object(persistent)) = persistent_catalog_capabilities(item) {
         for (key, value) in persistent {
             capabilities.insert(key, value);

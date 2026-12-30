@@ -444,6 +444,135 @@ async fn automatic_grouping_commits_in_eight_create_batches() {
 }
 
 #[tokio::test]
+async fn runtime_cache_protection_only_changes_after_apply_and_survives_restart() {
+    use std::sync::{Arc, Mutex};
+    const KEY: &str = "YOUNG_ROUTER_CACHE_AWARE_ROUTING";
+    let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen = calls.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = Router::new().fallback(move |uri: axum::http::Uri| {
+        let seen = seen.clone();
+        async move {
+            let route = uri.path().split('/').nth(1).unwrap().to_owned();
+            seen.lock().unwrap().push(route.clone());
+            if route == "a" {
+                tokio::time::sleep(Duration::from_millis(600)).await;
+            }
+            let frames = [
+                json!({"type":"message_start","message":{"id":route,"type":"message","role":"assistant","content":[]}}),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":route}}),
+                json!({"type":"content_block_stop","index":0}),
+                json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+                json!({"type":"message_stop"}),
+            ];
+            let text = frames.iter().map(|frame| {
+                format!("event: {}\ndata: {frame}\n\n", frame["type"].as_str().unwrap())
+            }).collect::<String>();
+            ([("content-type", "text/event-stream")], text).into_response()
+        }
+    });
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let routes = [("a", "a1b2c3d4"), ("b", "b1b2c3d4")]
+        .into_iter().enumerate().map(|(order, (route, id))| json!({
+            "model_name":"CacheToggle",
+            "litellm_params":{"model":"anthropic/claude-opus-5-6","api_key":route,
+                "api_base":format!("http://{addr}/{route}"),"order":order},
+            "model_info":{"id":id,"upstream_url_surface":"anthropic","upstream_protocol_mode":"fixed"}
+        })).collect::<Vec<_>>();
+    fs::write(
+        dir.path().join("router.yaml"),
+        json!({
+            "general_settings":{"master_key":"client"},"model_list":routes
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("runtime-settings.env"),
+        concat!(
+            "YOUNG_ROUTER_STREAM_HEDGE_ENABLED=1\n",
+            "YOUNG_ROUTER_STREAM_HEDGE_DELAY_SECONDS=0.1\n",
+            "YOUNG_ROUTER_STREAM_START_TIMEOUT_SECONDS=4\n",
+            "YOUNG_ROUTER_REQUEST_TIMEOUT_SECONDS=6\n",
+            "YOUNG_ROUTER_DEPLOYMENT_COOLDOWN_FAILURES=0\n",
+            "YOUNG_ROUTER_HEAD_HEDGE_ABANDONED_FAILURES=0\n",
+            "YOUNG_ROUTER_RECOVERY_MAX_SECONDS=0\n",
+        ),
+    )
+    .unwrap();
+    let server = Server::launch(dir);
+    async fn ask(server: &Server, calls: &Arc<Mutex<Vec<String>>>, protected: bool) {
+        calls.lock().unwrap().clear();
+        let response = server
+            .http
+            .post(format!("{}/v1/messages", server.base))
+            .bearer_auth("client")
+            .json(&json!({"model":"CacheToggle","stream":true,"max_tokens":16,
+                "messages":[{"role":"user","content":[{"type":"text","text":"synthetic",
+                    "cache_control":{"type":"ephemeral"}}]}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let text = response.text().await.unwrap();
+        assert_eq!(text.matches("event: message_stop").count(), 1, "{text}");
+        let winner = if protected { "a" } else { "b" };
+        assert!(text.contains(&format!("\"text\":\"{winner}\"")), "{text}");
+        let expected = if protected { vec!["a"] } else { vec!["a", "b"] };
+        assert_eq!(*calls.lock().unwrap(), expected);
+    }
+    async fn stage(server: &Server, cookie: &str, value: &str) -> u64 {
+        let snapshot = server.ipc(cookie, "snapshot", json!({})).await;
+        let revision = snapshot["result"]["snapshot"]["revision"].as_u64().unwrap();
+        let staged = server.ipc(cookie, "dispatch", json!({"revision":revision,
+            "action":{"domain":"runtime","type":"set_setting","payload":{"key":KEY,"value":value}}})).await;
+        assert_eq!(staged["ok"], true, "{staged}");
+        staged["result"]["revision"].as_u64().unwrap()
+    }
+    async fn apply(server: &Server, cookie: &str, revision: u64) {
+        let applied = server
+            .ipc(
+                cookie,
+                "apply",
+                json!({"domain":"runtime","revision":revision}),
+            )
+            .await;
+        assert_eq!(applied["ok"], true, "{applied}");
+        assert_eq!(applied["result"]["applied"], true, "{applied}");
+        let snapshot = server.ipc(cookie, "snapshot", json!({})).await;
+        assert_eq!(
+            snapshot["result"]["snapshot"]["drafts"]["runtime"]["dirty"],
+            false
+        );
+    }
+    fn restart(mut server: Server) -> Server {
+        server.child.kill().unwrap();
+        server.child.wait().unwrap();
+        let dir = std::mem::replace(&mut server.dir, tempfile::tempdir().unwrap());
+        drop(server);
+        Server::launch(dir)
+    }
+    let cookie = server.login_cookie().await;
+    ask(&server, &calls, true).await;
+    let revision = stage(&server, &cookie, "0").await;
+    ask(&server, &calls, true).await;
+    apply(&server, &cookie, revision).await;
+    ask(&server, &calls, false).await;
+    let server = restart(server);
+    let cookie = server.login_cookie().await;
+    ask(&server, &calls, false).await;
+    let revision = stage(&server, &cookie, "1").await;
+    ask(&server, &calls, false).await;
+    apply(&server, &cookie, revision).await;
+    ask(&server, &calls, true).await;
+    let server = restart(server);
+    ask(&server, &calls, true).await;
+    task.abort();
+}
+
+#[tokio::test]
 async fn runtime_timeouts_take_effect_after_apply_and_survive_restart() {
     use axum::{body::Body, http::HeaderValue};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -568,6 +697,7 @@ async fn runtime_schema_round_trip_redaction_and_disk_conflict() {
     const LOG: &str = "YOUNG_ROUTER_LOG_MAX_BYTES";
     const ENABLED: &str = "YOUNG_ROUTER_STREAM_HEDGE_ENABLED";
     const AUTO_STREAM: &str = "YOUNG_ROUTER_AUTO_STREAM_NON_STREAMING";
+    const CACHE_AWARE: &str = "YOUNG_ROUTER_CACHE_AWARE_ROUTING";
     const POLICY: &str = "YOUNG_ROUTER_RECOVERY_POLICY_NETWORK";
     const DIR: &str = "YOUNG_ROUTER_CODEX_IMAGE_CONTEXT_DATA_DIR";
     const WEB: &str = "YOUNG_ROUTER_WEB_PASSWORD";
@@ -597,6 +727,15 @@ async fn runtime_schema_round_trip_redaction_and_disk_conflict() {
     assert_eq!(toggle["category_zh"], "流式与续写");
     assert_eq!(toggle["default"], "1");
     assert_eq!(toggle["value"], "1");
+    let cache_toggle = runtime["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|field| field["key"] == CACHE_AWARE)
+        .unwrap();
+    assert_eq!(cache_toggle["kind"], "toggle");
+    assert_eq!(cache_toggle["default"], "1");
+    assert_eq!(cache_toggle["value"], "1");
     for invalid in [
         json!({"YOUNG_ROUTER_SPEED_TEST_WINDOW_SECONDS":"8.1"}),
         json!({"YOUNG_ROUTER_CODEX_IMAGE_CONTEXT_VISIBLE_PICTURES":"-1"}),
@@ -630,7 +769,7 @@ async fn runtime_schema_round_trip_redaction_and_disk_conflict() {
     assert!(!config_staged.to_string().contains("fixture-#secret"));
     let config_revision = config_staged["revision"].as_u64().unwrap();
     let patch = json!({
-        (LOG):"2.5", (ENABLED):"Off", (AUTO_STREAM):"0",
+        (LOG):"2.5", (ENABLED):"Off", (AUTO_STREAM):"0", (CACHE_AWARE):"0",
         (POLICY):"ERROR", (DIR):"data dir", (OLLAMA):"on"
     });
     let staged=server.ipc(&cookie,"dispatch",json!({"revision":config_revision,"action":{"domain":"runtime","type":"patch","payload":{"values":patch}}})).await;
@@ -643,6 +782,7 @@ async fn runtime_schema_round_trip_redaction_and_disk_conflict() {
     assert_eq!(values[BACKEND], "api");
     assert_eq!(values[ENABLED], "0");
     assert_eq!(values[AUTO_STREAM], "0");
+    assert_eq!(values[CACHE_AWARE], "0");
     assert_eq!(values[POLICY], "error");
     assert_eq!(values[DIR], "data dir");
     assert_eq!(fs::read_to_string(&path).unwrap(), initial);
@@ -663,6 +803,7 @@ async fn runtime_schema_round_trip_redaction_and_disk_conflict() {
     assert!(!disk.contains("test-pass"));
     assert!(disk.contains(&format!("{LOG}=2621440")));
     assert!(disk.contains(&format!("{AUTO_STREAM}=0")));
+    assert!(disk.contains(&format!("{CACHE_AWARE}=0")));
     assert!(!disk.contains(BACKEND));
     let encoded = disk
         .lines()
@@ -689,14 +830,23 @@ async fn runtime_schema_round_trip_redaction_and_disk_conflict() {
     assert_eq!(values[OLLAMA], "on");
     assert_eq!(values[LOG], "2.5");
     assert_eq!(values[AUTO_STREAM], "0");
+    assert_eq!(values[CACHE_AWARE], "0");
     let resumed_revision = snap["result"]["snapshot"]["revision"].as_u64().unwrap();
-    let staged=server.ipc(&cookie,"dispatch",json!({"revision":resumed_revision,"action":{"domain":"runtime","type":"set_setting","payload":{"key":ENABLED,"value":true}}})).await;
+    let staged=server.ipc(&cookie,"dispatch",json!({"revision":resumed_revision,"action":{"domain":"runtime","type":"patch","payload":{"values":{(ENABLED):"1",(CACHE_AWARE):"1"}}}})).await;
     assert_eq!(staged["ok"], true, "{staged}");
     let staged_revision = staged["result"]["revision"].as_u64().unwrap();
     let current = server.ipc(&cookie, "snapshot", json!({})).await;
     assert_eq!(
         current["result"]["snapshot"]["domains"]["runtime"]["values"][ENABLED],
         "1"
+    );
+    assert_eq!(
+        current["result"]["snapshot"]["domains"]["runtime"]["values"][CACHE_AWARE],
+        "1"
+    );
+    assert_eq!(
+        current["result"]["snapshot"]["drafts"]["runtime"]["dirty"],
+        true
     );
     fs::write(&path, format!("{disk}{WEB}=fixture-web-secret\n")).unwrap();
     let conflict = server
@@ -725,4 +875,66 @@ async fn runtime_schema_round_trip_redaction_and_disk_conflict() {
         "0"
     );
     assert!(!reload.to_string().contains("fixture-web-secret"));
+    assert_eq!(
+        current["result"]["snapshot"]["domains"]["runtime"]["values"][CACHE_AWARE],
+        "0"
+    );
+    assert_eq!(
+        current["result"]["snapshot"]["drafts"]["runtime"]["dirty"],
+        false
+    );
+    assert_eq!(
+        fs::read_to_string(&path).unwrap(),
+        format!("{disk}{WEB}=fixture-web-secret\n")
+    );
+    let revision = current["result"]["snapshot"]["revision"].as_u64().unwrap();
+    let staged = server
+        .ipc(
+            &cookie,
+            "dispatch",
+            json!({"revision":revision,"action":{"domain":"runtime","type":"set_setting",
+                "payload":{"key":CACHE_AWARE,"value":"1"}}}),
+        )
+        .await;
+    assert_eq!(staged["ok"], true, "{staged}");
+    let revision = staged["result"]["revision"].as_u64().unwrap();
+    let applied = server
+        .ipc(
+            &cookie,
+            "apply",
+            json!({"domain":"runtime","revision":revision}),
+        )
+        .await;
+    assert_eq!(applied["ok"], true, "{applied}");
+    let current = server.ipc(&cookie, "snapshot", json!({})).await;
+    assert_eq!(
+        current["result"]["snapshot"]["domains"]["runtime"]["values"][CACHE_AWARE],
+        "1"
+    );
+    assert_eq!(applied["result"]["applied"], true, "{applied}");
+    assert_eq!(
+        current["result"]["snapshot"]["drafts"]["runtime"]["dirty"],
+        false
+    );
+    assert!(
+        !fs::read_to_string(&path)
+            .unwrap()
+            .contains(&format!("{CACHE_AWARE}=0"))
+    );
+    let mut server = server;
+    server.child.kill().unwrap();
+    server.child.wait().unwrap();
+    let dir = std::mem::replace(&mut server.dir, tempfile::tempdir().unwrap());
+    drop(server);
+    let server = Server::launch_with(dir, "300", &settings_override);
+    let cookie = server.login_cookie().await;
+    let current = server.ipc(&cookie, "snapshot", json!({})).await;
+    assert_eq!(
+        current["result"]["snapshot"]["domains"]["runtime"]["values"][CACHE_AWARE],
+        "1"
+    );
+    assert_eq!(
+        current["result"]["snapshot"]["drafts"]["runtime"]["dirty"],
+        false
+    );
 }

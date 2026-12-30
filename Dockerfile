@@ -19,7 +19,7 @@ RUN rustup target add wasm32-unknown-unknown
 RUN cargo install --locked --version 0.2.130 wasm-bindgen-cli
 COPY build.rs ./
 COPY ui ./ui
-COPY scripts/build-web.sh scripts/prune-build-cache.sh ./scripts/
+COPY scripts/build-web.sh ./scripts/
 COPY --from=upstream-build /src/src/upstream/versions.json ./src/upstream/versions.json
 ENV YOUNG_ROUTER_UPSTREAMS_CHECKED=1
 RUN --mount=type=cache,target=/src/ui/target --mount=type=cache,target=/usr/local/cargo/registry sh scripts/build-web.sh
@@ -33,7 +33,7 @@ COPY resources ./resources
 COPY src ./src
 COPY --from=upstream-build /src/src/upstream ./src/upstream
 ENV YOUNG_ROUTER_UPSTREAMS_CHECKED=1
-RUN --mount=type=cache,target=/src/target --mount=type=cache,target=/usr/local/cargo/registry cargo build --locked --release && cp target/release/young-router-rust /young-router-rust
+RUN --mount=type=cache,target=/src/target --mount=type=cache,target=/usr/local/cargo/registry cargo build --locked --release && cp target/release/young-router /young-router
 
 FROM debian:bookworm-slim AS gateway
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl libssl3 chromium chromium-sandbox fonts-liberation fonts-noto-cjk procps \
@@ -43,8 +43,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 WORKDIR /opt/young-router
 COPY LICENSE ./
 COPY src/upstream/NOTICES.md ./
-COPY --from=web-build /src/ui/dist/ web/
-COPY --from=core-build /young-router-rust ./
+COPY --from=web-build /src/ui/dist/index.html /src/ui/dist/young_router_ui.js \
+    /src/ui/dist/young_router_ui_bg.wasm.gz /src/ui/dist/NotoSansSC.ttf.gz /src/ui/dist/OFL.txt web/
+COPY --from=core-build /young-router ./
 ENV HOME=/data YOUNG_ROUTER_HOME=/data YOUNG_ROUTER_PROXY_BIND=0.0.0.0 LITELLM_PORT=12390 \
     WORKBUDDY_AUTH_FILE=/data/workbuddy/auth/workbuddy-desktop.info \
     LITELLM_CONFIG_FILE=/data/config.yaml YOUNG_ROUTER_HOST_PROFILE=gateway \
@@ -56,5 +57,5 @@ EXPOSE 12390
 VOLUME ["/data"]
 HEALTHCHECK --interval=30s --timeout=5s --start-period=90s --start-interval=1s --retries=3 \
     CMD curl -fsS --max-time 3 "http://127.0.0.1:$LITELLM_PORT/health/liveliness" >/dev/null
-ENTRYPOINT ["young-router-rust"]
+ENTRYPOINT ["young-router"]
 CMD ["serve"]

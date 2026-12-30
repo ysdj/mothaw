@@ -132,6 +132,18 @@
     "unit_zh": "个并发"
   },
   {
+    "key": "YOUNG_ROUTER_CACHE_AWARE_ROUTING",
+    "category": "Routing",
+    "label": "Protect cache-sensitive requests",
+    "kind": "bool",
+    "default": "1",
+    "help": "Avoid parallel requests for explicit prompt-cache requests and long histories, where another route may incur a full cold-input charge. Normal route order and deployment cooldowns still apply, so a lower-order route can take over when available.",
+    "category_zh": "路由与并行",
+    "label_zh": "保护缓存敏感请求",
+    "help_zh": "对明确使用提示缓存的请求和长历史请求关闭并行抢发，避免另一条线路因缓存未命中而重新承担完整输入费用。仍按路由优先级和部署冷却选择线路；优先级更高的线路恢复后可以接管，避免长期固定在较贵的备用线路。",
+    "unit_zh": ""
+  },
+  {
     "key": "YOUNG_ROUTER_SESSION_DEPLOYMENT_AFFINITY",
     "category": "Routing",
     "label": "Reuse the session route",

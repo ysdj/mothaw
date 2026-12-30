@@ -1,6 +1,6 @@
 use crate::Api;
 use crate::SemiboldText;
-use crate::providers::{NativeButtonKind, native_action_button, native_tight_button_width};
+use crate::kit;
 use crate::record_child_viewport;
 use crate::settings::{
     DecisionResult, SecretField, SecretOutcome, decision_buttons, native_text_field,
@@ -119,7 +119,6 @@ const FILE_ROW_HEIGHT: f32 = 44.;
 const FILE_ROW_GAP: f32 = 14.;
 const FILE_ROW_LEAD: f32 = 8.;
 const FILE_ROW_ACTION_WIDTH: f32 = 92.;
-const FILE_ROW_ACTION_HEIGHT: f32 = 20.;
 const FILE_ROW_NOTE_GAP: f32 = 10.;
 fn new_direct_api_target(client: &str) -> String {
     let nanos = SystemTime::now()
@@ -1904,7 +1903,10 @@ impl Assistant {
 
         if let Some(error) = &self.files_error {
             ui.colored_label(ui.tokens().destructive, error);
-            if ui.button(if en { "Retry" } else { "重试" }).clicked() {
+            if crate::kit::Button::secondary(if en { "Retry" } else { "重试" })
+                .show(ui)
+                .clicked()
+            {
                 self.files_error = None;
                 self.files_pending = Some(api.ipc("files", json!({})));
             }
@@ -2148,15 +2150,10 @@ impl Assistant {
                 ui.horizontal(|ui| {
                     ui.add_space(142.);
                     let label = if en { "Edit API…" } else { "编辑 API…" };
-                    if native_action_button(
-                        ui,
-                        label,
-                        Vec2::new(native_tight_button_width(ui, label).max(72.), 20.),
-                        !api.committing,
-                        false,
-                        NativeButtonKind::Secondary,
-                    )
-                    .clicked()
+                    if kit::Button::secondary(label)
+                        .enabled(!api.committing)
+                        .show(ui)
+                        .clicked()
                     {
                         self.open_direct_api(api, client);
                     }
@@ -2280,26 +2277,13 @@ impl Assistant {
             );
         }
         let idle = !busy && !self.changed() && self.document.pending.is_none();
-        let mut action_ui = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(egui::Rect::from_min_size(
-                    egui::pos2(
-                        action_left,
-                        row_rect.center().y - FILE_ROW_ACTION_HEIGHT / 2.,
-                    ),
-                    Vec2::new(FILE_ROW_ACTION_WIDTH, FILE_ROW_ACTION_HEIGHT),
-                ))
-                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-        );
-        action_ui.spacing_mut().interact_size.y = FILE_ROW_ACTION_HEIGHT;
-        let edit_label = file_row_action_label(if en { "Edit file" } else { "编辑文件" }, path);
-        let response = native_action_button(
-            &mut action_ui,
-            if en { "Edit file" } else { "编辑文件" },
-            Vec2::new(FILE_ROW_ACTION_WIDTH, FILE_ROW_ACTION_HEIGHT),
-            exists && idle,
-            false,
-            NativeButtonKind::Secondary,
+        let edit = if en { "Edit file" } else { "编辑文件" };
+        let edit_label = file_row_action_label(edit, path);
+        let slot = egui::Rect::from_min_max(egui::pos2(action_left, row_rect.top()), row_rect.max);
+        let response = kit::Button::secondary(edit).enabled(exists && idle).at(
+            ui,
+            slot,
+            ("edit-file", &row["id"].as_str(), path),
         );
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, exists && idle, edit_label.clone())
@@ -2373,7 +2357,12 @@ impl Assistant {
                 }
                 ui.add(egui::Label::new(RichText::new(message).size(13.)).wrap());
                 ui.add_space(11.);
-                decision_buttons(ui, if en { "Close" } else { "关闭" }, confirm_label, true)
+                decision_buttons(
+                    ui,
+                    if en { "Close" } else { "关闭" },
+                    confirm_label,
+                    kit::DecisionKind::Primary,
+                )
             },
         );
         match result {
@@ -2414,7 +2403,7 @@ impl Assistant {
                     ui,
                     if en { "Cancel" } else { "取消" },
                     if en { "Install" } else { "安装" },
-                    true,
+                    kit::DecisionKind::Primary,
                 )
             },
         );
@@ -2531,21 +2520,9 @@ impl Assistant {
                         let action_busy = pending
                             .as_deref()
                             .is_some_and(|operation| operation != "status");
-                        let response = native_action_button(
-                            ui,
-                            action_title,
-                            Vec2::new(
-                                (native_tight_button_width(ui, action_title) + 16.).max(72.),
-                                20.,
-                            ),
-                            pending.is_none()
-                                && state.is_some()
-                                && state
-                                    .as_ref()
-                                    .is_some_and(|state| state["available"] != false),
-                            action_busy,
-                            NativeButtonKind::Secondary,
-                        );
+                        let button = if installed { kit::Button::destructive(action_title) } else { kit::Button::primary(action_title) };
+                        let response = button.enabled(pending.is_none() && state.as_ref().is_some_and(|state| state["available"] != false))
+                            .busy(action_busy).show(ui);
                         if response.clicked() {
                             self.request_plugin(api, action);
                         }
@@ -2911,7 +2888,7 @@ impl Assistant {
                                         |ui| {
                                             let width = ui.available_width().max(120.);
                                             let enabled = !locked && key_ready;
-                                            let response = crate::settings::native_text_field(
+                                            let response = crate::settings::secret_text_field(
                                                 ui,
                                                 ("direct-api-key", client),
                                                 &mut direct.key.value,
@@ -3000,18 +2977,11 @@ impl Assistant {
                             } else {
                                 "保存并关闭"
                             };
-                            if native_action_button(
-                                ui,
-                                save_label,
-                                Vec2::new(
-                                    (native_tight_button_width(ui, save_label) + 16.).max(108.),
-                                    20.,
-                                ),
-                                can_save,
-                                direct.saving,
-                                NativeButtonKind::Primary,
-                            )
-                            .clicked()
+                            if kit::Button::primary(save_label)
+                                .busy(direct.saving)
+                                .enabled(can_save)
+                                .show(ui)
+                                .clicked()
                             {
                                 direct.error = None;
                                 direct.saving = true;
@@ -3026,15 +2996,10 @@ impl Assistant {
                                 );
                             }
                             let close_label = if en { "Close" } else { "关闭" };
-                            if native_action_button(
-                                ui,
-                                close_label,
-                                Vec2::new(native_tight_button_width(ui, close_label).max(72.), 20.),
-                                !locked,
-                                false,
-                                NativeButtonKind::Secondary,
-                            )
-                            .clicked()
+                            if kit::Button::secondary(close_label)
+                                .enabled(!locked)
+                                .show(ui)
+                                .clicked()
                             {
                                 close_requested = true;
                             }
@@ -3162,7 +3127,7 @@ impl Assistant {
                         } else {
                             "放弃更改"
                         },
-                        false,
+                        kit::DecisionKind::Destructive,
                     )
                 },
             );
@@ -3253,16 +3218,7 @@ impl Assistant {
                     } else {
                         "重试读取文件"
                     };
-                    if native_action_button(
-                        ui,
-                        retry_label,
-                        Vec2::new(native_tight_button_width(ui, retry_label).max(72.), 20.),
-                        true,
-                        false,
-                        NativeButtonKind::Secondary,
-                    )
-                    .clicked()
-                    {
+                    if kit::Button::secondary(retry_label).show(ui).clicked() {
                         retry_requested = true;
                     }
                 });
@@ -3328,7 +3284,9 @@ impl Assistant {
             ui.separator();
             if native {
                 ui.spacing_mut().item_spacing.y = 0.5;
-                ui.add_space(((ui.available_height() - 20.).max(0.) / 2. - 2.25).max(0.));
+                ui.add_space(
+                    ((ui.available_height() - kit::BUTTON_HEIGHT).max(0.) / 2. - 2.25).max(0.),
+                );
             }
             ui.horizontal(|ui| {
                 let (primary_label, secondary_label, primary_width) = if inline_confirm {
@@ -3341,7 +3299,7 @@ impl Assistant {
                     (
                         discard_label,
                         keep_label,
-                        native_tight_button_width(ui, discard_label).max(107.),
+                        kit::button_width(ui, discard_label).max(107.),
                     )
                 } else {
                     let save_label = if en {
@@ -3353,10 +3311,13 @@ impl Assistant {
                     (
                         save_label,
                         close_label,
-                        (native_tight_button_width(ui, save_label) + 16.).max(107.),
+                        kit::Button::primary(save_label)
+                            .busy(saving)
+                            .measured_width(ui)
+                            .max(107.),
                     )
                 };
-                let secondary_width = native_tight_button_width(ui, secondary_label).max(72.);
+                let secondary_width = kit::button_width(ui, secondary_label).max(72.);
                 let status = if inline_confirm {
                     if en {
                         "Discard unsaved changes?"
@@ -3370,7 +3331,7 @@ impl Assistant {
                     - file_footer_reserved_width(primary_width, secondary_width))
                 .max(0.);
                 let status_response = ui.add_sized(
-                    Vec2::new(status_width, 20.),
+                    Vec2::new(status_width, kit::BUTTON_HEIGHT),
                     egui::Label::new(
                         RichText::new(status)
                             .size(13.)
@@ -3383,29 +3344,20 @@ impl Assistant {
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 10.;
-                    ui.spacing_mut().interact_size.y = 20.;
                     if inline_confirm {
-                        if native_action_button(
-                            ui,
-                            primary_label,
-                            Vec2::new(primary_width, 20.),
-                            !saving,
-                            false,
-                            NativeButtonKind::Destructive,
-                        )
-                        .clicked()
+                        if kit::Button::destructive(primary_label)
+                            .width(primary_width)
+                            .enabled(!saving)
+                            .show(ui)
+                            .clicked()
                         {
                             discard_requested = true;
                         }
-                        if native_action_button(
-                            ui,
-                            secondary_label,
-                            Vec2::new(secondary_width, 20.),
-                            !saving,
-                            false,
-                            NativeButtonKind::Secondary,
-                        )
-                        .clicked()
+                        if kit::Button::secondary(secondary_label)
+                            .width(secondary_width)
+                            .enabled(!saving)
+                            .show(ui)
+                            .clicked()
                         {
                             self.editor_confirm_discard = false;
                         }
@@ -3414,14 +3366,11 @@ impl Assistant {
                             && !self.document.failed
                             && !self.document.token.is_empty()
                             && self.changed();
-                        let response = native_action_button(
-                            ui,
-                            primary_label,
-                            Vec2::new(primary_width, 20.),
-                            can_save,
-                            saving,
-                            NativeButtonKind::Primary,
-                        );
+                        let response = kit::Button::primary(primary_label)
+                            .width(primary_width)
+                            .enabled(can_save)
+                            .busy(saving)
+                            .show(ui);
                         if response.clicked() {
                             self.editor_footer_status = Some(if en {
                                 "Saving…".to_owned()
@@ -3439,15 +3388,11 @@ impl Assistant {
                                 PendingKind::Save,
                             ));
                         }
-                        if native_action_button(
-                            ui,
-                            secondary_label,
-                            Vec2::new(secondary_width, 20.),
-                            !saving,
-                            false,
-                            NativeButtonKind::Secondary,
-                        )
-                        .clicked()
+                        if kit::Button::secondary(secondary_label)
+                            .width(secondary_width)
+                            .enabled(!saving)
+                            .show(ui)
+                            .clicked()
                         {
                             close_requested = true;
                         }

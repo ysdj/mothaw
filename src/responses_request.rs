@@ -69,6 +69,65 @@ pub(crate) fn replay_payload_bytes(request: &Value) -> Option<usize> {
     Some(counter.0)
 }
 
+// Fee protection must measure the current prompt, not the caller-writable
+// replay hint used by timers. Responses tool declarations are prompt too.
+fn cache_protection_prompt_keys(request: &Value) -> Option<&'static [&'static str]> {
+    if request.get("input").is_some() {
+        Some(&["input", "instructions", "tools"])
+    } else if request.get("messages").is_some() {
+        Some(&["messages", "system", "tools", "functions"])
+    } else if ["instructions", "system", "tools", "functions"]
+        .iter()
+        .any(|key| request.get(*key).is_some())
+    {
+        Some(&["instructions", "system", "tools", "functions"])
+    } else {
+        None
+    }
+}
+
+/// Actual serialized UTF-8 prompt bytes for cache fee protection only. Does
+/// not read or update replay metadata, or alter replay/timer compatibility.
+pub(crate) fn cache_protection_prompt_bytes(request: &Value) -> Option<usize> {
+    let keys = cache_protection_prompt_keys(request)?;
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, &ReplayPayload { request, keys }).ok()?;
+    Some(counter.0)
+}
+
+pub(crate) fn cache_protection_prompt_is_heavy(request: &Value, threshold: f64) -> bool {
+    if !threshold.is_finite() || threshold <= 0.0 {
+        return false;
+    }
+    if cache_protection_prompt_bytes(request).is_some_and(|bytes| bytes as f64 >= threshold) {
+        return true;
+    }
+    // Match the replay character heuristic, with the same depth bound, but
+    // use the full prompt field set (including Responses tools).
+    fn text_chars(value: &Value, depth: usize) -> usize {
+        if depth > 12 {
+            return 0;
+        }
+        match value {
+            Value::String(text) => text.chars().count(),
+            Value::Array(items) => items.iter().map(|item| text_chars(item, depth + 1)).sum(),
+            Value::Object(fields) => fields
+                .values()
+                .map(|item| text_chars(item, depth + 1))
+                .sum(),
+            _ => 0,
+        }
+    }
+    cache_protection_prompt_keys(request).is_some_and(|keys| {
+        let chars: usize = keys
+            .iter()
+            .filter_map(|key| request.get(*key))
+            .map(|value| text_chars(value, 0))
+            .sum();
+        chars as f64 >= threshold / 2.0
+    })
+}
+
 struct ReplayPayload<'a> {
     request: &'a Value,
     keys: &'static [&'static str],
@@ -2918,6 +2977,53 @@ mod tests {
         let expected = r#"{"messages":[{"role":"user","content":"hi"}],"system":"sys","tools":[{"type":"function"}]}"#;
         assert_eq!(replay_payload_bytes(&chat), Some(expected.as_bytes().len()));
         assert_eq!(replay_payload_bytes(&json!({"model": "m"})), None);
+    }
+
+    #[test]
+    fn cache_signal_prompt_weight_includes_responses_tools_without_changing_replay_hints() {
+        for response in [true, false] {
+            let mut body = if response {
+                json!({"input":"hi","instructions":"sys"})
+            } else {
+                json!({"messages":[{"role":"user","content":"hi"}],"system":"sys"})
+            };
+            body["tools"] =
+                json!([{"type":"function","name":"lookup","description":"x".repeat(700)}]);
+            let expected = serde_json::to_vec(&body).unwrap().len();
+            let bytes = cache_protection_prompt_bytes(&body).unwrap();
+            assert_eq!(bytes, expected);
+            assert!(cache_protection_prompt_is_heavy(&body, 1024.0));
+            if response {
+                assert!(replay_payload_bytes(&body).unwrap() < 100);
+            }
+            for hint in [json!(0), json!(false), json!(1), json!(17)] {
+                body["litellm_metadata"] = json!({REPLAY_PAYLOAD_BYTES_METADATA_KEY:hint});
+                let before = body.clone();
+                assert_eq!(cache_protection_prompt_bytes(&body), Some(expected));
+                assert!(cache_protection_prompt_is_heavy(&body, 1024.0));
+                assert!(body == before);
+            }
+        }
+    }
+
+    #[test]
+    fn cache_signal_prompt_weight_counts_utf8_escaping_and_character_boundary() {
+        for input in ["😀".repeat(350), "\u{1}".repeat(200)] {
+            let body =
+                json!({"input":input,"litellm_metadata":{REPLAY_PAYLOAD_BYTES_METADATA_KEY:0}});
+            let expected = serde_json::to_vec(&json!({"input":body["input"]}))
+                .unwrap()
+                .len();
+            assert_eq!(cache_protection_prompt_bytes(&body), Some(expected));
+            assert!(cache_protection_prompt_is_heavy(&body, 1024.0));
+        }
+        let body = json!({"input":"a".repeat(600)});
+        assert!(cache_protection_prompt_is_heavy(&body, 1200.0));
+        assert!(!cache_protection_prompt_is_heavy(&body, 1200.5));
+        for threshold in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(!cache_protection_prompt_is_heavy(&body, threshold));
+        }
+        assert_eq!(cache_protection_prompt_bytes(&json!({"model":"m"})), None);
     }
 
     #[test]

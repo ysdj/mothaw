@@ -465,6 +465,19 @@ model_list:
             .any(|row| row["id"] == "WorkBuddy Renamed"),
         "{snapshot}"
     );
+    // The preceding dispatches intentionally stage one provider document.
+    // Deleting a service must not implicitly apply that unrelated draft.
+    let applied = server
+        .ipc(
+            &cookie,
+            "apply",
+            json!({"domain":"providers_models","revision":current}),
+        )
+        .await;
+    assert_eq!(applied["ok"], true, "{applied}");
+    assert_eq!(applied["result"]["applied"], true, "{applied}");
+    let current = revision(&applied);
+
     let deleted_service = server
         .ipc(
             &cookie,
@@ -1355,6 +1368,9 @@ async fn provider_relay_materialization_fixture() -> (
                     }))
                     .into_response()
                 }
+                (Method::GET, "/v1/models") => {
+                    Json(json!({"data":[{"id":"Model-A"}]})).into_response()
+                }
                 _ => StatusCode::NOT_FOUND.into_response(),
             }
         }
@@ -1482,6 +1498,100 @@ async fn provider_relay_key_import_materializes_and_survives_restart() {
     assert_eq!(provider["api_key_configured"], true, "{snapshot}");
     assert_eq!(provider["key_states"][0]["configured"], true, "{snapshot}");
     assert!(!snapshot.to_string().contains("sk-relay-materialized-key"));
+}
+
+#[tokio::test]
+async fn unbound_relay_catalog_selection_imports_the_key_and_saves_the_selected_model() {
+    use std::sync::atomic::Ordering;
+
+    let (server, cookie, key_reads, mock) = provider_relay_materialization_fixture().await;
+    let catalog = server
+        .ipc(
+            &cookie,
+            "dispatch",
+            json!({
+                "revision":0,"action":{"domain":"relay_accounts","type":"resource.catalog",
+                    "payload":{"target":"account-a:newapi-21"}}
+            }),
+        )
+        .await;
+    assert_eq!(catalog["ok"], true, "{catalog}");
+    assert_eq!(
+        catalog["result"]["action_summary"]["models"],
+        json!(["Model-A"])
+    );
+    let preview = server.ipc(&cookie, "snapshot", json!({})).await;
+    let provider = &preview["result"]["snapshot"]["domains"]["providers_models"]["providers"][0];
+    assert_eq!(provider["key_states"], json!([]));
+    assert_eq!(
+        preview["result"]["snapshot"]["drafts"]["providers_models"]["dirty"],
+        false
+    );
+
+    let imported = server.ipc(&cookie, "dispatch", json!({
+        "revision":catalog["result"]["revision"],
+        "action":{"domain":"providers_models","type":"provider.import_relay_key",
+            "payload":{"provider_id":"Relay","source":{"kind":"relay",
+                "station_id":"station-a","account_id":"account-a","resource_id":"newapi-21"}}}
+    })).await;
+    assert_eq!(imported["ok"], true, "{imported}");
+    let binding = &imported["result"]["action_summary"];
+    let materialized = server
+        .ipc(
+            &cookie,
+            "apply",
+            json!({
+                "revision":imported["result"]["revision"],"domain":"providers_models"
+            }),
+        )
+        .await;
+    assert_eq!(materialized["ok"], true, "{materialized}");
+    let added = server
+        .ipc(
+            &cookie,
+            "dispatch",
+            json!({
+                "revision":materialized["result"]["revision"],
+                "action":{"domain":"providers_models","type":"model.add_many",
+                    "payload":{"provider_id":"Relay","models":[{
+                        "name":"Model-A","upstream_model":"Model-A","imported":true,
+                        "imported_name_case":"original","enabled":true,"order":0,
+                        "provider_key_id":binding["slot_id"],"api_key_name":binding["api_key_name"]
+                    }]}}
+            }),
+        )
+        .await;
+    assert_eq!(added["ok"], true, "{added}");
+    let applied = server
+        .ipc(
+            &cookie,
+            "apply",
+            json!({
+                "revision":added["result"]["revision"],"domain":"providers_models"
+            }),
+        )
+        .await;
+    assert_eq!(applied["ok"], true, "{applied}");
+    assert_eq!(applied["result"]["applied"], true, "{applied}");
+    assert_eq!(
+        key_reads.load(Ordering::SeqCst),
+        1,
+        "reuse the catalog credential"
+    );
+    let stored: Value =
+        serde_yaml::from_str(&fs::read_to_string(server.dir.path().join("router.yaml")).unwrap())
+            .unwrap();
+    assert_eq!(stored["model_list"].as_array().unwrap().len(), 1);
+    assert_eq!(stored["model_list"][0]["model_name"], "Model-A");
+    assert_eq!(
+        stored["model_list"][0]["model_info"]["x-young-router-provider-key-id"],
+        binding["slot_id"]
+    );
+    assert_eq!(
+        stored["providers"]["Relay"]["api_keys"][0]["value"],
+        "sk-relay-materialized-key"
+    );
+    mock.abort();
 }
 
 #[tokio::test]

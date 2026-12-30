@@ -121,6 +121,167 @@ fn fallback_config(addr: std::net::SocketAddr) -> String {
     )
 }
 
+#[tokio::test]
+async fn opaque_upstream_400_tries_a_sibling_without_cooling_request_errors() {
+    for (message, expected_status, first_count, second_count) in [
+        ("Upstream error: 400", StatusCode::OK, 2, 2),
+        ("max_tokens is required", StatusCode::BAD_REQUEST, 2, 0),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let first_hits = Arc::new(AtomicUsize::new(0));
+        let second_hits = Arc::new(AtomicUsize::new(0));
+        let first_counter = first_hits.clone();
+        let second_counter = second_hits.clone();
+        let upstream = Router::new().fallback(move |Json(body): Json<Value>| {
+            let first_counter = first_counter.clone();
+            let second_counter = second_counter.clone();
+            async move {
+                if body["model"] == "upstream-one" {
+                    first_counter.fetch_add(1, Ordering::SeqCst);
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"type":"error","error":{"type":"invalid_request_error","message":message}})),
+                    ).into_response();
+                }
+                second_counter.fetch_add(1, Ordering::SeqCst);
+                completed_response("resp-recovered")
+            }
+        });
+        let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+        let server = Server::start(&fallback_config(addr));
+        server
+            .apply_runtime_setting("YOUNG_ROUTER_DEPLOYMENT_COOLDOWN_FAILURES", "1")
+            .await;
+        for _ in 0..2 {
+            let response = server.http.post(format!("{}/v1/messages", server.base))
+                .bearer_auth("client")
+                .json(&json!({"model":"Fallback","max_tokens":64,"messages":[{"role":"user","content":"hello"}],"stream":true}))
+                .send().await.unwrap();
+            assert_eq!(response.status(), expected_status);
+            let text = response.text().await.unwrap();
+            if expected_status == StatusCode::OK {
+                assert!(text.contains("recovered"), "{text}");
+                assert!(text.contains("message_stop"), "{text}");
+            }
+        }
+        assert_eq!(first_hits.load(Ordering::SeqCst), first_count);
+        assert_eq!(second_hits.load(Ordering::SeqCst), second_count);
+        task.abort();
+    }
+}
+
+#[tokio::test]
+async fn temporary_400_refusal_cools_the_failed_deployment() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let first_hits = Arc::new(AtomicUsize::new(0));
+    let second_hits = Arc::new(AtomicUsize::new(0));
+    let first_counter = first_hits.clone();
+    let second_counter = second_hits.clone();
+    let upstream = Router::new().fallback(move |Json(body): Json<Value>| {
+        let first_counter = first_counter.clone();
+        let second_counter = second_counter.clone();
+        async move {
+            if body["model"] == "upstream-one" {
+                first_counter.fetch_add(1, Ordering::SeqCst);
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error":{"code":"invalid_request","type":"invalid_request_error","message":"Service temporarily unavailable"}})),
+                ).into_response();
+            }
+            second_counter.fetch_add(1, Ordering::SeqCst);
+            completed_response("resp-recovered")
+        }
+    });
+    let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let server = Server::start(&fallback_config(addr));
+    server
+        .apply_runtime_setting("YOUNG_ROUTER_DEPLOYMENT_COOLDOWN_FAILURES", "1")
+        .await;
+    for _ in 0..2 {
+        let response = server
+            .http
+            .post(format!("{}/v1/responses", server.base))
+            .bearer_auth("client")
+            .json(&json!({"model":"Fallback","input":"hello","stream":true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let text = response.text().await.unwrap();
+        assert!(text.contains("response.completed"), "{text}");
+        assert!(text.contains("recovered"), "{text}");
+    }
+    assert_eq!(first_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(second_hits.load(Ordering::SeqCst), 2);
+    let log = fs::read_to_string(server.dir.path().join("server.log")).unwrap();
+    assert!(log.contains("deployment_cooldown_started"), "{log}");
+    task.abort();
+}
+
+#[tokio::test]
+async fn bridged_stream_failure_preserves_partial_output_and_cools_for_the_next_request() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let first_hits = Arc::new(AtomicUsize::new(0));
+    let second_hits = Arc::new(AtomicUsize::new(0));
+    let first_counter = first_hits.clone();
+    let second_counter = second_hits.clone();
+    let upstream = Router::new().fallback(move |Json(body): Json<Value>| {
+        let first_counter = first_counter.clone();
+        let second_counter = second_counter.clone();
+        async move {
+            if body["model"] == "upstream-one" {
+                if first_counter.fetch_add(1, Ordering::SeqCst) == 1 {
+                    return completed_response("resp-healthy-between-failures");
+                }
+                let events = [
+                    json!({"type":"response.created","response":{"id":"resp-partial","object":"response","status":"in_progress","output":[]}}),
+                    json!({"type":"response.output_item.added","output_index":0,"item":{"id":"msg-partial","type":"message","role":"assistant","status":"in_progress","content":[]}}),
+                    json!({"type":"response.content_part.added","item_id":"msg-partial","output_index":0,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}),
+                    json!({"type":"response.output_text.delta","item_id":"msg-partial","output_index":0,"content_index":0,"delta":"partial answer"}),
+                    json!({"type":"response.failed","response":{"id":"resp-partial","status":"failed","error":{"code":"upstream_error","message":"Upstream request failed"}}}),
+                ];
+                let text = events.iter().map(|event| format!("event: {}\ndata: {event}\n\n", event["type"].as_str().unwrap())).collect::<String>();
+                return ([("content-type", "text/event-stream")], text).into_response();
+            }
+            second_counter.fetch_add(1, Ordering::SeqCst);
+            completed_response("resp-recovered")
+        }
+    });
+    let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let server = Server::start(&fallback_config(addr));
+    server
+        .apply_runtime_setting("YOUNG_ROUTER_DEPLOYMENT_COOLDOWN_FAILURES", "2")
+        .await;
+    let send = || {
+        server.http.post(format!("{}/v1/messages", server.base))
+        .bearer_auth("client")
+        .json(&json!({"model":"Fallback","max_tokens":64,"messages":[{"role":"user","content":"hello"}],"stream":true}))
+        .send()
+    };
+    for index in 0..3 {
+        let first = send().await.unwrap().text().await.unwrap();
+        assert!(first.contains("partial answer"), "{first}");
+        assert!(first.contains("Upstream request failed"), "{first}");
+        assert!(!first.contains("recovered"), "{first}");
+        assert_eq!(second_hits.load(Ordering::SeqCst), 0);
+        if index == 0 {
+            let healthy = send().await.unwrap().text().await.unwrap();
+            assert!(healthy.contains("recovered"), "{healthy}");
+            assert!(healthy.contains("message_stop"), "{healthy}");
+            assert_eq!(second_hits.load(Ordering::SeqCst), 0);
+        }
+    }
+    let second = send().await.unwrap().text().await.unwrap();
+    assert!(second.contains("recovered"), "{second}");
+    assert!(second.contains("message_stop"), "{second}");
+    assert_eq!(first_hits.load(Ordering::SeqCst), 4);
+    assert_eq!(second_hits.load(Ordering::SeqCst), 1);
+    task.abort();
+}
+
 fn completed_response(id: &str) -> Response {
     let completed = json!({
         "type":"response.completed",
@@ -416,6 +577,52 @@ async fn mid_stream_sse_error_frame_before_output_retries_the_next_route() {
     let log = fs::read_to_string(server.dir.path().join("server.log")).unwrap_or_default();
     assert!(log.contains("streaming_error_fallback_start"), "{log}");
     assert!(log.contains("upstream-channel-refused"), "{log}");
+    task.abort();
+}
+
+#[tokio::test]
+async fn messages_generic_processing_failure_tries_remaining_responses_route() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    let upstream = Router::new().fallback(move |Json(body): Json<Value>| {
+        let seen = seen.clone();
+        async move {
+            let model = body["model"].as_str().unwrap();
+            seen.lock().unwrap().push(model.to_owned());
+            match model {
+                "upstream-one" => StatusCode::BAD_GATEWAY.into_response(),
+                "upstream-two" => (StatusCode::BAD_REQUEST, Json(json!({"error":{
+                    "type":"invalid_request_error",
+                    "message":"The request could not be processed. Please review your input and try again."
+                }}))).into_response(),
+                _ => completed_response("resp-third"),
+            }
+        }
+    });
+    let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let config = fallback_config(addr)
+        + &format!(
+            " - model_name: Fallback\n   litellm_params: {{model: openai/third, api_key: k, api_base: http://{addr}}}\n   model_info: {{id: c3333333, order: 3, upstream_url_surface: openai/responses, upstream_protocol_mode: fixed}}\n"
+        );
+    let server = Server::start(&config);
+    let response = server
+        .http
+        .post(format!("{}/v1/messages", server.base))
+        .bearer_auth("client")
+        .json(&json!({"model":"Fallback","max_tokens":64,"stream":true,
+            "messages":[{"role":"user","content":"hi"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let text = response.text().await.unwrap();
+    assert_eq!(text.matches("event: message_stop").count(), 1);
+    assert_eq!(
+        *calls.lock().unwrap(),
+        ["upstream-one", "upstream-two", "third"]
+    );
     task.abort();
 }
 

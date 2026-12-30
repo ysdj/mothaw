@@ -15,6 +15,9 @@ mod scheduled;
 pub(crate) use logs::safe_public_value;
 pub use scheduled::{Outcome, TaskId, TaskResult};
 const DEFAULT_LOG_LIMIT: usize = 10_000;
+const SUBSCRIPTION_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+const JOB_QUEUE_LIMIT: usize = 128;
+const JOB_QUEUE_BYTES: usize = 8 * 1024 * 1024;
 
 fn log_action_operation(action_type: &str) -> Option<String> {
     crate::core::normalize_action_name(action_type)
@@ -50,6 +53,7 @@ pub struct Event {
     pub topics: Option<Vec<String>>,
 }
 
+#[derive(Clone)]
 struct Subscription {
     owner: String,
     topics: Option<Vec<String>>,
@@ -57,11 +61,71 @@ struct Subscription {
     wakeup: Arc<Notify>,
 }
 
-#[derive(Default)]
+struct QueuedJob {
+    event: Arc<Event>,
+    bytes: usize,
+}
+
 struct Queue {
     events: VecDeque<Event>,
-    jobs: VecDeque<Event>,
+    jobs: VecDeque<QueuedJob>,
+    job_bytes: usize,
     needs_resync: bool,
+    last_poll: std::time::Instant,
+    retired: bool,
+}
+
+impl Default for Queue {
+    fn default() -> Self {
+        Self {
+            events: VecDeque::new(),
+            jobs: VecDeque::new(),
+            job_bytes: 0,
+            needs_resync: false,
+            last_poll: std::time::Instant::now(),
+            retired: false,
+        }
+    }
+}
+
+impl Queue {
+    fn expired(&self, now: std::time::Instant) -> bool {
+        self.retired || now.saturating_duration_since(self.last_poll) >= SUBSCRIPTION_IDLE_TIMEOUT
+    }
+
+    // Move retained payloads out so they are freed after releasing the queue lock.
+    fn retire(&mut self) -> Self {
+        let retained = std::mem::take(self);
+        self.retired = true;
+        retained
+    }
+}
+
+// Measure the encoded payload once, outside subscription/queue locks, without
+// allocating a serialized copy. Stop counting as soon as the budget is exceeded.
+fn job_event_bytes(event: &Event) -> usize {
+    struct Size(usize);
+    impl std::io::Write for Size {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len());
+            if self.0 > JOB_QUEUE_BYTES {
+                return Err(std::io::Error::other("job queue payload budget exceeded"));
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut size = Size(
+        event.job_id.as_ref().map_or(0, String::len) + event.state.as_ref().map_or(0, String::len),
+    );
+    if let Some(result) = &event.result
+        && serde_json::to_writer(&mut size, result).is_err()
+    {
+        return JOB_QUEUE_BYTES + 1;
+    }
+    size.0
 }
 #[derive(Default, Clone)]
 struct Tab {
@@ -634,6 +698,8 @@ impl Activity {
                 .map(str::to_owned)
                 .collect::<Vec<_>>()
         });
+        // Reclaim idle subscriptions before enforcing the existing subscriber cap.
+        self.active_subscriptions();
         let id = uuid::Uuid::new_v4().simple().to_string();
         let mut subs = self.subscriptions.lock().unwrap();
         if subs.len() >= 1024 {
@@ -651,10 +717,54 @@ impl Activity {
         Ok(json!({"subscription_id":id}))
     }
     pub fn remove(&self, s: &str) {
-        self.subscriptions
+        for (id, sub) in self.active_subscriptions() {
+            if sub.owner == s {
+                let retained = sub.queue.lock().unwrap().retire();
+                self.forget_subscription(&id, &sub);
+                drop(retained);
+            }
+        }
+    }
+    fn forget_subscription(&self, id: &str, sub: &Subscription) {
+        let removed = {
+            let mut subs = self.subscriptions.lock().unwrap();
+            if subs
+                .get(id)
+                .is_some_and(|current| Arc::ptr_eq(&current.queue, &sub.queue))
+            {
+                subs.remove(id)
+            } else {
+                None
+            }
+        };
+        sub.wakeup.notify_waiters();
+        drop(removed);
+    }
+    fn active_subscriptions(&self) -> Vec<(String, Subscription)> {
+        let subscriptions = self
+            .subscriptions
             .lock()
             .unwrap()
-            .retain(|_, v| v.owner != s)
+            .iter()
+            .map(|(id, sub)| (id.clone(), sub.clone()))
+            .collect::<Vec<_>>();
+        let now = std::time::Instant::now();
+        subscriptions
+            .into_iter()
+            .filter(|(id, sub)| {
+                let retained = {
+                    let mut queue = sub.queue.lock().unwrap();
+                    queue.expired(now).then(|| queue.retire())
+                };
+                if let Some(retained) = retained {
+                    self.forget_subscription(id, sub);
+                    drop(retained);
+                    false
+                } else {
+                    true
+                }
+            })
+            .collect()
     }
     pub fn publish(&self, rev: u64, method: &str) {
         let _ = method;
@@ -688,21 +798,14 @@ impl Activity {
         });
     }
     fn enqueue(&self, event: Event) {
-        let subscriptions = self
-            .subscriptions
-            .lock()
-            .unwrap()
-            .values()
-            .map(|subscription| {
-                (
-                    subscription.topics.clone(),
-                    subscription.queue.clone(),
-                    subscription.wakeup.clone(),
-                )
-            })
-            .collect::<Vec<_>>();
-        for (topics, queue, wakeup) in subscriptions {
-            if let Some(topics) = &topics {
+        let bytes = if event.kind == "job" {
+            job_event_bytes(&event)
+        } else {
+            0
+        };
+        let event = Arc::new(event);
+        for (id, sub) in self.active_subscriptions() {
+            if let Some(topics) = &sub.topics {
                 let wanted = if event.kind == "state" {
                     topics
                         .iter()
@@ -714,40 +817,73 @@ impl Activity {
                     continue;
                 }
             }
-            let mut queue = queue.lock().unwrap();
+            let mut queue = sub.queue.lock().unwrap();
+            if queue.expired(std::time::Instant::now())
+                || (event.kind == "job"
+                    && (queue.jobs.len() >= JOB_QUEUE_LIMIT
+                        || bytes > JOB_QUEUE_BYTES.saturating_sub(queue.job_bytes)))
+            {
+                // Terminal job results have no authoritative reread. Never drop
+                // one and leave the stream healthy, or imply resync recovers it:
+                // retire the stream so poll reports the existing subscription_gone.
+                let retained = queue.retire();
+                drop(queue);
+                self.forget_subscription(&id, &sub);
+                drop(retained);
+                continue;
+            }
             if event.kind == "job" {
-                queue.jobs.push_back(event.clone());
+                queue.jobs.push_back(QueuedJob {
+                    event: event.clone(),
+                    bytes,
+                });
+                queue.job_bytes += bytes;
             } else if !queue.needs_resync {
                 if queue.events.len() >= 32 {
                     queue.needs_resync = true;
                 } else {
-                    let mut queued = event.clone();
-                    queued.topics = topics.clone();
+                    let mut queued = event.as_ref().clone();
+                    queued.topics = sub.topics.clone();
                     queue.events.push_back(queued);
                 }
             }
-            wakeup.notify_one();
+            drop(queue);
+            sub.wakeup.notify_one();
         }
     }
     pub async fn poll(&self, s: &str, id: &str, timeout: f64) -> Option<Option<Event>> {
-        let (queue, topics, wakeup) = {
+        let sub = {
             let subs = self.subscriptions.lock().unwrap();
-            let sub = subs.get(id).filter(|v| v.owner == s)?;
-            (sub.queue.clone(), sub.topics.clone(), sub.wakeup.clone())
+            subs.get(id).filter(|v| v.owner == s)?.clone()
         };
         let deadline =
             tokio::time::Instant::now() + std::time::Duration::from_secs_f64(timeout.max(0.0));
         loop {
-            let notified = wakeup.notified();
+            let notified = sub.wakeup.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             {
-                let mut queue = queue.lock().unwrap();
+                let mut queue = sub.queue.lock().unwrap();
+                let now = std::time::Instant::now();
+                if queue.expired(now) {
+                    let retained = queue.retire();
+                    drop(queue);
+                    self.forget_subscription(id, &sub);
+                    drop(retained);
+                    return None;
+                }
+                queue.last_poll = now;
                 if let Some(job) = queue.jobs.pop_front() {
-                    return Some(Some(job));
+                    queue.job_bytes -= job.bytes;
+                    drop(queue);
+                    // A shared result may be large; clone only after unlocking.
+                    return Some(Some(Arc::unwrap_or_clone(job.event)));
                 }
                 if queue.needs_resync {
                     queue.needs_resync = false;
                     queue.events.clear();
-                    if topics
+                    if sub
+                        .topics
                         .as_ref()
                         .is_none_or(|topics| topics.iter().any(|topic| topic == "resync"))
                     {
@@ -757,7 +893,7 @@ impl Activity {
                             job_id: None,
                             state: None,
                             result: None,
-                            topics: topics.clone(),
+                            topics: sub.topics.clone(),
                         }));
                     }
                 }
@@ -769,9 +905,8 @@ impl Activity {
             if remaining.is_zero() {
                 return Some(None);
             }
-            if tokio::time::timeout(remaining, notified).await.is_err() {
-                return Some(None);
-            }
+            // Recheck retirement even when the wait times out concurrently.
+            let _ = tokio::time::timeout(remaining, notified).await;
         }
     }
     pub fn transition(
@@ -1353,6 +1488,267 @@ mod tests {
             session,
             &json!({"type": format!("logs.{operation}"), "payload": payload}),
         )
+    }
+
+    #[tokio::test]
+    async fn job_subscription_unpolled_flood_retires_and_reports_gone() {
+        let root = tempfile::tempdir().unwrap();
+        let activity = Activity::new(root.path());
+        let subscription = activity
+            .subscribe("owner", &json!({"topics":["job"]}))
+            .unwrap();
+        let id = subscription["subscription_id"].as_str().unwrap();
+        let queue = activity.subscriptions.lock().unwrap()[id].queue.clone();
+        for revision in 0..(JOB_QUEUE_LIMIT * 4) as u64 {
+            activity.publish_job(
+                revision,
+                format!("job-{revision}"),
+                "done",
+                Some(json!({"detail":"x".repeat(4096)})),
+            );
+        }
+        assert!(
+            !activity.subscriptions.lock().unwrap().contains_key(id),
+            "an unpolled job flood must retire the subscription"
+        );
+        assert!(queue.lock().unwrap().jobs.is_empty());
+        assert!(activity.poll("owner", id, 0.0).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn job_subscription_byte_budget_retires_instead_of_dropping_results() {
+        let root = tempfile::tempdir().unwrap();
+        let activity = Activity::new(root.path());
+        let subscription = activity
+            .subscribe("owner", &json!({"topics":["job", "resync"]}))
+            .unwrap();
+        let id = subscription["subscription_id"].as_str().unwrap();
+        let queue = activity.subscriptions.lock().unwrap()[id].queue.clone();
+        let result = json!({"detail":"x".repeat(JOB_QUEUE_BYTES / 2)});
+        activity.publish_job(7, "first".into(), "done", Some(result.clone()));
+        assert_eq!(queue.lock().unwrap().jobs.len(), 1);
+        activity.publish_job(7, "second".into(), "done", Some(result));
+        assert!(activity.poll("owner", id, 0.0).await.is_none());
+        let queue = queue.lock().unwrap();
+        assert!(queue.retired && queue.jobs.is_empty());
+        assert_eq!(queue.job_bytes, 0);
+        assert!(!queue.needs_resync);
+    }
+
+    #[tokio::test]
+    async fn job_subscription_poll_releases_byte_budget_and_preserves_large_results() {
+        let root = tempfile::tempdir().unwrap();
+        let activity = Activity::new(root.path());
+        let subscription = activity
+            .subscribe("owner", &json!({"topics":["job"]}))
+            .unwrap();
+        let id = subscription["subscription_id"].as_str().unwrap();
+        let queue = activity.subscriptions.lock().unwrap()[id].queue.clone();
+        let result = json!({"detail":"x".repeat(JOB_QUEUE_BYTES / 2)});
+        for revision in 0..4 {
+            activity.publish_job(revision, "large".into(), "done", Some(result.clone()));
+            let delivered = activity.poll("owner", id, 0.0).await.unwrap().unwrap();
+            assert_eq!(delivered.revision, revision);
+            assert_eq!(delivered.result.as_ref(), Some(&result));
+            assert_eq!(queue.lock().unwrap().job_bytes, 0);
+        }
+        assert!(activity.poll("owner", id, 0.0).await.unwrap().is_none());
+        activity.publish_job(
+            4,
+            "oversized".into(),
+            "done",
+            Some(json!({"detail":"x".repeat(JOB_QUEUE_BYTES)})),
+        );
+        assert!(activity.poll("owner", id, 0.0).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn job_subscription_preserves_terminal_results_at_the_event_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let activity = Activity::new(root.path());
+        let owner = activity
+            .subscribe("owner", &json!({"topics":["job"]}))
+            .unwrap();
+        let other = activity
+            .subscribe("other", &json!({"topics":["job"]}))
+            .unwrap();
+        let owner_id = owner["subscription_id"].as_str().unwrap();
+        let other_id = other["subscription_id"].as_str().unwrap();
+        for job in 0..JOB_QUEUE_LIMIT / 2 {
+            activity.publish_job(job as u64, format!("job-{job}"), "running", None);
+            activity.publish_job(
+                job as u64,
+                format!("job-{job}"),
+                if job % 2 == 0 { "done" } else { "failed" },
+                Some(json!({"answer":job,"detail":"terminal result"})),
+            );
+        }
+        let owner_queue = activity.subscriptions.lock().unwrap()[owner_id]
+            .queue
+            .clone();
+        let other_queue = activity.subscriptions.lock().unwrap()[other_id]
+            .queue
+            .clone();
+        assert!(Arc::ptr_eq(
+            &owner_queue.lock().unwrap().jobs[1].event,
+            &other_queue.lock().unwrap().jobs[1].event,
+        ));
+        assert!(activity.poll("other", owner_id, 0.0).await.is_none());
+        for (session, id) in [("owner", owner_id), ("other", other_id)] {
+            for job in 0..JOB_QUEUE_LIMIT / 2 {
+                let running = activity.poll(session, id, 0.0).await.unwrap().unwrap();
+                assert_eq!(running.kind, "job");
+                assert_eq!(running.job_id, Some(format!("job-{job}")));
+                assert_eq!(running.state.as_deref(), Some("running"));
+                assert!(running.result.is_none());
+                let terminal = activity.poll(session, id, 0.0).await.unwrap().unwrap();
+                assert_eq!(terminal.revision, job as u64);
+                assert_eq!(terminal.job_id, running.job_id);
+                assert_eq!(
+                    terminal.state.as_deref(),
+                    Some(if job % 2 == 0 { "done" } else { "failed" })
+                );
+                assert_eq!(
+                    terminal.result,
+                    Some(json!({"answer":job,"detail":"terminal result"}))
+                );
+            }
+            assert!(activity.poll(session, id, 0.0).await.unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn job_subscription_late_poll_expires_instead_of_reviving_retained_results() {
+        let root = tempfile::tempdir().unwrap();
+        let activity = Activity::new(root.path());
+        let subscription = activity
+            .subscribe("owner", &json!({"topics":["job"]}))
+            .unwrap();
+        let id = subscription["subscription_id"].as_str().unwrap();
+        let queue = activity.subscriptions.lock().unwrap()[id].queue.clone();
+        activity.publish_job(7, "job".into(), "done", Some(json!({"answer":42})));
+        queue.lock().unwrap().last_poll = std::time::Instant::now() - SUBSCRIPTION_IDLE_TIMEOUT;
+        assert!(activity.poll("owner", id, 0.0).await.is_none());
+        assert!(!activity.subscriptions.lock().unwrap().contains_key(id));
+        let queue = queue.lock().unwrap();
+        assert!(queue.retired && queue.jobs.is_empty());
+        assert_eq!(queue.job_bytes, 0);
+    }
+
+    #[tokio::test]
+    async fn job_subscription_idle_expiry_runs_even_for_unrelated_publish_topics() {
+        let root = tempfile::tempdir().unwrap();
+        let activity = Activity::new(root.path());
+        let subscription = activity
+            .subscribe("owner", &json!({"topics":["job"]}))
+            .unwrap();
+        let id = subscription["subscription_id"].as_str().unwrap();
+        let sub = activity.subscriptions.lock().unwrap()[id].clone();
+        activity.publish_job(7, "job".into(), "done", Some(json!({"answer":42})));
+        let notified = sub.wakeup.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        sub.queue.lock().unwrap().last_poll = std::time::Instant::now() - SUBSCRIPTION_IDLE_TIMEOUT;
+        activity.publish(8, "runtime.settings");
+        assert!(futures_util::poll!(notified).is_ready());
+        assert!(activity.poll("owner", id, 0.0).await.is_none());
+        assert!(sub.queue.lock().unwrap().jobs.is_empty());
+    }
+
+    #[test]
+    fn job_subscription_creation_reclaims_idle_slots_at_the_subscriber_cap() {
+        let root = tempfile::tempdir().unwrap();
+        let activity = Activity::new(root.path());
+        let subscription = activity.subscribe("owner", &json!({})).unwrap();
+        let id = subscription["subscription_id"].as_str().unwrap();
+        let sub = activity.subscriptions.lock().unwrap()[id].clone();
+        {
+            let mut subscriptions = activity.subscriptions.lock().unwrap();
+            for index in 1..1024 {
+                subscriptions.insert(format!("idle-{index}"), sub.clone());
+            }
+        }
+        assert!(activity.subscribe("new-owner", &json!({})).is_err());
+        sub.queue.lock().unwrap().last_poll = std::time::Instant::now() - SUBSCRIPTION_IDLE_TIMEOUT;
+        assert!(activity.subscribe("new-owner", &json!({})).is_ok());
+        assert_eq!(activity.subscriptions.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn job_subscription_removal_retires_in_flight_polls_without_affecting_other_owners() {
+        let root = tempfile::tempdir().unwrap();
+        let activity = Activity::new(root.path());
+        let owner = activity.subscribe("owner", &json!({})).unwrap();
+        let other = activity.subscribe("other", &json!({})).unwrap();
+        let owner_id = owner["subscription_id"].as_str().unwrap();
+        let other_id = other["subscription_id"].as_str().unwrap();
+        let pending = activity.poll("owner", owner_id, 25.0);
+        tokio::pin!(pending);
+        assert!(futures_util::poll!(pending.as_mut()).is_pending());
+        activity.remove("owner");
+        assert!(matches!(
+            futures_util::poll!(pending),
+            std::task::Poll::Ready(None)
+        ));
+        activity.publish_job(7, "job".into(), "done", Some(json!({"answer":42})));
+        let event = activity
+            .poll("other", other_id, 0.0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(event.result, Some(json!({"answer":42})));
+    }
+
+    #[tokio::test]
+    async fn job_subscription_snapshot_resync_and_topic_filtering_are_unchanged() {
+        let root = tempfile::tempdir().unwrap();
+        let activity = Activity::new(root.path());
+        let all = activity.subscribe("owner", &json!({})).unwrap();
+        let snapshots = activity
+            .subscribe("viewer", &json!({"topics":["snapshot", "resync"]}))
+            .unwrap();
+        let all_id = all["subscription_id"].as_str().unwrap();
+        let snapshots_id = snapshots["subscription_id"].as_str().unwrap();
+        activity.publish(7, "runtime.settings");
+        for (owner, id) in [("owner", all_id), ("viewer", snapshots_id)] {
+            let event = activity.poll(owner, id, 0.0).await.unwrap().unwrap();
+            assert_eq!(event.kind, "snapshot");
+            assert_eq!(event.revision, 7);
+        }
+        activity.publish(8, "runtime.settings");
+        assert_eq!(
+            activity
+                .poll("owner", all_id, 0.0)
+                .await
+                .unwrap()
+                .unwrap()
+                .kind,
+            "state"
+        );
+        activity
+            .poll("viewer", snapshots_id, 0.0)
+            .await
+            .unwrap()
+            .unwrap();
+        for revision in 9..50 {
+            activity.publish(revision, "runtime.settings");
+        }
+        let queue = activity.subscriptions.lock().unwrap()[all_id].queue.clone();
+        assert_eq!(queue.lock().unwrap().events.len(), 32);
+        activity.publish_job(50, "terminal".into(), "done", Some(json!({"answer":42})));
+        let job = activity.poll("owner", all_id, 0.0).await.unwrap().unwrap();
+        assert_eq!(job.kind, "job");
+        assert_eq!(job.result, Some(json!({"answer":42})));
+        for (owner, id) in [("owner", all_id), ("viewer", snapshots_id)] {
+            let resync = activity.poll(owner, id, 0.0).await.unwrap().unwrap();
+            assert_eq!(resync.kind, "resync");
+            assert_eq!(resync.revision, 49);
+            assert!(activity.poll(owner, id, 0.0).await.unwrap().is_none());
+        }
+        activity.publish(51, "runtime.settings");
+        let event = activity.poll("owner", all_id, 0.0).await.unwrap().unwrap();
+        assert_eq!(event.kind, "state");
+        assert_eq!(event.revision, 51);
     }
 
     #[test]

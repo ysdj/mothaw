@@ -674,7 +674,8 @@ const OWNED_MODEL_INFO_KEYS: &[&str] = &[
     "x-young-router-upstream-url-surface-order",
     "x-young-router-model-enabled",
     "max_concurrency",
-    "x-young-router-note",
+    "description",
+    "remark",
     "max_input_tokens",
 ];
 
@@ -1028,68 +1029,21 @@ fn media_kind(
     info: &Value,
     metadata: &mut crate::model_contexts::ListingMetadata,
 ) -> (bool, bool, bool) {
-    if let Some(mode) = crate::config::ModelMode::parse(text(&info["mode"])) {
+    if let Some(mode) = crate::config::ModelMode::declared(info, params) {
         return mode.media_kind();
     }
-    let lower = crate::config::normalized_model_name(model_name);
-    let family = |names: &[&str]| {
-        names.iter().any(|name| {
-            lower == *name
-                || lower.starts_with(&format!("{name}-"))
-                || lower.contains(&format!("-{name}-"))
-                || lower.contains(&format!("-{name}"))
-                || lower.contains(&format!("/{name}"))
-        })
-    };
     let (upstream_image, upstream_video, upstream_audio) =
         crate::model_contexts::generation_kind_by_name(model_name);
     let (public_image, public_video, public_audio) =
         crate::model_contexts::generation_kind_by_name(public_name);
-    let video = family(&[
-        "seedance",
-        "happywan",
-        "magi",
-        "vidu",
-        "kling",
-        "grok-imagine-video",
-        "muse-video",
-        "musevideo",
-        "muse-podcast",
-        "sora",
-        "veo",
-        "hailuo",
-        "cogvideo",
-        "gemini-omni",
-        "omni-fast",
-        "omni-v2v",
-    ]) || upstream_video
-        || public_video
-        || crate::model_contexts::minimax_h3_video(model_name)
-        || params["mode"] == "video_generation"
-        || info["mode"] == "video_generation";
-    let image = !video
-        && (upstream_image
-            || public_image
-            || family(&[
-                "seedream",
-                "nano-banana",
-                "gpt-image",
-                "dall-e",
-                "imagen",
-                "grok-imagine-image",
-                "flux-image",
-                "muse-image",
-            ])
-            || params["mode"] == "image_generation"
-            || info["mode"] == "image_generation");
     let (remembered_image, remembered_video, remembered_audio) =
         metadata.media_generation(public_name, model_name);
-    let audio = upstream_audio
-        || public_audio
-        || remembered_audio
-        || crate::config::ModelMode::parse(text(&params["mode"]))
-            == Some(crate::config::ModelMode::Audio);
-    (image || remembered_image, video || remembered_video, audio)
+    let video = upstream_video || public_video || remembered_video;
+    (
+        !video && (upstream_image || public_image || remembered_image),
+        video,
+        upstream_audio || public_audio || remembered_audio,
+    )
 }
 
 fn managed_key_value(value: &str) -> bool {
@@ -1533,7 +1487,8 @@ pub fn summary(
                     .is_some_and(|info| info.contains_key("supports_responses_image_generation_tool")),
                 "image_model_metadata": image_model_metadata,
                 "litellm_extra": Value::Object(litellm_extra),
-                "note": scalar_string(&info["x-young-router-note"]),
+                "description": scalar_string(&info["description"]),
+                "remark": scalar_string(&info["remark"]),
                 "api_key_configured": binding.configured,
                 "deep_probe": deep_probe_plan(
                     info,
@@ -1820,19 +1775,22 @@ fn update_model(row: &mut Value, p: &Value, provider: &Value) -> Result<()> {
         ("max_concurrency", "max_concurrency"),
         ("enabled", "x-young-router-model-enabled"),
         ("model_enabled", "x-young-router-model-enabled"),
-        ("note", "x-young-router-note"),
+        ("description", "description"),
+        ("remark", "remark"),
         ("account_ref", "x-young-router-account-ref"),
         ("credit_multiplier", "credit_multiplier"),
         ("rate", "rate"),
     ] {
         if let Some(v) = p.get(key) {
-            if key == "note" {
-                let note = v.as_str().context("Route note must be text")?;
+            if matches!(key, "description" | "remark") {
+                let value = v
+                    .as_str()
+                    .with_context(|| format!("Model {key} must be text"))?;
                 ensure!(
-                    note.chars().count() <= 2000,
-                    "Route note must be at most 2000 characters"
+                    value.chars().count() <= 2000,
+                    "Model {key} must be at most 2000 characters"
                 );
-                if note.trim().is_empty() {
+                if value.trim().is_empty() {
                     if let Some(info) = row["model_info"].as_object_mut() {
                         info.remove(field);
                     }
@@ -4071,7 +4029,7 @@ pub(crate) fn dispatch_with_baseline(
                                 | "public_model"
                                 | "new_name"
                                 | "max_input_tokens"
-                                | "note"
+                                | "description"
                         ))),
                     "unsupported public model change"
                 );
@@ -4094,15 +4052,17 @@ pub(crate) fn dispatch_with_baseline(
                     })
                     .transpose()?
                     .filter(|name| *name != old);
-                let note = patch
-                    .get("note")
+                let description = patch
+                    .get("description")
                     .map(|value| {
-                        let note = value.as_str().context("Public model note must be text")?;
+                        let description = value
+                            .as_str()
+                            .context("Public model description must be text")?;
                         ensure!(
-                            note.chars().count() <= 2000,
-                            "Public model note must be at most 2000 characters"
+                            description.chars().count() <= 2000,
+                            "Public model description must be at most 2000 characters"
                         );
-                        Ok::<_, anyhow::Error>(note)
+                        Ok::<_, anyhow::Error>(description)
                     })
                     .transpose()?;
                 for row in rows.iter_mut().filter(|r| r["model_name"] == old) {
@@ -4128,13 +4088,13 @@ pub(crate) fn dispatch_with_baseline(
                                 .map(|info| info.remove("max_input_tokens"));
                         }
                     }
-                    if let Some(note) = note {
-                        if note.trim().is_empty() {
+                    if let Some(description) = description {
+                        if description.trim().is_empty() {
                             row["model_info"]
                                 .as_object_mut()
-                                .map(|info| info.remove("x-young-router-note"));
+                                .map(|info| info.remove("description"));
                         } else {
-                            row["model_info"]["x-young-router-note"] = note.into();
+                            row["model_info"]["description"] = description.into();
                         }
                     }
                 }
@@ -4265,6 +4225,11 @@ pub(crate) fn dispatch_with_baseline(
                             .unwrap_or("api_key")
                     },
                     "imported": added_rows.len(),
+                    "added_rows": added_rows,
+                });
+            } else {
+                operation_summary = json!({
+                    "operation": "model_add",
                     "added_rows": added_rows,
                 });
             }

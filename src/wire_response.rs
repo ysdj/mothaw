@@ -586,6 +586,7 @@ pub struct Bridge {
     tools: ToolMap,
     custom_prefix: std::collections::HashMap<usize, String>,
     pending_calls: std::collections::BTreeMap<String, Value>,
+    wrapped_text_snapshots: usize,
 }
 impl Bridge {
     pub fn stream_usage(mut self, choice: Option<bool>) -> Self {
@@ -623,6 +624,7 @@ impl Bridge {
             tools: ToolMap::default(),
             custom_prefix: Default::default(),
             pending_calls: Default::default(),
+            wrapped_text_snapshots: 0,
         }
     }
     fn emit(&mut self, mut v: Value, out: &mut Vec<String>) {
@@ -941,6 +943,9 @@ impl Bridge {
     pub fn is_done(&self) -> bool {
         self.done
     }
+    pub(crate) fn take_wrapped_text_snapshots(&mut self) -> usize {
+        std::mem::take(&mut self.wrapped_text_snapshots)
+    }
     pub fn eof(&mut self) -> Vec<String> {
         if self.done {
             return vec![];
@@ -972,10 +977,28 @@ impl Bridge {
                 _ => b["content"][0]["text"].as_str(),
             })
             .unwrap_or_default();
+        if kind == "message"
+            && !sent.is_empty()
+            && let Ok(Value::Object(wrapper)) = serde_json::from_str::<Value>(full)
+            && wrapper.len() == 2
+            && wrapper.get("answer").and_then(Value::as_str) == Some(sent)
+            && wrapper.get("notes").and_then(Value::as_str) == Some("")
+        {
+            self.wrapped_text_snapshots += 1;
+            return;
+        }
         let Some(rest) = full.strip_prefix(sent) else {
             if !sent.starts_with(full) {
+                let arguments_json_equivalent = (kind == "function_call")
+                    .then(|| {
+                        serde_json::from_str::<Value>(sent)
+                            .ok()
+                            .zip(serde_json::from_str::<Value>(full).ok())
+                            .map(|(sent, full)| sent == full)
+                    })
+                    .flatten();
                 out.extend(self.error(
-                    json!({"type":"api_error","message":"Inconsistent upstream stream snapshot"}),
+                    json!({"type":"api_error","code":"upstream_stream_snapshot_mismatch","message":"Inconsistent upstream stream snapshot","snapshot_kind":kind,"sent_bytes":sent.len(),"snapshot_bytes":full.len(),"arguments_json_equivalent":arguments_json_equivalent}),
                 ));
             }
             return;
@@ -1167,30 +1190,39 @@ impl Bridge {
                         &item["name"],
                         &mut out,
                     ),
-                    "response.output_item.done" => self.snapshot_item(index, item, &mut out),
-                    "response.content_part.done" if v["part"]["type"] == "output_text" => self
-                        .snapshot_part(
+                    "response.output_item.added" | "response.output_item.done" => {
+                        self.snapshot_item(index, item, &mut out)
+                    }
+                    "response.content_part.added" | "response.content_part.done"
+                        if v["part"]["type"] == "output_text" =>
+                    {
+                        self.snapshot_part(
                             format!("{index}:text:{content}"),
                             "message",
                             &v["part"]["text"],
                             null,
                             &mut out,
-                        ),
-                    "response.reasoning_summary_part.done" => self.snapshot_part(
+                        )
+                    }
+                    "response.reasoning_summary_part.added"
+                    | "response.reasoning_summary_part.done" => self.snapshot_part(
                         format!("{index}:summary:{summary}"),
                         "reasoning",
                         &v["part"]["text"],
                         null,
                         &mut out,
                     ),
-                    "response.content_part.done" if v["part"]["type"] == "refusal" => self
-                        .snapshot_part(
+                    "response.content_part.added" | "response.content_part.done"
+                        if v["part"]["type"] == "refusal" =>
+                    {
+                        self.snapshot_part(
                             format!("{index}:refusal:{content}"),
                             "refusal",
                             &v["part"]["refusal"],
                             null,
                             &mut out,
-                        ),
+                        )
+                    }
                     "response.refusal.delta" | "response.refusal.done" => {
                         let key = format!("{index}:refusal:{content}");
                         if ty.ends_with(".done") {
@@ -1458,6 +1490,174 @@ mod tests {
         assert_eq!(answer["usage"]["total_tokens"], 270);
         assert_eq!(answer["output"][0]["content"][0]["text"], "ok");
         assert!(!apply_codex_usage(&mut answer, Some(250), None));
+    }
+
+    #[test]
+    fn wrapped_answer_snapshot_only_accepts_an_exact_duplicate_with_empty_notes() {
+        for (kind, snapshot, accepted) in [
+            (
+                "message",
+                json!({"answer":"already delivered","notes":""}),
+                true,
+            ),
+            (
+                "message",
+                json!({"answer":"changed answer","notes":""}),
+                false,
+            ),
+            (
+                "message",
+                json!({"answer":"already delivered","notes":"additional content"}),
+                false,
+            ),
+            (
+                "message",
+                json!({"answer":"already delivered","notes":"","extra":true}),
+                false,
+            ),
+            (
+                "function_call",
+                json!({"answer":"already delivered","notes":""}),
+                false,
+            ),
+        ] {
+            let mut bridge = Bridge::new(Responses, Messages, "m".into());
+            let mut output = vec![];
+            bridge.delta(
+                "part".into(),
+                kind,
+                "already delivered",
+                &json!("call"),
+                &json!("report"),
+                &mut output,
+            );
+            output.clear();
+            bridge.snapshot_part(
+                "part".into(),
+                kind,
+                &json!(snapshot.to_string()),
+                &Value::Null,
+                &mut output,
+            );
+            assert_eq!(output.is_empty(), accepted);
+            assert_eq!(bridge.is_done(), !accepted);
+            assert_eq!(bridge.take_wrapped_text_snapshots(), usize::from(accepted));
+        }
+    }
+
+    #[test]
+    fn responses_added_snapshots_preserve_initial_text_without_duplication() {
+        for initial_source in ["item", "part", "both"] {
+            for reasoning in [false, true] {
+                let prefix = "Initial content prefix. ";
+                let suffix = "More text.";
+                let full = format!("{prefix}{suffix}");
+                let part = if reasoning {
+                    json!({"type":"summary_text","text":prefix})
+                } else {
+                    json!({"type":"output_text","text":prefix,"annotations":[]})
+                };
+                let mut item = if reasoning {
+                    json!({"id":"r","type":"reasoning","summary":[]})
+                } else {
+                    json!({"id":"m","type":"message","role":"assistant","content":[]})
+                };
+                let field = if reasoning { "summary" } else { "content" };
+                if initial_source != "part" {
+                    item[field] = json!([part.clone()]);
+                }
+                let mut events = vec![
+                    json!({"type":"response.created","response":{"id":"resp","model":"m","status":"in_progress"}}),
+                    json!({"type":"response.output_item.added","output_index":0,"item":item}),
+                ];
+                if initial_source != "item" {
+                    events.push(json!({"type":if reasoning {"response.reasoning_summary_part.added"} else {"response.content_part.added"},"output_index":0,"content_index":0,"summary_index":0,"part":part}));
+                }
+                events.push(json!({"type":if reasoning {"response.reasoning_summary_text.delta"} else {"response.output_text.delta"},"output_index":0,"content_index":0,"summary_index":0,"delta":suffix}));
+                item[field] = json!([if reasoning {
+                    json!({"type":"summary_text","text":full})
+                } else {
+                    json!({"type":"output_text","text":full,"annotations":[]})
+                }]);
+                events
+                    .push(json!({"type":"response.output_item.done","output_index":0,"item":item}));
+                events.push(json!({"type":"response.completed","response":{"id":"resp","status":"completed","output":[item]}}));
+                let mut bridge = Bridge::new(Responses, Messages, "m".into());
+                let output = events
+                    .iter()
+                    .flat_map(|event| bridge.frame(&format!("data: {event}\n\n")))
+                    .collect::<String>();
+                let values = output
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("data: "))
+                    .map(|data| serde_json::from_str::<Value>(data).unwrap())
+                    .collect::<Vec<_>>();
+                assert!(
+                    !values.iter().any(|value| value["type"] == "error"),
+                    "{initial_source} {reasoning}: {output}"
+                );
+                let text = values
+                    .iter()
+                    .filter_map(|value| {
+                        value["delta"][if reasoning { "thinking" } else { "text" }].as_str()
+                    })
+                    .collect::<String>();
+                assert_eq!(text, full, "{initial_source} {reasoning}");
+                assert_eq!(values.last().unwrap()["type"], "message_stop");
+            }
+        }
+    }
+
+    #[test]
+    fn snapshot_mismatch_diagnostics_do_not_include_content() {
+        for (kind, sent, full, equivalent) in [
+            (
+                "function_call",
+                r#"{"private":1,"other":2}"#,
+                r#"{"other":2, "private":1}"#,
+                json!(true),
+            ),
+            (
+                "function_call",
+                r#"{"private":1}"#,
+                r#"{"private":2}"#,
+                json!(false),
+            ),
+            (
+                "message",
+                "private first answer",
+                "different final answer",
+                Value::Null,
+            ),
+        ] {
+            let mut bridge = Bridge::new(Responses, Messages, "m".into());
+            let mut out = vec![];
+            bridge.delta(
+                "part".into(),
+                kind,
+                sent,
+                &json!("call"),
+                &json!("report"),
+                &mut out,
+            );
+            out.clear();
+            bridge.snapshot_part("part".into(), kind, &json!(full), &Value::Null, &mut out);
+            let frame = out.concat();
+            let event: Value = serde_json::from_str(
+                frame
+                    .lines()
+                    .find_map(|line| line.strip_prefix("data: "))
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(event["error"]["code"], "upstream_stream_snapshot_mismatch");
+            assert_eq!(event["error"]["snapshot_kind"], kind);
+            assert_eq!(event["error"]["sent_bytes"], sent.len());
+            assert_eq!(event["error"]["snapshot_bytes"], full.len());
+            assert_eq!(event["error"]["arguments_json_equivalent"], equivalent);
+            assert!(!frame.contains("private"));
+            assert!(bridge.is_done());
+        }
     }
 
     #[test]

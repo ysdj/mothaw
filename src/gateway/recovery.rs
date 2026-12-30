@@ -159,6 +159,30 @@ pub(super) enum Failure {
     RouteCut,
 }
 
+pub(super) fn stream_failure(
+    error: &super::streaming_recovery::StreamChunkError,
+    settings: &Runtime,
+) -> Option<Failure> {
+    match error.reason.as_str() {
+        "upstream-truncated-stream" => Some(Failure::RouteCut),
+        "upstream-status-429" | "upstream-temporary-text" => Some(Failure::RateLimit {
+            closed_window: is_quota_window_rate_limit(
+                error.status.unwrap_or_default(),
+                &error.text.to_ascii_lowercase(),
+                quota_reset_horizon_seconds(settings),
+                None,
+            ),
+        }),
+        reason
+            if reason.starts_with("upstream-status-")
+                && error.status.is_some_and(|status| status >= 500) =>
+        {
+            Some(Failure::Server)
+        }
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum StreamStartKind {
     Dispatch,
@@ -1666,6 +1690,7 @@ mod tests {
             retry_order: Some(0.),
             context: None,
             info: json!({}),
+            model_mode: None,
             wire: crate::wire::Wire::Chat,
             fixed: false,
             media: std::sync::atomic::AtomicU8::new(0),
@@ -1695,6 +1720,45 @@ mod tests {
         )
         .unwrap();
         Runtime::open(directory).unwrap()
+    }
+
+    #[test]
+    fn stream_failure_counts_route_errors_without_charging_request_refusals() {
+        let directory = tempfile::tempdir().unwrap();
+        let settings = Runtime::open(directory.path()).unwrap();
+        for payload in [
+            json!({"type":"invalid_request_error","message":"extra_body: extra inputs are not permitted"}),
+            json!({"type":"invalid_request_error","message":"content policy violation"}),
+            json!({"type":"invalid_request_error","message":"max_tokens is required"}),
+            json!({"type":"upstream_error","message":"Upstream access forbidden, please contact administrator"}),
+        ] {
+            let error = super::super::streaming_recovery::stream_chunk_error(
+                &json!({"type":"response.failed","response":{"status":"failed","error":payload}}),
+            )
+            .unwrap();
+            assert!(
+                stream_failure(&error, &settings).is_none(),
+                "{}",
+                error.reason
+            );
+        }
+        for (payload, rate_limit) in [
+            (
+                json!({"type":"invalid_request_error","message":"Service temporarily unavailable"}),
+                true,
+            ),
+            (
+                json!({"code":"upstream_error","message":"Upstream request failed"}),
+                false,
+            ),
+        ] {
+            let error = super::super::streaming_recovery::stream_chunk_error(
+                &json!({"type":"response.failed","response":{"status":"failed","error":payload}}),
+            )
+            .unwrap();
+            let failure = stream_failure(&error, &settings).unwrap();
+            assert_eq!(matches!(failure, Failure::RateLimit { .. }), rate_limit);
+        }
     }
 
     #[test]

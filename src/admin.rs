@@ -67,14 +67,25 @@ struct Sessions {
     bootstrap: Option<(String, Instant)>,
 }
 const JOURNAL_TTL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+const JOURNAL_CAPACITY: usize = 128;
 const REPLAY_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
-#[derive(Clone)]
-enum JournalState {
-    Pending,
-    Complete(Value),
-    Abandoned,
+struct JournalReply {
+    status: StatusCode,
+    headers: HeaderMap,
+    bytes: axum::body::Bytes,
 }
+
+impl JournalReply {
+    fn response(&self) -> Response {
+        let mut response = Response::new(Body::from(self.bytes.clone()));
+        *response.status_mut() = self.status;
+        *response.headers_mut() = self.headers.clone();
+        response
+    }
+}
+
+type JournalState = Option<Arc<JournalReply>>;
 
 struct JournalEntry {
     id: String,
@@ -87,18 +98,59 @@ struct Journal {
     entries: VecDeque<JournalEntry>,
 }
 
+struct JournalOwner {
+    journal: Arc<Mutex<Journal>>,
+    id: String,
+    state: tokio::sync::watch::Sender<JournalState>,
+}
+
+impl JournalOwner {
+    fn complete(self, reply: JournalReply) {
+        let mut journal = self
+            .journal
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(entry) = journal
+            .entries
+            .iter_mut()
+            .find(|entry| entry.id == self.id && entry.state.same_channel(&self.state))
+        {
+            entry.expires_at = Some(Instant::now() + JOURNAL_TTL);
+            self.state.send_replace(Some(Arc::new(reply)));
+        }
+    }
+}
+
+impl Drop for JournalOwner {
+    fn drop(&mut self) {
+        // A pending claim drops both senders and wakes duplicate waiters.
+        // Completed replies and later claims with the same id survive.
+        let mut journal = self
+            .journal
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(index) = journal.entries.iter().position(|entry| {
+            entry.expires_at.is_none()
+                && entry.id == self.id
+                && entry.state.same_channel(&self.state)
+        }) {
+            journal.entries.remove(index);
+        }
+    }
+}
+
 enum JournalClaim {
-    Owner(tokio::sync::watch::Sender<JournalState>),
-    Complete(Value),
+    Owner(JournalOwner),
+    Complete(Arc<JournalReply>),
     Pending(tokio::sync::watch::Receiver<JournalState>),
-    Abandoned,
+    Full,
 }
 
 pub struct Admin {
     pub launch_token: String,
     sessions: Mutex<Sessions>,
     web_write: Mutex<()>,
-    journal: tokio::sync::Mutex<Journal>,
+    journal: Arc<Mutex<Journal>>,
     store: PathBuf,
     core_state: PathBuf,
 }
@@ -339,70 +391,73 @@ impl Admin {
     }
     async fn claim_journal(&self, id: &str) -> JournalClaim {
         let now = Instant::now();
-        let mut journal = self.journal.lock().await;
+        let mut journal = self
+            .journal
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         journal
             .entries
             .retain(|entry| entry.expires_at.is_none_or(|expires_at| expires_at > now));
         if let Some(entry) = journal.entries.iter().find(|entry| entry.id == id) {
-            return match &*entry.state.borrow() {
-                JournalState::Pending => JournalClaim::Pending(entry.state.subscribe()),
-                JournalState::Complete(value) => JournalClaim::Complete(value.clone()),
-                JournalState::Abandoned => JournalClaim::Abandoned,
+            return match entry.state.borrow().as_ref() {
+                Some(reply) => JournalClaim::Complete(reply.clone()),
+                None => JournalClaim::Pending(entry.state.subscribe()),
             };
         }
-        let (state, _) = tokio::sync::watch::channel(JournalState::Pending);
-        journal.entries.push_back(JournalEntry {
-            id: id.to_owned(),
-            state: state.clone(),
-            expires_at: None,
-        });
-        while journal.entries.len() > 128 {
+        if journal.entries.len() >= JOURNAL_CAPACITY {
             let Some(index) = journal
                 .entries
                 .iter()
                 .position(|entry| entry.expires_at.is_some())
             else {
-                break;
+                return JournalClaim::Full;
             };
             journal.entries.remove(index);
         }
-        JournalClaim::Owner(state)
-    }
-    async fn complete_journal(
-        &self,
-        id: &str,
-        state: &tokio::sync::watch::Sender<JournalState>,
-        value: Value,
-    ) {
-        let mut journal = self.journal.lock().await;
-        if let Some(entry) = journal
-            .entries
-            .iter_mut()
-            .find(|entry| entry.id == id && entry.state.same_channel(state))
-        {
-            entry.expires_at = Some(Instant::now() + JOURNAL_TTL);
-            state.send_replace(JournalState::Complete(value));
-        }
-    }
-    async fn abandon_journal(&self, id: &str, state: &tokio::sync::watch::Sender<JournalState>) {
-        let mut journal = self.journal.lock().await;
-        if let Some(index) = journal
-            .entries
-            .iter()
-            .position(|entry| entry.id == id && entry.state.same_channel(state))
-        {
-            let entry = journal.entries.remove(index).unwrap();
-            entry.state.send_replace(JournalState::Abandoned);
-        }
+        let (state, _) = tokio::sync::watch::channel(None);
+        journal.entries.push_back(JournalEntry {
+            id: id.to_owned(),
+            state: state.clone(),
+            expires_at: None,
+        });
+        JournalClaim::Owner(JournalOwner {
+            journal: self.journal.clone(),
+            id: id.to_owned(),
+            state,
+        })
     }
 }
-async fn wait_journal(mut state: tokio::sync::watch::Receiver<JournalState>) -> Option<Value> {
+
+async fn journalled_response(
+    owner: JournalOwner,
+    operation: impl std::future::Future<Output = Response> + Send + 'static,
+) -> Response {
+    let id = owner.id.clone();
+    // Dropping the HTTP waiter must not abandon a write that is still running
+    // (including spawn_blocking work). This task owns both the operation and
+    // its claim until the reply is recorded; an unwind drops the pending claim.
+    tokio::spawn(async move {
+        let (parts, body) = operation.await.into_parts();
+        let Ok(bytes) = axum::body::to_bytes(body, 16 * 1024 * 1024).await else {
+            return ipc_failure(&owner.id, "core_error", "Core operation failed", false);
+        };
+        owner.complete(JournalReply {
+            status: parts.status,
+            headers: parts.headers.clone(),
+            bytes: bytes.clone(),
+        });
+        Response::from_parts(parts, Body::from(bytes))
+    })
+    .await
+    .unwrap_or_else(|_| ipc_failure(&id, "core_error", "Core operation failed", false))
+}
+async fn wait_journal(
+    mut state: tokio::sync::watch::Receiver<JournalState>,
+) -> Option<Arc<JournalReply>> {
     let observed = async {
         loop {
-            match &*state.borrow() {
-                JournalState::Pending => {}
-                JournalState::Complete(value) => return Some(value.clone()),
-                JournalState::Abandoned => return None,
+            if let Some(reply) = state.borrow_and_update().as_ref() {
+                return Some(reply.clone());
             }
             state.changed().await.ok()?;
         }
@@ -722,23 +777,76 @@ pub async fn ui(State(app): State<Shared>, headers: HeaderMap) -> Response {
     )
         .into_response()
 }
+fn accepted_encodings(headers: &HeaderMap) -> String {
+    headers
+        .get_all(header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+// Read only when the downstream asks for another chunk. In particular a slow
+// client must not hold an entire WASM module or a blocking worker while idle.
+fn asset_stream(reader: impl std::io::Read + Send + 'static) -> Body {
+    Body::from_stream(futures_util::stream::try_unfold(
+        reader,
+        |mut reader| async move {
+            tokio::task::spawn_blocking(move || -> std::io::Result<_> {
+                let mut chunk = vec![0; 64 * 1024];
+                let n = reader.read(&mut chunk)?;
+                chunk.truncate(n);
+                Ok((n != 0).then_some((chunk, reader)))
+            })
+            .await?
+        },
+    ))
+}
+
+fn open_ui_asset(path: PathBuf, mime: &'static str, gzip: bool) -> std::io::Result<Response> {
+    // A raw file in a custom or development directory is authoritative, even
+    // if a previous build left a compressed sibling behind.
+    let (file, packed) = match fs::File::open(&path) {
+        Ok(file) => (file, false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            (fs::File::open(path.with_added_extension("gz"))?, true)
+        }
+        Err(err) => return Err(err),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(std::io::Error::other("not a file"));
+    }
+    let mut response = Response::builder()
+        .header(header::CONTENT_TYPE, mime)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    if packed {
+        response = response.header(header::VARY, "Accept-Encoding");
+        if !gzip {
+            // The archive length isn't the decoded length. Let HTTP frame it.
+            let body = asset_stream(flate2::read::GzDecoder::new(file));
+            return Ok(response.body(body).unwrap());
+        }
+        response = response.header(header::CONTENT_ENCODING, "gzip");
+    }
+    Ok(response
+        .header(header::CONTENT_LENGTH, metadata.len())
+        .body(asset_stream(file))
+        .unwrap())
+}
+
 async fn ui_asset(app: Shared, headers: HeaderMap, name: &str, mime: &'static str) -> Response {
     if app.admin.auth(&headers).is_none() {
         return ipc_route_not_found();
     }
-    match tokio::fs::read(app.web_assets.join(name)).await {
-        Ok(bytes) => (
-            [
-                (header::CONTENT_TYPE, mime),
-                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-            ],
-            bytes,
-        )
-            .into_response(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+    let path = app.web_assets.join(name);
+    let gzip = accepts_gzip(&accepted_encodings(&headers));
+    match tokio::task::spawn_blocking(move || open_ui_asset(path, mime, gzip)).await {
+        Ok(Ok(response)) => response,
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::NotFound => {
             (StatusCode::NOT_FOUND, "Web UI assets are not built").into_response()
         }
-        Err(_) => (
+        _ => (
             StatusCode::INTERNAL_SERVER_ERROR,
             "Cannot read Web UI assets",
         )
@@ -1730,12 +1838,7 @@ pub async fn ipc(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    let accept_encoding = headers
-        .get_all(header::ACCEPT_ENCODING)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .collect::<Vec<_>>()
-        .join(",");
+    let accept_encoding = accepted_encodings(&headers);
     let response = ipc_uncompressed(State(app), headers, body).await;
     compress_ipc_response(response, &accept_encoding).await
 }
@@ -1858,14 +1961,13 @@ async fn ipc_uncompressed(
             Err(_) => ipc_failure(&id, "core_error", "Core operation failed", true),
         };
     }
-    let journal_id = id.clone();
     let journal_owner = if matches!(method, "dispatch" | "apply" | "editor" | "reload") {
-        match app.admin.claim_journal(&journal_id).await {
+        match app.admin.claim_journal(&id).await {
             JournalClaim::Owner(state) => Some(state),
-            JournalClaim::Complete(value) => return ipc_stored_response(&value),
+            JournalClaim::Complete(reply) => return reply.response(),
             JournalClaim::Pending(state) => {
                 return match wait_journal(state).await {
-                    Some(value) => ipc_stored_response(&value),
+                    Some(reply) => reply.response(),
                     None => ipc_failure(
                         &id,
                         "state_unavailable",
@@ -1874,11 +1976,11 @@ async fn ipc_uncompressed(
                     ),
                 };
             }
-            JournalClaim::Abandoned => {
+            JournalClaim::Full => {
                 return ipc_failure(
                     &id,
                     "state_unavailable",
-                    "Core is still finishing this request",
+                    "Core is still finishing other requests; retry later",
                     true,
                 );
             }
@@ -1886,175 +1988,189 @@ async fn ipc_uncompressed(
     } else {
         None
     };
-    let response = async {
-    if let Err((code, message)) = prepare_provider_action(&app, &mut prepared_params).await {
-        return ipc_failure(&id, code, &message, false);
-    }
-    let params = &prepared_params;
-    if method == "dispatch"
-        && params["action"]["type"].as_str().is_some_and(normalized_probe_action)
-        && let Some(domain) = params["action"]["domain"].as_str()
-    {
-        let mut probe_params = match params["action"].get("payload") {
-            None | Some(Value::Null) => json!({}),
-            Some(Value::Object(payload)) => Value::Object(payload.clone()),
-            Some(_) => {
+    let method = method.to_owned();
+    let session = session.to_owned();
+    let operation = async move {
+        let method = method.as_str();
+        let session = session.as_str();
+        if let Err((code, message)) = prepare_provider_action(&app, &mut prepared_params).await {
+            return ipc_failure(&id, code, &message, false);
+        }
+        let params = &prepared_params;
+        if method == "dispatch"
+            && params["action"]["type"]
+                .as_str()
+                .is_some_and(normalized_probe_action)
+            && let Some(domain) = params["action"]["domain"].as_str()
+        {
+            let mut probe_params = match params["action"].get("payload") {
+                None | Some(Value::Null) => json!({}),
+                Some(Value::Object(payload)) => Value::Object(payload.clone()),
+                Some(_) => {
+                    return ipc_failure(
+                        &id,
+                        "invalid_request",
+                        "Invalid operation parameters",
+                        false,
+                    );
+                }
+            };
+            probe_params["domain"] = domain.into();
+            let revision = match app.core.lock() {
+                Ok(core) => core.rev,
+                Err(_) => return ipc_failure(&id, "core_error", "Core unavailable", true),
+            };
+            let job_id = uuid::Uuid::new_v4().simple().to_string();
+            app.activity
+                .publish_job(revision, job_id.clone(), "running", None);
+            let worker = app.clone();
+            let worker_job = job_id.clone();
+            let worker_domain = domain.to_owned();
+            tokio::spawn(async move {
+                let result = crate::probe::run(&worker, &probe_params).await;
+                let revision = worker.core.lock().map(|core| core.rev).unwrap_or(revision);
+                match result {
+                    Ok(result) => {
+                        if let Some(summary) = result["operation_summary"].as_object()
+                            && let Ok(mut core) = worker.core.lock()
+                        {
+                            core.record_action_summary(
+                                &worker_domain,
+                                Value::Object(summary.clone()),
+                            );
+                            let current = core.rev;
+                            drop(core);
+                            worker.activity.publish(current, "probe");
+                        }
+                        let result = if result.is_object() {
+                            result
+                        } else {
+                            json!({})
+                        };
+                        worker
+                            .activity
+                            .publish_job(revision, worker_job, "done", Some(result));
+                    }
+                    Err((_, message)) => {
+                        let detail = safe_error_message(&message);
+                        worker.activity.publish_job(
+                            revision,
+                            worker_job,
+                            "failed",
+                            Some(json!({"detail":detail})),
+                        );
+                    }
+                }
+            });
+            return ipc_result(
+                &id,
+                "dispatch",
+                json!({"revision":revision, "job_id":job_id}),
+            );
+        }
+        if method == "dispatch"
+            && params["action"]["domain"] == "providers_models"
+            && let Some(raw_operation) = params["action"]["type"].as_str()
+            && let operation = crate::core::normalize_action_name(raw_operation)
+            && matches!(
+                operation.as_str(),
+                "workbuddy_status"
+                    | "workbuddy_models"
+                    | "workbuddy_login"
+                    | "our_free_model_status"
+                    | "our_free_model_models"
+            )
+        {
+            let empty = json!({});
+            let payload = if params["action"]["payload"].is_object() {
+                &params["action"]["payload"]
+            } else if params["action"]["payload"].is_null() {
+                &empty
+            } else {
                 return ipc_failure(
                     &id,
                     "invalid_request",
                     "Invalid operation parameters",
                     false,
                 );
-            }
-        };
-        probe_params["domain"] = domain.into();
-        let revision = match app.core.lock() {
-            Ok(core) => core.rev,
-            Err(_) => return ipc_failure(&id, "core_error", "Core unavailable", true),
-        };
-        let job_id = uuid::Uuid::new_v4().simple().to_string();
-        app.activity
-            .publish_job(revision, job_id.clone(), "running", None);
-        let worker = app.clone();
-        let worker_job = job_id.clone();
-        let worker_domain = domain.to_owned();
-        tokio::spawn(async move {
-            let result = crate::probe::run(&worker, &probe_params).await;
-            let revision = worker.core.lock().map(|core| core.rev).unwrap_or(revision);
-            match result {
-                Ok(result) => {
-                    if let Some(summary) = result["operation_summary"].as_object()
-                        && let Ok(mut core) = worker.core.lock()
-                    {
-                        core.record_action_summary(
-                            &worker_domain,
-                            Value::Object(summary.clone()),
-                        );
-                        let current = core.rev;
-                        drop(core);
-                        worker.activity.publish(current, "probe");
-                    }
-                    let result = if result.is_object() {
-                        result
-                    } else {
-                        json!({})
-                    };
-                    worker
-                        .activity
-                        .publish_job(revision, worker_job, "done", Some(result));
-                }
-                Err((_, message)) => {
-                    let detail = safe_error_message(&message);
-                    worker.activity.publish_job(
-                        revision,
-                        worker_job,
-                        "failed",
-                        Some(json!({"detail":detail})),
-                    );
-                }
-            }
-        });
-        return ipc_result(
-            &id,
-            "dispatch",
-            json!({"revision":revision, "job_id":job_id}),
-        );
-    }
-    if method == "dispatch"
-        && params["action"]["domain"] == "providers_models"
-        && let Some(raw_operation) = params["action"]["type"].as_str()
-        && let operation = crate::core::normalize_action_name(raw_operation)
-        && matches!(
-            operation.as_str(),
-            "workbuddy_status"
-                | "workbuddy_models"
-                | "workbuddy_login"
-                | "our_free_model_status"
-                | "our_free_model_models"
-        )
-    {
-        let empty = json!({});
-        let payload = if params["action"]["payload"].is_object() {
-            &params["action"]["payload"]
-        } else if params["action"]["payload"].is_null() {
-            &empty
-        } else {
-            return ipc_failure(
-                &id,
-                "invalid_request",
-                "Invalid operation parameters",
-                false,
-            );
-        };
-        if operation == "workbuddy_status" && payload["refresh"] != true && !crate::config::gateway_profile() {
-            let provider = payload["provider"]
-                .as_str()
-                .unwrap_or(workbuddy::CN)
-                .trim()
-                .to_ascii_lowercase();
-            if let Some(mut remembered) =
-                workbuddy::recent_status(&app.file, &provider, &app.settings)
+            };
+            if operation == "workbuddy_status"
+                && payload["refresh"] != true
+                && !crate::config::gateway_profile()
             {
-                remembered["operation"] = json!(operation.as_str());
-                remembered["detail"] = json!("");
-                remembered["remembered"] = json!(true);
-                return match app.core.lock() {
-                    Ok(mut core) => {
-                        core.record_action_summary("providers_models", remembered.clone());
-                        let current = core.rev;
-                        drop(core);
-                        ipc_result(
-                            &id,
-                            "dispatch",
-                            json!({"revision":current, "action_summary":remembered}),
-                        )
+                let provider = payload["provider"]
+                    .as_str()
+                    .unwrap_or(workbuddy::CN)
+                    .trim()
+                    .to_ascii_lowercase();
+                if let Some(mut remembered) =
+                    workbuddy::recent_status(&app.file, &provider, &app.settings)
+                {
+                    remembered["operation"] = json!(operation.as_str());
+                    remembered["detail"] = json!("");
+                    remembered["remembered"] = json!(true);
+                    return match app.core.lock() {
+                        Ok(mut core) => {
+                            core.record_action_summary("providers_models", remembered.clone());
+                            let current = core.rev;
+                            drop(core);
+                            ipc_result(
+                                &id,
+                                "dispatch",
+                                json!({"revision":current, "action_summary":remembered}),
+                            )
+                        }
+                        Err(_) => ipc_failure(&id, "core_error", "Core unavailable", true),
+                    };
+                }
+            }
+            let result = if operation.starts_with("workbuddy_") {
+                match workbuddy_runtime(&app).await {
+                    Ok(runtime) => runtime.operation(&operation, payload).await,
+                    Err(message) => {
+                        return ipc_failure(&id, "integration_unavailable", &message, false);
                     }
-                    Err(_) => ipc_failure(&id, "core_error", "Core unavailable", true),
-                };
-            }
-        }
-        let result = if operation.starts_with("workbuddy_") {
-            match workbuddy_runtime(&app).await {
-                Ok(runtime) => runtime.operation(&operation, payload).await,
-                Err(message) => {
-                    return ipc_failure(&id, "integration_unavailable", &message, false);
                 }
-            }
-        } else {
-            match our_free_model_runtime(&app).await {
-                Ok(runtime) => runtime.operation(&operation, payload).await,
-                Err(message) => {
-                    return ipc_failure(&id, "integration_unavailable", &message, false);
-                }
-            }
-        };
-        return match result {
-            Ok(summary) => {
-                let mut observed_changed = Vec::new();
-                let mut ofm_catalog_changed = false;
-                if operation == "workbuddy_status" {
-                    observed_changed = workbuddy::remember_status(&app.file, &summary);
-                    crate::account_credits::record_workbuddy_status(&app.file, &summary);
-                } else if operation == "workbuddy_models" {
-                    let provider = summary["provider"].as_str().unwrap_or("workbuddy");
-                    if workbuddy::remember_models(&app.file, provider, &summary) {
-                        observed_changed.push(provider.to_owned());
+            } else {
+                match our_free_model_runtime(&app).await {
+                    Ok(runtime) => runtime.operation(&operation, payload).await,
+                    Err(message) => {
+                        return ipc_failure(&id, "integration_unavailable", &message, false);
                     }
-                    crate::account_credits::record_workbuddy_models(&app.file, provider, &summary);
-                    remember_catalog_windows(&app, provider, &summary);
-                } else if operation == "our_free_model_models" && summary["available"] == true {
-                    let provider = summary["provider"]
-                        .as_str()
-                        .unwrap_or(our_free_model::OPEN_CODE);
-                    ofm_catalog_changed = remember_our_free_model_catalog(&app, provider, &summary);
                 }
-                let (current, projected_changed) = match app.core.lock() {
-                    Ok(mut core) => {
-                        core.record_action_summary("providers_models", summary.clone());
-                        let changed_projection = ofm_catalog_changed
-                            || core.projected().ok().is_some_and(|doc| {
-                            doc["providers"].as_object().is_some_and(|providers| {
-                                providers.values().any(|provider| {
+            };
+            return match result {
+                Ok(summary) => {
+                    let mut observed_changed = Vec::new();
+                    let mut ofm_catalog_changed = false;
+                    if operation == "workbuddy_status" {
+                        observed_changed = workbuddy::remember_status(&app.file, &summary);
+                        crate::account_credits::record_workbuddy_status(&app.file, &summary);
+                    } else if operation == "workbuddy_models" {
+                        let provider = summary["provider"].as_str().unwrap_or("workbuddy");
+                        if workbuddy::remember_models(&app.file, provider, &summary) {
+                            observed_changed.push(provider.to_owned());
+                        }
+                        crate::account_credits::record_workbuddy_models(
+                            &app.file, provider, &summary,
+                        );
+                        remember_catalog_windows(&app, provider, &summary);
+                    } else if operation == "our_free_model_models" && summary["available"] == true {
+                        let provider = summary["provider"]
+                            .as_str()
+                            .unwrap_or(our_free_model::OPEN_CODE);
+                        ofm_catalog_changed =
+                            remember_our_free_model_catalog(&app, provider, &summary);
+                    }
+                    let (current, projected_changed) =
+                        match app.core.lock() {
+                            Ok(mut core) => {
+                                core.record_action_summary("providers_models", summary.clone());
+                                let changed_projection =
+                                    ofm_catalog_changed
+                                        || core.projected().ok().is_some_and(|doc| {
+                                            doc["providers"].as_object().is_some_and(|providers| {
+                                                providers.values().any(|provider| {
                                     let kind = provider["x-young-router-provider-auth"]["kind"]
                                         .as_str()
                                         .unwrap_or_default();
@@ -2064,65 +2180,48 @@ async fn ipc_uncompressed(
                                         _ => false,
                                     })
                                 })
-                            })
-                        });
-                        let current = if changed_projection {
-                            let revision = core.advance_projection_revision();
-                            let _ = core.persist_metadata(&app);
-                            revision
-                        } else {
-                            core.rev
+                                            })
+                                        });
+                                let current = if changed_projection {
+                                    let revision = core.advance_projection_revision();
+                                    let _ = core.persist_metadata(&app);
+                                    revision
+                                } else {
+                                    core.rev
+                                };
+                                (current, changed_projection)
+                            }
+                            Err(_) => {
+                                return ipc_failure(&id, "core_error", "Core unavailable", true);
+                            }
                         };
-                        (current, changed_projection)
+                    if projected_changed {
+                        app.activity.publish(current, "managed_account.observation");
                     }
-                    Err(_) => {
-                        return ipc_failure(&id, "core_error", "Core unavailable", true);
-                    }
-                };
-                if projected_changed {
-                    app.activity.publish(current, "managed_account.observation");
+                    ipc_result(
+                        &id,
+                        "dispatch",
+                        json!({"revision":current, "action_summary":summary}),
+                    )
                 }
-                ipc_result(
-                    &id,
-                    "dispatch",
-                    json!({"revision":current, "action_summary":summary}),
-                )
-            }
-            Err(error) => ipc_failure(&id, "integration_unavailable", &error.to_string(), false),
-        };
-    }
-    if method == "dispatch"
-        && params["action"]["domain"] == "providers_models"
-        && let Some(operation) = params["action"]["type"].as_str()
-    {
-        let normalized = operation
-            .trim()
-            .replace(['.', '-', '/'], "_")
-            .to_ascii_lowercase();
-        if matches!(
-            normalized.as_str(),
-            "providers_fetch_models" | "provider_fetch_models" | "fetch_models"
-        ) {
-            let Some(payload) = params["action"]["payload"].as_object() else {
-                return ipc_failure(
-                    &id,
-                    "invalid_request",
-                    "Invalid operation parameters",
-                    false,
-                );
+                Err(error) => {
+                    ipc_failure(&id, "integration_unavailable", &error.to_string(), false)
+                }
             };
-            let mut catalog_changed = false;
-            let summary = if let Some(pending) = payload.get("pending_provider") {
-                match crate::probe::pending_provider_catalog(&app, pending).await {
-                    Ok(summary) => summary,
-                    Err((code, message)) => return ipc_failure(&id, code, message, false),
-                }
-            } else {
-                let provider_id = payload
-                    .get("provider_id")
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.trim().is_empty());
-                let Some(provider_id) = provider_id else {
+        }
+        if method == "dispatch"
+            && params["action"]["domain"] == "providers_models"
+            && let Some(operation) = params["action"]["type"].as_str()
+        {
+            let normalized = operation
+                .trim()
+                .replace(['.', '-', '/'], "_")
+                .to_ascii_lowercase();
+            if matches!(
+                normalized.as_str(),
+                "providers_fetch_models" | "provider_fetch_models" | "fetch_models"
+            ) {
+                let Some(payload) = params["action"]["payload"].as_object() else {
                     return ipc_failure(
                         &id,
                         "invalid_request",
@@ -2130,264 +2229,328 @@ async fn ipc_uncompressed(
                         false,
                     );
                 };
-                let key_name = payload
-                    .get("api_key_name")
-                    .and_then(Value::as_str)
-                    .filter(|value| !value.trim().is_empty());
-                let account_ref = payload
-                    .get("account_ref")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|value| !value.is_empty());
-                let doc = match app.core.lock() {
-                    Ok(core) => match core.probe_config() {
-                        Ok(config) => config.doc,
-                        Err((code, message)) => return ipc_failure(&id, code, message, false),
-                    },
-                    Err(_) => return ipc_failure(&id, "core_error", "Core unavailable", true),
-                };
-                let our_free_model_target = match stored_our_free_model_target(&doc, provider_id) {
-                    Ok(target) => target,
-                    Err(message) => return ipc_failure(&id, "domain_error", &message, false),
-                };
-                if let Some((provider, _channel, _provider_doc)) = our_free_model_target {
-                    let runtime = match our_free_model_runtime(&app).await {
-                        Ok(runtime) => runtime,
-                        Err(message) => {
-                            return ipc_failure(&id, "integration_unavailable", &message, false);
-                        }
-                    };
-                    match runtime
-                        .operation(
-                            "our_free_model_models",
-                            &json!({"provider":provider,"refresh":true}),
-                        )
-                        .await
-                    {
-                        Ok(summary) => {
-                            catalog_changed =
-                                remember_our_free_model_catalog(&app, provider, &summary);
-                            summary
-                        }
-                        Err(error) => {
-                            return ipc_failure(
-                                &id,
-                                "integration_unavailable",
-                                &error.to_string(),
-                                false,
-                            );
-                        }
-                    }
-                } else {
-                    let fetched = if let Some(account_ref) = account_ref {
-                        crate::probe::account_catalog(&app, &doc, provider_id, account_ref).await
-                    } else {
-                        crate::probe::provider_catalog(&app, &doc, provider_id, key_name, &[])
-                            .await
-                    };
-                    match fetched {
+                let mut catalog_changed = false;
+                let summary = if let Some(pending) = payload.get("pending_provider") {
+                    match crate::probe::pending_provider_catalog(&app, session, pending).await {
                         Ok(summary) => summary,
                         Err((code, message)) => return ipc_failure(&id, code, message, false),
                     }
-                }
-            };
-            let revision = match app.core.lock() {
-                Ok(mut core) => {
-                    core.record_action_summary("providers_models", summary.clone());
-                    if catalog_changed {
-                        let revision = core.advance_projection_revision();
-                        let _ = core.persist_metadata(&app);
-                        revision
+                } else {
+                    let provider_id = payload
+                        .get("provider_id")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.trim().is_empty());
+                    let Some(provider_id) = provider_id else {
+                        return ipc_failure(
+                            &id,
+                            "invalid_request",
+                            "Invalid operation parameters",
+                            false,
+                        );
+                    };
+                    let key_name = payload
+                        .get("api_key_name")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.trim().is_empty());
+                    let account_ref = payload
+                        .get("account_ref")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty());
+                    let doc = match app.core.lock() {
+                        Ok(core) => match core.probe_config() {
+                            Ok(config) => config.doc,
+                            Err((code, message)) => return ipc_failure(&id, code, message, false),
+                        },
+                        Err(_) => return ipc_failure(&id, "core_error", "Core unavailable", true),
+                    };
+                    let our_free_model_target =
+                        match stored_our_free_model_target(&doc, provider_id) {
+                            Ok(target) => target,
+                            Err(message) => {
+                                return ipc_failure(&id, "domain_error", &message, false);
+                            }
+                        };
+                    if let Some((provider, _channel, _provider_doc)) = our_free_model_target {
+                        let runtime = match our_free_model_runtime(&app).await {
+                            Ok(runtime) => runtime,
+                            Err(message) => {
+                                return ipc_failure(
+                                    &id,
+                                    "integration_unavailable",
+                                    &message,
+                                    false,
+                                );
+                            }
+                        };
+                        match runtime
+                            .operation(
+                                "our_free_model_models",
+                                &json!({"provider":provider,"refresh":true}),
+                            )
+                            .await
+                        {
+                            Ok(summary) => {
+                                catalog_changed =
+                                    remember_our_free_model_catalog(&app, provider, &summary);
+                                summary
+                            }
+                            Err(error) => {
+                                return ipc_failure(
+                                    &id,
+                                    "integration_unavailable",
+                                    &error.to_string(),
+                                    false,
+                                );
+                            }
+                        }
                     } else {
-                        core.rev
+                        let fetched = if let Some(account_ref) = account_ref {
+                            crate::probe::account_catalog(&app, &doc, provider_id, account_ref)
+                                .await
+                        } else {
+                            crate::probe::provider_catalog(&app, &doc, provider_id, key_name, &[])
+                                .await
+                        };
+                        match fetched {
+                            Ok(summary) => summary,
+                            Err((code, message)) => return ipc_failure(&id, code, message, false),
+                        }
                     }
-                }
-                Err(_) => return ipc_failure(&id, "core_error", "Core unavailable", true),
-            };
-            return ipc_result(
-                &id,
-                "dispatch",
-                json!({"revision":revision, "action_summary":summary}),
-            );
-        }
-        if normalized == "provider_fetch_relay_resource_models" {
-            return match crate::relay::remote::fetch_resource_models(
-                &app,
-                &params["action"]["payload"],
-            )
-            .await
-            {
-                Ok((revision, summary)) => ipc_result(
+                };
+                let revision = match app.core.lock() {
+                    Ok(mut core) => {
+                        core.record_action_summary("providers_models", summary.clone());
+                        if catalog_changed {
+                            let revision = core.advance_projection_revision();
+                            let _ = core.persist_metadata(&app);
+                            revision
+                        } else {
+                            core.rev
+                        }
+                    }
+                    Err(_) => return ipc_failure(&id, "core_error", "Core unavailable", true),
+                };
+                return ipc_result(
                     &id,
                     "dispatch",
                     json!({"revision":revision, "action_summary":summary}),
-                ),
-                Err((code, message)) => ipc_failure(&id, code, message, false),
-            };
-        }
-    }
-    if method == "dispatch"
-        && params["action"]["domain"] == "relay_accounts"
-        && let Some(operation) = params["action"]["type"].as_str()
-    {
-        let normalized = operation
-            .trim()
-            .replace(['.', '-', '/'], "_")
-            .to_ascii_lowercase();
-        let refresh = matches!(
-            normalized.as_str(),
-            "resources_refresh" | "relay_resources_refresh" | "account_resources_refresh"
-        );
-        let import = matches!(
-            normalized.as_str(),
-            "resources_import" | "relay_resources_import" | "account_resources_import"
-        );
-        let detect = matches!(
-            normalized.as_str(),
-            "detect_type" | "account_detect_type" | "relay_detect_type"
-        );
-        let catalog = normalized == "resource_catalog";
-        let session_retry = normalized == "session_retry";
-        let empty = json!({});
-        if session_retry {
-            return match crate::relay::remote::login::session_retry(
-                &app,
-                session,
-                &params["action"]["payload"],
-            )
-            .await
-            {
-                Ok(result) => ipc_result(&id, "dispatch", result),
-                Err((code, message)) => ipc_failure(&id, code, message, false),
-            };
-        }
-        if catalog {
-            let payload = if params["action"]["payload"].is_object() {
-                &params["action"]["payload"]
-            } else if params["action"]["payload"].is_null() {
-                &empty
-            } else {
-                return ipc_failure(
-                    &id,
-                    "invalid_payload",
-                    "payload must be an object",
-                    false,
                 );
-            };
-            return match crate::relay::remote::selected_key_catalog(&app, payload).await {
-                Ok((revision, summary)) => ipc_result(
+            }
+            if normalized == "provider_fetch_relay_resource_models" {
+                return match crate::relay::remote::fetch_resource_models(
+                    &app,
+                    &params["action"]["payload"],
+                )
+                .await
+                {
+                    Ok((revision, summary)) => ipc_result(
+                        &id,
+                        "dispatch",
+                        json!({"revision":revision, "action_summary":summary}),
+                    ),
+                    Err((code, message)) => ipc_failure(&id, code, message, false),
+                };
+            }
+        }
+        if method == "dispatch"
+            && params["action"]["domain"] == "relay_accounts"
+            && let Some(operation) = params["action"]["type"].as_str()
+        {
+            let normalized = operation
+                .trim()
+                .replace(['.', '-', '/'], "_")
+                .to_ascii_lowercase();
+            let refresh = matches!(
+                normalized.as_str(),
+                "resources_refresh" | "relay_resources_refresh" | "account_resources_refresh"
+            );
+            let import = matches!(
+                normalized.as_str(),
+                "resources_import" | "relay_resources_import" | "account_resources_import"
+            );
+            let detect = matches!(
+                normalized.as_str(),
+                "detect_type" | "account_detect_type" | "relay_detect_type"
+            );
+            let catalog = normalized == "resource_catalog";
+            let session_retry = normalized == "session_retry";
+            let empty = json!({});
+            if session_retry {
+                return match crate::relay::remote::login::session_retry(
+                    &app,
+                    session,
+                    &params["action"]["payload"],
+                )
+                .await
+                {
+                    Ok(result) => ipc_result(&id, "dispatch", result),
+                    Err((code, message)) => ipc_failure(&id, code, message, false),
+                };
+            }
+            if catalog {
+                let payload = if params["action"]["payload"].is_object() {
+                    &params["action"]["payload"]
+                } else if params["action"]["payload"].is_null() {
+                    &empty
+                } else {
+                    return ipc_failure(&id, "invalid_payload", "payload must be an object", false);
+                };
+                return match crate::relay::remote::selected_key_catalog(&app, payload).await {
+                    Ok((revision, summary)) => ipc_result(
+                        &id,
+                        "dispatch",
+                        json!({"revision":revision,"action_summary":summary}),
+                    ),
+                    Err((code, message)) => ipc_failure(&id, code, message, false),
+                };
+            }
+            if detect {
+                let _guard = app.relay_edits.lock().await;
+                let current = match app.core.lock() {
+                    Ok(core)
+                        if params
+                            .get("revision")
+                            .is_none_or(|revision| core.revision_is_current(revision)) =>
+                    {
+                        core.rev
+                    }
+                    Ok(_) => {
+                        return ipc_failure(
+                            &id,
+                            "revision_conflict",
+                            "Configuration changed; reload before editing",
+                            false,
+                        );
+                    }
+                    Err(_) => return ipc_failure(&id, "core_error", "Core unavailable", true),
+                };
+                let payload = if params["action"]["payload"].is_object() {
+                    &params["action"]["payload"]
+                } else if params["action"]["payload"].is_null() {
+                    &empty
+                } else {
+                    return ipc_failure(
+                        &id,
+                        "invalid_request",
+                        "Invalid operation parameters",
+                        false,
+                    );
+                };
+                let summary = match crate::relay::remote::detect_type(&app, payload).await {
+                    Ok(summary) => summary,
+                    Err((code, message)) => return ipc_failure(&id, code, message, false),
+                };
+                if let Ok(mut core) = app.core.lock() {
+                    core.record_action_entry("relay_accounts", summary.clone());
+                }
+                return ipc_result(
                     &id,
                     "dispatch",
-                    json!({"revision":revision,"action_summary":summary}),
-                ),
-                Err((code, message)) => ipc_failure(&id, code, message, false),
-            };
-        }
-        if detect {
-            let _guard = app.relay_edits.lock().await;
-            let current = match app.core.lock() {
-                Ok(core) if params.get("revision").is_none_or(|revision| core.revision_is_current(revision)) => core.rev,
-                Ok(_) => {
-                    return ipc_failure(
-                        &id,
-                        "revision_conflict",
-                        "Configuration changed; reload before editing",
-                        false,
-                    );
-                }
-                Err(_) => return ipc_failure(&id, "core_error", "Core unavailable", true),
-            };
-            let payload = if params["action"]["payload"].is_object() {
-                &params["action"]["payload"]
-            } else if params["action"]["payload"].is_null() {
-                &empty
-            } else {
-                return ipc_failure(
-                    &id,
-                    "invalid_request",
-                    "Invalid operation parameters",
-                    false,
+                    json!({"revision":current, "action_summary":summary}),
                 );
-            };
-            let summary = match crate::relay::remote::detect_type(&app, payload).await {
-                Ok(summary) => summary,
-                Err((code, message)) => return ipc_failure(&id, code, message, false),
-            };
-            if let Ok(mut core) = app.core.lock() {
-                core.record_action_entry("relay_accounts", summary.clone());
             }
-            return ipc_result(
-                &id,
-                "dispatch",
-                json!({"revision":current, "action_summary":summary}),
-            );
-        }
-        if refresh || import {
-            let payload = if params["action"]["payload"].is_object() {
-                &params["action"]["payload"]
-            } else if params["action"]["payload"].is_null() {
-                &empty
-            } else {
-                return ipc_failure(
-                    &id,
-                    "invalid_request",
-                    "Invalid operation parameters",
-                    false,
-                );
-            };
-            let account_id = payload
-                .get("account_id")
-                .or_else(|| payload.get("id"))
-                .and_then(Value::as_str)
-                .filter(|value| !value.is_empty());
-            let Some(account_id) = account_id else {
-                return ipc_failure(&id, "invalid_action", "Invalid station or account", false);
-            };
-            let _guard = app.relay_edits.lock().await;
-            let current = match app.core.lock() {
-                Ok(core)
-                    if params
-                        .get("revision")
-                        .is_none_or(|revision| core.revision_is_current(revision)) =>
-                {
-                    core.rev
-                }
-                Ok(_) => {
+            if refresh || import {
+                let payload = if params["action"]["payload"].is_object() {
+                    &params["action"]["payload"]
+                } else if params["action"]["payload"].is_null() {
+                    &empty
+                } else {
                     return ipc_failure(
                         &id,
-                        "revision_conflict",
-                        "Configuration changed; reload before editing",
+                        "invalid_request",
+                        "Invalid operation parameters",
                         false,
                     );
+                };
+                let account_id = payload
+                    .get("account_id")
+                    .or_else(|| payload.get("id"))
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty());
+                let Some(account_id) = account_id else {
+                    return ipc_failure(&id, "invalid_action", "Invalid station or account", false);
+                };
+                let _guard = app.relay_edits.lock().await;
+                let current = match app.core.lock() {
+                    Ok(core)
+                        if params
+                            .get("revision")
+                            .is_none_or(|revision| core.revision_is_current(revision)) =>
+                    {
+                        core.rev
+                    }
+                    Ok(_) => {
+                        return ipc_failure(
+                            &id,
+                            "revision_conflict",
+                            "Configuration changed; reload before editing",
+                            false,
+                        );
+                    }
+                    Err(_) => return ipc_failure(&id, "core_error", "Core unavailable", true),
+                };
+                if refresh {
+                    let force = payload
+                        .get("force")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let body = json!({
+                        "account_id": account_id,
+                        "revision": current,
+                        "force": force,
+                    });
+                    let result =
+                        match crate::relay::remote::dispatch_refresh(&app, &headers, &body).await {
+                            Ok(result) => result,
+                            Err((code, message)) => return ipc_failure(&id, code, message, false),
+                        };
+                    let summary = json!({
+                        "account_id": result["account_id"].as_str().unwrap_or(account_id),
+                        "resource_status": result["resource_status"].as_str().unwrap_or("unavailable"),
+                        "resource_count": result["resource_count"].as_u64().unwrap_or(0),
+                    });
+                    if let Ok(mut core) = app.core.lock() {
+                        core.record_action_entry(
+                            "relay_accounts",
+                            json!({"resource_status": summary["resource_status"]}),
+                        );
+                    }
+                    return ipc_result(
+                        &id,
+                        "dispatch",
+                        json!({
+                            "revision":result["revision"].as_u64().unwrap_or(current),
+                            "action_summary":summary,
+                        }),
+                    );
                 }
-                Err(_) => return ipc_failure(&id, "core_error", "Core unavailable", true),
-            };
-            if refresh {
-                let force = payload
-                    .get("force")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                let resource_ids = payload
+                    .get("resource_ids")
+                    .cloned()
+                    .unwrap_or_else(|| json!([]));
+                let mode = payload
+                    .get("import_mode")
+                    .or_else(|| payload.get("mode"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("linked");
                 let body = json!({
                     "account_id": account_id,
+                    "resource_ids": resource_ids,
                     "revision": current,
-                    "force": force,
+                    "mode": mode,
                 });
                 let result =
-                    match crate::relay::remote::dispatch_refresh(&app, &headers, &body).await {
+                    match crate::relay::remote::dispatch_import(&app, &headers, &body).await {
                         Ok(result) => result,
                         Err((code, message)) => return ipc_failure(&id, code, message, false),
                     };
                 let summary = json!({
-                    "account_id": result["account_id"].as_str().unwrap_or(account_id),
-                    "resource_status": result["resource_status"].as_str().unwrap_or("unavailable"),
-                    "resource_count": result["resource_count"].as_u64().unwrap_or(0),
+                    "imported": result["imported"],
+                    "import_mode": result["import_mode"],
+                    "resource_count": result["resource_count"],
+                    "model_count": result["model_count"],
                 });
-                if let Ok(mut core) = app.core.lock() {
-                    core.record_action_entry(
-                        "relay_accounts",
-                        json!({"resource_status": summary["resource_status"]}),
-                    );
-                }
                 return ipc_result(
                     &id,
                     "dispatch",
@@ -2397,337 +2560,257 @@ async fn ipc_uncompressed(
                     }),
                 );
             }
-            let resource_ids = payload
-                .get("resource_ids")
-                .cloned()
-                .unwrap_or_else(|| json!([]));
-            let mode = payload
-                .get("import_mode")
-                .or_else(|| payload.get("mode"))
-                .and_then(Value::as_str)
-                .unwrap_or("linked");
-            let body = json!({
-                "account_id": account_id,
-                "resource_ids": resource_ids,
-                "revision": current,
-                "mode": mode,
-            });
-            let result = match crate::relay::remote::dispatch_import(&app, &headers, &body).await {
-                Ok(result) => result,
-                Err((code, message)) => return ipc_failure(&id, code, message, false),
+        }
+        let provider_auth_action = params["action"]["type"].as_str().and_then(|raw| {
+            let normalized = raw
+                .trim()
+                .replace(['.', '-', '/'], "_")
+                .to_ascii_lowercase();
+            let operation = match normalized.as_str() {
+                "provider_auth_start" | "service_provider_auth_start" => "provider_auth_start",
+                "provider_auth_cancel" | "service_provider_auth_cancel" => "provider_auth_cancel",
+                "provider_auth_logout" | "service_provider_auth_logout" => "provider_auth_logout",
+                "provider_auth_status" | "service_provider_auth_status" => "provider_auth_status",
+                "provider_auth_activate"
+                | "service_provider_activate"
+                | "service_activate_provider"
+                | "service_provider_auth_activate" => "provider_auth_activate",
+                _ => return None,
             };
-            let summary = json!({
-                "imported": result["imported"],
-                "import_mode": result["import_mode"],
-                "resource_count": result["resource_count"],
-                "model_count": result["model_count"],
-            });
-            return ipc_result(
-                &id,
-                "dispatch",
-                json!({
-                    "revision":result["revision"].as_u64().unwrap_or(current),
-                    "action_summary":summary,
-                }),
-            );
-        }
-    }
-    let provider_auth_action = params["action"]["type"].as_str().and_then(|raw| {
-        let normalized = raw
-            .trim()
-            .replace(['.', '-', '/'], "_")
-            .to_ascii_lowercase();
-        let operation = match normalized.as_str() {
-            "provider_auth_start" | "service_provider_auth_start" => "provider_auth_start",
-            "provider_auth_cancel" | "service_provider_auth_cancel" => "provider_auth_cancel",
-            "provider_auth_logout" | "service_provider_auth_logout" => "provider_auth_logout",
-            "provider_auth_status" | "service_provider_auth_status" => "provider_auth_status",
-            "provider_auth_activate"
-            | "service_provider_activate"
-            | "service_activate_provider"
-            | "service_provider_auth_activate" => "provider_auth_activate",
-            _ => return None,
-        };
-        Some((operation, normalized))
-    });
-    if method == "dispatch"
-        && params["action"]["domain"] == "providers_models"
-        && let Some((operation, public_operation)) = provider_auth_action
-    {
-        let mut config = match app.core.lock() {
-            Ok(core) => match core.projected() {
-                Ok(config) => config,
-                Err((code, message)) => return ipc_failure(&id, code, message, false),
-            },
-            Err(_) => return ipc_failure(&id, "core_error", "Core unavailable", true),
-        };
-        let empty = json!({});
-        let mut payload = if params["action"]["payload"].is_object() {
-            params["action"]["payload"].clone()
-        } else if params["action"]["payload"].is_null() {
-            empty
-        } else {
-            return ipc_failure(
-                &id,
-                "invalid_request",
-                "Invalid operation parameters",
-                false,
-            );
-        };
-        let requested_provider = resolve_auth_provider_id(&config, &payload)
-            .or_else(|| {
-                payload["provider_id"]
-                    .as_str()
-                    .map(str::trim)
-                    .filter(|provider| !provider.is_empty())
-                    .map(str::to_owned)
-            })
-            .unwrap_or_default();
-        if !requested_provider.is_empty() {
-            payload["provider_id"] = requested_provider.clone().into();
-        }
-        let has_account_ref = crate::provider_auth::selected_account_ref(&payload).is_some();
-        let auth_start = matches!(
-            public_operation.as_str(),
-            "provider_auth_start" | "service_provider_auth_start"
-        );
-        let auth_status = matches!(
-            public_operation.as_str(),
-            "provider_auth_status" | "service_provider_auth_status"
-        );
-        let auth_logout = matches!(
-            public_operation.as_str(),
-            "provider_auth_logout" | "service_provider_auth_logout"
-        );
-
-        // Signing in again appends an account to the OpenAI service rather
-        // than reusing the provider's first reference: an auth_start that
-        // names no account allocates the next reference in the provider
-        // before the device challenge begins.
-        if auth_start && !has_account_ref && !requested_provider.is_empty() {
-            let mut staged_rev = None;
-            if let Ok(mut core) = app.core.lock()
-                && let Ok(mut doc) = core.projected()
-                && let Some(reference) =
-                    crate::providers::append_login_account(&mut doc, &requested_provider)
-                && core.stage_projected(doc).is_ok()
-                && let Ok(updated) = core.projected()
-            {
-                config = updated;
-                payload["account_ref"] = reference.into();
-                staged_rev = Some(core.rev);
-                let _ = core.persist_metadata(&app);
+            Some((operation, normalized))
+        });
+        if method == "dispatch"
+            && params["action"]["domain"] == "providers_models"
+            && let Some((operation, public_operation)) = provider_auth_action
+        {
+            let mut config = match app.core.lock() {
+                Ok(core) => match core.projected() {
+                    Ok(config) => config,
+                    Err((code, message)) => return ipc_failure(&id, code, message, false),
+                },
+                Err(_) => return ipc_failure(&id, "core_error", "Core unavailable", true),
+            };
+            let empty = json!({});
+            let mut payload = if params["action"]["payload"].is_object() {
+                params["action"]["payload"].clone()
+            } else if params["action"]["payload"].is_null() {
+                empty
+            } else {
+                return ipc_failure(
+                    &id,
+                    "invalid_request",
+                    "Invalid operation parameters",
+                    false,
+                );
+            };
+            let requested_provider = resolve_auth_provider_id(&config, &payload)
+                .or_else(|| {
+                    payload["provider_id"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|provider| !provider.is_empty())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_default();
+            if !requested_provider.is_empty() {
+                payload["provider_id"] = requested_provider.clone().into();
             }
-            if let Some(rev) = staged_rev {
-                app.activity.publish(rev, "provider.auth");
-            }
-        }
+            let has_account_ref = crate::provider_auth::selected_account_ref(&payload).is_some();
+            let auth_start = matches!(
+                public_operation.as_str(),
+                "provider_auth_start" | "service_provider_auth_start"
+            );
+            let auth_status = matches!(
+                public_operation.as_str(),
+                "provider_auth_status" | "service_provider_auth_status"
+            );
+            let auth_logout = matches!(
+                public_operation.as_str(),
+                "provider_auth_logout" | "service_provider_auth_logout"
+            );
 
-        let logout_all = auth_logout
-            && !account_ref_names_account(&payload)
-            && config["providers"][requested_provider.as_str()]["x-young-router-provider-auth"]
+            // Signing in again appends an account to the OpenAI service rather
+            // than reusing the provider's first reference: an auth_start that
+            // names no account allocates the next reference in the provider
+            // before the device challenge begins.
+            if auth_start && !has_account_ref && !requested_provider.is_empty() {
+                let mut staged_rev = None;
+                if let Ok(mut core) = app.core.lock()
+                    && let Ok(mut doc) = core.projected()
+                    && let Some(reference) =
+                        crate::providers::append_login_account(&mut doc, &requested_provider)
+                    && core.stage_projected(doc).is_ok()
+                    && let Ok(updated) = core.projected()
+                {
+                    config = updated;
+                    payload["account_ref"] = reference.into();
+                    staged_rev = Some(core.rev);
+                    let _ = core.persist_metadata(&app);
+                }
+                if let Some(rev) = staged_rev {
+                    app.activity.publish(rev, "provider.auth");
+                }
+            }
+
+            let logout_all = auth_logout
+                && !account_ref_names_account(&payload)
+                && config["providers"][requested_provider.as_str()]["x-young-router-provider-auth"]
+                    ["kind"]
+                    == "openai_login";
+            let openai_login_provider = config["providers"][requested_provider.as_str()]["x-young-router-provider-auth"]
                 ["kind"]
                 == "openai_login";
-        let openai_login_provider = config["providers"][requested_provider.as_str()]
-            ["x-young-router-provider-auth"]["kind"]
-            == "openai_login";
-        let no_openai_accounts = openai_login_provider
-            && openai_login_account_refs(&config, &requested_provider).is_empty();
-        let result = if (logout_all || auth_status)
-            && !has_account_ref
-            && no_openai_accounts
-        {
-            if logout_all {
-                // Every account is already gone; signing out has nothing left
-                // to revoke and answers the same signed-out row.
-            }
-            Ok(json!({
-                "provider_id": requested_provider,
-                "auth_kind": "openai_login",
-                "auth_status": "signed_out",
-                "configured": false
-            }))
-        } else if logout_all {
-            let references = openai_login_account_refs(&config, &requested_provider);
-            for reference in &references {
-                let mut request = payload.clone();
-                request["account_ref"] = reference.clone().into();
-                let _ = app
-                    .provider_auth
-                    .operation(&config, "provider_auth_logout", &request)
-                    .await;
-            }
-            Ok(json!({
-                "provider_id": requested_provider,
-                "auth_kind": "openai_login",
-                "auth_status": "signed_out",
-                "configured": false
-            }))
-        } else {
-            app.provider_auth
-                .operation(&config, operation, &payload)
-                .await
-        };
-        let result = match result {
-            Ok(result) => result,
-            Err(error) => {
-                return ipc_failure(&id, "provider_auth_failed", &error.to_string(), false);
-            }
-        };
-        let status = result
-            .get("auth_status")
-            .or_else(|| result.get("status"))
-            .and_then(Value::as_str)
-            .unwrap_or("error");
-        let provider_id = result["provider_id"]
-            .as_str()
-            .or_else(|| payload["provider_id"].as_str())
-            .unwrap_or_default();
-        let account_ref = result["account_ref"]
-            .as_str()
-            .or_else(|| payload["account_ref"].as_str())
-            .unwrap_or_default();
-        let auth_kind = result["auth_kind"].as_str().unwrap_or_else(|| {
-            config["providers"][provider_id]["x-young-router-provider-auth"]["kind"]
-                .as_str()
-                .unwrap_or("api_key")
-        });
-
-        // The account list follows the account itself: a completed sign-in
-        // marks that account as serving, a refusal parks it, and signing one
-        // account out removes it while the row keeps its other accounts.
-        let mut changed_rev = None;
-        if auth_kind == "openai_login"
-            && (auth_status || auth_logout)
-            && let Ok(mut core) = app.core.lock()
-            && let Ok(mut doc) = core.projected()
-        {
-            let mut changed = false;
-            if auth_status && !account_ref.is_empty() {
-                changed |= crate::providers::set_login_account_serving(
-                    &mut doc,
-                    provider_id,
-                    account_ref,
-                    status == "signed_in",
-                );
-            } else if auth_logout {
+            let no_openai_accounts = openai_login_provider
+                && openai_login_account_refs(&config, &requested_provider).is_empty();
+            let result = if (logout_all || auth_status) && !has_account_ref && no_openai_accounts {
                 if logout_all {
-                    for reference in openai_login_account_refs(&doc, provider_id) {
-                        changed |= crate::providers::remove_login_account(
-                            &mut doc,
-                            provider_id,
-                            &reference,
-                        );
-                    }
-                } else if !account_ref.is_empty() {
-                    changed |= crate::providers::remove_login_account(
+                    // Every account is already gone; signing out has nothing left
+                    // to revoke and answers the same signed-out row.
+                }
+                Ok(json!({
+                    "provider_id": requested_provider,
+                    "auth_kind": "openai_login",
+                    "auth_status": "signed_out",
+                    "configured": false
+                }))
+            } else if logout_all {
+                let references = openai_login_account_refs(&config, &requested_provider);
+                for reference in &references {
+                    let mut request = payload.clone();
+                    request["account_ref"] = reference.clone().into();
+                    let _ = app
+                        .provider_auth
+                        .operation(&config, "provider_auth_logout", &request)
+                        .await;
+                }
+                Ok(json!({
+                    "provider_id": requested_provider,
+                    "auth_kind": "openai_login",
+                    "auth_status": "signed_out",
+                    "configured": false
+                }))
+            } else {
+                app.provider_auth
+                    .operation(&config, operation, &payload)
+                    .await
+            };
+            let result = match result {
+                Ok(result) => result,
+                Err(error) => {
+                    return ipc_failure(&id, "provider_auth_failed", &error.to_string(), false);
+                }
+            };
+            let status = result
+                .get("auth_status")
+                .or_else(|| result.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or("error");
+            let provider_id = result["provider_id"]
+                .as_str()
+                .or_else(|| payload["provider_id"].as_str())
+                .unwrap_or_default();
+            let account_ref = result["account_ref"]
+                .as_str()
+                .or_else(|| payload["account_ref"].as_str())
+                .unwrap_or_default();
+            let auth_kind = result["auth_kind"].as_str().unwrap_or_else(|| {
+                config["providers"][provider_id]["x-young-router-provider-auth"]["kind"]
+                    .as_str()
+                    .unwrap_or("api_key")
+            });
+
+            // The account list follows the account itself: a completed sign-in
+            // marks that account as serving, a refusal parks it, and signing one
+            // account out removes it while the row keeps its other accounts.
+            let mut changed_rev = None;
+            if auth_kind == "openai_login"
+                && (auth_status || auth_logout)
+                && let Ok(mut core) = app.core.lock()
+                && let Ok(mut doc) = core.projected()
+            {
+                let mut changed = false;
+                if auth_status && !account_ref.is_empty() {
+                    changed |= crate::providers::set_login_account_serving(
                         &mut doc,
                         provider_id,
                         account_ref,
+                        status == "signed_in",
                     );
+                } else if auth_logout {
+                    if logout_all {
+                        for reference in openai_login_account_refs(&doc, provider_id) {
+                            changed |= crate::providers::remove_login_account(
+                                &mut doc,
+                                provider_id,
+                                &reference,
+                            );
+                        }
+                    } else if !account_ref.is_empty() {
+                        changed |= crate::providers::remove_login_account(
+                            &mut doc,
+                            provider_id,
+                            account_ref,
+                        );
+                    }
+                }
+                if changed && core.stage_projected(doc).is_ok() {
+                    changed_rev = Some(core.rev);
+                    let _ = core.persist_metadata(&app);
                 }
             }
-            if changed && core.stage_projected(doc).is_ok() {
-                changed_rev = Some(core.rev);
-                let _ = core.persist_metadata(&app);
+            if let Some(rev) = changed_rev {
+                app.activity.publish(rev, "provider.auth");
             }
-        }
-        if let Some(rev) = changed_rev {
-            app.activity.publish(rev, "provider.auth");
-        }
 
-        let mut summary = json!({
-            "operation": public_operation,
-            "provider_id": provider_id,
-            "auth_kind": auth_kind,
-            "auth_status": status,
-            "configured": result["configured"] == true,
-        });
-        if operation == "provider_auth_activate" {
-            summary["auth_active"] = true.into();
-        }
-        if !account_ref.is_empty() {
-            summary["account_ref"] = account_ref.into();
-        }
-        for key in ["verification_uri", "user_code", "redirect_uri"] {
-            if let Some(value) = result
-                .get(key)
-                .filter(|value| value.as_str().is_some_and(|v| !v.is_empty()))
-            {
-                summary[key] = value.clone();
+            let mut summary = json!({
+                "operation": public_operation,
+                "provider_id": provider_id,
+                "auth_kind": auth_kind,
+                "auth_status": status,
+                "configured": result["configured"] == true,
+            });
+            if operation == "provider_auth_activate" {
+                summary["auth_active"] = true.into();
             }
-        }
-        let current = match app.core.lock() {
-            Ok(mut core) => {
-                core.record_action_summary("providers_models", summary.clone());
-                core.rev
+            if !account_ref.is_empty() {
+                summary["account_ref"] = account_ref.into();
             }
-            Err(_) => return ipc_failure(&id, "core_error", "Core unavailable", true),
-        };
-        return ipc_result(
-            &id,
-            "dispatch",
-            json!({"revision":current, "action_summary":summary}),
-        );
-    }
-    if method == "probe" {
-        return match crate::probe::run(&app, params).await {
-            Ok(result) => ipc_result(&id, "probe", result),
-            Err((code, message)) => ipc_failure(&id, code, message, false),
-        };
-    }
-    if method == "dispatch"
-        && params["action"]["domain"] == "webdav"
-        && let Some(operation) = crate::webdav::sync_action(&params["action"])
-    {
-        match app.core.lock() {
-            Ok(core) if params.get("revision").is_none_or(|revision| core.revision_is_current(revision)) => {}
-            Ok(_) => {
-                return ipc_failure(
-                    &id,
-                    "revision_conflict",
-                    "Configuration changed; reload before editing",
-                    false,
-                );
+            for key in ["verification_uri", "user_code", "redirect_uri"] {
+                if let Some(value) = result
+                    .get(key)
+                    .filter(|value| value.as_str().is_some_and(|v| !v.is_empty()))
+                {
+                    summary[key] = value.clone();
+                }
             }
-            Err(_) => return ipc_failure(&id, "core_error", "Core unavailable", true),
-        };
-        return match crate::webdav::sync_live(&app, operation).await {
-            Ok(result) => ipc_result(
+            let current = match app.core.lock() {
+                Ok(mut core) => {
+                    core.record_action_summary("providers_models", summary.clone());
+                    core.rev
+                }
+                Err(_) => return ipc_failure(&id, "core_error", "Core unavailable", true),
+            };
+            return ipc_result(
                 &id,
                 "dispatch",
-                json!({
-                    "revision":result["revision"],
-                    "action_summary":result["action_summary"],
-                }),
-            ),
-            Err((code, message)) => ipc_failure(&id, code, message, false),
-        };
-    }
-    if method == "dispatch"
-        && params["action"]["domain"] == "logs"
-        && params["action"]["payload"]["tab"] == "online-usage"
-        && params["action"]["type"].as_str().is_some_and(|operation| {
-            matches!(
-                crate::core::normalize_action_name(operation).as_str(),
-                "logs_refresh"
-                    | "logs_reload"
-                    | "logs_refresh_online_usage"
-                    | "logs_set_time_range"
-                    | "logs_load_more"
-                    | "logs_online_usage_more"
-                    | "logs_next_page"
-                    | "logs_previous_page"
-                    | "logs_first_page"
-                    | "logs_last_page"
-                    | "logs_goto_page"
-                    | "logs_set_page_rows"
-            )
-        })
-    {
-        if let Some(revision) = params.get("revision") {
+                json!({"revision":current, "action_summary":summary}),
+            );
+        }
+        if method == "probe" {
+            return match crate::probe::run(&app, params).await {
+                Ok(result) => ipc_result(&id, "probe", result),
+                Err((code, message)) => ipc_failure(&id, code, message, false),
+            };
+        }
+        if method == "dispatch"
+            && params["action"]["domain"] == "webdav"
+            && let Some(operation) = crate::webdav::sync_action(&params["action"])
+        {
             match app.core.lock() {
-                Ok(core) if revision.as_u64().is_none_or(|_| core.revision_is_current(revision)) => {}
+                Ok(core)
+                    if params
+                        .get("revision")
+                        .is_none_or(|revision| core.revision_is_current(revision)) => {}
                 Ok(_) => {
                     return ipc_failure(
                         &id,
@@ -2738,154 +2821,192 @@ async fn ipc_uncompressed(
                 }
                 Err(_) => return ipc_failure(&id, "core_error", "Core unavailable", true),
             };
-        }
-        let app_shared = app.clone();
-        return match app
-            .activity
-            .dispatch_online(&app.admin.log_session(session), &app_shared, &app.file, &params["action"])
-            .await
-        {
-            Ok(result) => ipc_result(&id, "dispatch", result),
-            Err((code, message)) => ipc_failure(&id, code, message, false),
-        };
-    }
-    if method == "dispatch"
-        && params["action"]["type"]
-            .as_str()
-            .is_some_and(|action| crate::core::normalize_action_name(action) == "model_list_plugin")
-    {
-        let _plugin_guard = if params["action"]["payload"]["operation"] == "status" {
-            None
-        } else {
-            Some(app.model_list_plugin_edits.lock().await)
-        };
-        let (host, operation) = match app.core.lock() {
-            Ok(core) => match core.prepare_model_list_plugin(params) {
-                Ok(target) => target,
-                Err((code, message)) => {
-                    return ipc_failure(&id, code, message, false);
-                }
-            },
-            Err(_) => return ipc_failure(&id, "core_error", "Core unavailable", true),
-        };
-        let home = app.home.clone();
-        let managed_host = host.clone();
-        let summary = match tokio::task::spawn_blocking(move || {
-            crate::model_list_plugin::manage(&home, &managed_host, &operation)
-        })
-        .await
-        {
-            Ok(Ok(summary)) => summary,
-            Ok(Err(_)) | Err(_) => {
-                return ipc_failure(
+            return match crate::webdav::sync_live(&app, operation).await {
+                Ok(result) => ipc_result(
                     &id,
-                    "plugin_operation_failed",
-                    "Model-list-plugin operation failed",
-                    false,
-                );
+                    "dispatch",
+                    json!({
+                        "revision":result["revision"],
+                        "action_summary":result["action_summary"],
+                    }),
+                ),
+                Err((code, message)) => ipc_failure(&id, code, message, false),
+            };
+        }
+        if method == "dispatch"
+            && params["action"]["domain"] == "logs"
+            && params["action"]["payload"]["tab"] == "online-usage"
+            && params["action"]["type"].as_str().is_some_and(|operation| {
+                matches!(
+                    crate::core::normalize_action_name(operation).as_str(),
+                    "logs_refresh"
+                        | "logs_reload"
+                        | "logs_refresh_online_usage"
+                        | "logs_set_time_range"
+                        | "logs_load_more"
+                        | "logs_online_usage_more"
+                        | "logs_next_page"
+                        | "logs_previous_page"
+                        | "logs_first_page"
+                        | "logs_last_page"
+                        | "logs_goto_page"
+                        | "logs_set_page_rows"
+                )
+            })
+        {
+            if let Some(revision) = params.get("revision") {
+                match app.core.lock() {
+                    Ok(core)
+                        if revision
+                            .as_u64()
+                            .is_none_or(|_| core.revision_is_current(revision)) => {}
+                    Ok(_) => {
+                        return ipc_failure(
+                            &id,
+                            "revision_conflict",
+                            "Configuration changed; reload before editing",
+                            false,
+                        );
+                    }
+                    Err(_) => return ipc_failure(&id, "core_error", "Core unavailable", true),
+                };
             }
-        };
-        let committed = match app.core.lock() {
-            Ok(mut core) => core.complete_model_list_plugin(&app, &host, summary),
-            Err(_) => return ipc_failure(&id, "core_error", "Core unavailable", true),
-        };
-        return match committed {
-            Ok(result) => ipc_result(&id, "dispatch", contract_result("dispatch", params, result, 0)),
-            Err((code, message)) => ipc_failure(&id, code, message, false),
-        };
-    }
-    let relay_domains = params.get("domains").and_then(Value::as_array);
-    let relay_apply_domains = method == "apply"
-        && (params["domain"] == "relay_accounts"
-            || relay_domains.is_some_and(|domains| {
-                let mut names: Vec<&str> =
-                    domains.iter().filter_map(Value::as_str).collect();
-                names.sort_unstable();
-                names == ["relay_accounts"]
-                    || names == ["providers_models", "relay_accounts"]
-            }));
-    let relay_edit = (method == "dispatch" && params["action"]["domain"] == "relay_accounts")
-        || relay_apply_domains
-        || (method == "reload"
+            let app_shared = app.clone();
+            return match app
+                .activity
+                .dispatch_online(
+                    &app.admin.log_session(session),
+                    &app_shared,
+                    &app.file,
+                    &params["action"],
+                )
+                .await
+            {
+                Ok(result) => ipc_result(&id, "dispatch", result),
+                Err((code, message)) => ipc_failure(&id, code, message, false),
+            };
+        }
+        if method == "dispatch"
+            && params["action"]["type"].as_str().is_some_and(|action| {
+                crate::core::normalize_action_name(action) == "model_list_plugin"
+            })
+        {
+            let _plugin_guard = if params["action"]["payload"]["operation"] == "status" {
+                None
+            } else {
+                Some(app.model_list_plugin_edits.lock().await)
+            };
+            let (host, operation) = match app.core.lock() {
+                Ok(core) => match core.prepare_model_list_plugin(params) {
+                    Ok(target) => target,
+                    Err((code, message)) => {
+                        return ipc_failure(&id, code, message, false);
+                    }
+                },
+                Err(_) => return ipc_failure(&id, "core_error", "Core unavailable", true),
+            };
+            let home = app.home.clone();
+            let managed_host = host.clone();
+            let summary = match tokio::task::spawn_blocking(move || {
+                crate::model_list_plugin::manage(&home, &managed_host, &operation)
+            })
+            .await
+            {
+                Ok(Ok(summary)) => summary,
+                Ok(Err(_)) | Err(_) => {
+                    return ipc_failure(
+                        &id,
+                        "plugin_operation_failed",
+                        "Model-list-plugin operation failed",
+                        false,
+                    );
+                }
+            };
+            let committed = match app.core.lock() {
+                Ok(mut core) => core.complete_model_list_plugin(&app, &host, summary),
+                Err(_) => return ipc_failure(&id, "core_error", "Core unavailable", true),
+            };
+            return match committed {
+                Ok(result) => ipc_result(
+                    &id,
+                    "dispatch",
+                    contract_result("dispatch", params, result, 0),
+                ),
+                Err((code, message)) => ipc_failure(&id, code, message, false),
+            };
+        }
+        let relay_domains = params.get("domains").and_then(Value::as_array);
+        let relay_apply_domains = method == "apply"
             && (params["domain"] == "relay_accounts"
-                || params["domains"] == json!(["relay_accounts"])));
-    let providers_requested = params["domain"] == "providers_models"
-        || relay_domains.is_some_and(|domains| domains.iter().any(|name| name == "providers_models"));
-    let provider_edit = (method == "dispatch" && params["action"]["domain"] == "providers_models")
-        || method == "import"
-        || (matches!(method, "apply" | "reload") && providers_requested);
-    let _guard = if relay_edit || provider_edit {
-        Some(app.relay_edits.lock().await)
-    } else {
-        None
-    };
-    if method == "apply" && (providers_requested || relay_apply_domains)
-        && let Err((code, message)) = crate::relay::remote::prepare_provider_relay_credentials(
-            &app,
-            providers_requested,
+                || relay_domains.is_some_and(|domains| {
+                    let mut names: Vec<&str> = domains.iter().filter_map(Value::as_str).collect();
+                    names.sort_unstable();
+                    names == ["relay_accounts"] || names == ["providers_models", "relay_accounts"]
+                }));
+        let relay_edit = (method == "dispatch" && params["action"]["domain"] == "relay_accounts")
+            || relay_apply_domains
+            || (method == "reload"
+                && (params["domain"] == "relay_accounts"
+                    || params["domains"] == json!(["relay_accounts"])));
+        let providers_requested = params["domain"] == "providers_models"
+            || relay_domains
+                .is_some_and(|domains| domains.iter().any(|name| name == "providers_models"));
+        let provider_edit = (method == "dispatch"
+            && params["action"]["domain"] == "providers_models")
+            || method == "import"
+            || (matches!(method, "apply" | "reload") && providers_requested);
+        let _guard = if relay_edit || provider_edit {
+            Some(app.relay_edits.lock().await)
+        } else {
+            None
+        };
+        if method == "apply"
+            && (providers_requested || relay_apply_domains)
+            && let Err((code, message)) =
+                crate::relay::remote::prepare_provider_relay_credentials(&app, providers_requested)
+                    .await
+        {
+            return ipc_failure(&id, code, message, false);
+        }
+        if relay_edit
+            && method == "apply"
+            && let Some(result) =
+                crate::relay::remote::mutations::apply(&app, &headers, params).await
+        {
+            return match result {
+                Ok(result) => ipc_result(&id, "apply", result),
+                Err((code, message)) => ipc_failure(&id, code, message, false),
+            };
+        }
+        if method == "snapshot" {
+            return match read_snapshot(app.clone(), session.to_owned(), params.clone()).await {
+                Ok(result) => ipc_result(&id, method, result),
+                Err((code, message)) => ipc_failure(&id, code, message, false),
+            };
+        }
+        match run_core_operation(
+            app.clone(),
+            session.to_owned(),
+            method.to_owned(),
+            params.clone(),
         )
         .await
-    {
-        return ipc_failure(&id, code, message, false);
-    }
-    if relay_edit
-        && method == "apply"
-        && let Some(result) = crate::relay::remote::mutations::apply(&app, &headers, params).await
-    {
-        return match result {
-            Ok(result) => ipc_result(&id, "apply", result),
-            Err((code, message)) => ipc_failure(&id, code, message, false),
-        };
-    }
-    if method == "snapshot" {
-        return match read_snapshot(app.clone(), session.to_owned(), params.clone()).await {
-            Ok(result) => ipc_result(&id, method, result),
-            Err((code, message)) => ipc_failure(&id, code, message, false),
-        };
-    }
-    match run_core_operation(
-        app.clone(),
-        session.to_owned(),
-        method.to_owned(),
-        params.clone(),
-    )
-    .await
-    {
-        Ok((before_revision, result)) => match result {
-            Ok(result) => ipc_result(
-                &id,
-                method,
-                contract_result(method, params, result, before_revision),
-            ),
-            Err((code, message)) => ipc_failure(&id, code, message, false),
-        },
-        Err(()) => ipc_failure(&id, "core_error", "Core unavailable", true),
-    }
-    }
-    .await;
-    let Some(state) = journal_owner else {
-        return response;
+        {
+            Ok((before_revision, result)) => match result {
+                Ok(result) => ipc_result(
+                    &id,
+                    method,
+                    contract_result(method, params, result, before_revision),
+                ),
+                Err((code, message)) => ipc_failure(&id, code, message, false),
+            },
+            Err(()) => ipc_failure(&id, "core_error", "Core unavailable", true),
+        }
     };
-    let (parts, body) = response.into_parts();
-    let Ok(bytes) = axum::body::to_bytes(body, 16 * 1024 * 1024).await else {
-        app.admin.abandon_journal(&journal_id, &state).await;
-        return ipc_failure(&journal_id, "core_error", "Core operation failed", false);
-    };
-    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
-        app.admin.abandon_journal(&journal_id, &state).await;
-        return ipc_failure(&journal_id, "core_error", "Core operation failed", false);
-    };
-    app.admin.complete_journal(&journal_id, &state, value).await;
-    Response::from_parts(parts, axum::body::Body::from(bytes))
-}
-
-fn ipc_stored_response(value: &Value) -> Response {
-    let status = if value["ok"] == true {
-        StatusCode::OK
-    } else {
-        StatusCode::BAD_REQUEST
-    };
-    (status, Json(value.clone())).into_response()
+    match journal_owner {
+        Some(owner) => journalled_response(owner, operation).await,
+        None => operation.await,
+    }
 }
 
 async fn run_core_operation(
@@ -3154,6 +3275,436 @@ async fn compress_ipc_response(response: Response, accept_encoding: &str) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn journal_cancelled_owner_releases_pending_and_waiting_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let admin = Arc::new(Admin::open(dir.path(), None, false).unwrap());
+        let (claimed, ready) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn({
+            let admin = admin.clone();
+            async move {
+                let JournalClaim::Owner(_owner) = admin.claim_journal("cancelled").await else {
+                    panic!("first request must own its journal entry");
+                };
+                claimed.send(()).unwrap();
+                std::future::pending::<()>().await;
+            }
+        });
+        ready.await.unwrap();
+        let JournalClaim::Pending(state) = admin.claim_journal("cancelled").await else {
+            panic!("duplicate request must wait for the owner");
+        };
+        let mut replay = Box::pin(wait_journal(state));
+        assert!(futures_util::poll!(&mut replay).is_pending());
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), replay)
+                .await
+                .expect("cancellation must wake existing replay waiters")
+                .is_none()
+        );
+        assert!(matches!(
+            admin.claim_journal("cancelled").await,
+            JournalClaim::Owner(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn journal_cancelled_waiter_does_not_release_the_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let admin = Admin::open(dir.path(), None, false).unwrap();
+        let JournalClaim::Owner(owner) = admin.claim_journal("waiting").await else {
+            panic!("first request must own its journal entry");
+        };
+        let JournalClaim::Pending(state) = admin.claim_journal("waiting").await else {
+            panic!("duplicate request must wait for the owner");
+        };
+        let mut replay = Box::pin(wait_journal(state));
+        assert!(futures_util::poll!(&mut replay).is_pending());
+        drop(replay);
+        assert!(matches!(
+            admin.claim_journal("waiting").await,
+            JournalClaim::Pending(_)
+        ));
+        drop(owner);
+        assert!(matches!(
+            admin.claim_journal("waiting").await,
+            JournalClaim::Owner(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn journal_cancelled_claims_do_not_accumulate_past_capacity() {
+        let dir = tempfile::tempdir().unwrap();
+        let admin = Admin::open(dir.path(), None, false).unwrap();
+        for index in 0..256 {
+            let JournalClaim::Owner(owner) = admin.claim_journal(&format!("cancel-{index}")).await
+            else {
+                panic!("distinct request must own its journal entry");
+            };
+            drop(owner);
+        }
+        assert!(admin.journal.lock().unwrap().entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn journal_unpolled_execution_releases_its_claim_without_starting() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let admin = Admin::open(dir.path(), None, false).unwrap();
+        let JournalClaim::Owner(owner) = admin.claim_journal("unpolled").await else {
+            panic!("first request must own its journal entry");
+        };
+        let started = Arc::new(AtomicBool::new(false));
+        let operation = journalled_response(owner, {
+            let started = started.clone();
+            async move {
+                started.store(true, Ordering::SeqCst);
+                ipc_result("unpolled", "reload", json!({"revision":1}))
+            }
+        });
+        drop(operation);
+        assert!(!started.load(Ordering::SeqCst));
+        assert!(admin.journal.lock().unwrap().entries.is_empty());
+        assert!(matches!(
+            admin.claim_journal("unpolled").await,
+            JournalClaim::Owner(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn journal_cancelled_http_waiter_keeps_blocking_write_owned_until_completion() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let admin = Admin::open(dir.path(), None, false).unwrap();
+        let JournalClaim::Owner(owner) = admin.claim_journal("blocking-write").await else {
+            panic!("first request must own its journal entry");
+        };
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let (release, continue_write) = std::sync::mpsc::channel();
+        let writes = Arc::new(AtomicUsize::new(0));
+        let retained = Arc::new(vec![0_u8; 1024 * 1024]);
+        let retained_weak = Arc::downgrade(&retained);
+        let waiter = tokio::spawn(journalled_response(owner, {
+            let writes = writes.clone();
+            async move {
+                let _retained = retained;
+                tokio::task::spawn_blocking(move || {
+                    started.send(()).unwrap();
+                    continue_write
+                        .recv_timeout(std::time::Duration::from_secs(10))
+                        .expect("test must release its blocking write");
+                    writes.fetch_add(1, Ordering::SeqCst);
+                })
+                .await
+                .unwrap();
+                let mut response = ipc_result("blocking-write", "reload", json!({"revision":7}));
+                response
+                    .headers_mut()
+                    .insert("x-journal-test", HeaderValue::from_static("retained"));
+                response
+            }
+        }));
+        tokio::time::timeout(std::time::Duration::from_secs(10), ready)
+            .await
+            .unwrap()
+            .unwrap();
+        waiter.abort();
+        assert!(waiter.await.unwrap_err().is_cancelled());
+        assert!(retained_weak.upgrade().is_some());
+        assert_eq!(writes.load(Ordering::SeqCst), 0);
+        let JournalClaim::Pending(replay) = admin.claim_journal("blocking-write").await else {
+            panic!("HTTP cancellation must not release an executing write");
+        };
+        release.send(()).unwrap();
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(10), wait_journal(replay))
+            .await
+            .unwrap()
+            .expect("detached execution must publish its terminal reply");
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+        let decoded: Value = serde_json::from_slice(&reply.bytes).unwrap();
+        assert_eq!(decoded["result"]["revision"], 7);
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(reply.headers["x-journal-test"], "retained");
+        let JournalClaim::Complete(stored) = admin.claim_journal("blocking-write").await else {
+            panic!("completed write must remain replayable");
+        };
+        assert!(Arc::ptr_eq(&stored, &reply));
+        let response = stored.response();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-journal-test"], "retained");
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+            reply.bytes,
+        );
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while retained_weak.upgrade().is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("completed execution must release its captured request state");
+    }
+
+    #[tokio::test]
+    async fn journal_execution_panic_releases_pending_and_notifies_replay() {
+        let dir = tempfile::tempdir().unwrap();
+        let admin = Admin::open(dir.path(), None, false).unwrap();
+        let JournalClaim::Owner(owner) = admin.claim_journal("panic").await else {
+            panic!("first request must own its journal entry");
+        };
+        let JournalClaim::Pending(replay) = admin.claim_journal("panic").await else {
+            panic!("duplicate must observe the pending owner");
+        };
+        let response = journalled_response(owner, async {
+            panic!("synthetic journal execution failure");
+        })
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), wait_journal(replay))
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(admin.journal.lock().unwrap().entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn journal_pending_capacity_never_evicts_an_executing_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let admin = Admin::open(dir.path(), None, false).unwrap();
+        let mut owners = Vec::new();
+        for index in 0..JOURNAL_CAPACITY {
+            let JournalClaim::Owner(owner) = admin.claim_journal(&format!("active-{index}")).await
+            else {
+                panic!("each admitted request must have a tracked owner");
+            };
+            owners.push(owner);
+        }
+        assert!(matches!(
+            admin.claim_journal("overflow").await,
+            JournalClaim::Full
+        ));
+        assert_eq!(
+            admin.journal.lock().unwrap().entries.len(),
+            JOURNAL_CAPACITY
+        );
+        assert!(matches!(
+            admin.claim_journal("active-0").await,
+            JournalClaim::Pending(_)
+        ));
+        drop(owners);
+        assert!(admin.journal.lock().unwrap().entries.is_empty());
+        assert!(matches!(
+            admin.claim_journal("overflow").await,
+            JournalClaim::Owner(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn journal_completed_replies_stay_bounded_and_replay_errors_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let admin = Admin::open(dir.path(), None, false).unwrap();
+        for index in 0..(JOURNAL_CAPACITY * 2) {
+            let id = format!("complete-{index}");
+            let JournalClaim::Owner(owner) = admin.claim_journal(&id).await else {
+                panic!("completed entries must make room for new owners");
+            };
+            let response = journalled_response(owner, async move {
+                ipc_failure(&id, "revision_conflict", "Configuration changed", false)
+            })
+            .await;
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(
+            admin.journal.lock().unwrap().entries.len(),
+            JOURNAL_CAPACITY
+        );
+        let id = format!("complete-{}", JOURNAL_CAPACITY * 2 - 1);
+        let JournalClaim::Complete(reply) = admin.claim_journal(&id).await else {
+            panic!("latest completed error must remain replayable");
+        };
+        assert_eq!(reply.response().status(), StatusCode::BAD_REQUEST);
+        let decoded: Value = serde_json::from_slice(&reply.bytes).unwrap();
+        assert_eq!(decoded["request_id"], id);
+        assert_eq!(decoded["error"]["code"], "revision_conflict");
+        assert_eq!(decoded["error"]["retryable"], false);
+    }
+
+    #[tokio::test]
+    async fn journal_replays_exact_status_headers_and_body() {
+        const PAYLOAD: &[u8] = b"{ \"ok\" : true, \"result\" : { \"revision\" : 7 } }\n";
+        const REPEATED: &str = "x-journal-test";
+
+        let dir = tempfile::tempdir().unwrap();
+        let admin = Admin::open(dir.path(), None, false).unwrap();
+        let JournalClaim::Owner(owner) = admin.claim_journal("exact-replay").await else {
+            panic!("first request must own its journal entry");
+        };
+        let JournalClaim::Pending(state) = admin.claim_journal("exact-replay").await else {
+            panic!("duplicate request must wait for the owner");
+        };
+        let mut pending = Box::pin(wait_journal(state));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+
+        let original = journalled_response(owner, async {
+            let mut response = Response::new(Body::from(PAYLOAD));
+            *response.status_mut() = StatusCode::ACCEPTED;
+            response
+                .headers_mut()
+                .append(REPEATED, HeaderValue::from_static("first"));
+            response
+                .headers_mut()
+                .append(REPEATED, HeaderValue::from_static("second"));
+            response
+        })
+        .await;
+        let JournalClaim::Complete(cached) = admin.claim_journal("exact-replay").await else {
+            panic!("completed request must remain replayable");
+        };
+        let pending = pending
+            .await
+            .expect("pending request must receive the reply");
+        assert!(Arc::ptr_eq(&pending, &cached));
+        for response in [original, pending.response(), cached.response()] {
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+            assert_eq!(
+                response
+                    .headers()
+                    .get_all(REPEATED)
+                    .iter()
+                    .collect::<Vec<_>>(),
+                [
+                    &HeaderValue::from_static("first"),
+                    &HeaderValue::from_static("second")
+                ],
+            );
+            let bytes = axum::body::to_bytes(response.into_body(), PAYLOAD.len())
+                .await
+                .unwrap();
+            assert_eq!(bytes.as_ref(), PAYLOAD);
+        }
+    }
+
+    #[tokio::test]
+    async fn journal_expiry_and_capacity_release_completed_replies() {
+        for expire in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let admin = Admin::open(dir.path(), None, false).unwrap();
+            let JournalClaim::Owner(owner) = admin.claim_journal("completed").await else {
+                panic!("first request must own its journal entry");
+            };
+            drop(
+                journalled_response(owner, async {
+                    ipc_result("completed", "reload", json!({"revision": 1}))
+                })
+                .await,
+            );
+            let JournalClaim::Complete(reply) = admin.claim_journal("completed").await else {
+                panic!("completed request must remain replayable");
+            };
+            let retained = Arc::downgrade(&reply);
+            drop(reply);
+            assert!(retained.upgrade().is_some());
+
+            let mut pending = Vec::new();
+            if expire {
+                admin.journal.lock().unwrap().entries[0].expires_at = Some(Instant::now());
+            } else {
+                for index in 0..JOURNAL_CAPACITY - 1 {
+                    let JournalClaim::Owner(owner) =
+                        admin.claim_journal(&format!("pending-{index}")).await
+                    else {
+                        panic!("slots below the limit must still be admitted");
+                    };
+                    pending.push(owner);
+                }
+                assert!(retained.upgrade().is_some());
+            }
+            assert!(matches!(
+                admin.claim_journal("next").await,
+                JournalClaim::Owner(_)
+            ));
+            assert!(
+                retained.upgrade().is_none(),
+                "completed reply retained after expiry/eviction (expire={expire})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn journal_stale_owner_cannot_complete_or_remove_a_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let admin = Admin::open(dir.path(), None, false).unwrap();
+        for complete in [false, true] {
+            let JournalClaim::Owner(stale) = admin.claim_journal("generation").await else {
+                panic!("first request must own its journal entry");
+            };
+            admin.journal.lock().unwrap().entries.clear();
+            let JournalClaim::Owner(replacement) = admin.claim_journal("generation").await else {
+                panic!("replacement request must own a new channel");
+            };
+            if complete {
+                stale.complete(JournalReply {
+                    status: StatusCode::OK,
+                    headers: HeaderMap::new(),
+                    bytes: axum::body::Bytes::from_static(b"{}"),
+                });
+            } else {
+                drop(stale);
+            }
+            assert!(matches!(
+                admin.claim_journal("generation").await,
+                JournalClaim::Pending(_)
+            ));
+            drop(replacement);
+            assert!(admin.journal.lock().unwrap().entries.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn asset_reads_follow_downstream_demand_and_release_on_disconnect() {
+        use futures_util::StreamExt;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct Reader {
+            reads: Arc<AtomicUsize>,
+            released: Arc<AtomicBool>,
+        }
+        impl std::io::Read for Reader {
+            fn read(&mut self, chunk: &mut [u8]) -> std::io::Result<usize> {
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                chunk.fill(17);
+                Ok(chunk.len())
+            }
+        }
+        impl Drop for Reader {
+            fn drop(&mut self) {
+                self.released.store(true, Ordering::SeqCst);
+            }
+        }
+        let reads = Arc::new(AtomicUsize::new(0));
+        let released = Arc::new(AtomicBool::new(false));
+        let body = asset_stream(Reader {
+            reads: reads.clone(),
+            released: released.clone(),
+        });
+        let mut stream = body.into_data_stream();
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+        let chunk = stream.next().await.unwrap().unwrap();
+        assert_eq!(chunk.len(), 64 * 1024);
+        assert!(chunk.iter().all(|byte| *byte == 17));
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        drop(stream);
+        assert!(released.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn provider_auth_identifier_resolution_matches_original_selection_order() {

@@ -616,6 +616,7 @@ async fn messages_interrupted_collection_preserves_the_signed_cache_prefix() {
 async fn messages_hedge_rechecks_a_peer_that_recovers_while_the_primary_is_pending() {
     for stream in [true, false] {
         let (server, calls, task) = messages_balance_fixture(concat!(
+            "YOUNG_ROUTER_CACHE_AWARE_ROUTING=0\n",
             "YOUNG_ROUTER_STREAM_HEDGE_DELAY_SECONDS=0.05\n",
             "YOUNG_ROUTER_HEAVY_REPLAY_STREAM_START_THRESHOLD_BYTES=64\n",
         ))
@@ -763,8 +764,13 @@ async fn messages_balance_403_preserves_the_refusal_without_an_eligible_peer() {
 #[tokio::test]
 async fn heavy_messages_hedge_waits_for_content_and_complete_json() {
     for auto_stream in [true, false] {
-        verify_heavy_messages_hedge(auto_stream).await;
+        verify_heavy_messages_hedge(auto_stream, false).await;
     }
+}
+
+#[tokio::test]
+async fn cache_aware_routing_does_not_race_a_cold_claude_copy() {
+    verify_heavy_messages_hedge(false, true).await;
 }
 
 #[tokio::test]
@@ -805,6 +811,7 @@ async fn messages_hedge_keeps_a_sibling_that_needs_over_sixty_seconds() {
     fs::write(
         dir.path().join("runtime-settings.env"),
         concat!(
+            "YOUNG_ROUTER_CACHE_AWARE_ROUTING=0\n",
             "YOUNG_ROUTER_STREAM_HEDGE_DELAY_SECONDS=0.05\n",
             "YOUNG_ROUTER_HEAVY_REPLAY_STREAM_START_THRESHOLD_BYTES=64\n",
             "YOUNG_ROUTER_HEAVY_REPLAY_STREAM_START_TIMEOUT_SECONDS=90\n",
@@ -851,7 +858,7 @@ async fn messages_hedge_keeps_a_sibling_that_needs_over_sixty_seconds() {
     task.abort();
 }
 
-async fn verify_heavy_messages_hedge(auto_stream: bool) {
+async fn verify_heavy_messages_hedge(auto_stream: bool, cache_aware: bool) {
     let calls = Arc::new(Mutex::new(Vec::<String>::new()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -937,31 +944,45 @@ async fn verify_heavy_messages_hedge(auto_stream: bool) {
             "    model_info: {{id: c1b2c3d4, mode: image_generation}}\n",
         ), addr=addr
     )).unwrap();
+    let cache_setting = if cache_aware {
+        ""
+    } else {
+        "YOUNG_ROUTER_CACHE_AWARE_ROUTING=0\n"
+    };
     fs::write(
         dir.path().join("runtime-settings.env"),
         format!(
             concat!(
+                "{}",
                 "YOUNG_ROUTER_HEAVY_REPLAY_STREAM_START_THRESHOLD_BYTES=8192\n",
                 "YOUNG_ROUTER_STREAM_HEDGE_DELAY_SECONDS=0.08\n",
                 "YOUNG_ROUTER_HEAD_HEDGE_ABANDONED_FAILURES=1\n",
                 "YOUNG_ROUTER_AUTO_STREAM_NON_STREAMING={}\n",
             ),
-            auto_stream
+            cache_setting, auto_stream
         ),
     )
     .unwrap();
     let server = Server::launch(dir);
-    for (stream, max_tokens, size, winner) in [
-        (false, 102, 5, "slow"),
-        (false, 103, 16384, "slow"),
-        (false, 104, 16384, "slow"),
-        (false, 101, 16384, "slow"),
-        (false, 100, 16384, "fast"),
-        (false, 106, 16384, "..........slow"),
-        (false, 107, 16384, "fast"),
-        (true, 105, 16384, "slow"),
-        (true, 100, 16384, "fast"),
-    ] {
+    let cases = if cache_aware {
+        vec![
+            (false, 100, 16384, "slow", true),
+            (false, 100, 16384, "slow", false),
+        ]
+    } else {
+        vec![
+            (false, 102, 5, "slow", false),
+            (false, 103, 16384, "slow", false),
+            (false, 104, 16384, "slow", false),
+            (false, 101, 16384, "slow", false),
+            (false, 100, 16384, "fast", false),
+            (false, 106, 16384, "..........slow", false),
+            (false, 107, 16384, "fast", false),
+            (true, 105, 16384, "slow", false),
+            (true, 100, 16384, "fast", false),
+        ]
+    };
+    for (stream, max_tokens, size, winner, cache_marker) in cases {
         if !auto_stream && matches!(max_tokens, 106 | 107) {
             continue;
         }
@@ -971,6 +992,12 @@ async fn verify_heavy_messages_hedge(auto_stream: bool) {
             "model":"claude-opus-5-6", "stream":stream, "max_tokens":max_tokens,
             "messages":[{"role":"user","content":"x".repeat(size)}]
         });
+        if cache_marker {
+            request["messages"][0]["content"] = json!([{
+                "type":"text", "text":"x".repeat(size),
+                "cache_control":{"type":"ephemeral"}
+            }]);
+        }
         if stream {
             request["litellm_metadata"] = json!({"stream_keepalive_interval_seconds":0.02});
         }
@@ -1002,12 +1029,15 @@ async fn verify_heavy_messages_hedge(auto_stream: bool) {
                 "unfinished attempt for stream={stream}, auto_stream={auto_stream}"
             );
         }
-        if size == 5 || matches!(max_tokens, 103 | 104 | 106) {
+        if cache_aware || size == 5 || matches!(max_tokens, 103 | 104 | 106) {
             assert_eq!(*calls.lock().unwrap(), ["slow"]);
         } else {
             assert_eq!(*calls.lock().unwrap(), ["slow", "fast"]);
         }
-        assert!(started.elapsed() < std::time::Duration::from_millis(1500));
+        assert!(
+            started.elapsed()
+                < std::time::Duration::from_millis(if cache_aware { 3000 } else { 1500 })
+        );
         if stream {
             assert!(body.contains(": young_router keepalive"));
             let success = rows
@@ -3144,6 +3174,12 @@ async fn route_recovery_poll_excludes_a_thinking_replay_contract_route_and_recov
     assert_eq!(response.status(), StatusCode::OK);
     let text = response.text().await.unwrap();
     assert!(text.contains("recovered after route excluded"), "{text}");
+    let log = fs::read_to_string(server.dir.path().join("server.log")).unwrap_or_default();
+    let trace: Vec<Value> = log.lines()
+        .filter_map(|line| line.split_once("litellm_route_trace "))
+        .filter_map(|(_, payload)| serde_json::from_str::<Value>(payload).ok())
+        .map(|row| json!({"event":row["event"],"attempt":row["attempt"],"status":row["status"],"status_code":row["status_code"],"deployment":row["deployment_id"],"reason":row["reason"],"exception_reason":row["exception"]["reason"]}))
+        .collect();
     assert_eq!(
         *calls.lock().unwrap(),
         vec![
@@ -3151,9 +3187,9 @@ async fn route_recovery_poll_excludes_a_thinking_replay_contract_route_and_recov
             "second".to_string(),
             "first".to_string(),
             "second".to_string()
-        ]
+        ],
+        "{trace:?}"
     );
-    let log = fs::read_to_string(server.dir.path().join("server.log")).unwrap_or_default();
     assert!(log.contains("route_recovery_poll_route_excluded"), "{log}");
     assert!(log.contains("route_recovery_poll_success"), "{log}");
     upstream.abort();

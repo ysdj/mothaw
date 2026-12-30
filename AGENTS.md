@@ -1,4 +1,4 @@
-# Young Router Rust 仓库约定
+# Young Router 仓库约定
 
 本文件记录跨模块约定和开发循环。实现细节以源码、测试和 README 为准，不在此复制大段协议说明或事故记录。开发和构建脚本使用 Shell，浏览器启动模块内嵌在 `ui/assets/index.html`。
 

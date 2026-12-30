@@ -323,6 +323,7 @@ mod tests {
             retry_order: Some(0.),
             context: None,
             info: json!({"route_key":"demo / fixture"}),
+            model_mode: None,
             wire: crate::wire::Wire::Chat,
             fixed: false,
             media: std::sync::atomic::AtomicU8::new(0),

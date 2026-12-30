@@ -169,10 +169,11 @@ pub(super) fn validate(method: &str, params: &Value) -> Result<(), Failure> {
             }
         }
         "dispatch" => {
-            if !object_only(params, &["action", "revision"], &["action"])
+            if !object_only(params, &["action", "revision", "apply"], &["action"])
                 || params
                     .get("revision")
                     .is_some_and(|revision| !is_revision(revision))
+                || crate::core::immediate_provider_dispatch(params).is_err()
             {
                 false
             } else {
@@ -348,6 +349,23 @@ fn validate_schema_value(value: &Value, raw: &Value) -> Result<(), SchemaError> 
             return Err(SchemaError::Mismatch);
         }
     }
+    if let Some(condition) = schema.get("if") {
+        let branch = if validate_schema_value(value, condition).is_ok() {
+            "then"
+        } else {
+            "else"
+        };
+        if let Some(branch) = schema.get(branch) {
+            validate_schema_value(value, branch)?;
+        }
+    }
+    if let Some(pattern) = schema.get("pattern") {
+        let pattern = pattern.as_str().ok_or(SchemaError::Unavailable)?;
+        let pattern = regex::Regex::new(pattern).map_err(|_| SchemaError::Unavailable)?;
+        if value.as_str().is_some_and(|value| !pattern.is_match(value)) {
+            return Err(SchemaError::Mismatch);
+        }
+    }
     if let Some(variants) = schema.get("oneOf") {
         let variants = variants.as_array().ok_or(SchemaError::Unavailable)?;
         if variants.is_empty() {
@@ -486,11 +504,21 @@ mod tests {
         );
         assert!(
             validate(
+                "dispatch",
+                &json!({"revision":0,"action":{"type":"model.patch","domain":"providers_models","payload":{}},"apply":true})
+            )
+            .is_ok()
+        );
+        assert!(validate("dispatch", &json!({"action":{"type":"x"},"apply":false})).is_err());
+        assert!(
+            validate(
                 "probe",
                 &json!({"domain":"providers_models","provider_id":"demo","kind":"identity"})
             )
             .is_ok()
         );
+        assert!(validate("dispatch", &json!({"action":{"type":"x"},"apply":"true"})).is_err());
+        assert!(validate("dispatch", &json!({"revision":0,"action":{"type":"model.patch","domain":"providers_models","payload":{}},"apply":null})).is_err());
         assert!(validate("apply", &json!({"domains":["codex","claude"],"revision":2})).is_ok());
     }
 
@@ -517,6 +545,41 @@ mod tests {
             .is_err()
         );
         assert!(validate("subscribe", &json!({"topics":["snapshot","snapshot"]})).is_err());
+    }
+
+    #[test]
+    fn immediate_dispatch_schema_and_validator_agree() {
+        let contract = &schema()["$defs"]["dispatchParams"];
+        let names = crate::core::IMMEDIATE_PROVIDER_ACTIONS;
+        for &name in names {
+            for action in [
+                name.to_owned(),
+                format!("  {}  ", name.to_ascii_uppercase().replace('_', "/")),
+                format!("\u{2003}{}\u{00a0}", name.replace('_', "-")),
+            ] {
+                let params = json!({"revision":0,"apply":true,"action":{"domain":"providers_models","type":action}});
+                assert!(validate("dispatch", &params).is_ok(), "{params}");
+                assert!(validate_schema_value(&params, contract).is_ok(), "{params}");
+            }
+        }
+        for params in [
+            json!({"apply":true,"action":{"domain":"providers_models","type":"model.patch"}}),
+            json!({"revision":0,"apply":true,"action":{"type":"model.patch"}}),
+            json!({"revision":0,"apply":true,"action":{"domain":"runtime","type":"model.patch"}}),
+            json!({"revision":0,"apply":true,"action":{"domain":"providers_models","type":"model.add_many"}}),
+            json!({"revision":0,"apply":false,"action":{"domain":"providers_models","type":"model.patch"}}),
+            json!({"revision":0,"apply":true,"action":{"domain":"providers_models","type":"probe"}}),
+            json!({"revision":0,"apply":true,"action":{"domain":"providers_models","type":"model.select_relay_resource"}}),
+        ] {
+            assert!(validate("dispatch", &params).is_err(), "{params}");
+            assert!(
+                validate_schema_value(&params, contract).is_err(),
+                "{params}"
+            );
+        }
+        let staged = json!({"action":{"domain":"providers_models","type":"model.add_many"}});
+        assert!(validate("dispatch", &staged).is_ok());
+        assert!(validate_schema_value(&staged, contract).is_ok());
     }
 
     #[test]

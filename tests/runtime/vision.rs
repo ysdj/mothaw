@@ -68,7 +68,7 @@ async fn rejected_image_is_described_and_retried_on_same_route() {
     // --client-home isolates the client files (the runtime reconciles the
     // Antigravity native catalog there); without it the test writes into the
     // real home.
-    let mut child = Command::new(env!("CARGO_BIN_EXE_young-router-rust"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_young-router"))
         .env_remove("YOUNG_ROUTER_HOST_PROXY_KEY_FILE")
         .env_remove("YOUNG_ROUTER_DSH_VISION_ROUTER_CONFIG_JSON")
         .env_remove("YOUNG_ROUTER_DSH_VISION_ROUTER_ENABLED")
@@ -248,7 +248,7 @@ async fn vision_falls_through_to_anthropic_provider_with_configured_key() {
     // --client-home isolates the client files (the runtime reconciles the
     // Antigravity native catalog there); without it the test writes into the
     // real home.
-    let mut child = Command::new(env!("CARGO_BIN_EXE_young-router-rust"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_young-router"))
         .env_remove("YOUNG_ROUTER_HOST_PROXY_KEY_FILE")
         .env("YOUNG_ROUTER_DSH_VISION_ROUTER_CONFIG_JSON", config)
         .env("LOCAL_VISION_SECRET", "isolated-key")

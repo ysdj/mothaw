@@ -1,8 +1,18 @@
 [package]
-name = "young-router-rust"
+name = "young-router"
 version = "1.0.1"
 edition = "2024"
 license = "MIT"
+
+# On macOS unpacked DWARF leaves another set of .rcgu.o files per relink.
+# Tests inherit dev; keep line tables together in the target's dSYM instead.
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "packed"
+
+[profile.release]
+strip = "symbols"
+lto = "thin"
 
 [dependencies]
 anyhow = "1"

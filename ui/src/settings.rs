@@ -355,47 +355,30 @@ pub(crate) fn decision_buttons(
     ui: &mut egui::Ui,
     cancel: &str,
     confirm: &str,
-    primary_action: bool,
+    kind: kit::DecisionKind,
 ) -> DecisionResult {
     let spacing = 8.;
     let width = ((ui.available_width() - spacing) * 0.5).max(68.);
-    let default_pressed = ui.input(|input| input.key_pressed(egui::Key::Enter));
+    // A focused cancel, tool, field or popup owns Enter before any default.
+    // Destructive decisions require an explicit click or focused button press.
+    let default_pressed = kind == kit::DecisionKind::Primary && kit::default_enter(ui);
     let mut result = DecisionResult::Open;
     ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = spacing;
-            if crate::providers::native_action_button(
-                ui,
-                cancel,
-                egui::Vec2::new(width, 28.),
-                true,
-                false,
-                crate::providers::NativeButtonKind::Secondary,
-            )
-            .clicked()
-            {
+            if kit::Button::secondary(cancel).answer(ui, width).clicked() {
                 result = DecisionResult::Cancel;
             }
-            let kind = if primary_action {
-                crate::providers::NativeButtonKind::Primary
-            } else {
-                crate::providers::NativeButtonKind::Destructive
+            let confirm = match kind {
+                kit::DecisionKind::Primary => kit::Button::primary(confirm),
+                kit::DecisionKind::Destructive => kit::Button::destructive(confirm),
             };
-            if crate::providers::native_action_button(
-                ui,
-                confirm,
-                egui::Vec2::new(width, 28.),
-                true,
-                false,
-                kind,
-            )
-            .clicked()
-            {
+            if confirm.answer(ui, width).clicked() {
                 result = DecisionResult::Confirm;
             }
         });
     });
-    if default_pressed {
+    if result == DecisionResult::Open && default_pressed {
         result = DecisionResult::Confirm;
     }
     result
@@ -815,22 +798,17 @@ impl Settings {
                     ui.add(egui::Label::new(service_label.as_str()).truncate());
                     if let Some(title) = action_title {
                         let service_busy = self.service_action_pending.is_some();
-                        let enabled = crate::providers::busy_action_enabled(
-                            service_busy,
-                            api.busy || api.committing,
-                        );
-                        let variant = if restart {
-                            shadcn_egui::components::button::ButtonVariant::Outline
+                        let enabled =
+                            kit::busy_action_enabled(service_busy, api.busy || api.committing);
+                        let button = if restart || reclaim {
+                            kit::Button::secondary(title)
                         } else {
-                            shadcn_egui::components::button::ButtonVariant::Default
+                            kit::Button::primary(title)
                         };
-                        if ui
-                            .add(
-                                shadcn_egui::components::button::Button::new(title)
-                                    .variant(variant)
-                                    .size(shadcn_egui::components::button::ButtonSize::Sm)
-                                    .enabled(enabled),
-                            )
+                        if button
+                            .enabled(enabled)
+                            .busy(service_busy)
+                            .show(ui)
                             .clicked()
                             && !service_busy
                         {
@@ -1148,7 +1126,7 @@ impl Settings {
                         } else {
                             "结束占用进程并重启"
                         },
-                        false,
+                        kit::DecisionKind::Destructive,
                     )
                 },
             );
@@ -1705,16 +1683,7 @@ impl Settings {
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let label = if en { "Settings" } else { "设置" };
-                    if crate::kit::action_button(
-                        ui,
-                        label,
-                        shadcn_egui::components::button::ButtonVariant::Outline,
-                        shadcn_egui::components::button::ButtonSize::Sm,
-                        true,
-                        false,
-                    )
-                    .clicked()
-                    {
+                    if kit::Button::secondary(label).show(ui).clicked() {
                         self.webdav_open = true;
                         self.webdav_conflict_open = false;
                     }
@@ -1830,7 +1799,6 @@ impl Settings {
             .position(|file| file.0 == self.webdav_conflict_document)
             .unwrap_or_default();
         ui.horizontal(|ui| {
-            use shadcn_egui::components::button::{Button, ButtonSize, ButtonVariant};
             use shadcn_egui::icons::lucide::{EYE, EYE_OFF};
             let labels: Vec<_> = offered
                 .iter()
@@ -1863,17 +1831,7 @@ impl Settings {
             } else {
                 &EYE
             };
-            if ui
-                .add_enabled(
-                    self.webdav_conflict_pair.is_some(),
-                    Button::new(toggle)
-                        .icon(icon)
-                        .size(ButtonSize::Icon)
-                        .variant(ButtonVariant::Ghost),
-                )
-                .on_hover_text(toggle)
-                .clicked()
-            {
+            if kit::tool_button(ui, icon, toggle, self.webdav_conflict_pair.is_some()).clicked() {
                 self.webdav_show_contents = !self.webdav_show_contents;
             }
         });
@@ -1958,19 +1916,11 @@ impl Settings {
                 ui.spacing_mut().item_spacing = egui::vec2(6., 6.);
                 let pending_action = self.webdav_sync_pending.as_ref().map(|(_, action)| *action);
                 let keep_local = if en { "Keep Local" } else { "以本机为准" };
-                if crate::providers::native_action_button(
-                    ui,
-                    keep_local,
-                    egui::Vec2::new(
-                        crate::providers::native_tight_button_width(ui, keep_local) + 16.,
-                        28.,
-                    ),
-                    !busy,
-                    pending_action == Some("resolve-local"),
-                    crate::providers::NativeButtonKind::Primary,
-                )
-                .clicked()
-                {
+                let keep_local_button = kit::Button::destructive(keep_local)
+                    .enabled(!busy)
+                    .busy(pending_action == Some("resolve-local"));
+                let keep_local_width = keep_local_button.measured_width(ui);
+                if keep_local_button.width(keep_local_width).show(ui).clicked() {
                     self.start_webdav_sync(api, "push");
                     if let Some((id, action)) = &mut self.webdav_sync_pending {
                         *action = "resolve-local";
@@ -1978,18 +1928,14 @@ impl Settings {
                     }
                 }
                 let keep_remote = if en { "Keep Remote" } else { "以远端为准" };
-                if crate::providers::native_action_button(
-                    ui,
-                    keep_remote,
-                    egui::Vec2::new(
-                        crate::providers::native_tight_button_width(ui, keep_remote) + 16.,
-                        28.,
-                    ),
-                    !busy,
-                    pending_action == Some("resolve-remote"),
-                    crate::providers::NativeButtonKind::Secondary,
-                )
-                .clicked()
+                let keep_remote_button = kit::Button::destructive(keep_remote)
+                    .enabled(!busy)
+                    .busy(pending_action == Some("resolve-remote"));
+                let keep_remote_width = keep_remote_button.measured_width(ui);
+                if keep_remote_button
+                    .width(keep_remote_width)
+                    .show(ui)
+                    .clicked()
                 {
                     self.start_webdav_sync(api, "pull");
                     if let Some((id, action)) = &mut self.webdav_sync_pending {
@@ -2002,15 +1948,10 @@ impl Settings {
                 } else {
                     "返回设置"
                 };
-                if crate::providers::native_action_button(
-                    ui,
-                    back,
-                    egui::Vec2::new(crate::providers::native_tight_button_width(ui, back), 28.),
-                    !busy,
-                    false,
-                    crate::providers::NativeButtonKind::Secondary,
-                )
-                .clicked()
+                if kit::Button::secondary(back)
+                    .enabled(!busy)
+                    .show(ui)
+                    .clicked()
                 {
                     self.webdav_conflict_open = false;
                 }
@@ -2192,15 +2133,12 @@ impl Settings {
                                     } else {
                                         "触发一次同步"
                                     };
-                                    if crate::kit::command_button(
-                                        ui,
-                                        label,
-                                        Some(&shadcn_egui::icons::lucide::REFRESH_CW),
-                                        (crate::providers::native_tight_button_width(ui, label) + 26.).max(122.),
-                                        self.draft["enabled"] == true && !saving,
-                                        syncing,
-                                    )
-                                    .clicked()
+                                    let sync = kit::Button::primary(label)
+                                        .icon(&shadcn_egui::icons::lucide::REFRESH_CW)
+                                        .enabled(self.draft["enabled"] == true && !saving)
+                                        .busy(syncing);
+                                    let sync_width = sync.measured_width(ui);
+                                    if sync.width(sync_width).show(ui).clicked()
                                         && self.webdav_sync_pending.is_none()
                                     {
                                         self.start_webdav_sync(api, "sync");
@@ -2225,21 +2163,10 @@ impl Settings {
                                             } else {
                                                 "比较并选择…"
                                             };
-                                            if crate::providers::native_action_button(
-                                                ui,
-                                                label,
-                                                egui::Vec2::new(
-                                                    crate::providers::native_tight_button_width(
-                                                        ui, label,
-                                                    )
-                                                    .max(136.),
-                                                    20.,
-                                                ),
-                                                !saving,
-                                                false,
-                                                crate::providers::NativeButtonKind::Secondary,
-                                            )
-                                            .clicked()
+                                            let compare = kit::Button::secondary(label)
+                                                .enabled(!saving);
+                                            let width = compare.measured_width(ui).max(136.);
+                                            if compare.width(width).show(ui).clicked()
                                             {
                                                 self.webdav_conflict_open = true;
                                                 let document = conflict_files
@@ -2333,10 +2260,15 @@ impl Settings {
                                         } else {
                                             "测试连接"
                                         };
-                                        let button_width =
-                                            (crate::providers::native_tight_button_width(ui, label)
-                                                + 26.)
-                                            .max(92.);
+                                        let testing = self
+                                            .pending
+                                            .as_ref()
+                                            .is_some_and(|(_, probe)| *probe);
+                                        let test = kit::Button::secondary(label)
+                                            .icon(&shadcn_egui::icons::lucide::PLUG)
+                                            .enabled(!saving && (self.pending.is_none() || testing))
+                                            .busy(testing);
+                                        let button_width = test.measured_width(ui).max(92.);
                                         let text_width =
                                             (ui.available_width() - button_width - 6.).max(80.);
                                         crate::kit::value_label(
@@ -2351,19 +2283,7 @@ impl Settings {
                                             text_width,
                                             crate::form::INPUT_HEIGHT,
                                         );
-                                        let testing = self
-                                            .pending
-                                            .as_ref()
-                                            .is_some_and(|(_, probe)| *probe);
-                                        if crate::kit::command_button(
-                                            ui,
-                                            label,
-                                            Some(&shadcn_egui::icons::lucide::PLUG),
-                                            button_width,
-                                            !saving && (self.pending.is_none() || testing),
-                                            testing,
-                                        )
-                                        .clicked()
+                                        if test.width(button_width).show(ui).clicked()
                                             && self.pending.is_none()
                                         {
                                             let mut p = json!({"domain":"webdav"});
@@ -2471,36 +2391,19 @@ impl Settings {
                         } else {
                             "保存并关闭"
                         };
-                        if crate::providers::native_action_button(
-                            ui,
-                            save_label,
-                            egui::Vec2::new(
-                                (crate::providers::native_tight_button_width(ui, save_label) + 16.)
-                                    .max(108.),
-                                20.,
-                            ),
-                            save_enabled,
-                            saving,
-                            crate::providers::NativeButtonKind::Primary,
-                        )
-                        .clicked()
+                        if kit::Button::primary(save_label)
+                            .enabled(save_enabled)
+                            .busy(saving)
+                            .show(ui)
+                            .clicked()
                         {
                             save_requested = true;
                         }
                         let close_label = if en { "Close" } else { "关闭" };
-                        if crate::providers::native_action_button(
-                            ui,
-                            close_label,
-                            egui::Vec2::new(
-                                crate::providers::native_tight_button_width(ui, close_label)
-                                    .max(76.),
-                                20.,
-                            ),
-                            !saving,
-                            false,
-                            crate::providers::NativeButtonKind::Secondary,
-                        )
-                        .clicked()
+                        if kit::Button::secondary(close_label)
+                            .enabled(!saving)
+                            .show(ui)
+                            .clicked()
                         {
                             close_requested = true;
                         }
@@ -2871,16 +2774,8 @@ impl Settings {
                 ui.label(if en { "Filter" } else { "筛选" });
                 let action_reserve = match current_tab {
                     _ if stacked => 0.,
-                    // Measured from the button's label instead of a fixed
-                    // number: the English label is nearly twice the Chinese one.
-                    "recovery" => {
-                        let label = if en {
-                            "Reset Recovery / Cooldown"
-                        } else {
-                            "重置恢复和冷却"
-                        };
-                        crate::providers::native_tight_button_width(ui, label) + 6.
-                    }
+                    // The filter and the command must use the same recipe measurement.
+                    "recovery" => recovery_reset_width(ui, en) + 6.,
                     "online-usage" => 120. + 176. + 24. + 18.,
                     _ => 0.,
                 };
@@ -2982,18 +2877,12 @@ impl Settings {
                         self.logs_control_pending,
                         Some((_, "logs.clear_recovery_and_cooldowns"))
                     );
-                    let clicked = logs_busy_button(
-                        ui,
-                        if en {
-                            "Reset Recovery / Cooldown"
-                        } else {
-                            "重置恢复和冷却"
-                        },
-                        egui::vec2(96., 22.),
-                        clear_pending,
-                        controls_enabled || clear_pending,
-                        true,
-                    );
+                    let clicked = kit::Button::secondary(recovery_reset_label(en))
+                        .busy(clear_pending)
+                        .width(recovery_reset_width(ui, en))
+                        .enabled(controls_enabled || clear_pending)
+                        .show(ui)
+                        .clicked();
                     if clicked && !clear_pending {
                         self.log_clear_confirm = true;
                     }
@@ -3141,7 +3030,7 @@ impl Settings {
                         } else {
                             "重置恢复和冷却"
                         },
-                        false,
+                        kit::DecisionKind::Destructive,
                     )
                 },
             );
@@ -3181,7 +3070,7 @@ impl Settings {
                         );
                         ui.add_space(11.);
                     }
-                    native_text_field(
+                    let response = native_text_field(
                         ui,
                         "online-usage-range-input",
                         draft,
@@ -3189,17 +3078,23 @@ impl Settings {
                         true,
                         "YYYY-MM-DD HH:MM - YYYY-MM-DD HH:MM",
                     );
-                    let enter = ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    let submitted = response.enabled()
+                        && response.lost_focus()
+                        && !egui::Popup::is_any_open(ui.ctx())
+                        && ui.memory(|memory| memory.focused().is_none())
+                        && ui.input(|input| input.events.iter().any(|event| matches!(event,
+                            egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, modifiers, .. } if modifiers.is_none()
+                        )));
                     ui.add_space(11.);
                     let buttons = decision_buttons(
                         ui,
                         if en { "Close" } else { "关闭" },
                         if en { "Apply" } else { "应用" },
-                        true,
+                        kit::DecisionKind::Primary,
                     );
                     if buttons != DecisionResult::Open {
                         buttons
-                    } else if enter {
+                    } else if submitted {
                         DecisionResult::Confirm
                     } else {
                         DecisionResult::Open
@@ -4069,31 +3964,78 @@ impl Settings {
                                     bottom: 14,
                                 })
                                 .show(ui, |ui| {
-                                    let original_label = if en { "Original Log Record" } else { "日志原文" };
+                                    let original_label = if en {
+                                        "Original Log Record"
+                                    } else {
+                                        "日志原文"
+                                    };
                                     let small = ui.available_width() < 430.;
                                     ui.horizontal(|ui| {
-                                        let button_space = if small { 32. } else if en { 184. } else { 124. };
-                                        let name_width = (ui.available_width() - button_space - ui.spacing().item_spacing.x).max(0.);
-                                        kit::value_label(ui, RichText::new(model).size(15.).semibold(), name_width, 26.);
-                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                            let icon = &shadcn_egui::icons::lucide::FILE_TEXT;
-                                            let original = if small {
-                                                kit::tool_button(ui, icon, original_label, true)
-                                            } else {
-                                                ui.add(shadcn_egui::components::button::Button::new(original_label)
-                                                    .icon(icon)
-                                                    .variant(shadcn_egui::components::button::ButtonVariant::Outline)
-                                                    .size(shadcn_egui::components::button::ButtonSize::Sm))
-                                            };
-                                            if original.clicked() { self.show_log_detail(Value::Array(request.rows.clone()), 0); }
-                                        });
+                                        let icon = &shadcn_egui::icons::lucide::FILE_TEXT;
+                                        let original_button =
+                                            kit::Button::secondary(original_label).icon(icon);
+                                        let button_space = if small {
+                                            kit::TOOL_SIZE
+                                        } else {
+                                            original_button.measured_width(ui)
+                                        };
+                                        let name_width = (ui.available_width()
+                                            - button_space
+                                            - ui.spacing().item_spacing.x)
+                                            .max(0.);
+                                        kit::value_label(
+                                            ui,
+                                            RichText::new(model).size(15.).semibold(),
+                                            name_width,
+                                            26.,
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let original = if small {
+                                                    kit::tool_button(ui, icon, original_label, true)
+                                                } else {
+                                                    original_button.width(button_space).show(ui)
+                                                };
+                                                if original.clicked() {
+                                                    self.show_log_detail(
+                                                        Value::Array(request.rows.clone()),
+                                                        0,
+                                                    );
+                                                }
+                                            },
+                                        );
                                     });
                                     ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 6.;
-                                        ui.add(egui::Label::new(RichText::new(time).size(12.).color(tokens.muted_foreground)).truncate());
-                                        let (dot, _) = ui.allocate_exact_size(egui::vec2(8., 12.), egui::Sense::hover());
-                                        ui.painter().circle_filled(dot.center(), 3., trace_state_color(tokens, &request.outcome));
-                                        ui.add(egui::Label::new(RichText::new(trace_outcome_label(&request.outcome, en)).size(12.).color(tokens.muted_foreground)).truncate());
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(time)
+                                                    .size(12.)
+                                                    .color(tokens.muted_foreground),
+                                            )
+                                            .truncate(),
+                                        );
+                                        let (dot, _) = ui.allocate_exact_size(
+                                            egui::vec2(8., 12.),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().circle_filled(
+                                            dot.center(),
+                                            3.,
+                                            trace_state_color(tokens, &request.outcome),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(trace_outcome_label(
+                                                    &request.outcome,
+                                                    en,
+                                                ))
+                                                .size(12.)
+                                                .color(tokens.muted_foreground),
+                                            )
+                                            .truncate(),
+                                        );
                                     });
                                 });
                             ui.add(shadcn_egui::components::separator::Separator::new());
@@ -4118,9 +4060,15 @@ impl Settings {
                                                 ui.add(
                                                     egui::Label::new(
                                                         RichText::new(if en {
-                                                            format!("{} routes", request.attempts.len())
+                                                            format!(
+                                                                "{} routes",
+                                                                request.attempts.len()
+                                                            )
                                                         } else {
-                                                            format!("共 {} 条线路", request.attempts.len())
+                                                            format!(
+                                                                "共 {} 条线路",
+                                                                request.attempts.len()
+                                                            )
                                                         })
                                                         .size(12.)
                                                         .color(tokens.muted_foreground),
@@ -4131,9 +4079,23 @@ impl Settings {
                                         );
                                     });
                                     let summary = if request.route_summary.is_empty() {
-                                        if en { "No upstream route" } else { "未选择上游路由" }
-                                    } else { request.route_summary.as_str() };
-                                    ui.add(egui::Label::new(RichText::new(summary).size(12.).color(tokens.muted_foreground)).truncate().selectable(true));
+                                        if en {
+                                            "No upstream route"
+                                        } else {
+                                            "未选择上游路由"
+                                        }
+                                    } else {
+                                        request.route_summary.as_str()
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(summary)
+                                                .size(12.)
+                                                .color(tokens.muted_foreground),
+                                        )
+                                        .truncate()
+                                        .selectable(true),
+                                    );
                                 });
                             ui.add(shadcn_egui::components::separator::Separator::new());
                             // The timeline: one step per route attempt, in a
@@ -4908,7 +4870,7 @@ impl Settings {
                                         .truncate(),
                                 );
                                 ui.add_space(12.);
-                                let button_height = 20.;
+                                let button_height = kit::BUTTON_HEIGHT;
                                 let editor_height =
                                     (ui.available_height() - 14. - button_height).max(120.);
                                 egui::Frame::NONE
@@ -4945,22 +4907,7 @@ impl Settings {
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
                                         let label = if en { "Close" } else { "关闭" };
-                                        if crate::providers::native_action_button(
-                                            ui,
-                                            label,
-                                            egui::Vec2::new(
-                                                crate::providers::native_tight_button_width(
-                                                    ui, label,
-                                                )
-                                                .max(70.),
-                                                button_height,
-                                            ),
-                                            true,
-                                            false,
-                                            crate::providers::NativeButtonKind::Secondary,
-                                        )
-                                        .clicked()
-                                        {
+                                        if kit::Button::secondary(label).show(ui).clicked() {
                                             viewport_close = true;
                                         }
                                     },
@@ -7794,27 +7741,18 @@ fn log_column_resize(
     response.dragged().then(|| response.drag_delta().x)
 }
 
-/// A log-toolbar button that reports its own wait: while busy the wheel is the
-/// leading content of the same-sized button (the original NativeButton busy
-/// contract), instead of the whole toolbar going dead.
-fn logs_busy_button(
-    ui: &mut egui::Ui,
-    label: &str,
-    _size: egui::Vec2,
-    busy: bool,
-    enabled: bool,
-    _reserve_busy: bool,
-) -> bool {
-    use shadcn_egui::components::button::{ButtonSize, ButtonVariant};
-    crate::kit::action_button(
-        ui,
-        label,
-        ButtonVariant::Secondary,
-        ButtonSize::Xs,
-        enabled,
-        busy,
-    )
-    .clicked()
+fn recovery_reset_label(en: bool) -> &'static str {
+    if en {
+        "Reset Recovery / Cooldown"
+    } else {
+        "重置恢复和冷却"
+    }
+}
+
+fn recovery_reset_width(ui: &egui::Ui, en: bool) -> f32 {
+    kit::Button::secondary(recovery_reset_label(en))
+        .busy(false)
+        .measured_width(ui)
 }
 
 fn log_empty_surface(ui: &mut egui::Ui, text: &str, busy: bool) {
@@ -8354,45 +8292,26 @@ fn paint_runtime_marker(ui: &egui::Ui, rect: egui::Rect, active: bool) {
 }
 
 fn runtime_reset_button(ui: &mut egui::Ui, en: bool) -> egui::Response {
-    let glyph = ui.tokens().muted_foreground;
-    let (rect, response) = ui.allocate_exact_size(egui::Vec2::new(28., 22.), egui::Sense::click());
-    let visuals = ui.style().interact(&response);
-    ui.painter().rect(
-        rect,
-        5.,
-        visuals.weak_bg_fill,
-        visuals.bg_stroke,
-        egui::StrokeKind::Inside,
-    );
-    shadcn_egui::components::icon::paint_icon(
-        ui.painter(),
-        egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(14.)),
+    kit::tool_button(
+        ui,
         &shadcn_egui::icons::lucide::ROTATE_CCW,
-        glyph,
-        1.6,
-    );
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(
-            egui::WidgetType::Button,
-            response.enabled(),
-            if en {
-                "Reset to default"
-            } else {
-                "恢复默认值"
-            },
-        )
-    });
-    response
+        if en {
+            "Reset to default"
+        } else {
+            "恢复默认值"
+        },
+        ui.is_enabled(),
+    )
 }
 
-/// The trailing 28 pt slot of every row: holds the reset button when the
+/// The trailing 24 pt slot of every row: holds the reset tool when the
 /// setting differs from its default, so the controls line up across rows.
 fn runtime_reset_slot(ui: &mut egui::Ui, modified: bool, en: bool) -> bool {
     ui.allocate_ui_with_layout(
-        egui::Vec2::new(28., 22.),
+        egui::Vec2::splat(kit::TOOL_SIZE),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
-            ui.set_min_size(egui::Vec2::new(28., 22.));
+            ui.set_min_size(egui::Vec2::splat(kit::TOOL_SIZE));
             modified && runtime_reset_button(ui, en).clicked()
         },
     )
@@ -8432,7 +8351,7 @@ fn runtime_secret_control(
         modified,
         |ui| runtime_row_heading(ui, item, en, retained_hint),
         |ui| {
-            let response = native_text_field(
+            let response = secret_text_field(
                 ui,
                 ("runtime-secret", key),
                 &mut field.value,
@@ -8444,15 +8363,9 @@ fn runtime_secret_control(
                 && (response.lost_focus()
                     || response.has_focus()
                         && ui.input(|input| input.key_pressed(egui::Key::Enter)));
-            if ui
-                .add(
-                    shadcn_egui::components::button::Button::new(runtime_clear_label(item, en))
-                        .variant(shadcn_egui::components::button::ButtonVariant::Outline)
-                        .size(shadcn_egui::components::button::ButtonSize::Sm)
-                        .enabled(
-                            item["retained"] == true && item["will_clear"] != true && !field.busy(),
-                        ),
-                )
+            if kit::Button::destructive(runtime_clear_label(item, en))
+                .enabled(item["retained"] == true && item["will_clear"] != true && !field.busy())
+                .show(ui)
                 .clicked()
             {
                 clear = true;
@@ -8499,15 +8412,9 @@ fn runtime_json_control(
         modified,
         |ui| runtime_row_heading(ui, item, en, None),
         |ui| {
-            if ui
-                .add(
-                    shadcn_egui::components::button::Button::new(runtime_clear_label(item, en))
-                        .variant(shadcn_egui::components::button::ButtonVariant::Outline)
-                        .size(shadcn_egui::components::button::ButtonSize::Sm)
-                        .enabled(
-                            item["retained"] == true && item["will_clear"] != true && !field.busy(),
-                        ),
-                )
+            if kit::Button::destructive(runtime_clear_label(item, en))
+                .enabled(item["retained"] == true && item["will_clear"] != true && !field.busy())
+                .show(ui)
                 .clicked()
             {
                 clear = true;
@@ -8855,10 +8762,13 @@ fn log_column_divider_reports_horizontal_drag_delta() {
 }
 
 #[test]
-fn decision_buttons_treat_return_as_the_default_answer() {
+fn return_only_confirms_a_non_destructive_default() {
     use egui::{Event, Key, Modifiers, RawInput};
 
-    for primary_action in [true, false] {
+    for (kind, expected) in [
+        (kit::DecisionKind::Primary, DecisionResult::Confirm),
+        (kit::DecisionKind::Destructive, DecisionResult::Open),
+    ] {
         let context = egui::Context::default();
         let answer = std::cell::Cell::new(DecisionResult::Open);
         let _ = context.run(
@@ -8878,24 +8788,146 @@ fn decision_buttons_treat_return_as_the_default_answer() {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    answer.set(decision_buttons(
-                        ui,
-                        "Keep Editing",
-                        if primary_action {
-                            "Reload"
-                        } else {
-                            "Discard changes"
-                        },
-                        primary_action,
-                    ));
+                    answer.set(decision_buttons(ui, "Keep Editing", "Confirm", kind));
                 });
             },
         );
-        assert_eq!(answer.get(), DecisionResult::Confirm);
+        assert_eq!(answer.get(), expected, "{kind:?}");
     }
+
+    // When a cancel button owns focus, Return activates cancel instead of
+    // falling through to the dialog's non-destructive default.
+    let context = egui::Context::default();
+    let cancel_id = std::cell::Cell::new(None);
+    let screen = Some(egui::Rect::from_min_size(
+        egui::Pos2::ZERO,
+        egui::vec2(420., 160.),
+    ));
+    let _ = context.run(
+        RawInput {
+            screen_rect: screen,
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let width = ((ui.available_width() - 8.) * 0.5).max(68.);
+                ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.;
+                        let cancel = kit::Button::secondary("Keep Editing").answer(ui, width);
+                        cancel_id.set(Some(cancel.id));
+                        let _ = kit::Button::primary("Confirm").answer(ui, width);
+                    });
+                });
+                ui.memory_mut(|memory| memory.request_focus(cancel_id.get().unwrap()));
+            });
+        },
+    );
+    let answer = std::cell::Cell::new(DecisionResult::Open);
+    let _ = context.run(
+        RawInput {
+            screen_rect: screen,
+            events: vec![Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                answer.set(decision_buttons(
+                    ui,
+                    "Keep Editing",
+                    "Confirm",
+                    kit::DecisionKind::Primary,
+                ));
+            });
+        },
+    );
+    assert_eq!(answer.get(), DecisionResult::Cancel);
+
+    // A disabled panel must not turn the same Enter key into a confirmation.
+    let disabled_context = egui::Context::default();
+    let answer = std::cell::Cell::new(DecisionResult::Open);
+    let _ = disabled_context.run(
+        RawInput {
+            screen_rect: screen,
+            events: vec![Event::Key {
+                key: Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            ..Default::default()
+        },
+        |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.add_enabled_ui(false, |ui| {
+                    answer.set(decision_buttons(
+                        ui,
+                        "Keep Editing",
+                        "Confirm",
+                        kit::DecisionKind::Primary,
+                    ));
+                });
+            });
+        },
+    );
+    assert_eq!(answer.get(), DecisionResult::Open);
 }
 
-#[cfg(test)]
+#[test]
+fn runtime_secret_control_masks_values_and_uses_destructive_clear() {
+    use egui::{RawInput, epaint::Shape};
+
+    let context = egui::Context::default();
+    crate::install_style(&context);
+    let item = json!({
+        "key":"runtime-secret-test",
+        "label":"Private token",
+        "kind":"secret",
+        "value":"configured",
+        "default":"",
+        "retained":true
+    });
+    let mut field = SecretField::default();
+    field.adopt("private-value-never-rendered".into());
+    let output = context.run_ui(
+        RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(720., 180.),
+            )),
+            ..Default::default()
+        },
+        |ui| {
+            let _ = runtime_secret_control(ui, &item, &mut field, true);
+        },
+    );
+    let text = output
+        .shapes
+        .iter()
+        .filter_map(|clipped| match &clipped.shape {
+            Shape::Text(shape) => Some(shape.galley.text().to_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert!(
+        !text
+            .iter()
+            .any(|value| value.contains("private-value-never-rendered"))
+    );
+    assert!(text.iter().any(|value| value == "Clear"));
+    assert!(
+        text.iter()
+            .any(|value| value == "Existing secret is retained until replaced or cleared.")
+    );
+}
+
 #[test]
 fn runtime_reset_button_keeps_its_hit_area_and_click_action() {
     use egui::{Event, PointerButton, RawInput};
@@ -8903,6 +8935,7 @@ fn runtime_reset_button_keeps_its_hit_area_and_click_action() {
     let context = egui::Context::default();
     let rect = std::cell::Cell::new(None);
     let clicked = std::cell::Cell::new(false);
+    let enabled = std::cell::Cell::new(true);
     let frame = |events| {
         let _ = context.run(
             RawInput {
@@ -8915,16 +8948,19 @@ fn runtime_reset_button_keeps_its_hit_area_and_click_action() {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    let response = runtime_reset_button(ui, true);
-                    rect.set(Some(response.rect));
-                    clicked.set(response.clicked());
+                    ui.add_enabled_ui(enabled.get(), |ui| {
+                        let response = runtime_reset_button(ui, true);
+                        assert_eq!(response.enabled(), enabled.get());
+                        rect.set(Some(response.rect));
+                        clicked.set(response.clicked());
+                    });
                 });
             },
         );
     };
     frame(vec![]);
     let button = rect.get().expect("reset button renders");
-    assert_eq!(button.size(), egui::vec2(28., 22.));
+    assert_eq!(button.size(), egui::vec2(24., 24.));
     let point = button.center();
     frame(vec![
         Event::PointerMoved(point),
@@ -8942,6 +8978,28 @@ fn runtime_reset_button_keeps_its_hit_area_and_click_action() {
         },
     ]);
     assert!(clicked.get());
+    enabled.set(false);
+    frame(vec![]);
+    frame(vec![
+        Event::PointerMoved(point),
+        Event::PointerButton {
+            pos: point,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        },
+        Event::PointerButton {
+            pos: point,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+    ]);
+    assert!(
+        !clicked.get(),
+        "the reset tool inherits its section's disabled state"
+    );
+    assert_eq!(rect.get().unwrap().size(), egui::vec2(24., 24.));
 }
 
 #[cfg(test)]
@@ -9045,8 +9103,10 @@ fn runtime_rows_center_their_controls_flush_right_without_redoing_passes() {
                         |ui| {
                             let (input, _) =
                                 ui.allocate_exact_size(egui::vec2(96., 36.), egui::Sense::hover());
-                            let (reset, _) =
-                                ui.allocate_exact_size(egui::vec2(28., 22.), egui::Sense::hover());
+                            let (reset, _) = ui.allocate_exact_size(
+                                egui::Vec2::splat(kit::TOOL_SIZE),
+                                egui::Sense::hover(),
+                            );
                             if let Some((right, mut rects)) = seen.take() {
                                 rects.push(input);
                                 rects.push(reset);

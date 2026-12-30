@@ -2766,29 +2766,27 @@ pub(super) fn measured_input_tokens(data: &Value) -> Option<u64> {
 
 fn apply_with_window(data: &mut Value, window: u64) -> Option<WindowChange> {
     let key = payload_key(data)?;
-    let original = data.clone();
     let count = try_window_measure_tokens(data)?;
     if count <= window {
         return None;
     }
     let target = ((window as f64 * TARGET_FRACTION).floor() as u64).max(1);
-    let mut current = original.clone();
     let mut current_count = count;
     let mut result: Option<Value> = None;
     for _ in 0..4 {
-        let Some(shorter) = shorten(&current, current_count, window, target) else {
+        let current = result.as_ref().unwrap_or(data);
+        let Some(shorter) = shorten(current, current_count, window, target) else {
             break;
         };
         let next = window_measure_tokens(&shorter);
-        result = Some(shorter.clone());
-        current = shorter;
+        result = Some(shorter);
         current_count = next;
         if next <= target {
             break;
         }
     }
     let had_result = result.is_some();
-    let mut final_value = result.unwrap_or_else(|| original.clone());
+    let mut final_value = result.unwrap_or_else(|| data.clone());
     let mut after = window_measure_tokens(&final_value);
     let mut truncated = false;
     if after > window {

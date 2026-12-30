@@ -614,9 +614,13 @@ pub(super) fn stream_chunk_error(value: &Value) -> Option<StreamChunkError> {
             Some(429)
         } else if error_type == Some("overloaded_error") {
             Some(529)
-        } else if error_type == Some("api_error") {
+        } else if matches!(error_type, Some("api_error" | "server_error"))
+            || error_code == Some("server_error")
+        {
             Some(500)
-        } else if error_type == Some("upstream_error") && error_code != Some("stream_read_error") {
+        } else if (error_type == Some("upstream_error") && error_code != Some("stream_read_error"))
+            || error_code == Some("upstream_error")
+        {
             Some(502)
         } else {
             None
@@ -1080,6 +1084,40 @@ mod tests {
             stream_chunk_error(&json!({"type":"response.output_text.delta","delta":"hi"}))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn stream_chunk_errors_infer_server_status_from_error_codes() {
+        for (payload, status) in [
+            (
+                json!({"code":"upstream_error","message":"Upstream request failed"}),
+                502,
+            ),
+            (
+                json!({"type":"upstream_error","message":"Upstream request failed"}),
+                502,
+            ),
+            (
+                json!({"code":"server_error","message":"Internal server error"}),
+                500,
+            ),
+            (
+                json!({"type":"server_error","message":"Internal server error"}),
+                500,
+            ),
+        ] {
+            let event =
+                json!({"type":"response.failed","response":{"status":"failed","error":payload}});
+            let error = stream_chunk_error(&event).unwrap();
+            assert_eq!(error.status, Some(status));
+            assert_eq!(error.reason, format!("upstream-status-{status}"));
+            assert_eq!(error.recovery_policy, "recovery_cooldown");
+        }
+        let explicit = json!({"type":"response.failed","response":{"status":"failed","error":{"status_code":400,"code":"upstream_error","message":"extra_body: extra inputs are not permitted"}}});
+        let error = stream_chunk_error(&explicit).unwrap();
+        assert_eq!(error.status, Some(400));
+        assert_eq!(error.reason, "upstream-request-field-rejected");
+        assert_eq!(error.recovery_policy, "recovery");
     }
 
     #[test]

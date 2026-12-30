@@ -18,7 +18,8 @@ const BINDING: &str = "x-young-router-key-binding";
 const ENABLED: &str = "x-young-router-model-enabled";
 const ORDER: &str = "x-young-router-manual-order";
 const MODE: &str = "x-young-router-order-mode";
-const NOTE: &str = "x-young-router-note";
+const DESCRIPTION: &str = "description";
+const REMARK: &str = "remark";
 const ACCOUNT: &str = "x-young-router-account-ref";
 const ROW: &str = "x-young-router-credential-route";
 const CATALOG: &str = "x-young-router-relay-catalog-mode";
@@ -293,22 +294,27 @@ fn read_model(
         "credential_row_id":text(&info[ROW]),"supports_responses_image_generation_tool":info[IMAGE]==true,
         "supports_responses_image_generation_tool_present":info.get(IMAGE).is_some(),
         "upstream_url_surface":surface,"upstream_protocol_mode":mode,"max_concurrency":concurrency(&info["max_concurrency"])?,
-        "note":scalar(&info[NOTE]),"entry_extra":extras(row,&["model_name","litellm_params","model_info"])?,
+        "description":scalar(&info[DESCRIPTION]),"remark":scalar(&info[REMARK]),"entry_extra":extras(row,&["model_name","litellm_params","model_info"])?,
         "litellm_extra":extras(params,&["model","api_base","api_key","order","ssl_verify"])?,
-        "model_info_extra":extras(info,&["id","provider","route_key",ROW,ACCOUNT,"api_key_name",KEY_ID,CATALOG,SOURCE_MODEL,MODE,ORDER,"order",IMAGE,"upstream_protocol_mode","upstream_url_surface","supported_upstream_url_surfaces","x-young-router-upstream-url-surface-order",ENABLED,"max_concurrency",NOTE,"max_input_tokens"])?
+        "model_info_extra":extras(info,&["id","provider","route_key",ROW,ACCOUNT,"api_key_name",KEY_ID,CATALOG,SOURCE_MODEL,MODE,ORDER,"order",IMAGE,"upstream_protocol_mode","upstream_url_surface","supported_upstream_url_surfaces","x-young-router-upstream-url-surface-order",ENABLED,"max_concurrency",DESCRIPTION,REMARK,"max_input_tokens"])?
     });
     p["models"].as_array_mut().ok_or(INVALID)?.push(model);
     Ok(())
 }
 fn documents(pair: &Pair) -> Result<(Value, Value)> {
-    let main = serde_yaml::from_str(&pair.config).map_err(|_| INVALID)?;
-    let side = pair
+    let mut main: Value = serde_yaml::from_str(&pair.config).map_err(|_| INVALID)?;
+    let mut side = pair
         .disabled
         .as_deref()
         .map(serde_yaml::from_str)
         .transpose()
         .map_err(|_| INVALID)?
         .unwrap_or_else(|| json!({SIDE:[]}));
+    for (doc, key) in [(&mut main, "model_list"), (&mut side, SIDE)] {
+        if let Some(Value::Array(rows)) = doc.get_mut(key) {
+            crate::config::migrate_model_descriptions(rows);
+        }
+    }
     Ok((main, side))
 }
 
@@ -586,7 +592,8 @@ fn write_model(
             KEY_ID,
             CATALOG,
             SOURCE_MODEL,
-            NOTE,
+            DESCRIPTION,
+            REMARK,
             IMAGE,
             "max_concurrency",
             "max_input_tokens",
@@ -725,13 +732,16 @@ fn write_model(
     if !cap.is_null() {
         info["max_concurrency"] = cap;
     }
-    if !model["note"].is_null() {
-        let note = model["note"].as_str().ok_or(INVALID)?;
-        if note.chars().count() > 2000 {
+    for field in [DESCRIPTION, REMARK] {
+        if model[field].is_null() {
+            continue;
+        }
+        let description = model[field].as_str().ok_or(INVALID)?;
+        if description.chars().count() > 2000 {
             return Err(INVALID);
         }
-        if !note.trim().is_empty() {
-            info[NOTE] = note.into();
+        if !description.trim().is_empty() {
+            info[field] = description.into();
         }
     }
     entry["model_name"] = public.into();
@@ -939,11 +949,13 @@ mod tests {
             true
         );
         assert_eq!(import(pair(), &draft).unwrap().config, SAMPLE);
-        draft[0]["models"][0]["note"] = "route edit".into();
+        draft[0]["models"][0]["description"] = "route edit".into();
+        draft[0]["models"][0]["remark"] = "internal route".into();
         let next = import(pair(), &draft).unwrap();
         let doc = crate::config::Config::parse(&next.config).unwrap().doc;
         let entry = &doc["model_list"][0];
-        assert_eq!(entry["model_info"][NOTE], "route edit");
+        assert_eq!(entry["model_info"][DESCRIPTION], "route edit");
+        assert_eq!(entry["model_info"][REMARK], "internal route");
         assert_eq!(entry["model_info"]["order"], 1);
         assert_eq!(entry["litellm_params"]["order"], 0);
         assert_eq!(
@@ -1141,7 +1153,7 @@ model_list:
         };
 
         let mut draft = export(&pair).unwrap();
-        draft[1]["models"][1]["note"] = "edited".into();
+        draft[1]["models"][1]["description"] = "edited".into();
         let models: Vec<_> = draft
             .as_array()
             .unwrap()

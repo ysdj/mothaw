@@ -51,6 +51,9 @@ app="$scratch/Young Router.app"
 root=$scratch/state
 port=12390
 mkdir -p "$root" "$app/Contents/MacOS" "$app/Contents/Resources/web"
+cp resources/macos/Info.plist "$app/Contents/Info.plist"
+exe=$(bundle_executable "$app")
+[[ $exe == Contents/MacOS/young-router ]]
 binary=$scratch/new
 printf old > "$app/$exe"
 printf new > "$binary"
@@ -65,7 +68,11 @@ for mock_owners in p72 $'p71\nf13\np72'; do if owner 71; then exit 1; fi; done
 # All deployment commands below operate on the disposable bundle.
 previous=71 action=desktop web=0
 installed_pid() { echo "${target:-71}"; }
-validate_app() { [[ -f $1/$exe ]]; }
+validate_app() {
+  local executable
+  executable=$(bundle_executable "$1") || return 1
+  [[ -f $1/$executable ]]
+}
 codesign() { :; }
 timeout() {
   [[ $3 == --config && $5 == check && $YOUNG_ROUTER_WORKBUDDY_KEY == preflight-only ]]
@@ -108,6 +115,30 @@ deploy
 for asset in index.html NotoSansSC.ttf OFL.txt; do
   cmp "ui/assets/$asset" "$app/Contents/Resources/web/$asset"
 done
+# Exercise resource replacement in a disposable project, not ui/dist.
+fixture=$scratch/project
+mkdir -p "$fixture/ui/assets" "$fixture/ui/dist" "$fixture/src/upstream"
+cp ui/assets/{index.html,OFL.txt,NotoSansSC.ttf} "$fixture/ui/assets/"
+cp src/upstream/NOTICES.md "$fixture/src/upstream/NOTICES.md"
+printf new-js > "$fixture/ui/dist/young_router_ui.js"
+printf new-wasm | gzip -9n > "$fixture/ui/dist/young_router_ui_bg.wasm.gz"
+printf new-font | gzip -9n > "$fixture/ui/dist/NotoSansSC.ttf.gz"
+printf stale-wasm > "$app/Contents/Resources/web/young_router_ui_bg.wasm"
+web=1
+(cd "$fixture"; deploy)
+for asset in young_router_ui.js young_router_ui_bg.wasm.gz NotoSansSC.ttf.gz; do
+  cmp "$fixture/ui/dist/$asset" "$app/Contents/Resources/web/$asset"
+done
+[[ ! -e $app/Contents/Resources/web/young_router_ui_bg.wasm ]]
+[[ ! -e $app/Contents/Resources/web/NotoSansSC.ttf ]]
+# A subsequent native-only update keeps the packed WASM but replaces its font
+# from source, without leaving a stale compressed font to shadow the update.
+web=0
+printf newer > "$binary"
+(cd "$fixture"; deploy)
+cmp "$fixture/ui/assets/NotoSansSC.ttf" "$app/Contents/Resources/web/NotoSansSC.ttf"
+[[ ! -e $app/Contents/Resources/web/NotoSansSC.ttf.gz ]]
+cmp "$fixture/ui/dist/young_router_ui_bg.wasm.gz" "$app/Contents/Resources/web/young_router_ui_bg.wasm.gz"
 action=restore deploy
 [[ $(<"$app/$exe") == old ]]
 echo 'Shell deployment tests passed'
