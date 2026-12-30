@@ -269,6 +269,39 @@ pub(crate) fn imported_models(
             wanted.insert(string_value(entry.get("id")).trim().to_owned());
         }
         entries.retain(|entry| wanted.contains(string_value(entry.get("id")).trim()));
+    } else {
+        // Default imports group variants by display name. Explicit selections above
+        // still have access to the full catalog, including more expensive variants.
+        let mut groups = Vec::new();
+        let mut indices = BTreeMap::new();
+        for entry in entries.drain(..) {
+            let name = entry
+                .get("name")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| entry["id"].as_str().unwrap_or_default());
+            let index = *indices.entry(name).or_insert_with(|| {
+                groups.push(Vec::new());
+                groups.len() - 1
+            });
+            let rate = entry
+                .get("creditMultiplier")
+                .and_then(Value::as_f64)
+                .filter(|v| *v >= 0.)
+                .unwrap_or(f64::INFINITY);
+            groups[index].push((rate, entry));
+        }
+        for mut group in groups {
+            group.sort_by(|a, b| a.0.total_cmp(&b.0));
+            entries.push(group[0].1);
+            if group[0].0 == 0.
+                && let Some((_, paid)) = group
+                    .iter()
+                    .find(|(rate, _)| rate.is_finite() && *rate > 0.)
+            {
+                entries.push(*paid);
+            }
+        }
     }
     if entries.is_empty() && selected.is_none() {
         return Err(format!("The {display} account reported no models"));
@@ -658,6 +691,24 @@ impl Runtime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn default_import_keeps_cheapest_paid_peer_and_explicit_variants() {
+        let doc = json!({"models":[
+            {"id":"unknown","name":"A"}, {"id":"high","name":"A","creditMultiplier":1},
+            {"id":"free","name":"A","creditMultiplier":0}, {"id":"low","name":"A","creditMultiplier":0.03},
+            {"id":"tie","name":"A","creditMultiplier":0.03}
+        ]});
+        let ids = |selected| {
+            imported_models(&doc, "CN", selected)
+                .unwrap()
+                .into_iter()
+                .map(|m| m["upstream_model"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(None), ["free", "low"]);
+        assert_eq!(ids(Some(&["high".into(), "tie".into()])), ["high", "tie"]);
+    }
+
     #[test]
     fn workbuddy_catalog_reasoning_expands_single_named_effort() {
         let models = json!([
