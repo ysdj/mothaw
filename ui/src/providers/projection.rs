@@ -622,6 +622,9 @@ pub(super) fn credential_choices(
     accounts: &[RelayAccount],
     english: bool,
 ) -> Vec<CredentialChoice> {
+    if super::is_login_provider(provider) {
+        return Vec::new();
+    }
     let provider_id = text(&provider["id"]);
     let slots = key_slots(provider);
     let mut choices = Vec::new();
@@ -719,26 +722,15 @@ pub(super) fn credential_choices(
             resource_id: slot.resource_id.clone(),
             configured: slot.configured,
             managed: slot.managed,
-            secret_domain: "relay_accounts".into(),
-            secret_target: format!("{}:{}", slot.account_id, slot.resource_id),
+            secret_domain: "providers_models".into(),
+            secret_target: format!("{provider_id}\x1fid\x1f{}", slot.id),
         });
     }
     choices
 }
 
-pub(super) fn key_delete_enabled(
-    choice: Option<&CredentialChoice>,
-    accounts: &[RelayAccount],
-) -> bool {
-    choice.is_some_and(|choice| {
-        if choice.kind == "relay" && !choice.id.starts_with("orphan:") {
-            accounts
-                .iter()
-                .any(|account| account.id == choice.account_id && !account.auto_grouping)
-        } else {
-            choice.id.starts_with("custom:") || choice.id.starts_with("orphan:")
-        }
-    })
+pub(super) fn key_delete_enabled(choice: Option<&CredentialChoice>) -> bool {
+    choice.is_some_and(|choice| choice.kind == "independent" && !choice.managed)
 }
 
 #[cfg(test)]
@@ -768,7 +760,7 @@ mod credential_choice_tests {
     }
 
     #[test]
-    fn orphan_relay_slot_keeps_relay_ownership_without_provider_secret_target() {
+    fn orphan_relay_slot_reads_the_materialized_key_and_retains_relay_ownership() {
         let provider = json!({
             "id":"orphan-provider",
             "key_states":[{
@@ -788,52 +780,40 @@ mod credential_choice_tests {
         assert_eq!(choices.len(), 1);
         assert_eq!(choices[0].id, "orphan:relay-slot");
         assert_eq!(choices[0].kind, "relay");
-        assert_eq!(choices[0].secret_domain, "relay_accounts");
-        assert_eq!(choices[0].secret_target, "account-id:resource-id");
+        assert_eq!(choices[0].secret_domain, "providers_models");
+        assert_eq!(
+            choices[0].secret_target,
+            "orphan-provider\x1fid\x1frelay-slot"
+        );
+        assert!(!key_delete_enabled(choices.first()));
     }
 
     #[test]
-    fn provided_key_deletion_is_available_only_when_its_account_is_manual() {
-        let account = RelayAccount {
-            id: "account-a".into(),
-            auto_grouping: false,
-            ..RelayAccount::default()
-        };
+    fn provider_panel_only_deletes_independent_keys() {
         let provided = CredentialChoice {
             id: "relay:account-a:resource-a".into(),
             kind: "relay".into(),
             account_id: "account-a".into(),
             ..CredentialChoice::default()
         };
-        assert!(key_delete_enabled(
-            Some(&provided),
-            std::slice::from_ref(&account)
-        ));
+        assert!(!key_delete_enabled(Some(&provided)));
         let imported = CredentialChoice {
             id: "custom:slot-a".into(),
             ..provided.clone()
         };
-        assert!(key_delete_enabled(
-            Some(&imported),
-            std::slice::from_ref(&account)
-        ));
-        let mut automatic = account;
-        automatic.auto_grouping = true;
-        assert!(!key_delete_enabled(Some(&provided), &[automatic]));
-        let automatic_imported = CredentialChoice {
-            id: "custom:slot-a".into(),
+        assert!(!key_delete_enabled(Some(&imported)));
+        let orphan = CredentialChoice {
+            id: "orphan:slot-a".into(),
             ..provided.clone()
         };
-        let auto_account = RelayAccount {
-            id: "account-a".into(),
-            auto_grouping: true,
-            ..RelayAccount::default()
+        assert!(!key_delete_enabled(Some(&orphan)));
+        let independent = CredentialChoice {
+            id: "custom:local".into(),
+            kind: "independent".into(),
+            ..CredentialChoice::default()
         };
-        assert!(!key_delete_enabled(
-            Some(&automatic_imported),
-            &[auto_account]
-        ));
-        assert!(!key_delete_enabled(Some(&provided), &[]));
+        assert!(key_delete_enabled(Some(&independent)));
+        assert!(!key_delete_enabled(None));
     }
 }
 

@@ -121,8 +121,8 @@ sync_installed() {
     resources=$stage/Contents/Resources
     install -m 755 "$binary" "$stage/$exe"
     install -m 644 src/upstream/NOTICES.md "$resources/NOTICES.md"
-    rm -f "$resources/web/bootstrap.js" "$resources/web/NotoSansSC.ttf" "$resources/web/OFL.txt"
-    cp ui/assets/index.html "$resources/web/"
+    rm -f "$resources/web/bootstrap.js"
+    cp ui/assets/{index.html,NotoSansSC.ttf,OFL.txt} "$resources/web/"
     if (( web )); then cp ui/dist/{young_router_ui.js,young_router_ui_bg.wasm} "$resources/web/"; fi
     rm -rf "$resources"/{antigravity-bridge,workbuddy,our-free-model,dsh-vision-router}
     rm -f "$resources"/{our_free_model_worker.mjs,dsh_vision_worker.mjs} "$resources/runtime/bin"/{bun,node,NODE_LICENSE,BUN_VERSION,BUN_LICENSE}

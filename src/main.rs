@@ -471,6 +471,10 @@ fn build_router(app: Shared, local: bool) -> Router {
                 "/ui/young_router_ui_bg.wasm",
                 core_methods(on(MethodFilter::GET, admin::ui_wasm)),
             )
+            .route(
+                "/ui/NotoSansSC.ttf",
+                core_methods(on(MethodFilter::GET, admin::ui_font)),
+            )
             .route("/ui/", core_methods(on(MethodFilter::GET, admin::ui)))
             .route(
                 "/ipc/web/login",

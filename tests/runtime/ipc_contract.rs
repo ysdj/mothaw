@@ -138,7 +138,11 @@ async fn core_http_methods_and_unsupported_responses_match_original() {
 #[tokio::test]
 async fn web_ui_requires_a_live_session_for_product_details_and_assets() {
     let assets = tempfile::tempdir().unwrap();
-    let files = ["young_router_ui.js", "young_router_ui_bg.wasm"];
+    let files = [
+        "young_router_ui.js",
+        "young_router_ui_bg.wasm",
+        "NotoSansSC.ttf",
+    ];
     for file in files {
         fs::write(assets.path().join(file), "private").unwrap();
     }
@@ -169,7 +173,7 @@ async fn web_ui_requires_a_live_session_for_product_details_and_assets() {
                     .starts_with("web-session=;")
             );
         }
-        for file in ["", files[0], files[1]] {
+        for file in std::iter::once("").chain(files) {
             let mut request = server.http.get(format!("{}/ui/{file}", server.base));
             if !cookie.is_empty() {
                 request = request.header("cookie", &cookie);
@@ -178,11 +182,17 @@ async fn web_ui_requires_a_live_session_for_product_details_and_assets() {
             assert!(!response.headers().contains_key("server"));
             assert_eq!(response.headers()["cache-control"], "no-store");
             let status = response.status();
+            if stage == "authenticated" && file == "NotoSansSC.ttf" {
+                assert_eq!(response.headers()["content-type"], "font/ttf");
+            }
             let body = response.text().await.unwrap();
             if stage == "authenticated" {
                 assert_eq!(status, 200);
                 if file.is_empty() {
                     assert!(body.contains("import('./young_router_ui.js')"));
+                    assert!(body.contains("fetch('./NotoSansSC.ttf'"));
+                    assert!(body.contains("cdnAsset('NotoSansSC.ttf.gz'"));
+                    assert!(body.contains("cdnAsset('young_router_ui_bg.wasm.gz'"));
                 } else {
                     assert_eq!(body, "private");
                 }
@@ -217,6 +227,8 @@ async fn inline_ui_only_accepts_hex_cdn_revisions() {
             .await
             .unwrap();
         assert!(!public.contains(valid));
+        assert!(!public.contains("jsdelivr.net"));
+        assert!(!public.contains("NotoSansSC"));
         let page = server
             .http
             .get(format!("{}/ui/", server.base))

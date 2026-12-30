@@ -487,8 +487,11 @@ impl Relay {
                     .inner_margin(egui::Margin::same(20)),
             )
             .show(ctx, |ui| {
-                ui.set_min_width(380.);
-                ui.set_max_width(380.);
+                let available = (ctx.content_rect().width() - 64.).max(120.);
+                let row_width = if english { 750. } else { 444. };
+                let stacked = available < row_width;
+                let preferred = if stacked { 380. } else { row_width };
+                ui.set_width(available.min(preferred));
                 ui.add(
                     egui::Label::new(
                         RichText::new(if english {
@@ -512,9 +515,13 @@ impl Relay {
                 );
                 ui.add_space(11.);
                 let spacing = 8.;
-                let width = ((ui.available_width() - spacing * 2.) / 3.).max(68.);
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = spacing;
+                let (width, layout) = if stacked {
+                    (ui.available_width(), egui::Layout::top_down(egui::Align::Min))
+                } else {
+                    ((ui.available_width() - spacing * 2.) / 3., egui::Layout::left_to_right(egui::Align::Center))
+                };
+                ui.with_layout(layout, |ui| {
+                    ui.spacing_mut().item_spacing = egui::Vec2::splat(spacing);
                     if crate::providers::native_action_button(
                         ui,
                         if english {
@@ -939,12 +946,12 @@ impl Relay {
                     "import" => {
                         api.notice(if english {
                             format!(
-                                "Staged {} keys and {} models. Apply them on the Providers page.",
+                                "Imported {} keys and {} models.",
                                 result["resource_count"], result["model_count"]
                             )
                         } else {
                             format!(
-                                "已暂存 {} 把密钥、{} 个模型，请在供应商页面应用。",
+                                "已导入 {} 把密钥、{} 个模型。",
                                 result["resource_count"], result["model_count"]
                             )
                         });
@@ -952,9 +959,9 @@ impl Relay {
                     }
                     "remember" => api.refresh(),
                     _ => api.notice(if english {
-                        "Changes staged. Apply them to take effect."
+                        "Changes applied."
                     } else {
-                        "更改已暂存，应用后生效。"
+                        "更改已生效。"
                     }),
                 }
                 self.pending = None;

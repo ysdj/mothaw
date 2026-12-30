@@ -535,6 +535,14 @@ impl Api {
                 Purpose::Commit | Purpose::Reload => {
                     self.committing = false;
                     match result {
+                        Ok(value) if purpose == Purpose::Commit && value["applied"] != true => {
+                            self.error(if self.english() {
+                                "Not all changes took effect. Review the settings before retrying."
+                            } else {
+                                "更改未全部生效，请核对设置后再重试。"
+                            });
+                            self.refresh();
+                        }
                         Ok(_) => {
                             let english = self.english();
                             self.notice(if purpose == Purpose::Commit && english {
@@ -570,11 +578,19 @@ impl Api {
                                     );
                                 } else {
                                     self.refresh();
-                                    self.notice(if self.english() {
-                                        "Changes staged. Apply them to take effect."
-                                    } else {
-                                        "已暂存更改，应用后生效。"
-                                    })
+                                    // A successful dispatch may only stage an edit. The refreshed
+                                    // draft flags, not dispatch alone, determine what still needs apply.
+                                    self.notice(
+                                        match (
+                                            value["action_summary"]["applied"] == true,
+                                            self.english(),
+                                        ) {
+                                            (true, true) => "Changes applied.",
+                                            (true, false) => "更改已生效。",
+                                            (false, true) => "Operation completed.",
+                                            (false, false) => "操作已完成。",
+                                        },
+                                    )
                                 }
                             }
                             Err(e) => {
@@ -841,6 +857,24 @@ mod event_tests {
                 result: Ok(value),
             })
             .unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn dispatch_alone_is_not_confirmation_that_an_edit_took_effect() {
+        use super::Purpose;
+        let mut api = test_api();
+        api.snapshot = json!({"revision":7,"language":"en"}).into();
+        api.loading = true;
+        complete(&api, Purpose::Dispatch, 8, json!({"revision":8}));
+        api.poll();
+        assert_eq!(api.message, Some((false, "Operation completed.".into())));
+        complete(&api, Purpose::Commit, 9, json!({"applied":false}));
+        api.poll();
+        assert!(matches!(api.message, Some((true, _))));
+        complete(&api, Purpose::Commit, 10, json!({"applied":true}));
+        api.poll();
+        assert_eq!(api.message, Some((false, "Changes applied.".into())));
     }
 
     #[cfg(not(target_arch = "wasm32"))]

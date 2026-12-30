@@ -17,6 +17,9 @@ pub(crate) fn install_theme(theme: &mut shadcn_egui::Theme) {
     style.input.pad_top = Prop::fixed(2.);
     style.input.pad_bottom = Prop::fixed(2.);
     style.textarea.text_size = Prop::fixed(TextSize::Px(crate::UI_FONT_SIZE));
+    style.button_size_sm.height = Prop::fixed(INPUT_HEIGHT);
+    style.button_size_icon_sm.height = Prop::fixed(INPUT_HEIGHT);
+    style.button_size_icon_sm.width = Prop::fixed(INPUT_HEIGHT);
 }
 
 pub(crate) fn set_language(ctx: &egui::Context, english: bool) {

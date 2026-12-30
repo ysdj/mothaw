@@ -24,8 +24,8 @@ esac
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $build_number" "$app/Contents/Info.plist"
 /usr/libexec/PlistBuddy -c "Delete :YoungRouterReleaseChannel" "$app/Contents/Info.plist" >/dev/null 2>&1 || true
 /usr/libexec/PlistBuddy -c "Add :YoungRouterReleaseChannel string $release_channel" "$app/Contents/Info.plist"
-rm -f "$app/Contents/Resources/web/bootstrap.js" "$app/Contents/Resources/web/NotoSansSC.ttf" "$app/Contents/Resources/web/OFL.txt"
-cp ui/dist/index.html ui/dist/young_router_ui.js ui/dist/young_router_ui_bg.wasm "$app/Contents/Resources/web/"
+rm -f "$app/Contents/Resources/web/bootstrap.js"
+cp ui/dist/index.html ui/dist/young_router_ui.js ui/dist/young_router_ui_bg.wasm ui/dist/NotoSansSC.ttf ui/dist/OFL.txt "$app/Contents/Resources/web/"
 resources="$app/Contents/Resources"
 install -m 644 src/upstream/NOTICES.md "$resources/NOTICES.md"
 rm -f "$resources/runtime/bin/BUN_VERSION" "$resources/runtime/bin/BUN_LICENSE"

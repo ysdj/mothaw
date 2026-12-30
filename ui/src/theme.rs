@@ -37,9 +37,8 @@ impl Tokens {
         let palette = theme.palette();
         Self {
             background: palette.background,
-            // shadcn/ui's default `--sidebar` sits at oklch(0.985 0 0), a
-            // near-white neutral distinct from the pure-white content surface.
-            sidebar: blend(palette.background, palette.foreground, 0.02),
+            // shadcn's neutral sidebar is the same near-white as primary text on black.
+            sidebar: palette.primary_foreground,
             foreground: palette.foreground,
             card: palette.card,
             card_foreground: palette.card_foreground,
@@ -75,7 +74,7 @@ impl Tokens {
     }
 
     pub(crate) fn primary_hover(self) -> Color32 {
-        blend(self.primary, self.primary_foreground, 0.12)
+        blend(self.primary, self.primary_foreground, 0.10)
     }
 
     pub(crate) fn primary_pressed(self) -> Color32 {
@@ -88,21 +87,25 @@ impl Tokens {
 
     pub(crate) fn selection_fill(self) -> Color32 {
         // egui uses this surface for selectable menu rows as well as text
-        // selections, so it follows the same quiet neutral as active menus.
+        // selections, so the tint must work with normal as well as selected ink.
         self.menu_active()
     }
 
-    /// Hover feedback for navigation rows and other quiet menu surfaces. The
-    /// neutral accent sits just below the white page surface.
     pub(crate) fn menu_hover(self) -> Color32 {
         self.accent
     }
 
-    /// Active navigation, tab and table surfaces use a light neutral mix so
-    /// they stay distinct from both the white page and the quieter accent
-    /// hover, without turning a menu row into a near-black primary block.
+    /// One path of related selections: navigation, table, then detail.
     pub(crate) fn menu_active(self) -> Color32 {
-        blend(self.background, self.foreground, 0.08)
+        blend(self.background, self.foreground, 0.10)
+    }
+
+    pub(crate) fn table_heading(self) -> Color32 {
+        self.sidebar
+    }
+
+    pub(crate) fn row_rule(self) -> Color32 {
+        blend(self.background, self.border, 0.62)
     }
 
     /// The title on an active menu row uses the paired foreground token.
@@ -131,15 +134,16 @@ impl Tokens {
     }
 
     pub(crate) fn destructive_surface(self) -> Color32 {
-        blend(self.background, self.destructive, 0.08)
+        // Keep small deletion labels readable with the unmodified shadcn red.
+        blend(self.background, self.destructive, 0.025)
     }
 }
 
 // shadcn's semantic palette has destructive and primary roles but no success
 // or warning role. Keep those two application-level status inks here so the
 // rest of the UI has one place to consult for colour.
-pub(crate) const SUCCESS: Color32 = Color32::from_rgb(40, 120, 75);
-pub(crate) const WARNING: Color32 = Color32::from_rgb(180, 110, 15);
+pub(crate) const SUCCESS: Color32 = Color32::from_rgb(8, 106, 79);
+pub(crate) const WARNING: Color32 = Color32::from_rgb(146, 80, 9);
 
 fn blend(from: Color32, to: Color32, amount: f32) -> Color32 {
     let amount = amount.clamp(0.0, 1.0);
@@ -200,5 +204,39 @@ impl ThemeTokens for Context {
 impl ThemeTokens for Ui {
     fn tokens(&self) -> Tokens {
         tokens_for_pass(self.ctx())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn luminance(color: Color32) -> f32 {
+        let [r, g, b, _] = eframe::egui::Rgba::from(color).to_array();
+        r * 0.2126 + g * 0.7152 + b * 0.0722
+    }
+
+    #[test]
+    fn small_labels_and_status_text_remain_legible() {
+        let ctx = Context::default();
+        crate::install_style(&ctx);
+        let t = ctx.tokens();
+        for (ink, surface) in [
+            (t.foreground, t.background),
+            (t.muted_foreground, t.sidebar),
+            (t.muted_foreground, t.table_heading()),
+            (t.accent_foreground, t.menu_active()),
+            (t.primary, t.menu_active()),
+            (t.primary_foreground, t.primary),
+            (t.primary_foreground, t.primary_hover()),
+            (t.primary_foreground, t.primary_pressed()),
+            (t.success(), t.success_surface()),
+            (WARNING, t.warning_surface()),
+            (t.destructive, t.destructive_surface()),
+        ] {
+            let a = luminance(ink) + 0.05;
+            let b = luminance(surface) + 0.05;
+            assert!(a.max(b) / a.min(b) >= 4.5, "{ink:?} on {surface:?}");
+        }
     }
 }

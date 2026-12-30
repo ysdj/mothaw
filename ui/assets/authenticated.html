@@ -1,8 +1,17 @@
 const cdnCommit = '__YR_CDN_COMMIT__';
+const cdnBase = /^[a-f0-9]{40}$/i.test(cdnCommit) && 'DecompressionStream' in window
+  ? 'https://cdn.jsdelivr.net/gh/ysdj/young-router@' + cdnCommit + '/' : '';
+
+async function cdnAsset(name, signal) {
+  const response = await fetch(cdnBase + name, {
+    credentials: 'omit', referrerPolicy: 'no-referrer', signal,
+  });
+  if (!response.ok || !response.body) throw new Error('CDN HTTP ' + response.status);
+  return response;
+}
 
 async function loadUi() {
-  if (/^[a-f0-9]{40}$/i.test(cdnCommit) && 'DecompressionStream' in window) {
-    const base = 'https://cdn.jsdelivr.net/gh/ysdj/young-router@' + cdnCommit + '/';
+  if (cdnBase) {
     const controller = new AbortController();
     const timeout = new Promise((_, reject) => {
       controller.signal.addEventListener('abort', () => reject(controller.signal.reason));
@@ -13,12 +22,9 @@ async function loadUi() {
       progress.removeAttribute('value');
       status.textContent = en ? 'Loading interface code from CDN…' : '正在从 CDN 加载界面代码…';
       const [ui, compressed] = await Promise.all([
-        Promise.race([import(base + 'young_router_ui.js'), timeout]),
-        fetch(base + 'young_router_ui_bg.wasm.gz', {
-          credentials: 'omit', referrerPolicy: 'no-referrer', signal: controller.signal,
-        }),
+        Promise.race([import(cdnBase + 'young_router_ui.js'), timeout]),
+        cdnAsset('young_router_ui_bg.wasm.gz', controller.signal),
       ]);
-      if (!compressed.ok) throw new Error('CDN HTTP ' + compressed.status);
       const total = Number(compressed.headers.get('content-length')) || 0;
       progress.max = total || 1;
       let loaded = 0;
@@ -62,16 +68,47 @@ async function loadUi() {
   return ui.start;
 }
 
+// The canvas needs actual font bytes, not a CSS system-font fallback. Ship the
+// same typeface with the interface so LAN-only installs can start offline.
+async function loadFont() {
+  if (cdnBase) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 30000);
+    try {
+      const compressed = await cdnAsset('NotoSansSC.ttf.gz', controller.signal);
+      const body = compressed.body.pipeThrough(new DecompressionStream('gzip'));
+      const bytes = new Uint8Array(await new Response(body).arrayBuffer());
+      if (bytes.length) return bytes;
+    } catch (cause) {
+      console.warn('Loading interface font from origin', cause);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 30000);
+  try {
+    const response = await fetch('./NotoSansSC.ttf', {signal: controller.signal});
+    if (!response.ok) throw new Error('Font HTTP ' + response.status);
+    return new Uint8Array(await response.arrayBuffer());
+  } catch (cause) {
+    console.error(cause);
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function startApp() {
   status.textContent = en ? 'Loading management interface…' : '正在加载管理界面…';
   document.title = en ? 'Young Router' : '漾路由 · Young Router';
   try {
     const font = loadFont();
     const start = await loadUi();
-    status.textContent = en ? 'Loading Noto Sans SC from CDN…' : '正在从 CDN 加载中文字体…';
+    status.textContent = en ? 'Loading interface font…' : '正在加载界面字体…';
     const bytes = await font;
-    if (!bytes) {
-      showStartError(en ? 'Unable to load Noto Sans SC from jsDelivr.' : '无法从 jsDelivr 加载中文字体。');
+    if (!bytes?.length) {
+      showStartError(en ? 'Unable to load the interface font. Retry or check the web assets.' : '无法加载界面字体，请重试或检查网页资源。');
       return;
     }
     status.textContent = en ? 'Starting interface…' : '正在启动界面…';

@@ -26,7 +26,7 @@ mod projection;
 mod route_inspector;
 #[path = "providers/routes.rs"]
 mod routes;
-mod table;
+pub(crate) mod table;
 pub(crate) mod viewport;
 #[path = "providers/wizard.rs"]
 mod wizard;
@@ -47,6 +47,7 @@ pub(crate) struct Providers {
     select_after_login: Option<(String, String)>,
     relay_checks: BTreeMap<String, String>,
     relay_resources_requested: BTreeMap<String, String>,
+    relay_resource_retry_at: BTreeMap<String, web_time::Instant>,
     relay_resource_requests: Vec<(u64, String, String)>,
     relay_restore: Option<(u64, String)>,
     relay_probe_scope: String,
@@ -57,10 +58,10 @@ pub(crate) struct Providers {
     wizard: Wizard,
     model_search: String,
     route_search: String,
+    route_media_filter: routes::RouteMediaFilter,
     route_index: routes::RouteIndex,
     pending: Vec<u64>,
-    relay_key_delete_dispatch: Option<u64>,
-    relay_key_delete_apply: Option<u64>,
+    enabled_edits: BTreeMap<String, EnabledEdit>,
     selected_provider: String,
     inspected_provider: String,
     inspector_name: String,
@@ -72,6 +73,7 @@ pub(crate) struct Providers {
     provider_rows: table::Selection,
     model_rows: table::Selection,
     model_index: table::ModelIndex,
+    rate_column_fit: RateColumnFit,
     route_rows: table::Selection,
     selected_public: String,
     selected_key: String,
@@ -101,6 +103,8 @@ pub(crate) struct Providers {
     speed_total: usize,
     key_secrets: BTreeMap<String, SecretField>,
     key_name_drafts: BTreeMap<String, (String, String)>,
+    key_rows: table::Selection,
+    pending_key_name: Option<(String, String)>,
     route_edit: routes::RouteEditState,
     public_edit: routes::PublicEditState,
     public_return_model: String,
@@ -111,6 +115,29 @@ pub(crate) struct Providers {
     pending_model_name: String,
     open_provider: bool,
     open_routes: bool,
+}
+
+struct EnabledEdit {
+    request: u64,
+    value: bool,
+    revision: Option<u64>,
+}
+
+impl EnabledEdit {
+    fn pending(&mut self, api: &mut Api) -> bool {
+        if self.revision.is_none() {
+            match api.take(self.request) {
+                Some(Ok(result)) => self.revision = result["revision"].as_u64(),
+                Some(Err(_)) => return false,
+                None => return true,
+            }
+        }
+        let projected = api.snapshot["projected_revision"]
+            .as_u64()
+            .or_else(|| api.snapshot["revision"].as_u64())
+            .unwrap_or_default();
+        self.revision.is_some_and(|revision| projected < revision)
+    }
 }
 
 /// The relay accounts and stations derived from the last snapshot, kept
@@ -148,6 +175,38 @@ impl RelayProjectionCache {
     }
 }
 
+/// The index already tracks the snapshot, provider, query and media filters.
+/// Re-measure only when the visible rows or asynchronous catalogue change.
+#[derive(Default)]
+struct RateColumnFit {
+    source: std::sync::Weak<table::ModelList>,
+    catalogue: Option<std::sync::Weak<Value>>,
+    widest: f32,
+}
+
+impl RateColumnFit {
+    fn widest(
+        &mut self,
+        models: &std::sync::Arc<table::ModelList>,
+        catalogue: Option<&std::sync::Arc<Value>>,
+        measure: impl FnOnce() -> f32,
+    ) -> f32 {
+        let source = std::sync::Arc::downgrade(models);
+        let current = catalogue.map(std::sync::Arc::downgrade);
+        let same_catalogue = match (&self.catalogue, &current) {
+            (None, None) => true,
+            (Some(known), Some(latest)) => known.ptr_eq(latest),
+            _ => false,
+        };
+        if !self.source.ptr_eq(&source) || !same_catalogue {
+            self.widest = measure();
+            self.source = source;
+            self.catalogue = current;
+        }
+        self.widest
+    }
+}
+
 fn matches_query(needle: &str, values: &[&str]) -> bool {
     needle.is_empty()
         || values
@@ -172,6 +231,12 @@ struct AuthAccountCell {
 }
 
 impl Providers {
+    pub(crate) fn conceal_group_key(&mut self, api: &mut Api) {
+        if let Some(sheet) = self.group.as_mut() {
+            sheet.conceal(api);
+        }
+    }
+
     pub(crate) fn add_provider(&mut self) {
         self.wizard.open();
     }
@@ -197,6 +262,7 @@ impl Providers {
         self.probe.poll(api);
         self.catalog.poll(api);
         self.poll_speed(api);
+        self.enabled_edits.retain(|_, edit| edit.pending(api));
         for (key, field) in &mut self.key_secrets {
             match field.poll(api) {
                 Some(SecretOutcome::Staged) => {
@@ -219,37 +285,6 @@ impl Providers {
             self.provider_source_model.clear();
             self.provider_source_routes = false;
             self.catalog.open(&outcome.provider, outcome.service, "");
-        }
-        if let Some(id) = self.relay_key_delete_dispatch.take() {
-            match api.take(id) {
-                Some(Ok(result)) => {
-                    if let Some(revision) = result["revision"].as_u64() {
-                        self.relay_key_delete_apply = Some(api.ipc(
-                            "apply",
-                            json!({"domain":"relay_accounts","revision":revision}),
-                        ));
-                    } else {
-                        api.error(if english {
-                            "Relay key deletion could not be applied."
-                        } else {
-                            "无法应用中转站密钥删除。"
-                        });
-                    }
-                }
-                Some(Err(error)) => api.error(error),
-                None => self.relay_key_delete_dispatch = Some(id),
-            }
-        }
-        if let Some(id) = self.relay_key_delete_apply.take() {
-            match api.take(id) {
-                Some(Ok(_)) => api.notice(if english {
-                    "Relay key deleted. Linked routes were disabled."
-                } else {
-                    "中转站密钥已删除，关联线路已停用。"
-                }),
-                Some(Err(error)) => api.error(error),
-                None => self.relay_key_delete_apply = Some(id),
-            }
         }
         self.pending.retain(|id| api.take(*id).is_none());
         self.integration_requests.retain(|(id, provider)| {
@@ -423,11 +458,11 @@ impl Providers {
             );
             self.integration_models_pending = Some((id, self.selected_provider.clone()));
         }
-        match page {
+        kit::WorkspaceLayout::show(ui, page, |ui| match page {
             "providers" => self.provider_workbench(ui, api, providers),
             "models" => self.public_models(ui, api, providers),
             _ => self.routes(ui, api, providers),
-        }
+        });
         if let Some(mut editor) = self.editor.take()
             && editor.show(ui.ctx(), api)
         {
@@ -436,9 +471,7 @@ impl Providers {
         if let Some(mut confirm) = self.confirm.take() {
             let (keep, pending) = confirm.show(ui.ctx(), api);
             if let Some(id) = pending {
-                if confirm.action == "provider.relay_key_delete" {
-                    self.relay_key_delete_dispatch = Some(id);
-                } else if confirm.action == "service_provider.auth_logout" {
+                if confirm.action == "service_provider.auth_logout" {
                     let account = self.auth_logout_account.clone().unwrap_or_default();
                     self.auth_requests.push((
                         id,
@@ -465,7 +498,13 @@ impl Providers {
         self.probe.show_overlays(ui.ctx(), api);
         self.catalog.show(ui.ctx(), api);
         if let Some(mut sheet) = self.group.take() {
-            if !sheet.show(ui.ctx(), api, english) {
+            if sheet.show(ui.ctx(), api, english) {
+                // A late resource refresh must not replace the next account's sheet.
+                if let Some((id, _)) = self.group_refresh.take() {
+                    api.discard_read(id);
+                }
+                self.pending_group_account = None;
+            } else {
                 self.group = Some(sheet);
             }
         }
@@ -544,10 +583,11 @@ impl Providers {
             match api.take(id) {
                 Some(Ok(_)) => api.refresh(),
                 Some(Err(error)) => {
-                    // Keep the reservation for this idle observation: one failed
-                    // automatic read must not become a request loop. The pane's
-                    // Refresh action remains available for a deliberate retry.
-                    self.relay_resources_requested.insert(account_id, key);
+                    self.relay_resources_requested.remove(&account_id);
+                    self.relay_resource_retry_at.insert(
+                        account_id,
+                        web_time::Instant::now() + std::time::Duration::from_secs(60),
+                    );
                     api.error(error);
                 }
                 None => self.relay_resource_requests.push((id, account_id, key)),
@@ -621,10 +661,10 @@ impl Providers {
                             sheet.set_loading(false);
                         }
                         api.error(if english {
-                        "API resources could not be loaded. Select Refresh; if the problem continues, sign in again."
-                    } else {
-                        "无法加载 API 资源。请点击“刷新”；若问题持续，请重新登录。"
-                    });
+                            "API resources could not be loaded. Retrying automatically."
+                        } else {
+                            "无法加载 API 资源，稍后自动重试。"
+                        });
                     }
                     _ => {}
                 }
@@ -720,8 +760,16 @@ impl Providers {
         for raw in &raw_accounts {
             let id = text(&raw["id"]);
             if raw["login_status"] == "signed_in"
-                && raw["resource_status"] == "idle"
+                && matches!(text(&raw["resource_status"]), "idle" | "unavailable")
                 && !self.relay_resources_requested.contains_key(id)
+                && !self
+                    .relay_resource_requests
+                    .iter()
+                    .any(|(_, account, _)| account == id)
+                && self
+                    .relay_resource_retry_at
+                    .get(id)
+                    .is_none_or(|due| web_time::Instant::now() >= *due)
             {
                 self.relay_resources_requested
                     .insert(id.to_owned(), relay_probe_fingerprint(raw));
@@ -858,6 +906,15 @@ impl Providers {
         let provided_rows = projection::provided_rows(provider, &station_accounts, en);
         let key_choices =
             projection::credential_choices(provider, &provided_rows, &station_accounts, en);
+        if let Some((provider_id, name)) = &self.pending_key_name
+            && provider_id == &self.selected_provider
+            && let Some(choice) = key_choices
+                .iter()
+                .find(|choice| choice.kind == "independent" && choice.name == *name)
+        {
+            self.selected_key.clone_from(&choice.id);
+            self.pending_key_name = None;
+        }
         if !key_choices
             .iter()
             .any(|choice| choice.id == self.selected_key)
@@ -866,6 +923,7 @@ impl Providers {
                 .first()
                 .map_or_else(String::new, |choice| choice.id.clone());
         }
+        self.key_rows.sync(&self.selected_key);
         if !station_accounts
             .iter()
             .any(|account| account.id == self.selected_account)
@@ -874,17 +932,6 @@ impl Providers {
                 .first()
                 .map(|account| account.id.clone())
                 .unwrap_or_default();
-        }
-        if !models
-            .iter()
-            .any(|model| text(&model["id"]) == self.selected_model)
-            && self.provider_source_model.is_empty()
-        {
-            // Selecting a provider does not select one of its routes.  Young
-            // Router 1 keeps the provider inspector open until a model row is
-            // clicked; auto-selecting the first row changed both the highlight
-            // and the inspector shown on first open.
-            self.selected_model.clear();
         }
         if !self.provider_source_model.is_empty()
             && !models
@@ -895,22 +942,19 @@ impl Providers {
             self.provider_source_routes = false;
         }
         let needle = self.model_search.trim().to_lowercase();
-        let visible_model = |model: &Value| {
-            matches_query(
-                &needle,
-                &[text(&model["upstream_model"]), text(&model["model_name"])],
-            )
-        };
-        self.selected_models.retain(|id| {
-            models
-                .iter()
-                .any(|model| text(&model["id"]) == id && visible_model(model))
-        });
-        if !needle.is_empty()
-            && !models
-                .iter()
-                .any(|model| text(&model["id"]) == self.selected_model && visible_model(model))
-        {
+        let slots = projection::key_slots(provider);
+        let model_list = self.model_index.get(
+            &api.snapshot,
+            provider,
+            &needle,
+            &slots,
+            self.route_media_filter,
+        );
+        // Keep the inspector and bulk actions on exactly the same rows as the
+        // table. Losing the active row returns to the provider, not another route.
+        self.selected_models
+            .retain(|id| model_list.ids.contains(id));
+        if !self.selected_model.is_empty() && !model_list.ids.contains(&self.selected_model) {
             self.selected_model.clear();
             self.model_rows.clear();
             self.selected_models.clear();
@@ -976,7 +1020,8 @@ impl Providers {
                     ui.set_min_height(table_height - 2.);
                     ui.spacing_mut().item_spacing.y = 0.;
                     let width = ui.available_width();
-                    kit::table_header(ui, width, [(if en {"Provider"} else {"供应商"}, width)]);
+                    let title = if en { format!("Name ({})", providers.len()) } else { format!("名称（{}）", providers.len()) };
+                    kit::table_header(ui, width, [(title.as_str(), width)]);
                     let ids: Vec<_> = providers.iter().map(|row| text(&row["id"]).to_owned()).collect();
                     crate::scroll::PersistentVertical::new().id_salt("provider-workbench-suppliers").auto_shrink([false, false]).min_scrolled_height(body_height).max_height(body_height).show_rows(ui, TABLE_ROW_HEIGHT, providers.len(), |ui,visible| {
                         if let Some(id) = self.provider_rows.keyboard(ui, &ids, "provider-table") {
@@ -1002,7 +1047,18 @@ impl Providers {
             ui.add_space(8.);
             ui.allocate_ui_with_layout(Vec2::new(model_width,height),egui::Layout::top_down(egui::Align::LEFT),|ui|{
                 ui.horizontal(|ui|{
-                    ui.label(RichText::new(if en{"Models"}else{"模型"}).semibold());
+                    ui.spacing_mut().item_spacing.x = 6.;
+                    ui.label(RichText::new(if en { "Models" } else { "模型" }).semibold());
+                    if model_width >= 220. {
+                        let visible = model_list.ids.len();
+                        let count = if visible < models.len() {
+                            format!("{visible} / {}", models.len())
+                        } else {
+                            visible.to_string()
+                        };
+                        let count = if en { format!("({count})") } else { format!("{count} 个") };
+                        ui.add(egui::Label::new(RichText::new(count).size(kit::CAPTION_SIZE).color(ui.tokens().muted_foreground)).truncate());
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if !self.selected_model.is_empty()
                             && kit::tool_button(ui, &lucide::MINUS, if en { "Delete selected models" } else { "删除所选模型" }, true).clicked()
@@ -1080,70 +1136,83 @@ impl Providers {
                     ui.set_min_height(table_height - 2.);
                     ui.spacing_mut().item_spacing.y = 0.;
                     let width = ui.available_width();
-                    let rate_width = if en && model_width >= 430. { 88. } else { 50. };
-                    let first = ((width - rate_width) * 0.5 + 8.).round();
-                    let second = width - first - rate_width;
-                    let titles = match (en, model_width < 300.) {
-                        (true, true) => ["Upstream", "Public", "×"],
-                        (true, false) => ["Upstream model", "Public model", if model_width < 430. { "×" } else { "Multiplier" }],
-                        (false, true) => ["上游", "公开", "×"],
-                        (false, false) => ["上游模型", "公开模型", "倍率"],
-                    };
-                    kit::table_header(ui, width, titles.into_iter().zip([first,second,rate_width]));
                     let integration_models = self.integration_models.clone()
                         .filter(|_| self.integration_models_provider == self.selected_provider);
-                    let slots = projection::key_slots(provider);
-                    let model_list = self.model_index.get(&api.snapshot,provider,&needle,&slots);
+                    // Keep the last digit clear of the floating scroll handle.
+                    // Measure the actual digits (×0.88 is wider than ×0.13).
+                    let integration = integration_models.as_deref();
+                    let widest = self.rate_column_fit.widest(
+                        &model_list,
+                        integration_models.as_ref(),
+                        || {
+                            let ink = ui.tokens().foreground;
+                            model_list
+                                .rows
+                                .iter()
+                                .filter_map(|row| match row {
+                                    table::ModelRow::Item(index) => model_rate(
+                                        &models[*index],
+                                        &slots,
+                                        &provided_rows,
+                                        integration,
+                                    )
+                                    .map(rate_text),
+                                    table::ModelRow::Group(_) => None,
+                                })
+                                .map(|rate| {
+                                    ui.painter()
+                                        .layout_no_wrap(
+                                            rate,
+                                            egui::FontId::proportional(crate::UI_FONT_SIZE),
+                                            ink,
+                                        )
+                                        .size()
+                                        .x
+                                })
+                                .fold(0_f32, f32::max)
+                        },
+                    );
+                    let columns = table::ModelColumns::new(width, widest, en);
+                    columns.header(ui, en);
+                    let row_height = columns.row_height();
                     let visible_model_ids = &model_list.ids;
                     if model_list.rows.is_empty() {
-                        let message = match (needle.is_empty(), en) {
+                        let message = match (models.is_empty(), en) {
                             (true,true) => "No models", (true,false) => "暂无模型",
-                            (false,true) => "No matching models", (false,false) => "没有匹配的模型",
+                            (false,true) => "No matches. Check the search and type filters.",
+                            (false,false) => "没有匹配的模型，请检查搜索词和类型筛选。",
                         };
                         kit::empty_state(ui, message, false);
                         return;
                     }
-                    crate::scroll::PersistentVertical::new().id_salt(("provider-workbench-models", text(&provider["id"]))).auto_shrink([false, false]).min_scrolled_height(body_height).max_height(body_height).show_rows(ui,TABLE_ROW_HEIGHT,model_list.rows.len(),|ui,visible|{
+                    crate::scroll::PersistentVertical::new().id_salt(("provider-workbench-models", text(&provider["id"]))).auto_shrink([false, false]).min_scrolled_height(body_height).max_height(body_height).show_rows(ui, row_height, model_list.rows.len(), |ui, visible| {
                         if let Some(id) = self.model_rows.keyboard(ui, visible_model_ids, "model-table") {
                             self.model_row_changed(id);
                         }
-                        self.model_rows.reveal_mapped(ui, visible.start, TABLE_ROW_HEIGHT, |active| {
+                        self.model_rows.reveal_mapped(ui, visible.start, row_height, |active| {
                             model_list.rows.iter().position(|row| matches!(row, table::ModelRow::Item(index) if text(&models[*index]["id"]) == active))
                         });
-                        let integration = integration_models.as_deref();
                         for row in visible {
                             match &model_list.rows[row] {
                                 table::ModelRow::Group(group_id) => {
                                     let key = projection::model_group_label(group_id, provider, &slots, &provided_rows, &station_accounts, en);
-                                    let (rect, group) = ui.allocate_exact_size(Vec2::new(ui.available_width(),TABLE_ROW_HEIGHT),egui::Sense::hover());
-                                    kit::row_background(ui,&group,false,true);
-                                    if kit::truncated_line(ui,rect.shrink2(Vec2::new(8.,0.)),&key,crate::semibold_font(crate::UI_FONT_SIZE),ui.tokens().foreground) { kit::tooltip(ui,&group,&key); }
+                                    kit::group_row(ui, &key, row_height);
                                 }
                                 table::ModelRow::Item(index) => {
                                     let model = &models[*index];
-                                let id = text(&model["id"]);
-                                let upstream = text(&model["upstream_model"]);
-                                let public = text(&model["model_name"]);
-                                let checked = self.model_rows.selected.contains(id);
-                                let (rect,response)=ui.allocate_exact_size(Vec2::new(ui.available_width(),TABLE_ROW_HEIGHT),egui::Sense::click());
-                                kit::row_background(ui, &response, checked, false);
-                                let secondary = provider["enabled"] == false || !table::model_enabled(model);
-                                let row_ink = table::ink(ui, checked, secondary, table::needs_attention(model, en));
-                                let upstream_right = rect.left() + first;
-                                let public_right = upstream_right + second;
-                                let rate = model_rate(model, &slots, &provided_rows, integration).map(rate_text).unwrap_or_default();
-                                describe_table_row(&response, checked, format!("{upstream}, {public}, {rate}"));
-                                table::cell(ui, &response, rect.left()+16., upstream_right, upstream, row_ink);
-                                table::cell(ui, &response, upstream_right+8., public_right, public, row_ink);
-                                table::cell(ui, &response, public_right+8., rect.right(), &rate, row_ink);
-                                if self.model_rows.row(ui, &response, id, "model-table") {
-                                    let next = self.model_rows.click(
-                                        visible_model_ids,
-                                        id,
-                                        table::click_modifiers(ui),
-                                    );
-                                    self.model_row_changed(next);
-                                }
+                                    let id = text(&model["id"]);
+                                    let upstream = text(&model["upstream_model"]);
+                                    let public = text(&model["model_name"]);
+                                    let checked = self.model_rows.selected.contains(id);
+                                    let rate = model_rate(model, &slots, &provided_rows, integration).map(rate_text).unwrap_or_default();
+                                    let (_, response) = kit::table_row(ui, row_height, checked, format!("{upstream}, {public}, {rate}"));
+                                    let secondary = provider["enabled"] == false || !table::model_enabled(model);
+                                    let row_ink = table::ink(ui, checked, secondary, table::needs_attention(model, en));
+                                    columns.cells(ui, &response, upstream, public, &rate, row_ink);
+                                    if self.model_rows.row(ui, &response, id, "model-table") {
+                                        let next = self.model_rows.click(visible_model_ids, id, table::click_modifiers(ui));
+                                        self.model_row_changed(next);
+                                    }
                                 }
                             }
                         }
@@ -1163,8 +1232,9 @@ impl Providers {
                         (false, true) => "获取",
                         (false, false) => "获取模型",
                     };
-                    let fetch_width = (native_tight_button_width(ui, fetch_label) + 16.).max(60.);
+                    let fetch_width = (native_tight_button_width(ui, fetch_label) + 26.).max(76.);
                     ui.spacing_mut().item_spacing.x = 0.;
+                    if !is_login_provider(provider) {
                     native_picker(
                         ui,
                         ("provider-selected-key", self.selected_provider.as_str()),
@@ -1181,18 +1251,19 @@ impl Providers {
                         },
                     );
                     ui.add_space(6.);
+                    }
                     let fetching = self.catalog.fetching();
                     let enabled = busy_action_enabled(
                         fetching,
                         api.busy || api.committing,
                     );
-                    if native_action_button(
+                    if kit::command_button(
                         ui,
                         fetch_label,
-                        Vec2::new(fetch_width, 20.),
+                        Some(&lucide::DOWNLOAD),
+                        fetch_width,
                         enabled,
                         fetching,
-                        NativeButtonKind::Secondary,
                     )
                     .clicked()
                         && !fetching
@@ -1244,9 +1315,10 @@ impl Providers {
                                     RichText::new(if en {
                                         format!("Provider: {}", text(&provider["display_name"]))
                                     } else {
-                                        format!("供应商: {}", text(&provider["display_name"]))
+                                        format!("供应商：{}", text(&provider["display_name"]))
                                     })
-                    .color(ui.tokens().muted_foreground),
+                                    .semibold()
+                                    .color(ui.tokens().accent_foreground),
                                 )
                                 .truncate(),
                             );
@@ -1274,16 +1346,16 @@ impl Providers {
                 );
                 ui.add_space(3.);
                 let label_width = if en { 104. } else { 88. };
-                let mut enabled=provider["enabled"]!=false;
+                let enabled_key = format!("provider:{}", self.selected_provider);
+                let mut enabled = self.enabled_edits.get(&enabled_key)
+                    .map_or(provider["enabled"] != false, |edit| edit.value);
                 let was_enabled = enabled;
-                ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 22.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 0.;
-                    native_field_label(ui, if en { "Enabled" } else { "启用" }, label_width, 22.);
-                    crate::settings::switch(ui, &mut enabled);
+                ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 24.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    native_checkbox(ui, &mut enabled, if en { "Enabled" } else { "启用" }, !self.enabled_edits.contains_key(&enabled_key));
                 });
                 ui.add_space(3.);
                 if enabled != was_enabled {
-                    self.pending.push(if is_login_provider(provider) {
+                    let request = if is_login_provider(provider) {
                         api.dispatch(
                             "providers_models",
                             "service_provider.patch",
@@ -1295,7 +1367,8 @@ impl Providers {
                             "provider.patch",
                             json!({"provider_id":self.selected_provider,"changes":{"enabled":enabled}}),
                         )
-                    });
+                    };
+                    self.enabled_edits.insert(enabled_key, EnabledEdit { request, value: enabled, revision: None });
                 }
                 ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.;
@@ -1580,6 +1653,9 @@ impl Providers {
                 if auth_kind == "openai_login" {
                     self.official_accounts_section(ui, api, provider, en);
                 }
+                if is_login_provider(provider) {
+                    return;
+                }
                 ui.add_space(3.);
                 let (keys_divider, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.), egui::Sense::hover());
                 ui.painter().hline(keys_divider.x_range(), keys_divider.center().y, egui::Stroke::new(1_f32, ui.tokens().border));
@@ -1590,9 +1666,7 @@ impl Providers {
                     .cloned();
                 let controls_busy = api.committing
                     || api.busy
-                    || self.api_key_create_request.is_some()
-                    || self.relay_key_delete_dispatch.is_some()
-                    || self.relay_key_delete_apply.is_some();
+                    || self.api_key_create_request.is_some();
                 let create_key_account = api_key_dialog::create_account(
                     selected_choice.as_ref(),
                     &station_accounts,
@@ -1602,55 +1676,11 @@ impl Providers {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.;
                         let can_delete =
-                            projection::key_delete_enabled(selected_choice.as_ref(), &station_accounts);
+                            projection::key_delete_enabled(selected_choice.as_ref());
                         let delete_enabled = can_delete && !controls_busy;
-                        if can_delete
-                            && kit::tool_button(ui, &lucide::MINUS, if en { "Delete key" } else { "删除密钥" }, delete_enabled).clicked()
+                        if kit::tool_button(ui, &lucide::MINUS, if en { "Delete key" } else { "删除密钥" }, delete_enabled).clicked()
                             && let Some(choice) = selected_choice.as_ref()
                         {
-                            if choice.kind == "relay" && !choice.id.starts_with("orphan:") {
-                                let display_name = projection::api_key_display_name(&choice.name, en);
-                                let title = if en {
-                                    format!("Delete Relay API key {display_name}?")
-                                } else {
-                                    format!("删除中转站 API 密钥 {display_name}?")
-                                };
-                                let linked_count = models
-                                    .iter()
-                                    .filter(|model| {
-                                        !choice.slot_id.is_empty()
-                                            && text(&model["provider_key_id"]).trim()
-                                                == choice.slot_id
-                                    })
-                                    .count();
-                                let message = if en {
-                                    if linked_count == 0 {
-                                        "The remote key will be deleted.".to_owned()
-                                    } else {
-                                        format!("The remote key will be deleted. {linked_count} linked route(s) will be detached and disabled.")
-                                    }
-                                } else if linked_count == 0 {
-                                    "将删除中转站密钥。".to_owned()
-                                } else {
-                                    format!("将删除中转站密钥，并解除绑定、停用 {linked_count} 条关联线路。")
-                                };
-                                self.confirm = Some(Confirm::with_details(
-                                    title,
-                                    message,
-                                    if en { "Delete" } else { "删除" }.to_owned(),
-                                    if en { "Close" } else { "关闭" }.to_owned(),
-                                    true,
-                                    "provider.relay_key_delete",
-                                    json!({
-                                        "provider_id": self.selected_provider,
-                                        "source": {
-                                            "station_id": choice.station_id,
-                                            "account_id": choice.account_id,
-                                            "resource_id": choice.resource_id,
-                                        },
-                                    }),
-                                ));
-                            } else {
                             let display_name = projection::api_key_display_name(&choice.name, en);
                             let affected_models = models
                                 .iter()
@@ -1710,7 +1740,6 @@ impl Providers {
                                     "name": choice.name,
                                 }),
                             ));
-                            }
                         }
                         if kit::tool_button(ui, &lucide::PLUS, if en { "Add key" } else { "添加密钥" }, !controls_busy).clicked()
                         {
@@ -1720,6 +1749,7 @@ impl Providers {
                                     .filter(|choice| choice.kind == "independent")
                                     .map(|choice| choice.name.as_str()),
                             );
+                            self.pending_key_name = Some((self.selected_provider.clone(), name.clone()));
                             self.pending.push(api.dispatch(
                                 "providers_models",
                                 "provider.key_add",
@@ -1782,9 +1812,16 @@ impl Providers {
                         key_rows.extend(choices);
                     }
                 }
+                // Keyboard navigation follows the displayed order, skipping group headings.
+                let key_ids: Vec<_> = key_rows.iter().filter_map(|row| match row {
+                    KeyListRow::Key(choice) => Some(choice.id.clone()),
+                    KeyListRow::Header(_) => None,
+                }).collect();
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.;
-                    let list_width = 174.;
+                    let available = ui.available_width();
+                    let detail_width = (available * 0.42).round().clamp(124., 220.);
+                    let list_width = available - detail_width - 6.;
                     table_frame(ui, |ui| {
                         ui.set_min_width(list_width - 2.);
                         ui.set_max_width(list_width - 2.);
@@ -1797,24 +1834,23 @@ impl Providers {
                                 .id_salt(("provider-key-list", self.selected_provider.as_str()))
                                 .max_height(132.)
                                 .show_rows(ui, TABLE_ROW_HEIGHT, key_rows.len(), |ui, visible| {
+                                    if let Some(id) = self.key_rows.keyboard_single(ui, &key_ids, "provider-key-table") {
+                                        self.selected_key = id;
+                                    }
+                                    self.key_rows.reveal_mapped(ui, visible.start, TABLE_ROW_HEIGHT, |id| {
+                                        key_rows.iter().position(|row| matches!(row, KeyListRow::Key(choice) if choice.id == id))
+                                    });
                                     for row in &key_rows[visible] {
                                         match row {
                                             KeyListRow::Header(label) => {
-                                                let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), TABLE_ROW_HEIGHT), egui::Sense::hover());
-                                                ui.painter().rect_filled(rect, 0., ui.tokens().muted);
-                                                ui.painter().with_clip_rect(rect.shrink2(Vec2::new(4., 0.))).text(
-                                                    rect.left_center() + Vec2::new(5., 0.),
-                                                    egui::Align2::LEFT_CENTER,
-                                                    label,
-                                                    egui::FontId::proportional(13.),
-                                                    ui.tokens().foreground,
-                                                );
+                                                kit::group_row(ui, label, TABLE_ROW_HEIGHT);
                                             }
                                             KeyListRow::Key(choice) => {
                                                 let indent = show_headers || choice.kind == "relay";
                                                 let response = table::key_row(ui, &choice.list_label, choice.id == self.selected_key, indent);
-                                                if response.clicked() {
-                                                    self.selected_key = choice.id.clone();
+                                                if self.key_rows.row(ui, &response, &choice.id, "provider-key-table") {
+                                                    self.selected_key.clone_from(&choice.id);
+                                                    self.key_rows.sync(&self.selected_key);
                                                 }
                                             }
                                         }
@@ -1824,8 +1860,7 @@ impl Providers {
                     });
                     ui.add_space(6.);
                     ui.vertical(|ui| {
-                        ui.set_min_width(124.);
-                        ui.set_max_width(124.);
+                        ui.set_width(detail_width);
                         ui.spacing_mut().item_spacing.y = 5.;
                         if let Some(choice) = selected_choice.as_ref() {
                             let is_independent = choice.kind == "independent";
@@ -1834,7 +1869,7 @@ impl Providers {
                                 .iter()
                                 .find(|account| account.id == choice.account_id)
                                 .is_some_and(|account| account.auto_grouping);
-                            ui.allocate_ui_with_layout(Vec2::new(124., 22.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.allocate_ui_with_layout(Vec2::new(detail_width, 22.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                 ui.add(egui::Label::new(if en { "Key name" } else { "密钥名" }));
                             });
                             if is_independent || (choice.kind == "relay" && !is_orphan && !account_auto) {
@@ -1847,7 +1882,7 @@ impl Providers {
                                     *draft = choice.name.clone();
                                 }
                                 let input_id = format!("provider-key-name:{}", choice.id);
-                                let response = native_input(ui, draft, 124., Some(&input_id), true);
+                                let response = native_input(ui, draft, detail_width, Some(&input_id), true);
                                 if response.lost_focus()
                                     && draft.trim() != choice.name
                                     && !draft.trim().is_empty()
@@ -1877,11 +1912,13 @@ impl Providers {
                                 }
                             } else {
                                 let mut readonly = choice.label.clone();
-                                native_input(ui, &mut readonly, 124., None, false);
+                                native_input(ui, &mut readonly, detail_width, None, false);
                             }
                             let secret_key = choice.id.clone();
                             let secret = self.key_secrets.entry(secret_key).or_default();
-                            if !is_orphan && !choice.managed && choice.configured {
+                            if is_independent && !choice.configured {
+                                secret.adopt(String::new());
+                            } else {
                                 secret.load(
                                     api,
                                     &choice.secret_domain,
@@ -1894,7 +1931,7 @@ impl Providers {
                             let busy = secret.busy();
                             let copy_in_header = !editable;
                             let copy_enabled = loaded && !busy && !secret.value.is_empty();
-                            ui.allocate_ui_with_layout(Vec2::new(124., 22.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.allocate_ui_with_layout(Vec2::new(detail_width, 22.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                 ui.add(egui::Label::new(if en { "Key value" } else { "密钥值" }));
                                 if copy_in_header {
                                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1906,21 +1943,13 @@ impl Providers {
                             });
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.;
-                                let response = if is_orphan {
-                                    let mut unavailable = if en {
-                                        "Relay account unavailable"
-                                    } else {
-                                        "中转站账号不可用"
-                                    }
-                                    .to_owned();
-                                    native_input(ui, &mut unavailable, 124., None, false)
-                                } else {
+                                let response = {
                                     let input_id = format!("provider-key-value:{}", choice.id);
                                     crate::settings::secret_text_field(
                                         ui,
                                         &input_id,
                                         &mut secret.value,
-                                        if editable { 96. } else { 124. },
+                                        if editable { detail_width - 30. } else { detail_width },
                                         loaded && editable && !busy,
                                         "",
                                     )
@@ -2043,8 +2072,9 @@ impl Providers {
                             }
                         })
                         .collect();
+                    let table_width = ui.available_width() - 2.;
                     let (account_width, status_width, balance_width) =
-                        relay_account_column_widths(&relay_cells, |label| {
+                        relay_account_column_widths(&relay_cells, table_width, |label| {
                             ui.painter()
                                 .layout_no_wrap(
                                     label.to_owned(),
@@ -2055,8 +2085,7 @@ impl Providers {
                                 .x
                         });
                     table_frame(ui, |ui| {
-                        ui.set_min_width(302.);
-                        ui.set_max_width(302.);
+                        ui.set_width(table_width);
                         ui.set_min_height(90.);
                         kit::table_header(ui, ui.available_width(), [(if en {"Account"} else {"账号"},account_width), (if en {"Status"} else {"状态"},status_width), (if en {"Balance"} else {"余额"},balance_width)]);
                         if relay_cells.is_empty() {
@@ -2119,7 +2148,7 @@ impl Providers {
                                 show_sign_in && text(&raw["login_failure"]) == "session_limit"
                                     && !text(&raw["login_failure_at"]).is_empty()
                             });
-                            let groups_width = native_tight_button_width(ui, groups_label);
+                            let groups_width = native_tight_button_width(ui, groups_label) + 26.;
                             let mut actions_width = groups_width + 24. + 4.;
                             if retry_account.is_some() {
                                 actions_width += native_tight_button_width(ui, retry_label) + 4.;
@@ -2150,12 +2179,13 @@ impl Providers {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.spacing_mut().item_spacing.x = 4.;
-                                if native_compact_button(
+                                if kit::command_button(
                                     ui,
                                     groups_label,
+                                    Some(&lucide::FOLDERS),
                                     groups_width,
-                                    signed && !checking && !signing,
-                                    13.,
+                                    signed && !checking && !signing && self.group.is_none(),
+                                    false,
                                 )
                                 .clicked()
                                 {
@@ -2220,8 +2250,8 @@ impl Providers {
                             }
                             if signed && raw["resource_status"] != "ready" {
                                 let message = if raw["resource_status"] == "idle" {
-                                    if en { "API resources have not been loaded. Select Refresh Resources." } else { "尚未加载 API 资源。请点击“刷新”。" }
-                                } else if en { "API resources could not be loaded. Select Refresh; if the problem continues, sign in again." } else { "无法加载 API 资源。请点击“刷新”；若问题持续，请重新登录。" };
+                                    if en { "Loading API resources automatically…" } else { "正在自动加载 API 资源…" }
+                                } else if en { "API resources could not be loaded. Retrying automatically." } else { "无法加载 API 资源，稍后自动重试。" };
                                 ui.add(egui::Label::new(RichText::new(message).size(12.).color(ui.tokens().muted_foreground)).wrap());
                             }
                             if account.auto_grouping
@@ -2354,6 +2384,10 @@ impl Providers {
         });
         let mut add_clicked = false;
         let mut remove_clicked = false;
+        let mut relogin_clicked = false;
+        let selected_expired = cells
+            .iter()
+            .any(|cell| cell.reference == selected_ref && cell.alert);
         let title = if en { "Account links" } else { "账号关联" };
         ui.allocate_ui_with_layout(
             Vec2::new(ui.available_width(), 24.),
@@ -2465,7 +2499,6 @@ impl Providers {
             table_frame(ui, |ui| {
                 ui.set_min_width(table_width);
                 ui.set_max_width(table_width);
-                ui.set_min_height(90.);
                 kit::table_header(
                     ui,
                     table_width,
@@ -2488,6 +2521,7 @@ impl Providers {
                                 selected,
                                 format!("{}, {}", cell.name, cell.status),
                             );
+                            let response = response.on_hover_text(&cell.name);
                             let ink = table::ink(ui, selected, false, cell.alert);
                             let split = rect.left() + account_width;
                             table::cell(ui, &response, rect.left() + 8., split, &cell.name, ink);
@@ -2497,77 +2531,35 @@ impl Providers {
                             }
                         }
                     });
-                let used_height = TABLE_HEADER_HEIGHT + cells.len() as f32 * TABLE_ROW_HEIGHT;
-                if cells.len() < 3 {
-                    ui.allocate_exact_size(
-                        Vec2::new(ui.available_width(), (90. - used_height).max(0.)),
-                        egui::Sense::hover(),
-                    );
-                }
             });
-            if let Some(cell) = cells
-                .iter()
-                .find(|cell| cell.reference == self.selected_auth_account)
-                .cloned()
-            {
-                ui.add_space(4.);
-                ui.horizontal_wrapped(|ui| {
-                    native_field_label(ui, if en { "Account" } else { "账号" }, 88., 24.);
-                    ui.add(egui::Label::new(RichText::new(cell.name.clone())).wrap());
-                });
-                if cell.alert {
-                    ui.horizontal(|ui| {
-                        native_field_label(ui, "", 88., 24.);
-                        let label = if en { "Sign in again" } else { "重新登录" };
-                        let enabled = busy_action_enabled(
-                            selected_relogin_pending,
-                            api.committing
-                                || api.busy
-                                || (action_busy && !selected_relogin_pending),
-                        );
-                        if native_compact_button_busy(
-                            ui,
-                            label,
-                            native_compact_button_width(label),
-                            enabled,
-                            selected_relogin_pending,
-                            13.,
-                        )
-                        .clicked()
-                            && enabled
-                            && !selected_relogin_pending
-                        {
-                            let id = api.operation(
-                                "providers_models",
-                                "service_provider.auth_start",
-                                json!({
-                                    "provider_id": provider_id,
-                                    "account_ref": cell.reference,
-                                }),
-                            );
-                            self.auth_requests.push((
-                                id,
-                                auth_status_key(&provider_id, &cell.reference),
-                                "service_provider.auth_start".to_owned(),
-                            ));
-                            ui.ctx()
-                                .request_repaint_after(std::time::Duration::from_secs(1));
-                        }
-                    });
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(if en {
-                                "This sign-in could not be renewed automatically. Sign in to this account again."
-                            } else {
-                                "这次登录无法自动续期，请重新登录该账号。"
-                            })
-                            .size(12.)
-                            .color(ui.tokens().muted_foreground),
-                        )
-                        .wrap(),
-                    );
-                }
-            }
+        }
+        if selected_expired {
+            ui.add_space(4.);
+            let label = if en { "Sign in again" } else { "重新登录" };
+            let enabled = busy_action_enabled(
+                selected_relogin_pending,
+                api.committing || api.busy || (action_busy && !selected_relogin_pending),
+            );
+            let response = kit::command_button(
+                ui,
+                label,
+                Some(&lucide::LOG_IN),
+                native_tight_button_width(ui, label) + 26.,
+                enabled,
+                selected_relogin_pending,
+            );
+            relogin_clicked = response.clicked() && enabled && !selected_relogin_pending;
+        }
+        if relogin_clicked {
+            let id = api.operation(
+                "providers_models",
+                "service_provider.auth_start",
+                json!({"provider_id": provider_id, "account_ref": selected_ref}),
+            );
+            self.auth_requests
+                .push((id, selected_key, "service_provider.auth_start".to_owned()));
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs(1));
         }
         if cells
             .iter()
@@ -2794,6 +2786,7 @@ impl Providers {
                 english,
             );
             sheet.set_loading(true);
+            self.conceal_group_key(api);
             self.group = Some(sheet);
         }
         let id = api.operation(
@@ -2805,7 +2798,6 @@ impl Providers {
     }
 
     pub(crate) fn provider_toolbar(&mut self, ui: &mut egui::Ui, api: &Api, routes: bool) -> bool {
-        use shadcn_egui::components::button::{Button, ButtonSize};
         let en = api.english();
         let mut active = usize::from(routes);
         let labels = if en {
@@ -2816,32 +2808,51 @@ impl Providers {
         let has_providers = api.snapshot["domains"]["providers_models"]["providers"]
             .as_array()
             .is_some_and(|rows| !rows.is_empty());
-        let stacked = ui.available_width() < if en { 480. } else { 400. };
-        ui.horizontal(|ui| {
-            ui.set_min_height(32.);
-            ui.spacing_mut().item_spacing.x = crate::kit::PANEL_GAP;
-            ui.add(shadcn_egui::components::tabs::Tabs::new(
-                &mut active,
-                &labels,
-            ));
-            if has_providers && !stacked {
-                let width = (ui.available_width() - 126.).min(340.);
-                self.workspace_filter(ui, active, width, en);
-            }
-            if active == 1 || has_providers {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let label = if en { "Add wizard" } else { "添加向导" };
-                    let button = Button::new(label)
-                        .icon(&shadcn_egui::icons::lucide::PLUS)
-                        .size(ButtonSize::Sm);
-                    if ui.add(button).clicked() {
-                        self.add_provider();
-                    }
-                });
-            }
-        });
+        let stacked = ui.available_width() < if en { 560. } else { 460. };
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), 32.),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_height(32.);
+                ui.spacing_mut().item_spacing.x = crate::kit::PANEL_GAP;
+                ui.spacing_mut().interact_size.y = 32.;
+                ui.add(shadcn_egui::components::tabs::Tabs::new(
+                    &mut active,
+                    &labels,
+                ));
+                if has_providers && !stacked {
+                    let width = ui.available_width()
+                        - 112.
+                        - crate::form::INPUT_HEIGHT
+                        - 2. * kit::PANEL_GAP;
+                    self.workspace_filter(ui, active, width, en);
+                    self.media_filter_button(ui, en);
+                }
+                if active == 1 || has_providers {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let label = if en { "Add wizard" } else { "添加向导" };
+                        if ui
+                            .add_sized(
+                                [112., crate::form::INPUT_HEIGHT],
+                                shadcn_egui::components::button::Button::new(label)
+                                    .icon(&lucide::PLUS)
+                                    .size(shadcn_egui::components::button::ButtonSize::Sm),
+                            )
+                            .clicked()
+                        {
+                            self.add_provider();
+                        }
+                    });
+                }
+            },
+        );
         if has_providers && stacked {
-            self.workspace_filter(ui, active, ui.available_width(), en);
+            ui.horizontal(|ui| {
+                let width =
+                    ui.available_width() - crate::form::INPUT_HEIGHT - ui.spacing().item_spacing.x;
+                self.workspace_filter(ui, active, width, en);
+                self.media_filter_button(ui, en);
+            });
         }
         ui.add_space(8.);
         active == 1
@@ -2859,10 +2870,58 @@ impl Providers {
                 if en { "Filter routes" } else { "筛选路由" },
             )
         };
-        let field = kit::search_field(ui, ("workspace-filter", active), query, width, hint, en);
-        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
-            field.request_focus();
-        }
+        kit::search_field(ui, ("workspace-filter", active), query, width, hint, en);
+    }
+
+    fn media_filter_button(&mut self, ui: &mut egui::Ui, en: bool) {
+        use shadcn_egui::components::button::{Button, ButtonSize, ButtonVariant};
+        let filtered = self.route_media_filter != routes::RouteMediaFilter::default();
+        let name = match (en, filtered) {
+            (true, false) => "Filter model types",
+            (false, false) => "类型筛选",
+            (true, true) => "Filter model types (active)",
+            (false, true) => "类型筛选（已启用）",
+        };
+        let response = ui.add(
+            Button::new(name)
+                .icon(if filtered {
+                    &lucide::FILTER
+                } else {
+                    &lucide::LIST_FILTER
+                })
+                .variant(if filtered {
+                    ButtonVariant::Default
+                } else {
+                    ButtonVariant::Outline
+                })
+                .size(ButtonSize::IconSm),
+        );
+        kit::tooltip(ui, &response, name);
+        egui::Popup::menu(&response)
+            .width(if en { 196. } else { 168. })
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                let mut hide_images = !self.route_media_filter.include_images;
+                native_checkbox(
+                    ui,
+                    &mut hide_images,
+                    if en { "Hide images" } else { "隐藏图片" },
+                    true,
+                );
+                self.route_media_filter.include_images = !hide_images;
+                let mut hide_audio_video = !self.route_media_filter.include_audio_video;
+                native_checkbox(
+                    ui,
+                    &mut hide_audio_video,
+                    if en {
+                        "Hide audio/video"
+                    } else {
+                        "隐藏音/视频"
+                    },
+                    true,
+                );
+                self.route_media_filter.include_audio_video = !hide_audio_video;
+            });
     }
 
     fn provider_list(&mut self, ui: &mut egui::Ui, api: &mut Api) {
@@ -2970,7 +3029,7 @@ impl Providers {
                         .clicked()
                         {
                             self.confirm = Some(Confirm::new(
-                                format!("删除公开模型“{name}”的全部线路及回退引用？应用后生效。"),
+                                format!("删除公开模型“{name}”的全部线路及回退引用？"),
                                 "public.model_delete",
                                 json!({"public_model":name}),
                             ));
@@ -3044,7 +3103,7 @@ fn workspace_toolbar_fits_both_languages_and_focuses_the_active_filter() {
                     }],
                     ..Default::default()
                 };
-                let _ = ctx.run_ui(input, |ui| {
+                let output = ctx.run_ui(input, |ui| {
                     let right = ui.max_rect().right();
                     assert_eq!(providers.provider_toolbar(ui, &api, routes), routes);
                     assert!(
@@ -3052,18 +3111,114 @@ fn workspace_toolbar_fits_both_languages_and_focuses_the_active_filter() {
                         "{language} {width} {:?}",
                         ui.min_rect()
                     );
+                    assert!(
+                        ui.min_rect().height() < 120.,
+                        "the toolbar must leave room for the workspace: {language} {width} {:?}",
+                        ui.min_rect()
+                    );
                     assert!(ui.memory(|m| m.focused().is_some()));
                 });
+                if width >= 780. {
+                    let center = |label: &str| {
+                        output
+                            .shapes
+                            .iter()
+                            .find_map(|shape| match &shape.shape {
+                                egui::Shape::Text(text) if text.galley.text() == label => {
+                                    Some(text.pos.y + text.galley.size().y / 2.)
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| panic!("missing {label}"))
+                    };
+                    let filter = match (language, routes) {
+                        ("en", true) => "Filter routes",
+                        ("en", false) => "Filter models",
+                        (_, true) => "筛选路由",
+                        (_, false) => "筛选模型",
+                    };
+                    let tab = if language == "en" {
+                        "Providers"
+                    } else {
+                        "供应商"
+                    };
+                    let wizard = if language == "en" {
+                        "Add wizard"
+                    } else {
+                        "添加向导"
+                    };
+                    assert!(
+                        (center(tab) - center(filter)).abs() <= 1.,
+                        "{language} tab {} filter {}",
+                        center(tab),
+                        center(filter)
+                    );
+                    assert!(
+                        (center(tab) - center(wizard)).abs() <= 1.,
+                        "{language} tab {} wizard {}",
+                        center(tab),
+                        center(wizard)
+                    );
+                }
             }
         }
     }
 }
 
+// The rate cell keeps eight points on each side, so a multiplier whose digits
+// are wider than the fixed column (×0.88 next to ×0.13) is cut to "×0.…".
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn model_rate_column_fits_the_widest_multiplier_text() {
+    let ctx = egui::Context::default();
+    crate::install_style(&ctx);
+    let mut api = Api::new(ctx.clone(), "http://127.0.0.1:9".into(), None, None);
+    let provider = json!({
+        "id": "alpha",
+        "display_name": "alpha",
+        "enabled": true,
+        "models": [
+            {"id": "a0000001", "model_name": "qwen4-max", "upstream_model": "qwen4-max", "credit_multiplier": 1.25},
+            {"id": "a0000002", "model_name": "gemini-4-neon", "upstream_model": "gemini-4-neon", "credit_multiplier": 0.88},
+        ],
+    });
+    api.snapshot = json!({
+        "language": "zh-Hans",
+        "revision": 1,
+        "domains": {"providers_models": {"providers": [provider.clone()]}},
+    })
+    .into();
+    let mut providers = Providers::default();
+    providers.selected_provider = "alpha".into();
+    let mut elided = Vec::new();
+    for _ in 0..2 {
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(1710., 1008.),
+                )),
+                ..Default::default()
+            },
+            |ui| providers.provider_workbench(ui, &mut api, std::slice::from_ref(&provider)),
+        );
+        elided = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "×0.88" => {
+                    Some(text.galley.elided)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+    }
+    assert_eq!(elided, vec![false], "the rate cell shows ×0.88 in full");
+}
+
 #[cfg(test)]
 mod empty_provider_tests {
-    use super::{
-        empty_provider_copy, empty_provider_wizard_label, light_tokens, native_checkbox_fill,
-    };
+    use super::{empty_provider_copy, empty_provider_wizard_label};
 
     #[test]
     fn empty_provider_state_uses_the_original_centered_wizard_entry() {
@@ -3080,26 +3235,148 @@ mod empty_provider_tests {
         assert_eq!(empty_provider_wizard_label(false), "添加向导…");
         assert_eq!(empty_provider_wizard_label(true), "Add wizard…");
     }
+}
+
+#[cfg(test)]
+mod control_layout_tests {
+    use super::*;
 
     #[test]
-    fn provider_checkbox_uses_the_shadcn_control_tokens() {
-        let tokens = light_tokens();
-        assert_eq!(
-            native_checkbox_fill(tokens, true, false, true),
-            tokens.primary
+    fn long_picker_values_stay_in_their_column_and_match_input_height() {
+        let ctx = egui::Context::default();
+        crate::install_style(&ctx);
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            ctx.set_theme(theme);
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                ui.horizontal(|ui| {
+                    let mut value = "Short".to_owned();
+                    let input = native_input(ui, &mut value, 168., Some("input-height"), true);
+                    let picker = ui
+                        .scope(|ui| {
+                            native_picker(
+                                ui,
+                                "long-picker",
+                                "river/default/long credential label with a large model group",
+                                168.,
+                                |_| {},
+                            );
+                        })
+                        .response;
+                    assert!(
+                        (input.rect.height() - picker.rect.height()).abs() <= 1.,
+                        "{:?} {:?}",
+                        input.rect,
+                        picker.rect
+                    );
+                    assert!(picker.rect.width() <= 169., "{:?}", picker.rect);
+                });
+            });
+        }
+    }
+
+    #[test]
+    fn provider_workbench_with_a_long_key_keeps_the_inspector_inside_the_window() {
+        let ctx = egui::Context::default();
+        crate::install_style(&ctx);
+        let mut api = Api::new(ctx.clone(), "http://127.0.0.1:9".into(), None, None);
+        let provider = json!({
+            "id":"alpha","display_name":"alpha","enabled":true,
+            "key_states":[{"id":"key","name":"river/default/long credential label with a large model group","configured":true}],
+            "models":[{"id":"model","model_name":"chat","upstream_model":"chat","enabled":true}]
+        });
+        for language in ["en", "zh-Hans"] {
+            api.snapshot = json!({"language":language,"revision":1,"domains":{"providers_models":{"providers":[provider.clone()]}}}).into();
+            for width in [296., 351., 480., 660., 780., 900., 1200.] {
+                let mut providers = Providers::default();
+                providers.selected_provider = "alpha".into();
+                providers.selected_model = "model".into();
+                for _ in 0..2 {
+                    let _ = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                Vec2::new(width, 800.),
+                            )),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            let right = ui.max_rect().right();
+                            providers.provider_workbench(
+                                ui,
+                                &mut api,
+                                std::slice::from_ref(&provider),
+                            );
+                            assert!(
+                                ui.min_rect().right() <= right + 1.,
+                                "{language} {width} {:?}",
+                                ui.min_rect()
+                            );
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hiding_a_model_without_a_search_clears_the_inspector_and_action_targets() {
+        let ctx = egui::Context::default();
+        crate::install_style(&ctx);
+        let mut api = Api::new(ctx.clone(), "http://127.0.0.1:9".into(), None, None);
+        let provider = json!({
+            "id":"local", "display_name":"Local", "enabled":true,
+            "models":[
+                {"id":"img", "model_name":"image", "upstream_model":"image", "serves_images":true},
+                {"id":"txt", "model_name":"chat", "upstream_model":"chat"}
+            ]
+        });
+        api.snapshot = json!({"language":"en", "revision":1, "domains":{"providers_models":{"providers":[provider.clone()]}}}).into();
+        let mut page = Providers::default();
+        page.selected_provider = "local".into();
+        page.selected_model = "img".into();
+        page.selected_models.insert("img".into());
+        for include in [true, false, true] {
+            page.route_media_filter.include_images = include;
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                page.provider_workbench(ui, &mut api, std::slice::from_ref(&provider));
+            });
+            if !include {
+                assert!(page.selected_model.is_empty());
+                assert!(page.selected_models.is_empty());
+                assert!(page.model_rows.selected.is_empty());
+            }
+        }
+        assert!(
+            page.selected_model.is_empty(),
+            "restoring a filter must not select a row"
         );
-        assert_eq!(
-            native_checkbox_fill(tokens, true, true, true),
-            tokens.primary_hover()
-        );
-        assert_eq!(
-            native_checkbox_fill(tokens, true, false, false),
-            tokens.selected_unfocused()
-        );
-        assert_eq!(
-            native_checkbox_fill(tokens, false, false, true),
-            tokens.muted
-        );
+    }
+
+    #[test]
+    fn enabled_edit_waits_for_the_saved_snapshot_and_rolls_back_after_failure() {
+        let ctx = egui::Context::default();
+        let mut api = Api::new(ctx, "http://127.0.0.1:9".into(), None, None);
+        api.snapshot = json!({"revision":1,"projected_revision":1}).into();
+        let mut edit = EnabledEdit {
+            request: 500,
+            value: false,
+            revision: None,
+        };
+        assert!(edit.pending(&mut api));
+        api.insert_test_reply(500, Ok(json!({"revision":2})));
+        assert!(edit.pending(&mut api));
+        assert!(!edit.value);
+        api.snapshot = json!({"revision":2,"projected_revision":1}).into();
+        assert!(edit.pending(&mut api));
+        api.snapshot = json!({"revision":2,"projected_revision":2}).into();
+        assert!(!edit.pending(&mut api));
+        let mut edit = EnabledEdit {
+            request: 501,
+            value: true,
+            revision: None,
+        };
+        api.insert_test_reply(501, Err("save failed".into()));
+        assert!(!edit.pending(&mut api));
     }
 }
 
@@ -3268,76 +3545,19 @@ mod speed_group_tests {
     }
 
     #[test]
-    fn relay_account_columns_fit_long_status_and_balance_before_the_name() {
-        let rows = vec![
-            super::RelayAccountCell {
-                id: "a".into(),
-                name: "very-long-account-address@example.com".into(),
-                status: "Signed out".into(),
-                balance: "$1234.56".into(),
-                alert: false,
-            },
-            super::RelayAccountCell {
-                id: "b".into(),
-                name: "short".into(),
-                status: "未确认".into(),
-                balance: "无".into(),
-                alert: true,
-            },
-            super::RelayAccountCell {
-                id: "c".into(),
-                name: "long-name-four".into(),
-                status: "Signed in".into(),
-                balance: "$1234.56".into(),
-                alert: false,
-            },
-            super::RelayAccountCell {
-                id: "d".into(),
-                name: "long-name-five".into(),
-                status: "未确认".into(),
-                balance: "$12.00".into(),
-                alert: false,
-            },
-            super::RelayAccountCell {
-                id: "e".into(),
-                name: "long-name-six".into(),
-                status: "未确认".into(),
-                balance: "$12.00".into(),
-                alert: false,
-            },
-            super::RelayAccountCell {
-                id: "f".into(),
-                name: "long-name-seven".into(),
-                status: "未确认".into(),
-                balance: "$12.00".into(),
-                alert: false,
-            },
-            super::RelayAccountCell {
-                id: "g".into(),
-                name: "long-name-eight".into(),
-                status: "未确认".into(),
-                balance: "$12.00".into(),
-                alert: false,
-            },
-            super::RelayAccountCell {
-                id: "h".into(),
-                name: "long-name-nine".into(),
-                status: "未确认".into(),
-                balance: "$12.00".into(),
-                alert: false,
-            },
-        ];
-        let widths = super::relay_account_column_widths(&rows, |text| {
-            let width: f32 = text
-                .chars()
-                .map(|c| if c.is_ascii() { 9. } else { 13. })
-                .sum();
-            width
-        });
-        assert_eq!(widths.1, 92.);
-        assert_eq!(widths.2, 84.);
-        assert_eq!(widths.0, 304. - 92. - 84.);
-        assert!(widths.0 + widths.1 + widths.2 <= 304.);
+    fn relay_columns_use_the_width_the_table_actually_has() {
+        let rows = [super::RelayAccountCell {
+            id: "one".into(),
+            name: "long-account-name@example.com".into(),
+            status: "Signed in".into(),
+            balance: "$123.45".into(),
+            alert: false,
+        }];
+        for width in [96., 180., 302., 640.] {
+            let (account, status, balance) =
+                super::relay_account_column_widths(&rows, width, |text| text.len() as f32 * 8.);
+            assert!((account + status + balance - width).abs() < 0.01);
+        }
     }
 
     #[test]
@@ -3434,7 +3654,6 @@ mod auth_account_tests {
             "Status",
             "user@example.com",
             "Signed in",
-            "Account",
         ] {
             assert!(
                 texts.iter().any(|text| text == expected),
@@ -3443,10 +3662,18 @@ mod auth_account_tests {
         }
         assert!(!texts.iter().any(|text| text == "Signed out"));
         assert!(!texts.iter().any(|text| text == "Start login"));
+        assert_eq!(
+            texts
+                .iter()
+                .filter(|text| *text == "user@example.com")
+                .count(),
+            1
+        );
+        assert!(!texts.iter().any(|text| text == "Account"));
     }
 
     #[test]
-    fn expired_official_account_offers_relogin_with_the_original_hint() {
+    fn expired_official_account_offers_relogin_without_duplicate_details() {
         let provider = json!({
             "id":"openai-provider",
             "accounts":[{"ref":"account-1","label":"user@example.com","status":"expired"}]
@@ -3457,19 +3684,24 @@ mod auth_account_tests {
                 json!({"auth_status":"expired"}),
             );
         });
-        for expected in [
-            "账号关联",
-            "账号",
-            "状态",
-            "登录已过期",
-            "重新登录",
-            "这次登录无法自动续期，请重新登录该账号。",
-        ] {
+        for expected in ["账号关联", "账号", "状态", "登录已过期", "重新登录"] {
             assert!(
                 texts.iter().any(|text| text == expected),
                 "missing {expected:?} in {texts:#?}"
             );
         }
+        assert_eq!(
+            texts
+                .iter()
+                .filter(|text| *text == "user@example.com")
+                .count(),
+            1
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text.contains("这次登录无法自动续期"))
+        );
     }
 
     #[test]
@@ -3799,7 +4031,6 @@ fn rate_text(rate: f64) -> String {
 }
 
 const NATIVE_GRAY_BUTTON_WIDTH: f32 = 72.;
-const INSPECTOR_GAP: f32 = 6.;
 
 #[cfg(test)]
 fn light_tokens() -> Tokens {
@@ -3875,16 +4106,17 @@ fn native_input(
 }
 
 fn native_field_label(ui: &mut egui::Ui, label: &str, width: f32, height: f32) {
-    let ink = ui.tokens().foreground;
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
-    let galley =
-        ui.painter()
-            .layout_no_wrap(label.to_owned(), egui::FontId::proportional(13.), ink);
-    ui.painter().galley(
-        egui::pos2(rect.left(), rect.center().y - galley.size().y * 0.5),
-        galley,
-        ink,
-    );
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label));
+    if kit::truncated_line(
+        ui,
+        rect,
+        label,
+        egui::FontId::proportional(crate::UI_FONT_SIZE),
+        ui.tokens().muted_foreground,
+    ) {
+        kit::tooltip(ui, &response, label);
+    }
 }
 
 pub(crate) fn native_navigation_link_width(ui: &egui::Ui, label: &str) -> f32 {
@@ -3931,11 +4163,19 @@ pub(crate) fn native_navigation_link(
     );
     let hovered = enabled && response.hovered();
     let ink = native_navigation_link_ink(ui.tokens(), enabled, hovered);
-    let galley = ui.painter().layout_no_wrap(
-        label.to_owned(),
+    let galley = native_button_galley(
+        ui,
+        label,
         crate::semibold_font(crate::UI_FONT_SIZE),
         ink,
+        rect.width(),
     );
+    if galley.elided {
+        kit::tooltip(ui, &response, accessible_label);
+    }
+    if response.has_focus() && !hovered {
+        kit::focus_ring(ui, rect.expand(2.), 4.);
+    }
     let pos = egui::pos2(
         rect.center().x - galley.size().x * 0.5,
         rect.center().y - galley.size().y * 0.5,
@@ -4030,96 +4270,58 @@ pub(crate) fn native_checkbox(
     label: &str,
     enabled: bool,
 ) -> egui::Response {
-    let focused = window_focused(ui);
-    let tokens = ui.tokens();
-    let label_ink = if enabled {
-        tokens.foreground
-    } else {
-        tokens.muted_foreground
-    };
-    let galley =
-        ui.painter()
-            .layout_no_wrap(label.to_owned(), egui::FontId::proportional(13.), label_ink);
-    let (rect, response) = ui.allocate_exact_size(
-        Vec2::new(14. + 5. + galley.size().x, 22.),
-        if enabled {
-            egui::Sense::click()
-        } else {
-            egui::Sense::hover()
-        },
-    );
-    let box_rect = egui::Rect::from_center_size(
-        egui::pos2(rect.left() + 7., rect.center().y + 1.),
-        Vec2::splat(14.),
-    );
-    if *value {
-        let hovered = enabled && response.hovered();
-        let fill = native_checkbox_fill(tokens, enabled, hovered, focused);
-        ui.painter().rect_filled(box_rect, 4., fill);
-        let stroke = egui::Stroke::new(
-            1.6_f32,
+    let width = ui
+        .painter()
+        .layout_no_wrap(
+            label.to_owned(),
+            egui::FontId::proportional(crate::UI_FONT_SIZE),
+            ui.tokens().foreground,
+        )
+        .size()
+        .x
+        + 24.;
+    ui.allocate_ui_with_layout(
+        Vec2::new(width, crate::form::INPUT_HEIGHT),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_min_height(crate::form::INPUT_HEIGHT);
+            ui.spacing_mut().item_spacing.x = 6.;
+            let before = *value;
+            let checkbox =
+                ui.add(shadcn_egui::components::checkbox::Checkbox::new(value).enabled(enabled));
+            let caption = ui.add_enabled(
+                enabled,
+                egui::Label::new(RichText::new(label).color(ui.tokens().foreground))
+                    .sense(egui::Sense::click()),
+            );
+            if enabled && caption.clicked() {
+                *value = !*value;
+            }
+            let box_rect = checkbox.rect;
+            let mut response = checkbox.union(caption);
+            if enabled && response.hovered() {
+                ui.painter().rect_stroke(
+                    box_rect.expand(2.),
+                    4.,
+                    egui::Stroke::new(1_f32, ui.tokens().ring),
+                    egui::StrokeKind::Outside,
+                );
+            }
+            if *value != before {
+                response.mark_changed();
+                ui.ctx().request_repaint();
+            }
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, *value, label)
+            });
             if enabled {
-                if focused {
-                    tokens.primary_foreground
-                } else {
-                    tokens.foreground
-                }
+                response.on_hover_cursor(egui::CursorIcon::PointingHand)
             } else {
-                tokens.muted_foreground
-            },
-        );
-        ui.painter().line_segment(
-            [
-                egui::pos2(box_rect.left() + 3.2, box_rect.center().y + 0.2),
-                egui::pos2(box_rect.center().x - 0.5, box_rect.bottom() - 3.2),
-            ],
-            stroke,
-        );
-        ui.painter().line_segment(
-            [
-                egui::pos2(box_rect.center().x - 0.5, box_rect.bottom() - 3.2),
-                egui::pos2(box_rect.right() - 2.8, box_rect.top() + 3.2),
-            ],
-            stroke,
-        );
-    } else {
-        ui.painter().rect(
-            box_rect,
-            4.,
-            tokens.background,
-            egui::Stroke::new(1_f32, tokens.input),
-            egui::StrokeKind::Inside,
-        );
-    }
-    ui.painter().galley(
-        egui::pos2(
-            rect.left() + 19.,
-            rect.center().y + 1. - galley.size().y * 0.5,
-        ),
-        galley,
-        label_ink,
-    );
-    if enabled && response.clicked() {
-        *value = !*value;
-    }
-    response
-}
-
-pub(crate) fn native_checkbox_fill(
-    tokens: Tokens,
-    enabled: bool,
-    hovered: bool,
-    focused: bool,
-) -> Color32 {
-    if !enabled {
-        tokens.muted
-    } else if !focused {
-        tokens.selected_unfocused()
-    } else if hovered {
-        tokens.primary_hover()
-    } else {
-        tokens.primary
-    }
+                response
+            }
+        },
+    )
+    .inner
 }
 
 /// The shared radio row used by the relay-resource chooser.
@@ -4219,18 +4421,9 @@ pub(crate) fn native_compact_button(
     label: &str,
     width: f32,
     enabled: bool,
-    font_size: f32,
+    _font_size: f32,
 ) -> egui::Response {
-    native_push_button(
-        ui,
-        label,
-        Some(Vec2::new(width, 20.)),
-        enabled,
-        false,
-        font_size,
-        NativeButtonKind::Secondary,
-        false,
-    )
+    kit::command_button(ui, label, None, width, enabled, false)
 }
 
 pub(crate) fn native_compact_button_busy(
@@ -4239,18 +4432,9 @@ pub(crate) fn native_compact_button_busy(
     width: f32,
     enabled: bool,
     busy: bool,
-    font_size: f32,
+    _font_size: f32,
 ) -> egui::Response {
-    native_push_button(
-        ui,
-        label,
-        Some(Vec2::new(width, 20.)),
-        enabled,
-        busy,
-        font_size,
-        NativeButtonKind::Secondary,
-        true,
-    )
+    kit::command_button(ui, label, None, width, enabled, busy)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4329,6 +4513,9 @@ fn native_push_button(
         enabled && pressed,
     );
     ui.painter().rect_filled(rect, 6., fill);
+    if response.has_focus() && !response.hovered() {
+        kit::focus_ring(ui, rect.expand(2.), 8.);
+    }
     if busy {
         let spinner_size = crate::spinner::SIZE;
         let gap = crate::spinner::GAP;
@@ -4498,7 +4685,7 @@ fn native_picker<R>(
     width: f32,
     add: impl FnOnce(&mut egui::Ui) -> R,
 ) -> Option<R> {
-    native_picker_sized(ui, id_salt, selected, width, 20., add)
+    native_picker_sized(ui, id_salt, selected, width, crate::form::INPUT_HEIGHT, add)
 }
 
 fn native_picker_tall<R>(
@@ -4519,19 +4706,24 @@ fn native_picker_sized<R>(
     height: f32,
     add: impl FnOnce(&mut egui::Ui) -> R,
 ) -> Option<R> {
-    ui.scope(|ui| {
-        ui.spacing_mut().interact_size.y = height;
-        ui.spacing_mut().button_padding = Vec2::new(8., ((height - 18.) * 0.5).max(1.));
-        crate::style_picker(ui);
-        ui.spacing_mut().combo_width = width;
-        egui::ComboBox::from_id_salt(id_salt)
-            .selected_text(selected)
-            .width(width)
-            .truncate()
-            .icon(native_picker_icon)
-            .show_ui(ui, add)
-            .inner
-    })
+    ui.allocate_ui_with_layout(
+        Vec2::new(width, height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_width(width);
+            ui.spacing_mut().interact_size.y = height;
+            ui.spacing_mut().button_padding = Vec2::new(8., ((height - 18.) * 0.5).max(1.));
+            crate::style_picker(ui);
+            ui.spacing_mut().combo_width = width;
+            egui::ComboBox::from_id_salt(id_salt)
+                .selected_text(selected)
+                .width(width)
+                .truncate()
+                .icon(native_picker_icon)
+                .show_ui(ui, add)
+                .inner
+        },
+    )
     .inner
 }
 
@@ -4749,6 +4941,7 @@ fn relay_status_label(
 
 fn relay_account_column_widths(
     rows: &[RelayAccountCell],
+    available: f32,
     measure: impl Fn(&str) -> f32,
 ) -> (f32, f32, f32) {
     let status = rows
@@ -4761,13 +4954,13 @@ fn relay_account_column_widths(
         .map(|row| measure(&row.balance) + 16.)
         .fold(56_f32, f32::max)
         .min(84.);
-    let account_budget = (304. - status - balance).max(96.);
-    let account = rows
-        .iter()
-        .map(|row| measure(&row.name) + 16.)
-        .fold(96_f32, f32::max)
-        .min(account_budget.min(208.));
-    (account, status, balance)
+    // Leave the account identifiable even when the two measured values
+    // alone would use the entire table. Full values remain in cell tooltips.
+    let reserve = (available / 3.).min(80.);
+    let scale = ((available - reserve) / (status + balance)).clamp(0., 1.);
+    let status = (status * scale).floor();
+    let balance = (balance * scale).floor();
+    (available - status - balance, status, balance)
 }
 
 fn text(v: &Value) -> &str {

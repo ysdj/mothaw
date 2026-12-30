@@ -1,14 +1,15 @@
 use super::{DOMAIN, rows, text};
-use crate::Api;
 use crate::SemiboldText;
+use crate::providers::table;
 use crate::providers::viewport::ChildViewport;
 use crate::settings::{
     DecisionResult, SecretField, SecretOutcome, decision_buttons, show_decision_viewport,
 };
 use crate::theme::ThemeTokens;
+use crate::{Api, kit};
 use eframe::egui::{self, Color32, Ui};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use web_time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(target_os = "windows")]
@@ -18,8 +19,8 @@ const WINDOW_WIDTH: f32 = 583.;
 const LIST_WIDTH: f32 = 344.;
 const DETAIL_WIDTH: f32 = 189.;
 const COLUMN_GAP: f32 = 18.;
-const ROW_HEIGHT: f32 = 22.;
-const HEADER_HEIGHT: f32 = 24.;
+const ROW_HEIGHT: f32 = kit::TABLE_ROW_HEIGHT;
+const HEADER_HEIGHT: f32 = kit::TABLE_HEADER_HEIGHT;
 const INSET: f32 = 16.;
 const LIST_TOP: f32 = 86.;
 const MODEL_ROW_HEIGHT: f32 = 17.;
@@ -40,6 +41,7 @@ struct KeyRow {
     preview: bool,
     deleted: bool,
     models: std::sync::Arc<[String]>,
+    linked_model_count: u64,
     hint: String,
 }
 
@@ -73,6 +75,7 @@ impl KeyRow {
                 .filter(|model| !model.is_empty())
                 .map(str::to_owned)
                 .collect(),
+            linked_model_count: resource["linked_model_count"].as_u64().unwrap_or_default(),
             hint: text(&resource["key_hint"]).to_owned(),
         }
     }
@@ -83,6 +86,16 @@ enum Job {
     Apply,
 }
 
+/// Only an explicit display or copy request owns a read lease. Never keep a
+/// cache of other rows' secret values while browsing the table.
+#[derive(Default)]
+struct KeyAccess {
+    id: String,
+    field: SecretField,
+    reveal: bool,
+    copy: bool,
+}
+
 pub(crate) struct GroupSheet {
     account_label: String,
     account_id: String,
@@ -91,23 +104,22 @@ pub(crate) struct GroupSheet {
     baseline: Vec<KeyRow>,
     manual_snapshot: Option<Vec<KeyRow>>,
     rows: Vec<KeyRow>,
-    selected: Vec<String>,
-    selection_anchor: Option<String>,
-    table_keyboard: bool,
-    name_field_focused: bool,
+    selection: table::Selection,
+    confirm_delete: bool,
     name_edit: Option<(String, String)>,
     auto_grouping: bool,
     original_auto_grouping: bool,
     status: Option<(bool, String)>,
     confirm_close: bool,
     saving: bool,
+    // Once Core has accepted an action, retry only the unfinished queue.
+    staged: bool,
     revision: u64,
     queue: VecDeque<Job>,
     current: Option<u64>,
     close_after_apply: bool,
     pending_window_close: bool,
-    secrets: HashMap<String, SecretField>,
-    copy_target: Option<String>,
+    key: Option<KeyAccess>,
     last_height: f32,
     loading: bool,
 }
@@ -133,8 +145,10 @@ impl GroupSheet {
         } else {
             baseline.clone()
         };
-        let selected: Vec<String> = rows.first().map(|row| row.id.clone()).into_iter().collect();
-        let selection_anchor = selected.first().cloned();
+        let mut selection = table::Selection::default();
+        if let Some(first) = rows.first() {
+            selection.sync(&first.id);
+        }
         Self {
             account_label: super::account_display_name(account, english),
             account_id: text(&account["id"]).to_owned(),
@@ -143,23 +157,21 @@ impl GroupSheet {
             baseline,
             manual_snapshot: None,
             rows,
-            selected,
-            selection_anchor,
-            table_keyboard: true,
-            name_field_focused: false,
+            selection,
+            confirm_delete: false,
             name_edit: None,
             auto_grouping,
             original_auto_grouping: auto_grouping,
             status: None,
             confirm_close: false,
             saving: false,
+            staged: false,
             revision,
             queue: VecDeque::new(),
             current: None,
             close_after_apply: false,
             pending_window_close: false,
-            secrets: HashMap::new(),
-            copy_target: None,
+            key: None,
             last_height: 0.,
             loading: false,
         }
@@ -263,6 +275,7 @@ impl GroupSheet {
                 preview: true,
                 deleted: false,
                 models: Default::default(),
+                linked_model_count: 0,
                 hint: String::new(),
             });
         }
@@ -369,13 +382,10 @@ impl GroupSheet {
     }
 
     fn selected_id(&self) -> Option<&str> {
-        (self.selected.len() == 1)
-            .then(|| self.selected.first().map(String::as_str))
+        let selected = &self.selection.selected;
+        (selected.len() == 1)
+            .then(|| selected.first().map(String::as_str))
             .flatten()
-    }
-
-    fn has_selection(&self) -> bool {
-        !self.selected.is_empty()
     }
 
     fn selected_row(&self) -> Option<&KeyRow> {
@@ -383,73 +393,10 @@ impl GroupSheet {
         self.rows.iter().find(|row| row.id == id)
     }
 
-    fn selected_rows(&self) -> Vec<&KeyRow> {
+    fn selected_rows(&self) -> impl Iterator<Item = &KeyRow> {
         self.rows
             .iter()
-            .filter(|row| self.selected.iter().any(|id| id == &row.id))
-            .collect()
-    }
-
-    fn selected_contains(&self, id: &str) -> bool {
-        self.selected.iter().any(|selected| selected == id)
-    }
-
-    fn select_ids(&mut self, ids: &[String], anchor: Option<String>) {
-        let wanted: HashSet<&str> = ids.iter().map(String::as_str).collect();
-        self.selected = self
-            .rows
-            .iter()
-            .filter(|row| wanted.contains(row.id.as_str()))
-            .map(|row| row.id.clone())
-            .collect();
-        self.selection_anchor = anchor
-            .filter(|anchor| self.selected.iter().any(|id| id == anchor))
-            .or_else(|| self.selected.first().cloned());
-    }
-
-    fn select_all(&mut self) {
-        let ids: Vec<String> = self.rows.iter().map(|row| row.id.clone()).collect();
-        let anchor = self
-            .selection_anchor
-            .clone()
-            .filter(|anchor| ids.iter().any(|id| id == anchor))
-            .or_else(|| ids.first().cloned());
-        self.selected = ids;
-        self.selection_anchor = anchor;
-    }
-
-    fn apply_row_click(&mut self, id: String, modifiers: egui::Modifiers) {
-        let Some(clicked_index) = self.rows.iter().position(|row| row.id == id) else {
-            return;
-        };
-        if modifiers.shift
-            && let Some(anchor) = self.selection_anchor.as_deref()
-            && let Some(anchor_index) = self.rows.iter().position(|row| row.id == anchor)
-        {
-            let selection_anchor = self.selection_anchor.clone();
-            let range = anchor_index.min(clicked_index)..=anchor_index.max(clicked_index);
-            let range_ids: Vec<String> = range.map(|index| self.rows[index].id.clone()).collect();
-            if modifiers.command || modifiers.ctrl {
-                let mut combined = self.selected.clone();
-                combined.extend(range_ids);
-                self.select_ids(&combined, selection_anchor);
-            } else {
-                self.select_ids(&range_ids, selection_anchor);
-            }
-        } else if modifiers.command || modifiers.ctrl {
-            let anchor = Some(id.clone());
-            let mut ids = self.selected.clone();
-            if self.selected_contains(&id) {
-                ids.retain(|selected| selected != &id);
-            } else {
-                ids.push(id);
-            }
-            self.select_ids(&ids, anchor);
-        } else {
-            self.selected = vec![id.clone()];
-            self.selection_anchor = Some(id);
-        }
-        self.table_keyboard = true;
+            .filter(|row| self.selection.selected.contains(&row.id))
     }
 
     fn commit_name_edit(&mut self) {
@@ -502,18 +449,85 @@ impl GroupSheet {
             preview: false,
             deleted: false,
             models: Default::default(),
+            linked_model_count: 0,
             hint: String::new(),
         });
-        self.selected = vec![id.clone()];
-        self.selection_anchor = Some(id);
+        self.selection.sync(&id);
+    }
+
+    fn selected_delete_impact(&self) -> (usize, u64) {
+        self.selected_rows()
+            .filter(|row| !row.draft && !row.deleted)
+            .fold((0, 0), |(key_count, model_count), row| {
+                (
+                    key_count + 1,
+                    model_count.saturating_add(row.linked_model_count),
+                )
+            })
+    }
+
+    fn request_remove_selected(&mut self) {
+        if self.saving || self.staged || self.loading || self.auto_grouping || self.confirm_delete {
+            return;
+        }
+        if self.selected_delete_impact().1 > 0 {
+            self.confirm_delete = true;
+        } else {
+            self.remove_selected();
+        }
+    }
+
+    fn answer_delete(&mut self, answer: DecisionResult) {
+        if !self.confirm_delete || answer == DecisionResult::Open {
+            return;
+        }
+        self.confirm_delete = false;
+        if answer == DecisionResult::Confirm {
+            self.remove_selected();
+        }
+    }
+
+    // Replacing the body keeps the selection fixed until a decision. The
+    // destructive button must be activated explicitly, not by a default Enter.
+    fn delete_question(&mut self, ui: &mut Ui, english: bool, close: bool) {
+        use shadcn_egui::components::button::{ButtonSize, ButtonVariant};
+        let (keys, models) = self.selected_delete_impact();
+        let cancel =
+            close || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        if cancel {
+            self.answer_delete(DecisionResult::Cancel);
+            ui.ctx().request_repaint();
+            return;
+        }
+        egui::Frame::NONE.inner_margin(16).show(ui, |ui| {
+            ui.heading(if english { "Delete linked models too?" } else { "同时删除关联模型？" });
+            ui.add_space(10.);
+            ui.label(if english {
+                format!("Saving will delete the selected keys ({keys}) and their linked models ({models}). You can undo this before saving.")
+            } else {
+                format!("保存时将删除选中的 {keys} 把密钥和关联的 {models} 个模型。保存前可以撤销。")
+            });
+            ui.add_space(16.);
+            ui.horizontal_wrapped(|ui| {
+                for (label, variant, answer) in [
+                    (if english { "Cancel" } else { "取消" }, ButtonVariant::Secondary, DecisionResult::Cancel),
+                    (if english { "Mark for deletion" } else { "标记删除" }, ButtonVariant::Destructive, DecisionResult::Confirm),
+                ] {
+                    if kit::action_button(ui, label, variant, ButtonSize::Sm, true, false).clicked() {
+                        self.answer_delete(answer);
+                        ui.ctx().request_repaint();
+                    }
+                }
+            });
+        });
     }
 
     fn remove_selected(&mut self) {
         self.commit_name_edit();
-        if self.selected.is_empty() {
+        if self.selection.selected.is_empty() {
             return;
         }
-        let selected_ids: HashSet<String> = self.selected.iter().cloned().collect();
+        let selected_ids = &self.selection.selected;
         let first_index = self
             .rows
             .iter()
@@ -535,25 +549,21 @@ impl GroupSheet {
         {
             row.deleted = !restore;
         }
-        let surviving: Vec<String> = self
+        let surviving: Vec<_> = self
             .rows
             .iter()
             .filter(|row| selected_ids.contains(&row.id))
             .map(|row| row.id.clone())
             .collect();
-        if surviving.is_empty() {
-            let fallback = if self.rows.is_empty() {
-                None
-            } else {
-                self.rows
-                    .get(first_index.min(self.rows.len() - 1))
-                    .map(|row| row.id.clone())
-            };
-            self.selected = fallback.iter().cloned().collect();
-            self.selection_anchor = fallback;
-        } else {
-            let anchor = surviving.first().cloned();
-            self.select_ids(&surviving, anchor);
+        self.selection.clear();
+        if let Some(first) = surviving.first() {
+            self.selection.sync(first);
+            self.selection.selected.extend(surviving);
+        } else if let Some(row) = self
+            .rows
+            .get(first_index.min(self.rows.len().saturating_sub(1)))
+        {
+            self.selection.sync(&row.id);
         }
     }
 
@@ -576,14 +586,10 @@ impl GroupSheet {
                 .unwrap_or_else(|| self.baseline.clone());
         }
         self.auto_grouping = enabled;
-        let selected: Vec<String> = self
-            .rows
-            .first()
-            .map(|row| row.id.clone())
-            .into_iter()
-            .collect();
-        self.selection_anchor = selected.first().cloned();
-        self.selected = selected;
+        self.selection.clear();
+        if let Some(first) = self.rows.first() {
+            self.selection.sync(&first.id);
+        }
     }
 
     fn build_queue(&mut self) {
@@ -677,9 +683,19 @@ impl GroupSheet {
         self.queue.push_back(Job::Apply);
     }
 
+    fn can_save(&self) -> bool {
+        !self.loading
+            && !self.saving
+            && !self.confirm_delete
+            && !self.confirm_close
+            && self.dirty()
+            && !self.has_invalid_name()
+            && (!self.staged || !self.queue.is_empty())
+    }
+
     fn apply(&mut self, en: bool) {
         self.commit_name_edit();
-        if self.loading || self.saving || !self.dirty() || self.has_invalid_name() {
+        if !self.can_save() {
             return;
         }
         self.status = Some((false, if en { "Saving…" } else { "正在保存…" }.to_owned()));
@@ -733,121 +749,155 @@ impl GroupSheet {
                 if let Some(revision) = value["revision"].as_u64() {
                     self.revision = revision;
                 }
+                self.staged = true;
                 if matches!(job, Job::Apply) {
                     self.saving = false;
-                    self.close_after_apply = true;
+                    self.close_after_apply = value["applied"] == true;
+                    if !self.close_after_apply {
+                        // The station can report issues even when nothing is pending.
+                        // Never replay completed creates or deletes as a fresh batch.
+                        let pending = value["pending_operations"].as_u64().unwrap_or(0);
+                        if pending > 0 {
+                            self.queue.push_front(Job::Apply);
+                        }
+                        let message = match (pending, api.english()) {
+                            (0, true) => "Not fully applied. Reopen to review.".into(),
+                            (0, false) => "未全部生效，请重新打开核对。".into(),
+                            (n, true) => format!("{n} pending. Retry to finish."),
+                            (n, false) => format!("还有 {n} 项待应用，请重试。"),
+                        };
+                        self.status = Some((true, message));
+                    }
                     api.refresh();
                 }
             }
-            Err(error) => {
-                self.queue.push_front(job);
+            Err(_) => {
+                if self.staged {
+                    self.queue.push_front(job);
+                } else {
+                    // Nothing was staged: the next attempt must use any new edits.
+                    self.queue.clear();
+                }
                 self.saving = false;
-                let _ = error;
                 self.status = Some((
                     true,
                     if api.english() {
-                        "Changes not applied".to_owned()
+                        "Could not save. Retry or reopen to review."
                     } else {
-                        "更改未生效".to_owned()
-                    },
+                        "保存失败，请重试或重新打开核对。"
+                    }
+                    .into(),
                 ));
             }
         }
     }
 
-    fn copy_selected(&mut self, api: &mut Api, ctx: &egui::Context) {
-        let Some(row) = self.selected_row() else {
+    fn readable_id(&self) -> Option<&str> {
+        self.selected_row()
+            .filter(|row| !row.hint.is_empty() && !row.id.is_empty() && !row.draft && !row.deleted)
+            .map(|row| row.id.as_str())
+    }
+
+    pub(crate) fn conceal(&mut self, api: &mut Api) {
+        if let Some(mut access) = self.key.take() {
+            access.field.discard_prefilled(api);
+        }
+    }
+
+    fn access_key(&mut self, api: &mut Api, copy: bool) {
+        let Some(id) = self.readable_id().map(str::to_owned) else {
             return;
         };
-        if row.hint.is_empty() || row.draft {
-            return;
+        if self.key.as_ref().is_some_and(|key| key.id != id) {
+            self.conceal(api);
         }
-        let id = row.id.clone();
-        let target = format!("{}:{}", self.account_id, id);
-        if self
-            .secrets
-            .get(&id)
-            .is_some_and(|field| field.error.is_some())
-        {
-            self.secrets.remove(&id);
-        }
-        let field = self.secrets.entry(id.clone()).or_default();
-        field.load(api, "relay_accounts", "api_key", &target);
-        if field.loaded() {
-            ctx.copy_text(field.value.clone());
+        let key = self.key.get_or_insert_with(|| KeyAccess {
+            id,
+            ..Default::default()
+        });
+        if copy {
+            key.copy = true;
         } else {
-            self.copy_target = Some(id);
+            key.reveal = !key.reveal;
+        }
+        if key.copy || key.reveal {
+            let target = format!("{}:{}", self.account_id, key.id);
+            key.field.load(api, "relay_accounts", "api_key", &target);
+        } else {
+            self.conceal(api);
         }
     }
 
-    fn ensure_selected_secret(&mut self, api: &mut Api) {
-        let Some(row) = self.selected_row() else {
+    fn poll_key(&mut self, ctx: &egui::Context, api: &mut Api) {
+        let id = self.readable_id();
+        let Some(key) = &self.key else {
             return;
         };
-        if row.hint.is_empty() || row.draft || row.id.is_empty() {
+        if Some(key.id.as_str()) != id || self.confirm_close || self.confirm_delete || self.saving {
+            self.conceal(api);
             return;
         }
-        let id = row.id.clone();
-        let target = format!("{}:{}", self.account_id, id);
-        let field = self.secrets.entry(id).or_default();
-        field.load(api, "relay_accounts", "api_key", &target);
-    }
-
-    fn poll_copy(&mut self, ctx: &egui::Context, api: &mut Api) {
-        let ids: Vec<String> = self.secrets.keys().cloned().collect();
-        let mut copied = None;
-        let mut copy_failed = false;
-        let mut read_failed = false;
-        for id in ids {
-            let Some(field) = self.secrets.get_mut(&id) else {
-                continue;
-            };
-            match field.poll(api) {
-                Some(SecretOutcome::Loaded) if self.copy_target.as_deref() == Some(&id) => {
-                    copied = Some(field.value.clone());
-                    self.copy_target = None;
-                }
-                Some(SecretOutcome::Failed) if self.copy_target.as_deref() == Some(&id) => {
-                    self.copy_target = None;
-                    copy_failed = true;
-                }
-                Some(SecretOutcome::Failed) if self.selected_id() == Some(id.as_str()) => {
-                    read_failed = true;
-                }
-                _ => {}
-            }
-        }
-        if let Some(value) = copied {
-            ctx.copy_text(value);
-        }
-        if copy_failed || read_failed {
+        let Some(key) = &mut self.key else {
+            return;
+        };
+        let failed = key.field.poll(api) == Some(SecretOutcome::Failed);
+        if failed || (key.field.loaded() && key.field.value.is_empty()) {
+            self.conceal(api);
             self.status = Some((
                 true,
-                if copy_failed && api.english() {
-                    "The operation failed. Try again.".to_owned()
-                } else if copy_failed {
-                    "操作失败，请重试。".to_owned()
-                } else if api.english() {
-                    "Temporarily unavailable. Try again later.".to_owned()
+                if api.english() {
+                    "Could not read key. Retry."
                 } else {
-                    "暂时无法读取，请稍后重试".to_owned()
-                },
+                    "无法读取密钥，请重试。"
+                }
+                .into(),
             ));
+        } else if key.field.loaded() && key.copy {
+            ctx.copy_text(key.field.value.clone());
+            key.copy = false;
+            self.status = Some((
+                false,
+                if api.english() { "Copied" } else { "已复制" }.into(),
+            ));
+            if !key.reveal {
+                self.conceal(api);
+            }
+        }
+    }
+
+    fn key_text(&self, english: bool) -> &str {
+        let Some(id) = self.readable_id() else {
+            return if english { "None" } else { "无" };
+        };
+        match &self.key {
+            Some(key) if key.id == id && key.reveal && key.field.loaded() => &key.field.value,
+            Some(key) if key.id == id && key.reveal => "…",
+            _ => "••••••",
         }
     }
 
     pub(crate) fn show(&mut self, ctx: &egui::Context, api: &mut Api, english: bool) -> bool {
         self.poll(api);
-        self.ensure_selected_secret(api);
-        self.poll_copy(ctx, api);
+        if self.saving && self.current.is_none() {
+            // The reply woke this frame; don't wait for input to run the next job.
+            ctx.request_repaint();
+        }
         if self.close_after_apply {
+            self.conceal(api);
             return true;
         }
         // AppKit opens the panel at 172 + the clamped key-list height, then
         // grows it once to fit the model list floor (287 + rows * 17, max
         // 900).  The initial height stays tied to the station rows the window
         // opened on, so adding a draft never resizes it.
-        let height = Self::fitted_height(&self.baseline, &self.rows);
+        let stacked = ctx.embed_viewports()
+            && crate::providers::viewport::web_dialog_bounds(ctx).x
+                < LIST_WIDTH + DETAIL_WIDTH + COLUMN_GAP + INSET * 2.;
+        let height = if stacked {
+            564.
+        } else {
+            Self::fitted_height(&self.baseline, &self.rows)
+        };
         if (self.last_height - height).abs() > 0.5 {
             self.last_height = height;
             #[cfg(not(target_arch = "wasm32"))]
@@ -868,47 +918,46 @@ impl GroupSheet {
         // directly in the window's content coordinates instead of adding a
         // second margin around the columns.
         viewport.margin = [0, 0];
+        let deciding = self.confirm_delete;
         let (discard_requested, window_closed) = viewport.show(ctx, |ui, native| {
             let ctx = ui.ctx().clone();
             let mut close_requested = std::mem::take(&mut self.pending_window_close)
                 || (native && ctx.input(|input| input.viewport().close_requested()));
             let mut discard_requested = false;
-            let mut name_field_has_focus = false;
-            let confirm_was_open = self.confirm_close;
-            let escape_pressed =
-                !confirm_was_open && ctx.input(|input| input.key_pressed(egui::Key::Escape));
-            let enter_pressed =
-                !confirm_was_open && ctx.input(|input| input.key_pressed(egui::Key::Enter));
-            let select_all_pressed = !self.name_field_focused
-                && self.table_keyboard
-                && ctx.input(|input| {
-                    (input.modifiers.command || input.modifiers.ctrl)
-                        && !input.modifiers.alt
-                        && input.key_pressed(egui::Key::A)
-                });
-            if select_all_pressed {
-                self.select_all();
+            let window_focused = ctx.input(|i| i.viewport().focused.unwrap_or(i.focused));
+            if !window_focused || self.confirm_close || self.confirm_delete {
+                self.conceal(api);
             }
-
-            let full = ui.available_rect_before_wrap();
-            let window_focused = ctx.input(|input| input.viewport().focused.unwrap_or(true));
-            let editing = !self.loading && !self.saving && !self.auto_grouping;
-            let left = full.left() + INSET;
-            let trailing = full.right() - INSET;
+            if self.confirm_delete {
+                self.delete_question(ui, english, close_requested);
+                return false;
+            }
+            let escape_pressed = !self.confirm_close && !egui::Popup::is_any_open(&ctx)
+                && ctx.input(|input| input.key_pressed(egui::Key::Escape));
+            let enter_pressed = !self.confirm_close && ctx.memory(|m| m.focused().is_none())
+                && !egui::Popup::is_any_open(&ctx) && ctx.input(|i| i.key_pressed(egui::Key::Enter));
+            if self.confirm_close { ui.disable(); }
+            let inset = if stacked { 6. } else { INSET };
+            let (full, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), height), egui::Sense::hover());
+            let editing = !self.loading && !self.saving && !self.staged && !self.auto_grouping;
+            let left = full.left() + inset;
+            let trailing = full.right() - inset;
             let content_width = (trailing - left).max(0.);
-            let list_right = left + LIST_WIDTH;
-            let detail_left = list_right + COLUMN_GAP;
-            let detail_right = detail_left + DETAIL_WIDTH;
-            let top = full.top();
+            let list_right = if stacked { trailing } else { left + LIST_WIDTH };
+            let detail_left = if stacked { left } else { list_right + COLUMN_GAP };
+            let detail_right = trailing;
+            let top = full.top() - if native { 0. } else { 25. };
             let list_top = top + LIST_TOP;
             let footer_center_y = full.bottom() - 24.;
-            let list_bottom = footer_center_y - 22.;
+            let list_bottom = if stacked { list_top + 172. } else { footer_center_y - 22. };
+            let detail_top = if stacked { list_bottom + 14. } else { list_top };
+            let detail_bottom = footer_center_y - if stacked { 76. } else { 22. };
             let regular = egui::FontId::proportional(13.);
             let semibold = crate::semibold_font(crate::UI_FONT_SIZE);
             let mut focus_name_field = false;
 
-            // Header: title, station account, and the key list's own title.
-            paint_group_text(
+            // Embedded dialogs already have a title and close button.
+            if native { paint_group_text(
                 ui,
                 left,
                 top + 24.,
@@ -917,6 +966,7 @@ impl GroupSheet {
                 &semibold,
                 ui.tokens().foreground,
             );
+            }
             let account = ellipsize_middle(&self.account_label, &regular, content_width, ui);
             paint_group_text(
                 ui,
@@ -943,7 +993,7 @@ impl GroupSheet {
                 ui,
                 left,
                 top + 72.,
-                LIST_WIDTH - 60.,
+                list_right - left - 66.,
                 keys_label,
                 &semibold,
                 ui.tokens().foreground,
@@ -968,61 +1018,42 @@ impl GroupSheet {
 
             let icon_center_y = top + 72.;
             let add_enabled = editing && !self.groups.is_empty();
-            let remove_enabled = editing && self.has_selection();
-            let add_rect = egui::Rect::from_min_size(
-                egui::pos2(list_right - 22. - 4. - 22., icon_center_y - 10.),
-                egui::vec2(22., 20.),
-            );
-            let remove_rect = egui::Rect::from_min_size(
-                egui::pos2(list_right - 22., icon_center_y - 10.),
-                egui::vec2(22., 20.),
-            );
-            if add_enabled
-                && group_icon_button(
-                    ui,
-                    add_rect,
-                    GroupIcon::Add,
-                    if english { "Add" } else { "添加" },
-                    true,
-                )
-                .clicked()
-            {
+            let remove_enabled = editing && !self.selection.selected.is_empty();
+            let restore = remove_enabled && self.selected_rows().all(|row| row.deleted);
+            let button_rect = |right| egui::Rect::from_center_size(
+                egui::pos2(right - 12., icon_center_y), egui::vec2(24., 24.));
+            if group_icon_button(ui, button_rect(list_right - 28.), GroupIcon::Add,
+                if english { "Add key" } else { "添加密钥" }, add_enabled).clicked() && add_enabled {
                 self.add_draft(english);
                 focus_name_field = true;
             }
-            if remove_enabled
-                && group_icon_button(
-                    ui,
-                    remove_rect,
-                    GroupIcon::Remove,
-                    if english { "Delete" } else { "删除" },
-                    true,
-                )
-                .clicked()
-            {
-                self.remove_selected();
+            let remove_label = match (restore, english) {
+                (true,true) => "Undo deletion", (true,false) => "撤销删除",
+                (false,true) => "Delete key", (false,false) => "删除密钥",
+            };
+            if group_icon_button(ui, button_rect(list_right), if restore { GroupIcon::Restore } else { GroupIcon::Remove },
+                remove_label, remove_enabled).clicked() && remove_enabled {
+                self.request_remove_selected();
+                self.conceal(api);
+                ctx.request_repaint();
             }
 
             let table_rect = egui::Rect::from_min_max(
                 egui::pos2(left, list_top),
                 egui::pos2(list_right, list_bottom.max(list_top)),
             );
-            self.key_table(
-                ui,
-                english,
-                table_rect,
-                window_focused,
-                focus_name_field,
-            );
+            if self.confirm_delete { return false; }
+            self.key_table(ui, english, table_rect);
+            self.poll_key(&ctx, api);
 
             // Detail column: one aligned row per fact, ending at the list's
             // own bottom edge so the two columns read as one block.
             let selected_detail: Vec<KeyRow> =
-                self.selected_rows().into_iter().cloned().collect();
+                self.selected_rows().cloned().collect();
             let selected_id_set: HashSet<String> =
                 selected_detail.iter().map(|row| row.id.clone()).collect();
             let selection_count = selected_detail.len();
-            let detail_editable = editing && selection_count > 0;
+            let detail_editable = editing && selection_count > 0 && !selected_detail.iter().any(|row| row.deleted);
             let all_enabled =
                 selection_count > 0 && selected_detail.iter().all(|row| row.enabled);
             let all_disabled =
@@ -1038,7 +1069,7 @@ impl GroupSheet {
             };
             let (enabled_response, _) = group_checkbox(
                 ui,
-                egui::pos2(detail_left, list_top),
+                egui::pos2(detail_left, detail_top),
                 enabled_state,
                 if english { "Enable" } else { "启用" },
                 detail_editable,
@@ -1073,7 +1104,7 @@ impl GroupSheet {
                 })
                 .fold(44., f32::max);
 
-            let name_label_top = list_top + 16. + 12.;
+            let name_label_top = detail_top + 16. + 12.;
             let group_label_top = name_label_top + 16. + 10.;
             let multiplier_label_top = group_label_top + 16. + 10.;
             let value_label_top = multiplier_label_top + 16. + 10.;
@@ -1133,10 +1164,7 @@ impl GroupSheet {
             });
             if focus_name_field && name_editable {
                 name_response.request_focus();
-                name_field_has_focus = true;
-            }
-            if name_response.has_focus() {
-                name_field_has_focus = true;
+                name_response.scroll_to_me(None);
             }
             if name_response.changed()
                 && let Some(id) = selected_id.clone()
@@ -1245,81 +1273,48 @@ impl GroupSheet {
                 &regular,
             );
             let selected = (selection_count == 1).then(|| &selected_detail[0]);
-            let can_copy = selected.as_ref().is_some_and(|row| {
-                !row.hint.is_empty() && !row.draft && !row.id.is_empty()
-            });
-            let empty_label = if english { "None" } else { "无" };
-            let value_text = match &selected {
-                None if selection_count == 0 => empty_label.to_owned(),
-                None => String::new(),
-                Some(row) if !can_copy => {
-                    if row.hint.is_empty() {
-                        empty_label.to_owned()
-                    } else {
-                        String::new()
-                    }
-                }
-                Some(row) => match self.secrets.get(&row.id) {
-                    Some(field) if field.loaded() && field.error.is_none() => field.value.clone(),
-                    Some(field) if field.error.is_some() => if english {
-                        "Temporarily unavailable. Try again later."
-                    } else {
-                        "暂时无法读取，请稍后重试"
-                    }
-                    .to_owned(),
-                    _ => if english {
-                        "Loading keys…"
-                    } else {
-                        "正在读取密钥…"
-                    }
-                    .to_owned(),
-                },
+            let can_read = window_focused && !self.saving && !self.staged && !self.loading && self.readable_id().is_some();
+            let shown = self.key.as_ref().is_some_and(|key| key.reveal);
+            let reveal_label = match (shown, english) {
+                (true, true) => "Hide API key", (true, false) => "隐藏 API 密钥",
+                (false, true) => "Show API key", (false, false) => "显示 API 密钥",
             };
-            let copy_width = 22.;
-            let value_width = (detail_right - copy_width - 6. - field_left).max(20.);
-            let value_text_rect = egui::Rect::from_min_size(
-                egui::pos2(field_left, value_field_top),
-                egui::vec2(value_width, 16.),
-            );
-            let display = ellipsize_middle(&value_text, &regular, value_width, ui);
-            ui.scope_builder(
-                egui::UiBuilder::new()
-                    .max_rect(value_text_rect)
-                    .layout(egui::Layout::left_to_right(egui::Align::Center)),
-                |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(display)
-                                .size(13.)
-                                .color(ui.tokens().foreground),
-                        )
-                        .selectable(true)
-                        .truncate(),
-                    );
-                },
-            );
-            let copy_rect = egui::Rect::from_min_size(
-                egui::pos2(detail_right - copy_width, value_field_top - 2.),
-                egui::vec2(copy_width, 20.),
-            );
-            if group_icon_button(
-                ui,
-                copy_rect,
-                GroupIcon::Copy,
-                if english { "Copy API key" } else { "复制 API 密钥" },
-                can_copy,
-            )
-            .clicked()
-                && can_copy
-            {
-                self.copy_selected(api, ui.ctx());
+            let action_rect = |offset| egui::Rect::from_min_size(
+                egui::pos2(detail_right - offset, value_field_top - 4.), egui::Vec2::splat(24.));
+            if group_icon_button(ui, action_rect(52.), GroupIcon::Reveal(shown), reveal_label, can_read).clicked() && can_read {
+                self.access_key(api, false);
+                ctx.request_repaint();
             }
+            let can_copy = can_read && !self.key.as_ref().is_some_and(|key| key.copy);
+            if group_icon_button(ui, action_rect(24.), GroupIcon::Copy,
+                if english { "Copy API key" } else { "复制 API 密钥" }, can_copy).clicked() && can_copy {
+                self.access_key(api, true);
+                ctx.request_repaint();
+            }
+            let empty_label = if english { "None" } else { "无" };
+            let value_rect = egui::Rect::from_min_size(
+                egui::pos2(field_left, value_field_top - 3.),
+                egui::vec2((field_width - 56.).max(1.), 22.));
+            let value = self.key_text(english);
+            ui.scope_builder(egui::UiBuilder::new().max_rect(value_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+                // A revealed long value stays reachable by scrolling. Never put
+                // a secret in the tooltip or metadata of the masked state.
+                if self.key.as_ref().is_some_and(|key| key.reveal) {
+                    egui::ScrollArea::horizontal().id_salt(("key-value", selected_id.as_deref()))
+                        .auto_shrink([false, false]).show(ui, |ui| {
+                            ui.add(egui::Label::new(value).selectable(true).extend());
+                        });
+                } else {
+                    ui.add(egui::Label::new(value).selectable(false).truncate());
+                }
+            });
 
             paint_group_text(
                 ui,
                 detail_left,
                 models_title_top + 8.,
-                DETAIL_WIDTH,
+                detail_right - detail_left,
                 if english {
                     "Model list"
                 } else {
@@ -1328,31 +1323,13 @@ impl GroupSheet {
                 &semibold,
                 ui.tokens().foreground,
             );
-            let secret_failed = selected.as_ref().is_some_and(|row| {
-                self.secrets
-                    .get(&row.id)
-                    .is_some_and(|field| field.error.is_some())
-            });
-            let mut models = selected
-                .as_ref()
-                .filter(|row| row.group_id == row.original_group_id)
-                .map(|row| row.models.clone())
-                .unwrap_or_default();
-            if self.loading {
-                models = Default::default();
-            } else if secret_failed {
-                models = std::sync::Arc::new([if english {
-                    "Temporarily unavailable. Try again later."
-                } else {
-                    "暂时无法读取，请稍后重试"
-                }
-                .to_owned()]);
-            }
+            let models = selected.filter(|row| !self.loading && row.group_id == row.original_group_id)
+                .map(|row| row.models.clone()).unwrap_or_default();
             let models_rect = egui::Rect::from_min_max(
                 egui::pos2(detail_left, models_list_top),
-                egui::pos2(detail_right, list_bottom.max(models_list_top)),
+                egui::pos2(detail_right, detail_bottom.max(models_list_top)),
             );
-            let models_height = (list_bottom - models_list_top).max(0.);
+            let models_height = (detail_bottom - models_list_top).max(0.);
             if models_height > 0. {
                 ui.scope_builder(
                     egui::UiBuilder::new()
@@ -1396,8 +1373,8 @@ impl GroupSheet {
 
             // Footer: automatic grouping with its help mark, the result line,
             // then Close and Save and Close anchored to the trailing inset.
-            let toggle_top = full.bottom() - 32.;
-            let auto_enabled = !self.loading && !self.saving;
+            let toggle_top = full.bottom() - if stacked { 86. } else { 32. };
+            let auto_enabled = !self.loading && !self.saving && !self.staged;
             let (auto_response, auto_width) = group_checkbox(
                 ui,
                 egui::pos2(left, toggle_top),
@@ -1411,10 +1388,11 @@ impl GroupSheet {
                 "relay-group-auto",
             );
             if auto_response.clicked() && auto_enabled {
+                self.conceal(api);
                 self.toggle_auto(!self.auto_grouping, english);
             }
             let help_rect = egui::Rect::from_min_size(
-                egui::pos2(left + auto_width + 4., footer_center_y - 8.),
+                egui::pos2(left + auto_width + 4., toggle_top),
                 egui::vec2(16., 16.),
             );
             let help = if english {
@@ -1425,10 +1403,11 @@ impl GroupSheet {
             let help_response = help_mark_button(ui, help_rect);
             show_help_popup(&help_response, help);
 
-            let apply_label = if english {
-                "Save and Close"
-            } else {
-                "保存并关闭"
+            let apply_label = match (self.staged && !self.saving, english) {
+                (true, true) => "Retry",
+                (true, false) => "重试",
+                (false, true) => "Save and Close",
+                (false, false) => "保存并关闭",
             };
             let apply_width = group_button_width(ui, apply_label);
             let apply_rect = egui::Rect::from_min_size(
@@ -1447,21 +1426,22 @@ impl GroupSheet {
                 .as_ref()
                 .map(|(_, status)| status.as_str())
                 .unwrap_or_default();
-            let status_left = help_rect.right() + 12.;
-            let status_right = close_rect.left() - 8.;
+            let status_left = if stacked { left } else { help_rect.right() + 12. };
+            let status_right = if stacked { trailing } else { close_rect.left() - 8. };
+            let status_center = if stacked { footer_center_y - 31. } else { footer_center_y };
             if !status.is_empty() && status_right > status_left {
                 let status_width = status_right - status_left;
                 let display = ellipsize(status, &regular, status_width, ui);
                 ui.painter().text(
-                    egui::pos2(status_left, footer_center_y),
+                    egui::pos2(status_left, status_center),
                     egui::Align2::LEFT_CENTER,
                     display,
                     regular.clone(),
-                    ui.tokens().muted_foreground,
+                    if self.status.as_ref().is_some_and(|(error, _)| *error) { ui.tokens().destructive } else { ui.tokens().muted_foreground },
                 );
                 ui.interact(
                     egui::Rect::from_min_size(
-                        egui::pos2(status_left, footer_center_y - 8.),
+                        egui::pos2(status_left, status_center - 8.),
                         egui::vec2(status_width, 16.),
                     ),
                     egui::Id::new("relay-group-footer-status"),
@@ -1482,10 +1462,7 @@ impl GroupSheet {
             {
                 close_requested = true;
             }
-            let apply_enabled = self.dirty()
-                && !self.loading
-                && !self.saving
-                && !self.has_invalid_name();
+            let apply_enabled = self.can_save();
             if group_push_button(
                 ui,
                 apply_rect,
@@ -1500,10 +1477,6 @@ impl GroupSheet {
                 self.apply(english);
             }
 
-            self.name_field_focused = name_field_has_focus;
-            if name_field_has_focus {
-                self.table_keyboard = false;
-            }
             if escape_pressed {
                 close_requested = true;
             }
@@ -1511,6 +1484,7 @@ impl GroupSheet {
                 self.apply(english);
             }
             if close_requested && !self.saving {
+                self.conceal(api);
                 if self.dirty() {
                     self.confirm_close = true;
                 } else {
@@ -1518,15 +1492,27 @@ impl GroupSheet {
                 }
             }
             if self.confirm_close {
-                let title = if english {
-                    "Discard unsaved changes?"
-                } else {
-                    "放弃未保存的更改？"
-                };
-                let message = if english {
-                    "Closing the group manager discards key changes that were not saved."
-                } else {
-                    "关闭分组管理会丢弃尚未保存的密钥更改。"
+                let (title, message, confirm) = match (self.staged, english) {
+                    (true, true) => (
+                        "Close before saving is complete?",
+                        "Closing stops this save. It won’t undo changes already staged or applied.",
+                        "Close",
+                    ),
+                    (true, false) => (
+                        "保存未完成，仍要关闭？",
+                        "关闭会停止本次保存，已暂存或已生效的更改不会撤销。",
+                        "关闭",
+                    ),
+                    (false, true) => (
+                        "Discard unsaved changes?",
+                        "Closing the group manager discards key changes that were not saved.",
+                        "Discard changes",
+                    ),
+                    (false, false) => (
+                        "放弃未保存的更改？",
+                        "关闭分组管理会丢弃尚未保存的密钥更改。",
+                        "放弃更改",
+                    ),
                 };
                 let result = show_decision_viewport(
                     &ctx,
@@ -1549,8 +1535,8 @@ impl GroupSheet {
                         decision_buttons(
                             ui,
                             if english { "Cancel" } else { "取消" },
-                            if english { "Discard changes" } else { "放弃更改" },
-                            false,
+                            confirm,
+                            self.staged,
                         )
                     },
                 );
@@ -1565,186 +1551,130 @@ impl GroupSheet {
             }
             discard_requested
         });
-        if window_closed && !discard_requested && !self.confirm_close && !self.saving {
+        if discard_requested || window_closed || self.saving {
+            self.conceal(api);
+        }
+        if window_closed && deciding && self.confirm_delete {
+            // An embedded dialog's close button is reported after its body ran.
+            self.answer_delete(DecisionResult::Cancel);
+            ctx.request_repaint();
+        }
+        if window_closed
+            && !deciding
+            && !discard_requested
+            && !self.confirm_close
+            && !self.saving
+            && !self.confirm_delete
+        {
             self.pending_window_close = true;
             ctx.request_repaint();
         }
         discard_requested
     }
 
-    fn key_table(
-        &mut self,
-        ui: &mut Ui,
-        english: bool,
-        rect: egui::Rect,
-        _focused: bool,
-        scroll_new: bool,
-    ) {
-        let painter = ui.painter().clone();
-        painter.rect_filled(rect, 0., ui.tokens().background);
-        painter.rect_stroke(
-            rect,
-            0.,
-            egui::Stroke::new(1_f32, ui.tokens().border),
-            egui::StrokeKind::Inside,
-        );
-        let inner = rect.shrink(1.);
-        if inner.width() <= 0. || inner.height() <= 0. {
-            return;
-        }
-        let header_bottom = (inner.top() + HEADER_HEIGHT).min(inner.bottom());
-        let header_rect =
-            egui::Rect::from_min_max(inner.min, egui::pos2(inner.right(), header_bottom));
-        painter.rect_filled(header_rect, 0., ui.tokens().background);
-        let columns: [f32; 3] = [160., 110., 74.];
-        let labels = [
-            if english { "Key name" } else { "密钥名" },
-            if english { "Group" } else { "分组" },
-            if english { "Rate" } else { "倍率" },
-        ];
-        let header_font = crate::table_header_font();
-        let mut x = inner.left();
-        for (index, (label, width)) in labels.iter().zip(columns).enumerate() {
-            let remaining = (inner.right() - x - 8.).max(0.);
-            let available = (width - 16.).min(remaining).max(0.);
-            let display = ellipsize(label, &header_font, available, ui);
-            if !display.is_empty() {
-                painter.text(
-                    egui::pos2(x + 8., header_rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    display,
-                    header_font.clone(),
-                    ui.tokens().foreground,
-                );
-            }
-            if index + 1 < labels.len() {
-                let separator_x = x + width;
-                if separator_x < inner.right() {
-                    painter.vline(
-                        separator_x,
-                        header_rect.y_range(),
-                        egui::Stroke::new(1_f32, ui.tokens().border),
-                    );
-                }
-            }
-            x += width;
-        }
-        painter.hline(
-            inner.x_range(),
-            header_bottom - 0.5,
-            egui::Stroke::new(1_f32, ui.tokens().border),
-        );
-
-        let body_rect =
-            egui::Rect::from_min_max(egui::pos2(inner.left(), header_bottom), inner.max);
-        if body_rect.height() <= 0. {
-            return;
-        }
-
+    fn key_table(&mut self, ui: &mut Ui, english: bool, rect: egui::Rect) {
+        let order: Vec<_> = self.rows.iter().map(|row| row.id.clone()).collect();
         let mut chosen = None;
-        let body_clip = body_rect;
         ui.scope_builder(
             egui::UiBuilder::new()
-                .max_rect(body_rect)
+                .max_rect(rect)
                 .layout(egui::Layout::top_down(egui::Align::Min)),
             |ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(0., 0.);
-                ui.set_clip_rect(body_clip);
-                crate::scroll::PersistentVertical::new()
-                    .id_salt("relay-group-key-table")
-                    .auto_shrink([false, false])
-                    .max_height(body_rect.height())
-                    .show_rows(ui, ROW_HEIGHT, self.rows.len(), |ui, visible| {
-                        ui.set_width(body_rect.width());
-                        let font = egui::FontId::proportional(13.);
-                        if scroll_new {
-                            let bottom = ui.max_rect().top()
-                                + (self.rows.len() - visible.start) as f32 * ROW_HEIGHT;
-                            ui.scroll_to_rect(
-                                egui::Rect::from_x_y_ranges(
-                                    ui.max_rect().x_range(),
-                                    bottom - ROW_HEIGHT..=bottom,
-                                ),
-                                Some(egui::Align::BOTTOM),
-                            );
-                        }
-                        for index in visible {
-                            let row = &self.rows[index];
-                            let (row_rect, response) = ui.allocate_exact_size(
-                                egui::vec2(body_rect.width(), ROW_HEIGHT),
-                                egui::Sense::click(),
-                            );
-                            let selected = self.selected_contains(&row.id);
-                            let staged = row.deleted || (row.draft && !row.preview);
-                            let fill = if selected {
-                                ui.tokens().menu_active()
-                            } else if response.hovered() {
-                                ui.tokens().muted
-                            } else {
-                                ui.tokens().background
-                            };
-                            ui.painter().rect_filled(row_rect, 0., fill);
-                            ui.painter().hline(
-                                row_rect.x_range(),
-                                row_rect.bottom() - 0.5,
-                                egui::Stroke::new(1_f32, ui.tokens().border),
-                            );
-                            let ink = if selected {
-                                ui.tokens().menu_ink(true)
-                            } else if staged {
-                                ui.tokens().muted_foreground
-                            } else {
-                                ui.tokens().foreground
-                            };
-                            let name = ellipsize(&row.name, &font, (columns[0] - 16.).max(0.), ui);
-                            let group = ellipsize(
-                                &self.group_label(row, english),
-                                &font,
-                                (columns[1] - 16.).max(0.),
-                                ui,
-                            );
-                            let rate_x = row_rect.left() + columns[0] + columns[1] + 8.;
-                            let rate_room = (row_rect.right() - rate_x - 8.)
-                                .min(columns[2] - 16.)
-                                .max(0.);
-                            let rate = ellipsize(&self.rate(row, false), &font, rate_room, ui);
-                            ui.painter().text(
-                                egui::pos2(row_rect.left() + 8., row_rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                name,
-                                font.clone(),
-                                ink,
-                            );
-                            ui.painter().text(
-                                egui::pos2(row_rect.left() + columns[0] + 8., row_rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                group,
-                                font.clone(),
-                                ink,
-                            );
-                            ui.painter().text(
-                                egui::pos2(rate_x, row_rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                rate,
-                                font.clone(),
-                                ink,
-                            );
-                            if response.clicked() {
-                                chosen = Some((row.id.clone(), ui.input(|input| input.modifiers)));
+                ui.shrink_clip_rect(rect);
+                kit::table_frame(ui, |ui| {
+                    let width = rect.width() - 2.;
+                    let rate = width.min(72.).min(width * 0.3);
+                    let name = ((width - rate) * 0.58).round();
+                    let group = width - rate - name;
+                    ui.set_width(width);
+                    ui.spacing_mut().item_spacing = egui::Vec2::ZERO;
+                    let labels = if english {
+                        ["Key name", "Group", "Rate"]
+                    } else {
+                        ["密钥名", "分组", "倍率"]
+                    };
+                    kit::table_header(ui, width, labels.into_iter().zip([name, group, rate]));
+                    crate::scroll::PersistentVertical::new()
+                        .id_salt("relay-group-key-table")
+                        .auto_shrink([false, false])
+                        .max_height((rect.height() - HEADER_HEIGHT - 2.).max(0.))
+                        .show_rows(ui, ROW_HEIGHT, self.rows.len(), |ui, visible| {
+                            if self.selection.keyboard(ui, &order, "relay-keys").is_some() {
+                                self.commit_name_edit();
                             }
-                        }
-                    });
+                            self.selection
+                                .reveal_virtual(ui, &order, visible.start, ROW_HEIGHT);
+                            for index in visible {
+                                let row = &self.rows[index];
+                                let selected = self.selection.selected.contains(&row.id);
+                                let group_name = self.group_label(row, english);
+                                let rate_label = self.rate(row, false);
+                                let state = match (row.deleted, row.enabled, english) {
+                                    (true, _, true) => "Pending deletion",
+                                    (true, _, false) => "待删除",
+                                    (_, false, true) => "Disabled",
+                                    (_, false, false) => "已停用",
+                                    _ => "",
+                                };
+                                let label =
+                                    format!("{}  {group_name}  {rate_label}  {state}", row.name);
+                                let (rect, response) =
+                                    kit::table_row(ui, ROW_HEIGHT, selected, &label);
+                                let ink = if row.deleted {
+                                    ui.tokens().destructive
+                                } else if !row.enabled {
+                                    ui.tokens().muted_foreground
+                                } else {
+                                    ui.tokens().menu_ink(selected)
+                                };
+                                let mut x = rect.left();
+                                let mut elided = false;
+                                for (text, cell_width) in [
+                                    (row.name.as_str(), name),
+                                    (&group_name, group),
+                                    (&rate_label, rate),
+                                ] {
+                                    let cell = egui::Rect::from_x_y_ranges(
+                                        x + 8.
+                                            ..=(x + cell_width - 8.).min(
+                                                rect.right() - crate::scroll::SCROLLER_STRIP_WIDTH,
+                                            ),
+                                        rect.y_range(),
+                                    );
+                                    elided |= kit::truncated_line(
+                                        ui,
+                                        cell,
+                                        text,
+                                        egui::FontId::proportional(crate::UI_FONT_SIZE),
+                                        ink,
+                                    );
+                                    x += cell_width;
+                                }
+                                if row.deleted {
+                                    ui.painter().hline(
+                                        rect.shrink(6.).x_range(),
+                                        rect.center().y,
+                                        egui::Stroke::new(1_f32, ink),
+                                    );
+                                }
+                                if elided || !state.is_empty() {
+                                    kit::tooltip(ui, &response, &label);
+                                }
+                                if self.selection.row(ui, &response, &row.id, "relay-keys") {
+                                    chosen = Some((row.id.clone(), table::click_modifiers(ui)));
+                                }
+                            }
+                        });
+                });
             },
         );
-        if let Some((chosen, modifiers)) = chosen {
-            if self.selected_id() != Some(chosen.as_str()) {
-                self.commit_name_edit();
-            }
-            ui.memory_mut(|memory| memory.stop_text_input());
-            self.apply_row_click(chosen, modifiers);
+        if let Some((id, modifiers)) = chosen {
+            self.commit_name_edit();
+            self.selection.click(&order, &id, modifiers);
         }
     }
 }
+
 fn ellipsize(value: &str, font: &egui::FontId, max_width: f32, ui: &Ui) -> String {
     if ui
         .painter()
@@ -1817,17 +1747,9 @@ fn ellipsize_middle(value: &str, font: &egui::FontId, max_width: f32, ui: &Ui) -
 enum GroupIcon {
     Add,
     Remove,
+    Restore,
     Copy,
-}
-
-impl GroupIcon {
-    fn id(self) -> &'static str {
-        match self {
-            Self::Add => "add",
-            Self::Remove => "remove",
-            Self::Copy => "copy",
-        }
-    }
+    Reveal(bool),
 }
 
 fn paint_group_text(
@@ -1975,6 +1897,9 @@ fn group_checkbox(
         galley,
         text_color,
     );
+    if response.has_focus() {
+        kit::focus_ring(ui, rect.expand(2.), 4.);
+    }
     response.widget_info(|| match state {
         Some(value) => {
             egui::WidgetInfo::selected(egui::WidgetType::Checkbox, enabled, value, label)
@@ -1991,79 +1916,19 @@ fn group_icon_button(
     label: &str,
     enabled: bool,
 ) -> egui::Response {
-    let response = ui.interact(
-        rect,
-        egui::Id::new((
-            "relay-group-icon",
-            icon.id(),
-            rect.min.x.to_bits(),
-            rect.min.y.to_bits(),
-        )),
-        if enabled {
-            egui::Sense::click()
-        } else {
-            egui::Sense::hover()
-        },
-    );
-    let fill = if !enabled {
-        ui.tokens().muted
-    } else if response.is_pointer_button_down_on() {
-        ui.tokens().control_pressed()
-    } else if response.hovered() {
-        ui.tokens().control_hover()
-    } else {
-        ui.tokens().control()
+    use shadcn_egui::icons::lucide;
+    let glyph = match icon {
+        GroupIcon::Add => &lucide::PLUS,
+        GroupIcon::Remove => &lucide::MINUS,
+        GroupIcon::Restore => &lucide::ROTATE_CCW,
+        GroupIcon::Copy => &lucide::COPY,
+        GroupIcon::Reveal(true) => &lucide::EYE_OFF,
+        GroupIcon::Reveal(false) => &lucide::EYE,
     };
-    ui.painter().rect_filled(rect, 5., fill);
-    let ink = if enabled {
-        ui.tokens().foreground
-    } else {
-        ui.tokens().ring
-    };
-    let center = rect.center();
-    match icon {
-        GroupIcon::Add => {
-            let stroke = egui::Stroke::new(1.4_f32, ink);
-            ui.painter().line_segment(
-                [
-                    egui::pos2(center.x - 4.5, center.y),
-                    egui::pos2(center.x + 4.5, center.y),
-                ],
-                stroke,
-            );
-            ui.painter().line_segment(
-                [
-                    egui::pos2(center.x, center.y - 4.5),
-                    egui::pos2(center.x, center.y + 4.5),
-                ],
-                stroke,
-            );
-        }
-        GroupIcon::Remove => {
-            ui.painter().line_segment(
-                [
-                    egui::pos2(center.x - 4.5, center.y),
-                    egui::pos2(center.x + 4.5, center.y),
-                ],
-                egui::Stroke::new(1.4_f32, ink),
-            );
-        }
-        GroupIcon::Copy => {
-            let front = egui::Rect::from_min_size(
-                egui::pos2(center.x - 1.0, center.y - 5.5),
-                egui::vec2(7.0, 9.0),
-            );
-            let back = front.translate(egui::vec2(-3.0, 2.0));
-            let stroke = egui::Stroke::new(1.1_f32, ink);
-            ui.painter()
-                .rect_stroke(back, 1.2, stroke, egui::StrokeKind::Inside);
-            ui.painter().rect_filled(front, 1.2, fill);
-            ui.painter()
-                .rect_stroke(front, 1.2, stroke, egui::StrokeKind::Inside);
-        }
-    }
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
-    response
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+        kit::tool_button(ui, glyph, label, enabled)
+    })
+    .inner
 }
 
 fn group_picker(
@@ -2105,13 +1970,14 @@ fn group_picker(
     } else {
         ui.tokens().ring
     };
-    ui.painter().text(
-        egui::pos2(rect.left() + 8., rect.center().y),
-        egui::Align2::LEFT_CENTER,
-        label,
-        egui::FontId::proportional(13.),
-        ink,
-    );
+    let caption =
+        egui::Rect::from_x_y_ranges(rect.left() + 8. ..=rect.right() - 18., rect.y_range());
+    if kit::truncated_line(ui, caption, label, egui::FontId::proportional(13.), ink) {
+        kit::tooltip(ui, &response, label);
+    }
+    if response.has_focus() {
+        kit::focus_ring(ui, rect, 5.);
+    }
     let cx = rect.right() - 10.;
     let cy = rect.center().y;
     let stroke = egui::Stroke::new(
@@ -2233,6 +2099,9 @@ fn group_push_button(
         egui::FontId::proportional(13.),
         text_color,
     );
+    if response.has_focus() {
+        kit::focus_ring(ui, rect.expand(2.), 6.);
+    }
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
     response
 }
@@ -2276,6 +2145,206 @@ fn show_help_popup(response: &egui::Response, help: &str) {
 mod ui_behavior_tests {
     use super::*;
     use egui::{Event, PointerButton, RawInput, pos2};
+
+    fn group_fixture() -> GroupSheet {
+        GroupSheet::new(
+            &json!({
+                "id":"station", "groups":[{"id":"p","name":"Primary","multiplier":0.88}],
+                "resources":[
+                    {"id":"a","name":"Key A","group_id":"p","key_hint":"configured","linked_model_count":2},
+                    {"id":"b","name":"Key B","group_id":"p","key_hint":"configured","linked_model_count":3}
+                ]
+            }),
+            1,
+            true,
+        )
+    }
+
+    #[test]
+    fn linked_deletion_waits_for_a_decision_and_can_be_undone() {
+        let mut sheet = group_fixture();
+        sheet.selection.selected.insert("b".into());
+        assert_eq!(sheet.selected_delete_impact(), (2, 5));
+        sheet.request_remove_selected();
+        sheet.apply(true);
+        assert!(sheet.confirm_delete && !sheet.saving && sheet.queue.is_empty());
+        sheet.answer_delete(DecisionResult::Cancel);
+        assert!(!sheet.dirty() && sheet.rows.iter().all(|r| !r.deleted));
+        sheet.request_remove_selected();
+        sheet.answer_delete(DecisionResult::Confirm);
+        assert!(sheet.dirty() && sheet.rows.iter().all(|r| r.deleted));
+        assert!(sheet.queue.is_empty());
+        sheet.request_remove_selected();
+        assert!(!sheet.confirm_delete && !sheet.dirty());
+        sheet.request_remove_selected();
+        sheet.answer_delete(DecisionResult::Confirm);
+        sheet.apply(true);
+        assert_eq!(sheet.queue.iter().filter(|job| matches!(job, Job::Action("api_key.delete", value) if value["dependency_policy"]=="delete_models")).count(), 2);
+    }
+
+    #[test]
+    fn incomplete_group_apply_never_replays_a_staged_deletion() {
+        let ctx = egui::Context::default();
+        let mut api = Api::new(ctx, "http://127.0.0.1:9".into(), None, None);
+        for pending in [0, 1] {
+            let mut sheet = group_fixture();
+            sheet.request_remove_selected();
+            sheet.answer_delete(DecisionResult::Confirm);
+            sheet.apply(true);
+            sheet.current = Some(41);
+            api.insert_test_reply(41, Ok(json!({"revision": 2})));
+            sheet.poll(&mut api);
+            assert!(sheet.saving && sheet.staged && !sheet.close_after_apply);
+            assert!(matches!(sheet.queue.front(), Some(Job::Apply)));
+            sheet.current = Some(42);
+            api.insert_test_reply(
+                42,
+                Ok(json!({"revision": 3, "applied": false,
+                "status":"partial", "pending_operations":pending})),
+            );
+            sheet.poll(&mut api);
+            assert!(!sheet.saving && !sheet.close_after_apply);
+            assert!(matches!(sheet.status, Some((true, _))));
+            assert_eq!(sheet.can_save(), pending > 0);
+            assert_eq!(sheet.revision, 3);
+            sheet.apply(true);
+            if pending == 0 {
+                assert!(sheet.queue.is_empty() && !sheet.saving);
+            } else {
+                assert_eq!(sheet.queue.len(), 1);
+                assert!(matches!(sheet.queue.front(), Some(Job::Apply)));
+                sheet.current = Some(43);
+                api.insert_test_reply(43, Ok(json!({"revision":4,"applied":true})));
+                sheet.poll(&mut api);
+                assert!(sheet.close_after_apply && !sheet.saving);
+            }
+        }
+    }
+
+    #[test]
+    fn retry_after_rejected_first_edit_uses_the_current_name() {
+        let ctx = egui::Context::default();
+        let mut api = Api::new(ctx, "http://127.0.0.1:9".into(), None, None);
+        let mut sheet = group_fixture();
+        sheet.name_edit = Some(("a".into(), "First".into()));
+        sheet.apply(true);
+        sheet.current = Some(44);
+        api.insert_test_reply(44, Err("rejected".into()));
+        sheet.poll(&mut api);
+        assert!(!sheet.staged && sheet.queue.is_empty());
+        sheet.name_edit = Some(("a".into(), "Corrected".into()));
+        sheet.apply(true);
+        assert!(
+            matches!(sheet.queue.front(), Some(Job::Action("api_key.update", v)) if v["name"] == "Corrected")
+        );
+    }
+
+    #[test]
+    fn switching_keys_drops_revealed_values_and_cancels_copy() {
+        let ctx = egui::Context::default();
+        let mut api = Api::new(ctx.clone(), "http://127.0.0.1:9".into(), None, None);
+        let mut sheet = group_fixture();
+        assert_eq!(sheet.key_text(true), "••••••");
+        let mut field = SecretField::default();
+        field.adopt("fixture".into());
+        sheet.key = Some(KeyAccess {
+            id: "a".into(),
+            field,
+            ..Default::default()
+        });
+        assert_eq!(sheet.key_text(true), "••••••");
+        sheet.access_key(&mut api, false);
+        assert!(sheet.key_text(true) == "fixture");
+        sheet.access_key(&mut api, true);
+        sheet.selection.sync("b");
+        assert_eq!(sheet.key_text(true), "••••••");
+        let output = ctx.run_ui(Default::default(), |ui| sheet.poll_key(ui.ctx(), &mut api));
+        assert!(output.platform_output.commands.is_empty());
+        assert!(sheet.key.is_none());
+        sheet.selection.sync("a");
+        assert_eq!(sheet.key_text(false), "••••••");
+    }
+
+    #[test]
+    fn embedded_group_losing_focus_masks_and_cancels_copy_before_drawing() {
+        let ctx = egui::Context::default();
+        crate::install_style(&ctx);
+        let mut api = Api::new(ctx.clone(), "http://127.0.0.1:9".into(), None, None);
+        let mut sheet = group_fixture();
+        let mut field = SecretField::default();
+        field.adopt("fixture".into());
+        sheet.key = Some(KeyAccess {
+            id: "a".into(),
+            field,
+            reveal: true,
+            copy: true,
+        });
+        let out = ctx.run_ui(
+            RawInput {
+                focused: false,
+                ..Default::default()
+            },
+            |ui| {
+                assert!(!sheet.show(ui.ctx(), &mut api, true));
+            },
+        );
+        assert!(sheet.key.is_none());
+        assert!(
+            !out.platform_output
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(_)))
+        );
+        assert!(!out.shapes.iter().any(
+            |shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == "fixture")
+        ));
+    }
+
+    #[test]
+    fn embedded_group_manager_fits_and_browsing_does_not_request_a_key() {
+        let ctx = egui::Context::default();
+        crate::install_style(&ctx);
+        let mut api = Api::new(ctx.clone(), "http://127.0.0.1:9".into(), None, None);
+        for en in [true, false] {
+            for width in [320., 375., 960.] {
+                let mut sheet = group_fixture();
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 800.));
+                let mut found = false;
+                for _ in 0..3 {
+                    let out = ctx.run_ui(
+                        RawInput {
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            assert!(!sheet.show(ui.ctx(), &mut api, en));
+                        },
+                    );
+                    for shape in out.shapes {
+                        if let egui::Shape::Text(text) = shape.shape {
+                            let label = text.galley.text();
+                            if label == "••••••" {
+                                found = true;
+                            }
+                            if ["Save and Close", "保存并关闭", "••••••", "Key B"].contains(&label)
+                            {
+                                let rect = text.galley.rect.translate(text.pos.to_vec2());
+                                assert!(
+                                    screen
+                                        .intersect(shape.clip_rect)
+                                        .expand(1.)
+                                        .contains_rect(rect),
+                                    "{label} {width}: {rect:?} {:?}",
+                                    shape.clip_rect
+                                );
+                            }
+                        }
+                    }
+                }
+                assert!(found && sheet.key.is_none(), "{en} {width}");
+            }
+        }
+    }
 
     #[test]
     fn relay_help_opens_on_click_instead_of_hover() {

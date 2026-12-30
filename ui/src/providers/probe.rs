@@ -290,69 +290,21 @@ fn paint_probe_button(
     enabled: bool,
     arrow: bool,
 ) -> egui::Response {
-    let tokens = ui.tokens();
-    let font = FontId::proportional(13.);
-    let ink = if enabled {
-        tokens.foreground
-    } else {
-        tokens.muted_foreground
-    };
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, ink);
-    let content = galley.size().x + if busy { 14. } else { 0. } + if arrow { 12. } else { 0. };
-    let width = (content + 24.).max(52.);
-    let sense = if enabled {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 20.), sense);
-    let fill = if !enabled {
-        tokens.muted
-    } else if response.is_pointer_button_down_on() {
-        tokens.control_pressed()
-    } else if response.hovered() {
-        tokens.control_hover()
-    } else {
-        tokens.control()
-    };
-    ui.painter().rect_filled(rect, 6., fill);
-    let start = rect.center().x - content * 0.5;
-    if busy {
-        let phase = ui.input(|input| input.time) as f32 * 5.;
-        let center = egui::pos2(start + 5., rect.center().y);
-        let mut points = Vec::with_capacity(15);
-        for index in 0..=12 {
-            let angle = phase + index as f32 / 12. * std::f32::consts::TAU * 0.75;
-            points.push(center + Vec2::angled(angle) * 4.5);
-        }
-        ui.painter()
-            .add(egui::Shape::line(points, Stroke::new(1.5_f32, ink)));
-        ui.ctx().request_repaint();
-    }
-    let text_left = start + if busy { 14. } else { 0. };
-    ui.painter().galley(
-        egui::pos2(text_left, rect.center().y - galley.size().y * 0.5),
-        galley,
-        ink,
-    );
+    use shadcn_egui::components::button::{Button, ButtonSize, ButtonVariant};
+    use shadcn_egui::icons::lucide;
+    let mut button = Button::new(label)
+        .variant(ButtonVariant::Secondary)
+        .size(ButtonSize::Sm)
+        .enabled(enabled)
+        .icon(if busy {
+            &lucide::LOADER_CIRCLE
+        } else {
+            &lucide::SCAN_LINE
+        });
     if arrow {
-        let tip = egui::pos2(rect.right() - 12., rect.center().y);
-        let stroke = Stroke::new(1.2_f32, if enabled { tokens.foreground } else { ink });
-        ui.painter().line_segment(
-            [tip + Vec2::new(-3.5, -1.5), tip + Vec2::new(0., 2.)],
-            stroke,
-        );
-        ui.painter().line_segment(
-            [tip + Vec2::new(0., 2.), tip + Vec2::new(3.5, -1.5)],
-            stroke,
-        );
+        button = button.icon_end(&lucide::CHEVRON_DOWN);
     }
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
-    if enabled {
-        response.on_hover_cursor(CursorIcon::PointingHand)
-    } else {
-        response
-    }
+    ui.add(button)
 }
 
 pub(super) fn probe_action_button(
@@ -390,14 +342,31 @@ pub(super) fn probe_menu_button(
                     item.push_str(" · ");
                     item.push_str(note);
                 }
-                if ui
-                    .add(
-                        egui::Button::new(RichText::new(item).size(13.))
-                            .frame(false)
-                            .min_size(Vec2::new(ui.available_width(), 24.)),
-                    )
-                    .clicked()
-                {
+                let (rect, response) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 28.), Sense::click());
+                let tokens = ui.tokens();
+                let fill = if response.is_pointer_button_down_on() {
+                    tokens.control_pressed()
+                } else if response.hovered() {
+                    tokens.control_hover()
+                } else {
+                    egui::Color32::TRANSPARENT
+                };
+                ui.painter().rect_filled(rect, 4., fill);
+                let elided = crate::kit::truncated_line(
+                    ui,
+                    rect.shrink2(Vec2::new(8., 0.)),
+                    &item,
+                    FontId::proportional(13.),
+                    tokens.foreground,
+                );
+                response.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &item)
+                });
+                if elided {
+                    crate::kit::tooltip(ui, &response, &item);
+                }
+                if response.clicked() {
                     selected = Some(kind);
                 }
             }

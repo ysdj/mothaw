@@ -37,7 +37,11 @@ impl Editor {
         match reply {
             Err(message) => self.form.save.error = Some(message),
             Ok(_) => {
-                api.notice("已暂存，应用后生效。");
+                api.notice(if api.english() {
+                    "Changes applied."
+                } else {
+                    "更改已生效。"
+                });
                 return true;
             }
         }
@@ -66,7 +70,7 @@ impl Editor {
             ui.horizontal_wrapped(|ui| {
                 if busy {
                     crate::spinner::show(ui);
-                    ui.label(t(english, "正在暂存…", "Staging…"));
+                    ui.label(t(english, "正在保存…", "Saving…"));
                     return;
                 }
                 use shadcn_egui::components::button::{Button, ButtonVariant};
@@ -77,7 +81,7 @@ impl Editor {
                     close = true;
                 }
                 if ui
-                    .add(Button::new(t(english, "暂存并关闭", "Stage and close")))
+                    .add(Button::new(t(english, "保存并关闭", "Save and close")))
                     .clicked()
                 {
                     self.form.save.error = None;

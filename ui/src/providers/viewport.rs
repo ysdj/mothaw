@@ -2,6 +2,10 @@ use crate::theme::ThemeTokens;
 use crate::{SemiboldText, record_child_viewport};
 use eframe::egui::{self, Context, Margin, Ui, Vec2, ViewportClass, ViewportId};
 
+pub(crate) fn web_dialog_bounds(ctx: &Context) -> Vec2 {
+    (ctx.content_rect().size() - Vec2::new(48., 96.)).max(Vec2::splat(64.))
+}
+
 pub(crate) fn web_dialog<T>(
     ctx: &Context,
     id: egui::Id,
@@ -10,7 +14,7 @@ pub(crate) fn web_dialog<T>(
     body: impl FnOnce(&mut Ui) -> T,
 ) -> (T, bool) {
     let tokens = ctx.tokens();
-    let bounds = (ctx.content_rect().size() - Vec2::new(48., 96.)).max(Vec2::splat(64.));
+    let bounds = web_dialog_bounds(ctx);
     let mut close = false;
     let response = egui::Modal::new(id)
         .frame(

@@ -105,6 +105,9 @@ reject_probe=1 expect_failure
 [[ $(<"$app/$exe") == old && $(<"$scratch/stops") == $'71\n82' ]]
 deploy
 [[ $(<"$app/$exe") == new ]]
+for asset in index.html NotoSansSC.ttf OFL.txt; do
+  cmp "ui/assets/$asset" "$app/Contents/Resources/web/$asset"
+done
 action=restore deploy
 [[ $(<"$app/$exe") == old ]]
 echo 'Shell deployment tests passed'

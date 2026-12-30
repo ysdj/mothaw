@@ -161,6 +161,24 @@ impl Nav {
             (Self::Activity, false) => "任务与日志",
         }
     }
+    /// Touch targets carry short captions as well as their full accessible title.
+    fn caption(self, english: bool) -> &'static str {
+        match (self, english) {
+            (Self::General, true) => "General",
+            (Self::General, false) => "常规",
+            (Self::Providers, true) => "Models",
+            (Self::Providers, false) => "模型",
+            (Self::Runtime, true) => "Runtime",
+            (Self::Runtime, false) => "运行时",
+            (Self::External, true) => "Clients",
+            (Self::External, false) => "客户端",
+            (Self::Sync, true) => "Sync",
+            (Self::Sync, false) => "同步",
+            (Self::Activity, true) => "Logs",
+            (Self::Activity, false) => "日志",
+        }
+    }
+
     fn initial_page(self) -> Page {
         match self {
             Self::General => Page::General,
@@ -185,6 +203,70 @@ fn style_picker(ui: &mut egui::Ui) {
         state.bg_stroke = egui::Stroke::new(1_f32, border);
         state.corner_radius = egui::CornerRadius::same(6);
     }
+}
+
+fn service_label(state: &str, port: Option<u64>, en: bool) -> String {
+    match (state, en) {
+        ("running", true) => {
+            port.map_or_else(|| "Running".into(), |p| format!("Running (port {p})"))
+        }
+        ("running", false) => {
+            port.map_or_else(|| "运行中".into(), |p| format!("运行中 (端口 {p})"))
+        }
+        ("starting", true) => "Starting".into(),
+        ("starting", false) => "启动中".into(),
+        ("unhealthy", true) => "Unhealthy".into(),
+        ("unhealthy", false) => "服务异常".into(),
+        ("stopped", true) => "Stopped".into(),
+        ("stopped", false) => "已停止".into(),
+        (_, true) => "Unknown".into(),
+        (_, false) => "未知".into(),
+    }
+}
+
+/// The service state stays visible even while the footer shows a transaction or a pager.
+fn service_status(ui: &mut egui::Ui, api: &Api, compact: bool) {
+    use shadcn_egui::icons::lucide;
+    let service = &api.snapshot["service"];
+    let Some(state) = service["state"].as_str() else {
+        return;
+    };
+    let tokens = ui.tokens();
+    let (icon, ink) = match state {
+        "running" => (&lucide::ACTIVITY, tokens.success()),
+        "starting" => (&lucide::CLOCK, theme::WARNING),
+        "unhealthy" => (&lucide::CIRCLE_ALERT, tokens.destructive),
+        "stopped" => (&lucide::CIRCLE_STOP, theme::WARNING),
+        _ => (&lucide::CIRCLE_HELP, tokens.muted_foreground),
+    };
+    let port = service["port"].as_u64();
+    let full = service_label(state, port, api.english());
+    let label = if compact {
+        service_label(state, None, api.english())
+    } else {
+        full.clone()
+    };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label, medium_font(UI_TIP_FONT_SIZE), ink);
+    let width = galley.size().x + 22.;
+    if width > ui.available_width() {
+        return;
+    }
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 20.), egui::Sense::hover());
+    shadcn_egui::components::icon::paint_icon(
+        ui.painter(),
+        egui::Rect::from_center_size(rect.left_center() + Vec2::new(8., 0.), Vec2::splat(16.)),
+        icon,
+        ink,
+        1.8,
+    );
+    ui.painter().galley(
+        rect.left_center() + Vec2::new(22., -galley.size().y / 2.),
+        galley,
+        ink,
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &full));
 }
 
 fn logout_button(ui: &mut egui::Ui, english: bool) -> egui::Response {
@@ -330,12 +412,17 @@ fn settings_tabs<T: Clone + PartialEq>(
     rows[index].0.clone()
 }
 
-fn icon(ctx: &egui::Context, name: &str, bytes: &[u8]) -> egui::TextureHandle {
-    let rgba = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
-        .expect("embedded icon")
-        .into_rgba8();
+fn sidebar_logo(ctx: &egui::Context) -> egui::TextureHandle {
+    // Match the neutral navigation without altering the app or tray artwork.
+    let rgba = image::load_from_memory_with_format(
+        include_bytes!("../assets/sidebar/YoungRouter.png"),
+        image::ImageFormat::Png,
+    )
+    .expect("embedded icon")
+    .grayscale()
+    .into_rgba8();
     ctx.load_texture(
-        name,
+        "YoungRouter",
         egui::ColorImage::from_rgba_unmultiplied(
             [rgba.width() as usize, rgba.height() as usize],
             &rgba,
@@ -390,13 +477,12 @@ impl YoungApp {
             deep_link::install();
             deep_link::attach_context(cc.egui_ctx.clone());
         }
-        let api = Api::new(cc.egui_ctx.clone(), origin, token, launch);
+        Self::with_api(Api::new(cc.egui_ctx.clone(), origin, token, launch))
+    }
+
+    fn with_api(api: Api) -> Self {
         Self {
-            logo: icon(
-                &cc.egui_ctx,
-                "YoungRouter",
-                include_bytes!("../assets/sidebar/YoungRouter.png"),
-            ),
+            logo: sidebar_logo(api.context()),
             icons: navigation_icons(),
             api,
             nav: Nav::Providers,
@@ -424,49 +510,49 @@ impl YoungApp {
         let en = self.api.english();
         egui::CentralPanel::default().show_inside(root, |ui| {
             ui.vertical_centered(|ui| {
-                ui.add_space(((ui.available_height() - 210.) * 0.5).max(0.));
-                ui.heading(
-                    RichText::new(if en { "Sign in" } else { "登录" })
-                        .size(21.)
-                        .color(ui.tokens().primary),
+                ui.add_space(((ui.available_height() - 48.) * 0.5).max(0.));
+                let invalid = matches!(self.api.message, Some((true, _)));
+                let width = ui.available_width().min(320.);
+                ui.allocate_ui_with_layout(
+                    Vec2::new(width, 36.),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        let r = kit::text_field(
+                            ui,
+                            "login-admin-key",
+                            &mut self.password,
+                            width - 44.,
+                            !self.api.busy,
+                            "",
+                            invalid,
+                            true,
+                        );
+                        r.ctx.accesskit_node_builder(r.id, |node| {
+                            node.set_label(if en { "Password" } else { "密码" });
+                        });
+                        let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let enabled = !self.api.busy && !self.password.is_empty();
+                        let submit = kit::icon_button(
+                            ui,
+                            &shadcn_egui::icons::lucide::ARROW_RIGHT,
+                            if en { "Continue" } else { "继续" },
+                            shadcn_egui::components::button::ButtonSize::Icon,
+                            enabled,
+                            self.api.busy,
+                        );
+                        if enabled && (submit.clicked() || enter) {
+                            self.api.login(std::mem::take(&mut self.password));
+                        }
+                    },
                 );
-                ui.add_space(16.);
-                let width = ui.available_width().min(280.);
-                let r = kit::text_field(
-                    ui,
-                    "login-admin-key",
-                    &mut self.password,
-                    width,
-                    !self.api.busy,
-                    if en { "Admin key" } else { "管理密钥" },
-                    false,
-                    true,
-                );
-                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                ui.add_space(8.);
-                let enabled = !self.api.busy && !self.password.is_empty();
-                let submit = ui.add(
-                    shadcn_egui::components::button::Button::new(if en {
-                        "Sign in"
-                    } else {
-                        "登录"
-                    })
-                    .enabled(enabled),
-                );
-                if enabled && (submit.clicked() || enter) {
-                    self.api.login(std::mem::take(&mut self.password));
-                }
-                if self.api.busy {
-                    crate::spinner::show(ui);
-                }
-                if let Some((bad, msg)) = &self.api.message {
-                    ui.colored_label(
-                        if *bad {
-                            ui.tokens().destructive
+                if invalid {
+                    kit::error_text(
+                        ui,
+                        if en {
+                            "Unable to verify."
                         } else {
-                            SUCCESS
+                            "验证失败。"
                         },
-                        msg,
                     );
                 }
             });
@@ -719,7 +805,7 @@ impl YoungApp {
         let previous_nav = self.nav;
         if compact {
             egui::Panel::top("mobile-navigation")
-                .exact_size(80.)
+                .exact_size(88.)
                 .show_separator_line(false)
                 .frame(
                     egui::Frame::NONE
@@ -729,11 +815,12 @@ impl YoungApp {
                 .show_inside(root, |ui| {
                     ui.horizontal(|ui| {
                         ui.add(egui::Image::new((self.logo.id(), Vec2::splat(20.))));
-                        ui.label(RichText::new(self.nav.title(english)).semibold());
+                        ui.label(RichText::new(self.nav.title(english)).size(15.).semibold());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if logout_button(ui, english).clicked() {
                                 self.api.logout();
                             }
+                            service_status(ui, &self.api, true);
                         });
                     });
                     ui.horizontal(|ui| {
@@ -742,11 +829,11 @@ impl YoungApp {
                         for (nav, icon) in self.icons {
                             if kit::navigation_item(
                                 ui,
-                                Vec2::new(width, 40.),
+                                Vec2::new(width, 46.),
                                 icon,
                                 nav.title(english),
                                 self.nav == nav,
-                                false,
+                                kit::NavLabel::Caption(nav.caption(english)),
                             )
                             .clicked()
                             {
@@ -765,13 +852,13 @@ impl YoungApp {
                     #[cfg(target_os = "macos")]
                     {
                         let titlebar = ui.interact(
-                            egui::Rect::from_min_max(
-                                bar.left_top() + Vec2::new(90., 0.),
-                                bar.right_bottom(),
-                            ),
+                            bar,
                             ui.id().with("window-zoom"),
-                            egui::Sense::click(),
+                            egui::Sense::click_and_drag(),
                         );
+                        if titlebar.drag_started() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                        }
                         if titlebar.double_clicked() {
                             toggle_window_zoom(ctx);
                         }
@@ -789,8 +876,8 @@ impl YoungApp {
                         Vec2::new(ui.available_width(), 20.),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
-                            ui.add_space(16.);
-                            ui.add(egui::Image::new((self.logo.id(), Vec2::splat(20.))));
+                            ui.add_space(if sidebar > 52. { 18. } else { 14. });
+                            ui.add(egui::Image::new((self.logo.id(), Vec2::splat(24.))));
                             if sidebar > 52. {
                                 ui.label(
                                     RichText::new(if english {
@@ -798,7 +885,7 @@ impl YoungApp {
                                     } else {
                                         "漾路由"
                                     })
-                                    .size(SOURCE_LIST_FONT_SIZE)
+                                    .size(PAGE_TITLE_FONT_SIZE)
                                     .semibold(),
                                 );
                             }
@@ -807,7 +894,14 @@ impl YoungApp {
                                     - ui.next_widget_position().x)
                                     .max(0.),
                             );
-                            ui.label(RichText::new(self.nav.title(english)).size(18.).semibold());
+                            ui.label(RichText::new(self.nav.title(english)).size(19.).semibold());
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.add_space(f32::from(kit::PAGE_GUTTER));
+                                    service_status(ui, &self.api, false);
+                                },
+                            );
                         },
                     );
                 });
@@ -825,11 +919,15 @@ impl YoungApp {
                     for (nav, icon) in self.icons {
                         let response = kit::navigation_item(
                             ui,
-                            Vec2::new(ui.available_width(), 36.),
+                            Vec2::new(ui.available_width(), 38.),
                             icon,
                             nav.title(english),
                             self.nav == nav,
-                            sidebar > 52.,
+                            if sidebar > 52. {
+                                kit::NavLabel::Full
+                            } else {
+                                kit::NavLabel::Icon
+                            },
                         );
                         if response.clicked() {
                             self.navigate(nav);
@@ -844,6 +942,9 @@ impl YoungApp {
                     }
                 });
         }
+        if self.nav != Nav::Providers {
+            self.providers.conceal_group_key(&mut self.api);
+        }
         if self.nav != previous_nav {
             // The title and earlier navigation items were painted before the click.
             ctx.request_discard("update navigation title and selection");
@@ -852,29 +953,63 @@ impl YoungApp {
             }
         }
         let mut log_footer = None;
+        let gutter = if compact { 12 } else { kit::PAGE_GUTTER };
+        let logs = self.page == Page::Logs && !self.api.snapshot.is_null();
+        let footer_height = if logs {
+            self.settings
+                .log_footer_height(root.available_width() - 2. * f32::from(gutter))
+        } else {
+            30.
+        };
         egui::Panel::bottom("route-status")
-            .exact_size(30.)
+            .exact_size(footer_height)
             .show_separator_line(false)
             .frame(
                 egui::Frame::NONE
                     .fill(tokens.background)
-                    .inner_margin(egui::Margin::symmetric(
-                        if compact { 12 } else { kit::PAGE_GUTTER },
-                        0,
-                    ))
-                    .stroke(egui::Stroke::new(1_f32, tokens.border)),
+                    .inner_margin(egui::Margin::symmetric(gutter, 0)),
             )
             .show_inside(root, |ui| {
+                let top = ui.max_rect().top() - ui.spacing().item_spacing.y;
+                ui.painter().hline(
+                    ui.max_rect().x_range(),
+                    top,
+                    egui::Stroke::new(kit::hairline(ctx), tokens.border),
+                );
                 ui.spacing_mut().button_padding = Vec2::new(6., 1.);
                 ui.spacing_mut().interact_size.y = 20.;
-                if self.page == Page::Logs && !self.api.snapshot.is_null() {
+                if logs {
                     // Reserve the panel now, then paint the count and pager after
                     // the log body has processed tab clicks and incoming records.
                     log_footer = Some(ui.new_child(egui::UiBuilder::new().id_salt("log-footer")));
                     return;
                 }
-                let rect = ui.max_rect();
+                let mut rect = ui.max_rect();
                 let busy = self.api.committing || self.api.initial_loading();
+                let staged = self.nav == Nav::Providers
+                    && self.api.snapshot["drafts"]["providers_models"]["dirty"] == true;
+                if staged && !busy {
+                    let button = egui::Rect::from_center_size(
+                        rect.right_center() - Vec2::new(60., 0.),
+                        Vec2::new(120., form::INPUT_HEIGHT),
+                    );
+                    let apply = ui.place(
+                        button,
+                        shadcn_egui::components::button::Button::new(if english {
+                            "Apply changes"
+                        } else {
+                            "应用暂存更改"
+                        })
+                        .size(shadcn_egui::components::button::ButtonSize::Sm)
+                        .enabled(!self.api.busy),
+                    );
+                    rect.max.x = button.left() - 8.;
+                    if apply.clicked() {
+                        self.api.commit("providers_models", true);
+                    }
+                }
+                let service = &self.api.snapshot["service"];
+                let idle;
                 let (label, color) = if busy {
                     spinner::paint(
                         ui,
@@ -890,23 +1025,37 @@ impl YoungApp {
                         },
                         tokens.muted_foreground,
                     )
-                } else if let Some((bad, message)) = &self.api.message {
+                } else if let Some((true, message)) = &self.api.message {
+                    (message.as_str(), tokens.destructive)
+                } else if staged {
                     (
-                        message.as_str(),
-                        if *bad { tokens.destructive } else { SUCCESS },
+                        if english {
+                            "Pending provider changes"
+                        } else {
+                            "供应商与模型有待应用的更改"
+                        },
+                        theme::WARNING,
                     )
+                } else if let Some((false, message)) = &self.api.message {
+                    (message.as_str(), SUCCESS)
                 } else {
-                    (
-                        if english { "Ready" } else { "就绪" },
-                        tokens.muted_foreground,
-                    )
+                    idle = match (service["state"].as_str(), service["route_count"].as_u64()) {
+                        (Some("running"), Some(1)) if english => "1 route loaded".into(),
+                        (Some("running"), Some(count)) if english => {
+                            format!("{count} routes loaded")
+                        }
+                        (Some("running"), Some(count)) => format!("已加载 {count} 条路由"),
+                        (state, _) => service_label(state.unwrap_or_default(), None, english),
+                    };
+                    (idle.as_str(), tokens.muted_foreground)
                 };
                 if !busy {
                     use shadcn_egui::icons::lucide;
                     let icon = match &self.api.message {
                         Some((true, _)) => &lucide::CIRCLE_ALERT,
+                        _ if staged => &lucide::CLOCK,
                         Some((false, _)) => &lucide::CIRCLE_CHECK,
-                        None => &lucide::CHECK,
+                        None => &lucide::ROUTE,
                     };
                     shadcn_egui::components::icon::paint_icon(
                         ui.painter(),
@@ -1223,7 +1372,74 @@ mod line_tabs_tests {
 
 #[cfg(test)]
 mod status_navigation_tests {
-    use super::{Page, page_change_clears_message};
+    use super::*;
+
+    #[test]
+    fn compact_navigation_and_draft_feedback_fit_the_window_in_both_languages() {
+        let ctx = egui::Context::default();
+        install_style(&ctx);
+        let mut app = YoungApp::with_api(Api::new(
+            ctx.clone(),
+            "http://127.0.0.1:9".into(),
+            None,
+            None,
+        ));
+        for english in [true, false] {
+            app.api.snapshot = serde_json::json!({
+                "language":if english {"en"} else {"zh-Hans"},
+                "service":{"state":"stopped","port":12390,"route_count":9},
+                "drafts":{"providers_models":{"dirty":true}},
+                "domains":{"providers_models":{"providers":[]}}
+            })
+            .into();
+            for width in [320., 375., 760., 990.] {
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width, 620.));
+                let output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ui| app.app(ui),
+                );
+                let text_rect = |label: &str| {
+                    output
+                        .shapes
+                        .iter()
+                        .find_map(|clipped| match &clipped.shape {
+                            egui::Shape::Text(text) if text.galley.text() == label => {
+                                Some(text.galley.rect.translate(text.pos.to_vec2()))
+                            }
+                            _ => None,
+                        })
+                };
+                let apply = text_rect(if english {
+                    "Apply changes"
+                } else {
+                    "应用暂存更改"
+                })
+                .expect("draft action");
+                assert!(screen.contains_rect(apply), "{width}: {apply:?}");
+                assert!(text_rect(if english { "Ready" } else { "就绪" }).is_none());
+                assert!(
+                    text_rect(&service_label("stopped", None, english)).is_some(),
+                    "{width}: service state"
+                );
+                if width < 760. {
+                    let mut right = 0.;
+                    for (nav, _) in app.icons {
+                        let caption = nav.caption(english);
+                        let rect =
+                            text_rect(caption).unwrap_or_else(|| panic!("missing {caption}"));
+                        assert!(
+                            screen.contains_rect(rect) && rect.left() >= right,
+                            "{width}: {caption} {rect:?}"
+                        );
+                        right = rect.right();
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn switching_provider_workspace_tabs_keeps_its_status_but_other_pages_clear_it() {
@@ -1700,6 +1916,14 @@ fn install_style(ctx: &egui::Context, #[cfg(target_arch = "wasm32")] sc_font: Ve
     theme.metrics.text_sm = 13.0;
     theme.metrics.text_xs = 12.0;
     crate::form::install_theme(&mut theme);
+    theme = theme.variant(
+        kit::SEARCH_INPUT,
+        shadcn_egui::components::input::InputVariant::Default,
+        |recipes, _| {
+            recipes.input.pad_left.set(28.);
+            recipes.input.pad_right.set(28.);
+        },
+    );
     // A select that fits the 24 pt status bar, where the page-size picker
     // of the online-usage pager sits.
     theme = theme.size(
@@ -1763,6 +1987,7 @@ fn install_style(ctx: &egui::Context, #[cfg(target_arch = "wasm32")] sc_font: Ve
             style.visuals.widgets.active.weak_bg_fill = tokens.control_pressed();
             style.visuals.widgets.open.bg_fill = tokens.control_hover();
             style.visuals.widgets.open.weak_bg_fill = tokens.control_hover();
+            style.visuals.hyperlink_color = tokens.primary;
             style.visuals.selection.bg_fill = tokens.selection_fill();
             style.visuals.selection.stroke.color = tokens.foreground;
             style.visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(3);
@@ -2027,20 +2252,11 @@ fn macos_fonts_share_borrowed_data_and_exclude_noto() {
 }
 
 #[test]
-fn install_style_applies_the_shadcn_light_palette() {
+fn install_style_applies_the_same_light_palette_to_shadcn_and_painted_controls() {
     let ctx = egui::Context::default();
     install_style(&ctx);
-    let expected = shadcn_egui::Preset::default().theme();
-    let light = expected.palette_of(egui::Theme::Light);
-
-    assert_eq!(
-        shadcn_egui::Theme::current(&ctx).palette().primary,
-        light.primary
-    );
-    assert_eq!(
-        shadcn_egui::Theme::current(&ctx).palette().foreground,
-        light.foreground
-    );
+    let light = shadcn_egui::Preset::default().theme().light;
+    assert_eq!(*shadcn_egui::Theme::current(&ctx).palette(), light);
     assert_eq!(
         ctx.style_of(egui::Theme::Light).visuals.panel_fill,
         light.background
@@ -2052,28 +2268,35 @@ fn install_style_applies_the_shadcn_light_palette() {
 
     let tokens = ctx.tokens();
     assert_eq!(tokens.background.to_array(), [255, 255, 255, 255]);
-    assert_eq!(tokens.sidebar.to_array(), [250, 250, 250, 255]);
+    for (name, neutral) in [
+        ("sidebar", tokens.sidebar),
+        ("active row", tokens.menu_active()),
+        ("primary", light.primary),
+        ("foreground", light.foreground),
+        ("secondary", light.secondary),
+        ("muted", light.muted),
+        ("accent", light.accent),
+        ("border", light.border),
+        ("input", light.input),
+        ("ring", light.ring),
+    ] {
+        assert_eq!(neutral.r(), neutral.g(), "{name} is neutral");
+        assert_eq!(neutral.g(), neutral.b(), "{name} is neutral");
+    }
     assert_ne!(tokens.sidebar, tokens.background);
     assert_eq!(tokens.selection_fill(), tokens.menu_active());
-    assert_eq!(tokens.menu_active().to_array(), [235, 235, 235, 255]);
     assert_eq!(tokens.menu_hover(), light.accent);
     assert_eq!(tokens.menu_ink(true), light.accent_foreground);
     assert_ne!(tokens.menu_active(), light.primary);
+    assert_eq!(light.primary, shadcn_egui::Palette::light().primary);
     assert!(
-        tokens.menu_active().r() < tokens.menu_hover().r(),
-        "active rows must be more visible than hover feedback"
+        tokens.menu_active().r() > 200,
+        "active rows use a light selection tint"
     );
     assert!(
         tokens.menu_active().r() < tokens.control_hover().r()
             && tokens.control_hover().r() < tokens.control().r(),
-        "selected rows, hovered controls, and resting controls need distinct light tiers"
-    );
-    assert!(
-        tokens.menu_active().r() > 200
-            && tokens.menu_active().g() > 200
-            && tokens.menu_active().b() > 200,
-        "active menu rows use a quiet neutral surface, got {:?}",
-        tokens.menu_active()
+        "selected rows, hovered controls, and resting controls need distinct neutral tiers"
     );
     let style = ctx.style_of(egui::Theme::Light);
     assert_eq!(style.visuals.selection.bg_fill, tokens.menu_active());
@@ -2332,11 +2555,11 @@ pub fn run_native(
         .with_visible(false)
         .with_transparent(true)
         .with_inner_size(if cfg!(target_os = "windows") {
-            [960., 660.]
+            [960., 700.]
         } else if cfg!(target_os = "macos") {
-            [990., 660.]
+            [990., 700.]
         } else {
-            [990., 628.]
+            [990., 668.]
         })
         .with_min_inner_size(if cfg!(target_os = "windows") {
             [900., 560.]

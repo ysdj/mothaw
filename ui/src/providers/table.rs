@@ -10,6 +10,7 @@ pub(super) struct ModelIndex {
     source: Weak<Value>,
     provider: String,
     query: String,
+    media: super::routes::RouteMediaFilter,
     data: Arc<ModelList>,
 }
 
@@ -31,10 +32,15 @@ impl ModelIndex {
         provider: &Value,
         query: &str,
         slots: &[super::projection::KeySlot],
+        media: super::routes::RouteMediaFilter,
     ) -> Arc<ModelList> {
         let source = Arc::downgrade(snapshot);
         let provider_id = text(&provider["id"]);
-        if self.source.ptr_eq(&source) && self.provider == provider_id && self.query == query {
+        if self.source.ptr_eq(&source)
+            && self.provider == provider_id
+            && self.query == query
+            && self.media == media
+        {
             return self.data.clone();
         }
         let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
@@ -44,10 +50,12 @@ impl ModelIndex {
             .map(Vec::as_slice)
             .unwrap_or_default();
         for (index, model) in models.iter().enumerate() {
-            if !super::matches_query(
-                query,
-                &[text(&model["upstream_model"]), text(&model["model_name"])],
-            ) {
+            if !media.includes(model)
+                || !super::matches_query(
+                    query,
+                    &[text(&model["upstream_model"]), text(&model["model_name"])],
+                )
+            {
                 continue;
             }
             let group = super::projection::model_group_id(model, slots);
@@ -76,13 +84,14 @@ impl ModelIndex {
         self.source = source;
         self.provider = provider_id.to_owned();
         self.query = query.to_owned();
+        self.media = media;
         self.data = Arc::new(data);
         self.data.clone()
     }
 }
 
 #[derive(Default)]
-pub(super) struct Selection {
+pub(crate) struct Selection {
     pub selected: BTreeSet<String>,
     active: String,
     anchor: String,
@@ -180,6 +189,25 @@ impl Selection {
         order: &[String],
         salt: impl std::hash::Hash,
     ) -> Option<String> {
+        self.navigate(ui, order, salt, true)
+    }
+
+    pub fn keyboard_single(
+        &mut self,
+        ui: &Ui,
+        order: &[String],
+        salt: impl std::hash::Hash,
+    ) -> Option<String> {
+        self.navigate(ui, order, salt, false)
+    }
+
+    fn navigate(
+        &mut self,
+        ui: &Ui,
+        order: &[String],
+        salt: impl std::hash::Hash,
+        multiple: bool,
+    ) -> Option<String> {
         self.selected.retain(|id| order.contains(id));
         let focus = ui.interact(
             ui.clip_rect(),
@@ -201,14 +229,24 @@ impl Selection {
                 else {
                     return true;
                 };
-                let all =
-                    *key == Key::A && (modifiers.command || modifiers.ctrl) && !modifiers.shift;
+                let all = multiple
+                    && *key == Key::A
+                    && (modifiers.command || modifiers.ctrl)
+                    && !modifiers.shift;
                 if modifiers.alt
                     || !(all || matches!(key, Key::ArrowUp | Key::ArrowDown | Key::Home | Key::End))
                 {
                     return true;
                 }
-                self.key(order, *key, *modifiers);
+                self.key(
+                    order,
+                    *key,
+                    if multiple {
+                        *modifiers
+                    } else {
+                        Modifiers::NONE
+                    },
+                );
                 handled = true;
                 false
             })
@@ -259,11 +297,124 @@ impl Selection {
             response.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
             self.reveal = false;
         }
+        let focus = ui.make_persistent_id(("table-focus", salt));
         if response.clicked() {
-            ui.memory_mut(|mem| mem.request_focus(ui.make_persistent_id(("table-focus", salt))));
-            true
+            ui.memory_mut(|mem| mem.request_focus(focus));
+        }
+        // Only the keyboard target gets a ring; all selected rows keep their tint.
+        if self.active == id && ui.memory(|mem| mem.has_focus(focus)) {
+            crate::kit::focus_ring(ui, response.rect, 3.);
+        }
+        response.clicked()
+    }
+}
+
+/// Keep one height per virtual list, including group headers. On a phone the
+/// upstream and public names share the same column instead of two tiny cells.
+pub(super) struct ModelColumns {
+    width: f32,
+    names: f32,
+    split: Option<f32>,
+}
+
+impl ModelColumns {
+    pub fn new(width: f32, widest_rate: f32, english: bool) -> Self {
+        let min_rate: f32 = if english && width >= 430. { 88. } else { 50. };
+        let rate = min_rate
+            .max(widest_rate.ceil() + 10. + crate::scroll::SCROLLER_STRIP_WIDTH)
+            .min(width * 0.4);
+        let names = width - rate;
+        let split = (width >= 300.).then(|| (names * 0.5 + 8.).round());
+        Self {
+            width,
+            names,
+            split,
+        }
+    }
+
+    pub fn row_height(&self) -> f32 {
+        if self.split.is_some() {
+            crate::kit::TABLE_ROW_HEIGHT
         } else {
-            false
+            42.
+        }
+    }
+
+    pub fn header(&self, ui: &mut Ui, english: bool) {
+        let rate = self.width - self.names;
+        if let Some(first) = self.split {
+            let labels = if english {
+                [
+                    "Upstream model",
+                    "Public model",
+                    if self.width < 430. {
+                        "×"
+                    } else {
+                        "Multiplier"
+                    },
+                ]
+            } else {
+                ["上游模型", "公开模型", "倍率"]
+            };
+            crate::kit::table_header(
+                ui,
+                self.width,
+                labels.into_iter().zip([first, self.names - first, rate]),
+            );
+        } else {
+            let title = if english { "Model" } else { "上游 / 公开" };
+            crate::kit::table_header(ui, self.width, [(title, self.names), ("×", rate)]);
+        }
+    }
+
+    pub fn cells(
+        &self,
+        ui: &Ui,
+        row: &Response,
+        upstream: &str,
+        public: &str,
+        rate: &str,
+        ink: Color32,
+    ) {
+        let rect = row.rect;
+        let end = rect.left() + self.names;
+        if let Some(first) = self.split {
+            let middle = rect.left() + first;
+            cell(ui, row, rect.left() + 16., middle, upstream, ink);
+            cell(ui, row, middle + 8., end, public, ink);
+        } else {
+            let name_rect = Rect::from_x_y_ranges((rect.left() + 10.)..=end - 4., rect.y_range());
+            let (top, bottom) = name_rect.split_top_bottom_at_y(rect.center().y);
+            let mut elided = false;
+            for (line, value, font) in [
+                (top, upstream, crate::medium_font(crate::UI_FONT_SIZE)),
+                (
+                    bottom,
+                    public,
+                    egui::FontId::proportional(crate::UI_TIP_FONT_SIZE),
+                ),
+            ] {
+                elided |= crate::kit::truncated_line(ui, line, value, font, ink);
+            }
+            if elided && row.hover_pos().is_some_and(|p| name_rect.contains(p)) {
+                row.clone()
+                    .on_hover_text_at_pointer(format!("{upstream}\n{public}"));
+            }
+        }
+        if !rate.is_empty() {
+            let right = rect.right() - crate::scroll::SCROLLER_STRIP_WIDTH - 2.;
+            let area = Rect::from_x_y_ranges((end + 6.)..=right, rect.y_range());
+            if crate::kit::aligned_line(
+                ui,
+                area,
+                rate,
+                egui::FontId::proportional(crate::UI_FONT_SIZE),
+                ink,
+                egui::Align::RIGHT,
+            ) && row.hover_pos().is_some_and(|p| area.contains(p))
+            {
+                row.clone().on_hover_text_at_pointer(rate);
+            }
         }
     }
 }
@@ -304,7 +455,7 @@ pub(super) fn cell(ui: &Ui, row: &Response, x: f32, end: f32, value: &str, ink: 
 /// `InputState::modifiers` is the current keyboard state and can already have
 /// dropped Shift by the frame a quick press-click-release lands in. The pointer
 /// event itself carries the modifiers at the moment of the click.
-pub(super) fn click_modifiers(ui: &Ui) -> Modifiers {
+pub(crate) fn click_modifiers(ui: &Ui) -> Modifiers {
     ui.input(|input| {
         input
             .events

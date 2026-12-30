@@ -4,12 +4,35 @@ use eframe::egui::{self, RichText, Vec2};
 use super::probe::{self, ProbeKind};
 use super::routes::protocol_label;
 use super::{
-    Api, INSPECTOR_GAP, NATIVE_GRAY_BUTTON_WIDTH, Providers, Value, json, model_rate,
-    native_checkbox, native_field_label, native_gray_button, native_help_button, native_input,
-    native_picker, projection, rate_text, text,
+    Api, Providers, Value, json, model_rate, native_checkbox, native_field_label,
+    native_gray_button, native_help_button, native_input, native_picker, projection, rate_text,
+    text,
 };
 impl Providers {
     pub(super) fn route_inspector(
+        &mut self,
+        ui: &mut egui::Ui,
+        api: &mut Api,
+        providers: &[Value],
+        provider: &Value,
+        model: &Value,
+        english: bool,
+        from_routes: bool,
+    ) {
+        crate::scroll::PersistentVertical::new()
+            .id_salt((
+                "route-inspector",
+                from_routes,
+                text(&provider["id"]),
+                text(&model["id"]),
+            ))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                self.route_fields(ui, api, providers, provider, model, english, from_routes)
+            });
+    }
+
+    fn route_fields(
         &mut self,
         ui: &mut egui::Ui,
         api: &mut Api,
@@ -106,16 +129,22 @@ impl Providers {
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 ui.spacing_mut().item_spacing.x = 6.;
-                let mut enabled = model["enabled"] != false;
+                let enabled_key = format!("route:{provider_id}:{id}");
+                let mut enabled = self
+                    .enabled_edits
+                    .get(&enabled_key)
+                    .map_or(model["enabled"] != false, |edit| edit.value);
                 let was_enabled = enabled;
                 native_checkbox(
                     ui,
                     &mut enabled,
                     if english { "Enabled" } else { "启用" },
-                    provider_enabled && !controls_busy,
+                    provider_enabled
+                        && !controls_busy
+                        && !self.enabled_edits.contains_key(&enabled_key),
                 );
                 if enabled != was_enabled {
-                    self.pending.push(api.dispatch(
+                    let request = api.dispatch(
                         "providers_models",
                         "model.patch",
                         json!({
@@ -123,7 +152,15 @@ impl Providers {
                             "model_id":id,
                             "changes":{"model_enabled":enabled}
                         }),
-                    ));
+                    );
+                    self.enabled_edits.insert(
+                        enabled_key,
+                        super::EnabledEdit {
+                            request,
+                            value: enabled,
+                            revision: None,
+                        },
+                    );
                 }
                 let can_probe = !controls_busy || probe_view.probing;
                 if serves_generation {
@@ -290,44 +327,12 @@ impl Providers {
         ui.add_space(4.);
 
         if !public_name.is_empty() && !serves_generation {
-            let context_record =
-                &api.snapshot["domains"]["providers_models"]["model_contexts"][public_name];
-            let fallback_window = context_record["context_window"].as_u64();
-            let recommended_window = context_record["recommended_context_window"]
-                .as_u64()
-                .or(fallback_window);
-            let custom_window = providers
-                .iter()
-                .flat_map(|candidate| candidate["models"].as_array().into_iter().flatten())
-                .filter(|candidate| {
-                    text(&candidate["model_name"])
-                        .trim()
-                        .eq_ignore_ascii_case(public_name.trim())
-                })
-                .filter_map(|candidate| candidate["max_input_tokens"].as_u64())
-                .filter(|value| *value > 0)
-                .min();
-            let declared = custom_window.or(fallback_window);
-            let declared_label = match declared {
-                Some(0) => if english {
-                    "Not available"
-                } else {
-                    "不可用"
-                }
-                .to_owned(),
-                Some(tokens) => format_grouped(tokens),
-                None => if english { "None" } else { "无" }.to_owned(),
-            };
-            let recommended_label = match recommended_window {
-                Some(0) => if english {
-                    "Not available"
-                } else {
-                    "不可用"
-                }
-                .to_owned(),
-                Some(tokens) => format_grouped(tokens),
-                None => if english { "None" } else { "无" }.to_owned(),
-            };
+            let (declared_label, recommended_label) = super::routes::context_labels(
+                providers,
+                &api.snapshot["domains"]["providers_models"]["model_contexts"],
+                public_name,
+                english,
+            );
             ui.allocate_ui_with_layout(
                 Vec2::new(ui.available_width(), 24.),
                 egui::Layout::left_to_right(egui::Align::Center),
@@ -342,8 +347,8 @@ impl Providers {
                         label_width,
                         24.,
                     );
-                    ui.label(declared_label);
-                    ui.add_space(7.);
+                    let room = (ui.available_width() - super::NATIVE_GRAY_BUTTON_WIDTH - 32.).max(1.);
+                    crate::kit::value_label(ui, declared_label, room, 24.);
                     if native_gray_button(ui, if english { "Set" } else { "设置" }, true)
                         .on_hover_text(if english {
                             "Change this model's context in the public model's own settings"
@@ -882,7 +887,12 @@ impl Providers {
                         label_width,
                         24.,
                     );
-                    ui.label(protocol_label(text(&surfaces[0]), english));
+                    crate::kit::value_label(
+                        ui,
+                        protocol_label(text(&surfaces[0]), english),
+                        ui.available_width(),
+                        24.,
+                    );
                 },
             );
         } else {
@@ -1022,46 +1032,9 @@ impl Providers {
             ui.add_space(5.);
         }
 
-        let note_row_width = content_width + 2.;
-        ui.allocate_ui_with_layout(
-            Vec2::new(note_row_width, 24.),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                native_field_label(ui, if english { "Note" } else { "备注" }, label_width, 24.);
-                let note = text(&model["note"]);
-                let note_width = (note_row_width
-                    - label_width
-                    - INSPECTOR_GAP
-                    - NATIVE_GRAY_BUTTON_WIDTH
-                    - INSPECTOR_GAP)
-                    .max(40.);
-                if note.trim().is_empty() {
-                    ui.add_sized(
-                        Vec2::new(note_width, 24.),
-                        egui::Label::new(
-                            egui::RichText::new(if english { "Not set" } else { "未填写" })
-                                .color(ui.tokens().muted_foreground),
-                        )
-                        .truncate(),
-                    );
-                } else {
-                    ui.add_sized(
-                        Vec2::new(note_width, 24.),
-                        egui::Label::new(note).truncate(),
-                    );
-                }
-                if native_gray_button(ui, if english { "Edit" } else { "编辑" }, true).clicked() {
-                    self.route_edit.note_open = true;
-                    self.route_edit.note = note.to_owned();
-                    self.route_edit.note_base = note.to_owned();
-                    self.route_edit.error = None;
-                }
-            },
-        );
         if let Some(error) = &self.route_edit.error {
             ui.colored_label(ui.tokens().destructive, error);
         }
-        self.route_edit.show_note(ui.ctx(), api);
     }
 }
 
@@ -1074,7 +1047,8 @@ fn displayed_order_text(follows_multiplier: bool, rate: Option<f64>, manual: &st
 }
 
 fn provider_breadcrumb_link(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
-    let width = super::native_navigation_link_width(ui, label);
+    // Leave room for the separator and upstream name even for a long host.
+    let width = super::native_navigation_link_width(ui, label).min(ui.available_width() * 0.45);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width.max(1.), 24.), egui::Sense::hover());
     super::native_navigation_link(
         ui,

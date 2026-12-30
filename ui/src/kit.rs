@@ -4,7 +4,7 @@ use std::hash::Hash;
 
 use eframe::egui::{self, Color32, Context, FontId, Rect, Response, RichText, Sense, Ui, Vec2};
 use shadcn_egui::components::button::{Button, ButtonSize, ButtonVariant};
-use shadcn_egui::components::input::Input;
+use shadcn_egui::components::input::{Input, InputVariant};
 use shadcn_egui::components::label::description;
 use shadcn_egui::components::select::Select;
 use shadcn_egui::components::separator::Separator;
@@ -35,12 +35,36 @@ pub(crate) struct WorkspaceLayout {
 }
 
 impl WorkspaceLayout {
+    pub const SPLIT_WIDTH: f32 = 660.;
+    // The model table has its own header, scroll area and key picker.
+    const LIST_FLOOR: f32 = 216.;
+
+    /// In a short viewport (landscape or software keyboard), keep the toolbar
+    /// fixed and let the user reach both panes without losing the last rows.
+    pub fn show(ui: &mut Ui, page: &str, contents: impl FnOnce(&mut Ui)) {
+        let height = if ui.available_width() < Self::SPLIT_WIDTH {
+            Self::LIST_FLOOR + PANEL_GAP + 144.
+        } else {
+            Self::LIST_FLOOR
+        };
+        if ui.available_height() >= height {
+            contents(ui);
+            return;
+        }
+        crate::scroll::PersistentVertical::new()
+            .id_salt(("short-workspace", page))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.allocate_ui(Vec2::new(ui.available_width(), height), contents);
+            });
+    }
+
     pub fn new(available: Vec2) -> Self {
-        let stacked = available.x < 660.;
-        let inspector_width = 320.;
-        let list_height = (available.y * 0.48)
-            .max(180.)
-            .min((available.y - 112.).max(120.));
+        let stacked = available.x < Self::SPLIT_WIDTH;
+        // Keep the default desktop at its familiar density, but let long host
+        // names and fields use some of the extra room on a large display.
+        let inspector_width = (available.x * 0.36).round().clamp(320., 400.);
+        let list_height = (available.y * 0.48).max(Self::LIST_FLOOR).min(available.y);
         if stacked {
             Self {
                 list: Vec2::new(available.x, list_height),
@@ -133,6 +157,26 @@ pub(crate) fn action_button(
     ui.add(button)
 }
 
+pub(crate) fn command_button(
+    ui: &mut Ui,
+    label: &str,
+    icon: Option<&Icon>,
+    width: f32,
+    enabled: bool,
+    busy: bool,
+) -> Response {
+    let mut button = Button::new(label)
+        .variant(ButtonVariant::Secondary)
+        .size(ButtonSize::Sm)
+        .enabled(enabled);
+    if busy {
+        button = button.icon(&lucide::LOADER_CIRCLE);
+    } else if let Some(icon) = icon {
+        button = button.icon(icon);
+    }
+    ui.add_sized([width, crate::form::INPUT_HEIGHT], button)
+}
+
 /// A square icon-only shadcn button. `accessible` is its name for assistive
 /// technology; wrap it in [`tooltip`] to show that name on hover.
 pub(crate) fn icon_button(
@@ -177,6 +221,12 @@ pub(crate) fn tooltip(ui: &mut Ui, response: &Response, text: &str) {
     });
 }
 
+pub(crate) enum NavLabel<'a> {
+    Full,
+    Icon,
+    Caption(&'a str),
+}
+
 /// Sidebar and compact top bar share selection, keyboard and hover feedback.
 pub(crate) fn navigation_item(
     ui: &mut Ui,
@@ -184,7 +234,7 @@ pub(crate) fn navigation_item(
     icon: &Icon,
     title: &str,
     selected: bool,
-    show_text: bool,
+    label: NavLabel<'_>,
 ) -> Response {
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let tokens = ui.tokens();
@@ -200,53 +250,58 @@ pub(crate) fn navigation_item(
             },
         );
     }
-    if selected {
+    if selected && matches!(label, NavLabel::Full) {
         selection_marker(ui, rect.shrink(3.));
     }
     if response.has_focus() && !response.hovered() {
-        ui.painter().rect_stroke(
-            rect,
-            corner,
-            egui::Stroke::new(1_f32, tokens.ring),
-            egui::StrokeKind::Inside,
-        );
+        focus_ring(ui, rect, corner);
     }
-    let ink = if selected || response.hovered() {
-        tokens.accent_foreground
-    } else {
-        tokens.foreground
-    };
-    let center = if show_text {
-        rect.left_center() + Vec2::new(20., 0.)
-    } else {
-        rect.center()
+    let ink = tokens.menu_ink(selected || response.hovered());
+    let center = match label {
+        NavLabel::Full => rect.left_center() + Vec2::new(21., 0.),
+        NavLabel::Icon => rect.center(),
+        NavLabel::Caption(_) => rect.center() - Vec2::new(0., 8.),
     };
     shadcn_egui::components::icon::paint_icon(
         ui.painter(),
         Rect::from_center_size(center, Vec2::splat(18.)),
         icon,
         if selected || response.hovered() {
-            ink
+            tokens.primary
         } else {
             tokens.muted_foreground
         },
         Theme::current(ui.ctx()).metrics.icon_stroke,
     );
-    if show_text {
-        let font = if selected {
-            crate::semibold_font(crate::SOURCE_LIST_FONT_SIZE)
-        } else {
-            crate::medium_font(crate::SOURCE_LIST_FONT_SIZE)
-        };
-        ui.painter().with_clip_rect(rect).text(
-            rect.left_center() + Vec2::new(38., 0.),
-            egui::Align2::LEFT_CENTER,
-            title,
-            font,
-            ink,
-        );
-    } else {
-        tooltip(ui, &response, title);
+    match label {
+        NavLabel::Full => {
+            let font = if selected {
+                crate::semibold_font(crate::SOURCE_LIST_FONT_SIZE)
+            } else {
+                crate::medium_font(crate::SOURCE_LIST_FONT_SIZE)
+            };
+            let mut text = rect.shrink2(Vec2::new(6., 0.));
+            text.min.x = rect.left() + 39.;
+            if truncated_line(ui, text, title, font, ink) {
+                tooltip(ui, &response, title);
+            }
+        }
+        NavLabel::Icon => tooltip(ui, &response, title),
+        NavLabel::Caption(caption) => {
+            let size = if rect.width() < 56. { 10. } else { 11.5 };
+            let font = if selected {
+                crate::semibold_font(size)
+            } else {
+                crate::medium_font(size)
+            };
+            ui.painter().with_clip_rect(rect).text(
+                rect.center() + Vec2::new(0., 10.),
+                egui::Align2::CENTER_CENTER,
+                caption,
+                font,
+                ink,
+            );
+        }
     }
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, title)
@@ -277,7 +332,32 @@ pub(crate) fn text_field(
     response
 }
 
-/// Keep the clear affordance in a reserved slot so text and sibling buttons stay put.
+pub(crate) fn value_label(
+    ui: &mut Ui,
+    text: impl Into<egui::WidgetText>,
+    width: f32,
+    height: f32,
+) -> Response {
+    ui.allocate_ui_with_layout(
+        Vec2::new(width, height),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.set_width(width);
+            ui.add(
+                egui::Label::new(text)
+                    .halign(egui::Align::Min)
+                    .selectable(true)
+                    .truncate(),
+            )
+        },
+    )
+    .inner
+}
+
+pub(crate) const SEARCH_INPUT: shadcn_egui::style::AppVariant<InputVariant> =
+    InputVariant::app("filter");
+
+/// Both glyphs occupy padding inside the field; editing can't move the toolbar.
 pub(crate) fn search_field(
     ui: &mut Ui,
     id: impl Hash,
@@ -286,38 +366,51 @@ pub(crate) fn search_field(
     hint: &str,
     en: bool,
 ) -> Response {
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.;
-        let mut response = text_field(
-            ui,
-            id,
-            value,
-            (width - 28.).max(40.),
-            true,
-            hint,
-            false,
-            false,
-        );
-        if value.is_empty() {
-            ui.add_space(24.);
+    let mut response = ui.add(
+        Input::new(value)
+            .id_salt(id)
+            .max_width(width)
+            .variant(SEARCH_INPUT)
+            .hint(hint.to_owned()),
+    );
+    crate::form::edit_menu(ui, &mut response, value, false, false);
+    let rect = response.rect;
+    let tokens = ui.tokens();
+    shadcn_egui::components::icon::paint_icon(
+        ui.painter(),
+        Rect::from_center_size(rect.left_center() + Vec2::new(15., 0.), Vec2::splat(14.)),
+        &lucide::SEARCH,
+        if response.has_focus() {
+            tokens.primary
         } else {
-            let name = if en { "Clear filter" } else { "清除筛选" };
-            let clear = icon_button(ui, &lucide::X, name, ButtonSize::IconXs, true, false);
-            tooltip(ui, &clear, name);
-            if clear.clicked()
-                || ((response.has_focus() || response.lost_focus())
-                    && ui.input_mut(|input| {
-                        input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
-                    }))
-            {
-                value.clear();
-                response.mark_changed();
-                response.request_focus();
-            }
+            tokens.muted_foreground
+        },
+        1.8,
+    );
+    if ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+        response.request_focus();
+    }
+    if !value.is_empty() {
+        let name = if en { "Clear filter" } else { "清除筛选" };
+        let clear = ui.place(
+            Rect::from_center_size(rect.right_center() - Vec2::new(14., 0.), Vec2::splat(24.)),
+            Button::new(name)
+                .icon(&lucide::X)
+                .size(ButtonSize::IconXs)
+                .variant(ButtonVariant::Ghost),
+        );
+        tooltip(ui, &clear, name);
+        if clear.clicked()
+            || ((response.has_focus() || response.lost_focus())
+                && ui
+                    .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)))
+        {
+            value.clear();
+            response.mark_changed();
+            response.request_focus();
         }
-        response
-    })
-    .inner
+    }
+    response
 }
 
 pub(crate) fn select(
@@ -476,6 +569,17 @@ pub(crate) fn dialog_frame(ctx: &Context) -> egui::Frame {
 
 /// Paint once, returning whether the caller needs a full-text tooltip.
 pub(crate) fn truncated_line(ui: &Ui, rect: Rect, text: &str, font: FontId, ink: Color32) -> bool {
+    aligned_line(ui, rect, text, font, ink, egui::Align::LEFT)
+}
+
+pub(crate) fn aligned_line(
+    ui: &Ui,
+    rect: Rect,
+    text: &str,
+    font: FontId,
+    ink: Color32,
+    align: egui::Align,
+) -> bool {
     if rect.width() <= 0. || !ui.is_rect_visible(rect) {
         return false;
     }
@@ -483,8 +587,11 @@ pub(crate) fn truncated_line(ui: &Ui, rect: Rect, text: &str, font: FontId, ink:
     job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width());
     let galley = ui.painter().layout_job(job);
     let elided = galley.elided;
+    let x = align
+        .align_size_within_range(galley.size().x, rect.x_range())
+        .min;
     ui.painter().with_clip_rect(rect).galley(
-        egui::pos2(rect.left(), rect.center().y - galley.size().y / 2.),
+        egui::pos2(x, rect.center().y - galley.size().y / 2.),
         galley,
         ink,
     );
@@ -529,6 +636,13 @@ pub(crate) fn table_header<'a>(
     let tokens = ui.tokens();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, TABLE_HEADER_HEIGHT), Sense::hover());
     let stroke = egui::Stroke::new(hairline(ui.ctx()), tokens.border);
+    let corners = egui::CornerRadius {
+        nw: 6,
+        ne: 6,
+        ..Default::default()
+    };
+    ui.painter()
+        .rect_filled(rect, corners, tokens.table_heading());
     let mut x = rect.left();
     for (label, column_width) in columns {
         let cell = Rect::from_min_size(
@@ -559,10 +673,38 @@ pub(crate) fn table_header<'a>(
     rect
 }
 
+pub(crate) fn focus_ring(ui: &Ui, rect: Rect, radius: f32) {
+    ui.painter().rect_stroke(
+        rect,
+        radius,
+        egui::Stroke::new(1.5_f32, ui.tokens().primary),
+        egui::StrokeKind::Inside,
+    );
+}
+
 fn selection_marker(ui: &Ui, rect: Rect) {
     let marker =
         Rect::from_center_size(rect.left_center() + Vec2::new(1.5, 0.), Vec2::new(3., 16.));
     ui.painter().rect_filled(marker, 1.5, ui.tokens().primary);
+}
+
+/// A non-selectable heading shared by related key and model groups.
+pub(crate) fn group_row(ui: &mut Ui, label: &str, height: f32) {
+    let (rect, group) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
+    row_background(ui, &group, false, true);
+    group.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label));
+    let mut text = rect.shrink2(Vec2::new(8., 0.));
+    text.max.x = rect.right() - crate::scroll::SCROLLER_STRIP_WIDTH;
+    if truncated_line(
+        ui,
+        text,
+        label,
+        crate::semibold_font(CAPTION_SIZE),
+        ui.tokens().secondary_foreground,
+    ) {
+        tooltip(ui, &group, label);
+    }
 }
 
 pub(crate) fn row_background(ui: &Ui, response: &Response, selected: bool, group: bool) {
@@ -589,12 +731,15 @@ pub(crate) fn row_background(ui: &Ui, response: &Response, selected: bool, group
     if selected {
         selection_marker(ui, rect);
     }
-    if !group {
+    if !group && !selected {
         ui.painter().hline(
             rect.x_range(),
             rect.bottom() - 0.5,
-            egui::Stroke::new(hairline(ui.ctx()), tokens.border),
+            egui::Stroke::new(hairline(ui.ctx()), tokens.row_rule()),
         );
+    }
+    if response.has_focus() && !response.hovered() {
+        focus_ring(ui, rect, 3.);
     }
 }
 
@@ -624,6 +769,34 @@ mod tests {
         assert!(output.shapes[text_index + 1..].iter().all(|shape| {
             !matches!(&shape.shape, egui::Shape::Rect(rect) if rect.fill.a() == 255 && rect.rect.contains(text_rect.center()))
         }), "field background must not cover its text");
+    }
+
+    #[test]
+    fn clear_filter_click_reaches_the_button_inside_the_field() {
+        let ctx = Context::default();
+        crate::install_style(&ctx);
+        let mut value = String::from("active filter");
+        let mut target = egui::Pos2::ZERO;
+        for pass in 0..3 {
+            let mut input = egui::RawInput::default();
+            if pass > 0 {
+                input.events.push(egui::Event::PointerMoved(target));
+                input.events.push(egui::Event::PointerButton {
+                    pos: target,
+                    button: egui::PointerButton::Primary,
+                    pressed: pass == 1,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let _ = ctx.run_ui(input, |ui| {
+                let r = search_field(ui, "click-clear", &mut value, 200., "Filter", true);
+                target = r.rect.right_center() - Vec2::new(14., 0.);
+                if pass == 2 {
+                    assert!(r.changed() && r.has_focus());
+                }
+            });
+        }
+        assert!(value.is_empty());
     }
 
     #[test]

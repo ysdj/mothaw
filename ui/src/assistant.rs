@@ -1815,7 +1815,7 @@ impl Assistant {
         }
     }
 
-    /// The pane's fixed band above the scroll view: the client's one-line
+    /// The pane's fixed band above the scroll view: the client's short
     /// hint. The tab names the client, so the band does not repeat it.
     pub(crate) fn header(&self, ui: &mut Ui, api: &Api, client: &str) {
         let en = api.english();
@@ -1827,14 +1827,16 @@ impl Assistant {
             })
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(client_hint(client, en))
-                            .size(12.)
-                            .color(ui.tokens().muted_foreground),
-                    )
-                    .truncate(),
+                let hint = egui::Label::new(
+                    RichText::new(client_hint(client, en))
+                        .size(12.)
+                        .color(ui.tokens().muted_foreground),
                 );
+                ui.add(if ui.available_width() < 560. {
+                    hint.wrap()
+                } else {
+                    hint.truncate()
+                });
             });
     }
 
@@ -2238,28 +2240,35 @@ impl Assistant {
                 .layout(egui::Layout::top_down(egui::Align::LEFT)),
         );
         copy_ui.spacing_mut().item_spacing.y = 1.;
-        copy_ui.add(egui::Label::new(
-            RichText::new(row["name"].as_str().unwrap_or_default()).size(13.),
-        ));
+        copy_ui.add(
+            egui::Label::new(RichText::new(row["name"].as_str().unwrap_or_default()).size(13.))
+                .truncate(),
+        );
         let path = row["display_path"].as_str().unwrap_or_default();
-        let reveal_label = file_row_action_label(
-            if en {
-                "Reveal in Finder"
-            } else {
-                "在 Finder 中显示"
-            },
-            path,
-        );
-        let link = crate::providers::native_plain_link(
-            &mut copy_ui,
-            ("assistant-file-path", path),
-            path,
-            &reveal_label,
-            true,
-            12.,
-        );
-        if link.clicked() {
-            reveal_path(Path::new(row["path"].as_str().unwrap_or_default()));
+        if cfg!(target_arch = "wasm32") {
+            copy_ui.add(
+                egui::Label::new(RichText::new(path).size(12.).color(muted))
+                    .selectable(true)
+                    .truncate(),
+            );
+        } else {
+            let action = match (cfg!(target_os = "macos"), en) {
+                (true, true) => "Reveal in Finder",
+                (true, false) => "在 Finder 中显示",
+                (false, true) => "Show in folder",
+                (false, false) => "在文件夹中显示",
+            };
+            let link = crate::providers::native_plain_link(
+                &mut copy_ui,
+                ("assistant-file-path", path),
+                path,
+                &file_row_action_label(action, path),
+                true,
+                12.,
+            );
+            if link.clicked() {
+                reveal_path(Path::new(row["path"].as_str().unwrap_or_default()));
+            }
         }
         if let Some(note) = note {
             ui.painter().text(

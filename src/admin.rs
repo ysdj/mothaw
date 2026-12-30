@@ -757,6 +757,9 @@ pub async fn ui_js(State(app): State<Shared>, headers: HeaderMap) -> Response {
 pub async fn ui_wasm(State(app): State<Shared>, headers: HeaderMap) -> Response {
     ui_asset(app, headers, "young_router_ui_bg.wasm", "application/wasm").await
 }
+pub async fn ui_font(State(app): State<Shared>, headers: HeaderMap) -> Response {
+    ui_asset(app, headers, "NotoSansSC.ttf", "font/ttf").await
+}
 pub async fn ipc_not_found() -> Response {
     ipc_route_not_found()
 }

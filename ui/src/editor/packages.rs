@@ -152,7 +152,7 @@ fn warning(ui: &mut egui::Ui, text: &str) {
         .corner_radius(4.)
         .inner_margin(egui::Margin::symmetric(7, 5))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(13.).color(WARNING));
+            ui.add(egui::Label::new(RichText::new(text).size(13.).color(WARNING)).wrap());
         });
 }
 
@@ -186,9 +186,17 @@ struct SectionList<'a> {
 impl SectionList<'_> {
     fn show(&mut self, ui: &mut egui::Ui) -> bool {
         let mut changed_file = false;
-        ui.horizontal_top(|ui| {
+        let compact = ui.available_width() < SECTION_BREAKPOINT;
+        let layout = if compact {
+            egui::Layout::top_down(egui::Align::Min)
+        } else {
+            egui::Layout::left_to_right(egui::Align::Min)
+        };
+        ui.with_layout(layout, |ui| {
             ui.spacing_mut().item_spacing.x = 6.;
-            ui.add_space(8.);
+            if !compact {
+                ui.add_space(8.);
+            }
             ui.add_sized(
                 [128., 26.],
                 egui::Label::new(localized(self.english, "Sections", "配置项"))
@@ -198,12 +206,15 @@ impl SectionList<'_> {
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 6.;
                 ui.spacing_mut().interact_size.y = 22.;
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.;
-                    ui.label(
-                        RichText::new(self.summary)
-                            .size(13.)
-                            .color(ui.tokens().muted_foreground),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(self.summary)
+                                .size(13.)
+                                .color(ui.tokens().muted_foreground),
+                        )
+                        .wrap(),
                     );
                     if self.change_file
                         && crate::providers::native_compact_button_busy(
@@ -545,7 +556,7 @@ impl Packages {
         let mut cancel = false;
         let mut confirm = false;
         egui::Modal::new(egui::Id::new("package-import-confirm")).show(ui.ctx(), |ui| {
-            ui.set_max_width(420.);
+            ui.set_max_width((ui.ctx().content_rect().width() - 48.).clamp(120., 420.));
             ui.label(
                 egui::RichText::new(localized(en, "Import", "导入"))
                     .size(crate::UI_FONT_SIZE)
@@ -554,7 +565,7 @@ impl Packages {
             ui.add_space(8.);
             ui.label(message);
             ui.add_space(12.);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 let cancel_label = localized(en, "Cancel", "取消");
                 if crate::providers::native_compact_button(
                     ui,
@@ -802,6 +813,7 @@ impl Packages {
 /// The pane's rhythm: sibling blocks of one pane sit this far apart, while the
 /// rows inside one field stay tight.
 const BLOCK_GAP: f32 = 14.;
+const SECTION_BREAKPOINT: f32 = 580.;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ImportView {
@@ -842,9 +854,11 @@ fn field(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
 }
 
 fn action_row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 6.;
-        ui.add_space(142.);
+        if ui.available_width() >= SECTION_BREAKPOINT {
+            ui.add_space(142.);
+        }
         add(ui);
     });
 }
@@ -852,7 +866,9 @@ fn action_row(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
 fn help_slot(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui)) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.;
-        ui.add_space(142.);
+        if ui.available_width() >= SECTION_BREAKPOINT {
+            ui.add_space(142.);
+        }
         add(ui);
     });
 }
@@ -922,18 +938,18 @@ fn import_intro(
                     ui.add_space(6.);
                 }
                 let choose = localized(en, "Choose file…", "选择文件…");
-                let choose_width = action_button_width(ui, choose) + 16.;
+                let choose_width = action_button_width(ui, choose) + 26.;
                 let reserved = choose_width + 6.;
                 let width = (ui.available_width() - reserved).max(60.);
                 file_value_box(ui, localized(en, "No file selected", "未选择文件"), width);
                 ui.add_space(6.);
-                if crate::providers::native_compact_button_busy(
+                if crate::kit::command_button(
                     ui,
                     choose,
+                    Some(&shadcn_egui::icons::lucide::FOLDER_OPEN),
                     choose_width,
                     choose_enabled,
                     pending,
-                    13.,
                 )
                 .clicked()
                     && !pending
@@ -964,6 +980,41 @@ mod tests {
             selected: [true; 7],
             replaces_draft: [false; 7],
             staged,
+        }
+    }
+
+    #[test]
+    fn review_and_export_actions_fit_the_phone_without_losing_warnings() {
+        let ctx = egui::Context::default();
+        crate::install_style(&ctx);
+        let mut api = Api::new(ctx.clone(), "http://127.0.0.1:9".into(), None, None);
+        for language in ["en", "zh-Hans"] {
+            api.snapshot = serde_json::json!({"language":language}).into();
+            for width in [296., 351., 640.] {
+                let mut packages = Packages::default();
+                for page in 0..3 {
+                    if page == 1 {
+                        packages.preview = Some(preview(None));
+                    }
+                    let _ = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(width, 800.),
+                            )),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            packages.show(ui, &mut api, false, page == 2);
+                            assert!(
+                                ui.min_rect().right() <= width + 1.,
+                                "{language} {page} {width}: {:?}",
+                                ui.min_rect()
+                            );
+                        },
+                    );
+                }
+            }
         }
     }
 

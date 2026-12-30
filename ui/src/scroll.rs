@@ -33,14 +33,18 @@ pub(crate) struct PersistentVertical {
 impl PersistentVertical {
     pub(crate) fn new() -> Self {
         Self {
-            area: egui::ScrollArea::vertical().scroll_source(egui::scroll_area::ScrollSource {
-                scroll_bar: true,
-                // AppKit's NSScrollView does not pan its content on a mouse
-                // drag; the original never enables such a gesture either.
-                drag: false,
-                mouse_wheel: true,
-            }),
+            area: egui::ScrollArea::vertical(),
             timeline_axes: false,
+        }
+    }
+
+    fn source(ui: &Ui) -> egui::scroll_area::ScrollSource {
+        egui::scroll_area::ScrollSource {
+            scroll_bar: true,
+            // Preserve AppKit mouse selection. On the web the canvas owns
+            // touch gestures, so it must pan the list itself on touch devices.
+            drag: cfg!(target_arch = "wasm32") && ui.input(|i| i.has_touch_screen()),
+            mouse_wheel: true,
         }
     }
 
@@ -52,11 +56,6 @@ impl PersistentVertical {
     pub(crate) fn both() -> Self {
         Self {
             area: egui::ScrollArea::both()
-                .scroll_source(egui::scroll_area::ScrollSource {
-                    scroll_bar: true,
-                    drag: false,
-                    mouse_wheel: true,
-                })
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden),
             timeline_axes: true,
         }
@@ -95,7 +94,10 @@ impl PersistentVertical {
         ui: &mut Ui,
         add_contents: impl FnOnce(&mut Ui) -> R,
     ) -> egui::scroll_area::ScrollAreaOutput<R> {
-        let output = self.area.show(ui, add_contents);
+        let output = self
+            .area
+            .scroll_source(Self::source(ui))
+            .show(ui, add_contents);
         Self::finish(ui, self.timeline_axes, output)
     }
 
@@ -104,7 +106,10 @@ impl PersistentVertical {
         ui: &mut Ui,
         add_contents: impl FnMut(&mut Ui, Rect) -> R,
     ) -> egui::scroll_area::ScrollAreaOutput<R> {
-        let output = self.area.show_viewport(ui, add_contents);
+        let output = self
+            .area
+            .scroll_source(Self::source(ui))
+            .show_viewport(ui, add_contents);
         Self::finish(ui, self.timeline_axes, output)
     }
 
@@ -135,9 +140,12 @@ impl PersistentVertical {
         total_rows: usize,
         add_contents: impl FnOnce(&mut Ui, std::ops::Range<usize>) -> R,
     ) -> egui::scroll_area::ScrollAreaOutput<R> {
-        let output = self
-            .area
-            .show_rows(ui, row_height, total_rows, add_contents);
+        let output = self.area.scroll_source(Self::source(ui)).show_rows(
+            ui,
+            row_height,
+            total_rows,
+            add_contents,
+        );
         Self::finish(ui, self.timeline_axes, output)
     }
 }

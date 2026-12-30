@@ -24,6 +24,48 @@ struct CachedLog {
     grouped: Option<GroupedTrace>,
 }
 
+/// Both log explorers have a short index and a scrollable detail pane. Keep
+/// both on screen when possible; in landscape let the whole pair scroll too.
+fn log_workspace(
+    ui: &mut egui::Ui,
+    id: &str,
+    contents: impl FnOnce(&mut egui::Ui, kit::WorkspaceLayout),
+) {
+    let stacked = ui.available_width() < kit::WorkspaceLayout::SPLIT_WIDTH;
+    let min_height = if stacked { 158. + 6. + 350. } else { 320. };
+    let height = ui.available_height().max(min_height);
+    let draw = |ui: &mut egui::Ui| {
+        let width = ui.available_width();
+        let list_height = (height * 0.3).clamp(158., 224.);
+        let list_width = (width * 0.31).clamp(252., 360.);
+        let panes = if stacked {
+            kit::WorkspaceLayout {
+                list: egui::vec2(width, list_height),
+                inspector: egui::vec2(width, height - list_height - 6.),
+                stacked,
+            }
+        } else {
+            kit::WorkspaceLayout {
+                list: egui::vec2(list_width, height),
+                inspector: egui::vec2(width - list_width - 6., height),
+                stacked,
+            }
+        };
+        ui.allocate_ui_with_layout(egui::vec2(width, height), panes.layout(), |ui| {
+            ui.spacing_mut().item_spacing = egui::Vec2::splat(6.);
+            contents(ui, panes);
+        });
+    };
+    if ui.available_height() < min_height {
+        crate::scroll::PersistentVertical::new()
+            .id_salt(("short-log-workspace", id))
+            .auto_shrink([false, false])
+            .show(ui, draw);
+    } else {
+        draw(ui);
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Settings {
     original: Value,
@@ -313,7 +355,7 @@ pub(crate) fn decision_buttons(
     ui: &mut egui::Ui,
     cancel: &str,
     confirm: &str,
-    primary_blue: bool,
+    primary_action: bool,
 ) -> DecisionResult {
     let spacing = 8.;
     let width = ((ui.available_width() - spacing) * 0.5).max(68.);
@@ -334,7 +376,7 @@ pub(crate) fn decision_buttons(
             {
                 result = DecisionResult::Cancel;
             }
-            let kind = if primary_blue {
+            let kind = if primary_action {
                 crate::providers::NativeButtonKind::Primary
             } else {
                 crate::providers::NativeButtonKind::Destructive
@@ -2150,17 +2192,13 @@ impl Settings {
                                     } else {
                                         "触发一次同步"
                                     };
-                                    if crate::providers::native_action_button(
+                                    if crate::kit::command_button(
                                         ui,
                                         label,
-                                        egui::Vec2::new(
-                                            crate::providers::native_tight_button_width(ui, label)
-                                                .max(122.),
-                                            20.,
-                                        ),
+                                        Some(&shadcn_egui::icons::lucide::REFRESH_CW),
+                                        (crate::providers::native_tight_button_width(ui, label) + 26.).max(122.),
                                         self.draft["enabled"] == true && !saving,
                                         syncing,
-                                        crate::providers::NativeButtonKind::Secondary,
                                     )
                                     .clicked()
                                         && self.webdav_sync_pending.is_none()
@@ -2297,13 +2335,12 @@ impl Settings {
                                         };
                                         let button_width =
                                             (crate::providers::native_tight_button_width(ui, label)
-                                                + 16.)
+                                                + 26.)
                                             .max(92.);
                                         let text_width =
                                             (ui.available_width() - button_width - 6.).max(80.);
-                                        ui.add_sized(
-                                            [text_width, 26.],
-                                            egui::Label::new(
+                                        crate::kit::value_label(
+                                            ui,
                                                 RichText::new(
                                                     dav["remote_name"]
                                                         .as_str()
@@ -2311,21 +2348,20 @@ impl Settings {
                                                 )
                                                 .size(13.)
                                                 .color(ui.tokens().muted_foreground),
-                                            )
-                                            .selectable(true)
-                                            .truncate(),
+                                            text_width,
+                                            crate::form::INPUT_HEIGHT,
                                         );
                                         let testing = self
                                             .pending
                                             .as_ref()
                                             .is_some_and(|(_, probe)| *probe);
-                                        if crate::providers::native_action_button(
+                                        if crate::kit::command_button(
                                             ui,
                                             label,
-                                            egui::Vec2::new(button_width, 20.),
+                                            Some(&shadcn_egui::icons::lucide::PLUG),
+                                            button_width,
                                             !saving && (self.pending.is_none() || testing),
                                             testing,
-                                            crate::providers::NativeButtonKind::Secondary,
                                         )
                                         .clicked()
                                             && self.pending.is_none()
@@ -2576,6 +2612,13 @@ impl Settings {
     }
 
     pub fn logs(&mut self, ui: &mut egui::Ui, api: &mut Api) {
+        self.log_body(ui, api);
+        // Keep the selected record's viewport alive even during regrouping or
+        // a poll that temporarily has no rows. Skipping one frame closes it.
+        self.log_detail_window(ui.ctx(), api.english());
+    }
+
+    fn log_body(&mut self, ui: &mut egui::Ui, api: &mut Api) {
         let en = api.english();
         const TABS: [(&str, &str, &str); 7] = [
             ("requests", "Requests", "请求"),
@@ -2821,11 +2864,13 @@ impl Settings {
             // Reserve the height of the online usage selectors on every filtered tab.
             let toolbar = egui::vec2(ui.available_width(), 32.);
             let layout = egui::Layout::left_to_right(egui::Align::Center);
-            ui.allocate_ui_with_layout(toolbar, layout, |ui| {
+            let stacked = matches!(current_tab, "online-usage" | "recovery") && toolbar.x < 520.;
+            let filter = |ui: &mut egui::Ui, draft: &mut String| {
                 ui.set_min_height(toolbar.y);
                 ui.spacing_mut().item_spacing.x = 6.;
                 ui.label(if en { "Filter" } else { "筛选" });
                 let action_reserve = match current_tab {
+                    _ if stacked => 0.,
                     // Measured from the button's label instead of a fixed
                     // number: the English label is nearly twice the Chinese one.
                     "recovery" => {
@@ -2843,10 +2888,10 @@ impl Settings {
                 // window too narrow for the actions keeps the 50 pt floor
                 // the original macOS row declares.
                 let filter_width = (ui.available_width() - action_reserve).max(50.);
-                let response = kit::search_field(
+                kit::search_field(
                     ui,
                     "logs-filter",
-                    &mut self.filter,
+                    draft,
                     filter_width,
                     if en {
                         "Filter current tab"
@@ -2854,8 +2899,20 @@ impl Settings {
                         "筛选当前标签"
                     },
                     en,
-                );
-                if response.changed() {
+                )
+                .changed()
+            };
+            let mut changed = stacked
+                && ui
+                    .allocate_ui_with_layout(toolbar, layout, |ui| filter(ui, &mut self.filter))
+                    .inner;
+            ui.allocate_ui_with_layout(toolbar, layout, |ui| {
+                ui.set_min_height(toolbar.y);
+                ui.spacing_mut().item_spacing.x = 6.;
+                if !stacked {
+                    changed = filter(ui, &mut self.filter);
+                }
+                if changed {
                     self.log_filter_queued = true;
                     self.log_filter_changed_at = Some(now);
                     ui.ctx()
@@ -2883,7 +2940,11 @@ impl Settings {
                         "online-usage-range",
                         &mut selected,
                         &range_labels,
-                        120.,
+                        if stacked {
+                            ((toolbar.x - 36.) * 0.44).min(160.)
+                        } else {
+                            120.
+                        },
                         controls_enabled,
                         shadcn_egui::components::select::SelectSize::Default,
                     ) {
@@ -2967,7 +3028,11 @@ impl Settings {
                         "online-usage-source",
                         &mut selected,
                         &source_labels,
-                        176.,
+                        if stacked {
+                            (ui.available_width() - 30.).max(40.)
+                        } else {
+                            176.
+                        },
                         picker_enabled,
                         shadcn_egui::components::select::SelectSize::Default,
                     ) {
@@ -3229,7 +3294,6 @@ impl Settings {
         }
         if current_tab == "scheduled-tasks" {
             self.scheduled_tasks_log(ui, &log, en);
-            self.log_detail_window(ui.ctx(), en);
             return;
         }
         if current_tab == "route-trace" {
@@ -3251,7 +3315,6 @@ impl Settings {
             };
             let requests = self.route_trace_scroll.requests_for_frame(requests, now);
             self.route_trace_log(ui, &requests, en);
-            self.log_detail_window(ui.ctx(), en);
             return;
         }
         let needle = self.filter.trim().to_lowercase();
@@ -3309,7 +3372,6 @@ impl Settings {
                 "当前视图没有匹配的日志条目。".to_owned()
             };
             log_empty_surface(ui, &text, busy);
-            self.log_detail_window(ui.ctx(), en);
             return;
         }
         let rows = log["records"]
@@ -3332,17 +3394,43 @@ impl Settings {
                 },
                 false,
             );
-            self.log_detail_window(ui.ctx(), en);
             return;
         }
         let tab_key = TABS[self.tab].0;
         let signature = (tab_key, en, ui.available_width().to_bits());
-        let resized = self.log_layout_signature != Some(signature);
-        if resized || self.log_cells.is_none() {
-            let columns = log_columns(tab_key, en, rows);
-            if resized || columns.len() != self.log_layout_columns.len() {
-                self.log_layout_columns = fit_log_columns(ui, columns, rows, en);
-                self.log_layout_signature = Some(signature);
+        let declared = log_columns(tab_key, en, rows);
+        // A new snapshot drops the cell cache. Columns the reader dragged out
+        // keep their width across polls, so a layout that is still in force
+        // only widens the columns whose new cells it would otherwise cut and
+        // never narrows one because the newest rows are short; a tab change, a
+        // resize or a new column fits the table afresh.
+        if self.log_layout_signature != Some(signature)
+            || declared.len() != self.log_layout_columns.len()
+        {
+            self.log_layout_columns = fit_log_columns(ui, declared, rows, en);
+            self.log_layout_signature = Some(signature);
+        } else if self.log_cells.is_none() {
+            let detail_base = declared
+                .iter()
+                .find(|column| column.2.starts_with("detail"))
+                .map(|column| column.1);
+            let fitted = fit_log_columns(ui, declared, rows, en);
+            let available = (ui.available_width() - 2.).max(0.);
+            let mut others = 0.;
+            for (current, (_, width, _)) in self.log_layout_columns.iter_mut().zip(&fitted) {
+                if !current.2.starts_with("detail") {
+                    current.1 = current.1.max(*width);
+                    others += current.1;
+                }
+            }
+            // The detail column keeps taking the room the others leave.
+            if let (Some(detail), Some(base)) = (
+                self.log_layout_columns
+                    .iter_mut()
+                    .find(|column| column.2.starts_with("detail")),
+                detail_base,
+            ) {
+                detail.1 = (available - others).max(base);
             }
         }
         let mut cells = self
@@ -3542,12 +3630,19 @@ impl Settings {
         });
         cells.evict_cache();
         self.log_cells = Some(cells);
-        self.log_detail_window(ui.ctx(), en);
     }
 
     /// Draws the Logs page contribution to the window's single bottom status
     /// strip. The caller keeps the enclosing strip; this method owns its text
     /// and the online-usage pager so every log tab reports through one bar.
+    pub fn log_footer_height(&self, width: f32) -> f32 {
+        if self.tab == 5 && width < kit::WorkspaceLayout::SPLIT_WIDTH {
+            60.
+        } else {
+            30.
+        }
+    }
+
     pub fn log_status_bar(&mut self, ui: &mut egui::Ui, api: &mut Api) {
         let en = api.english();
         let tab = match self.tab {
@@ -3593,161 +3688,156 @@ impl Settings {
             format!("{line_count} 行")
         };
 
-        let controls = if tab == "online-usage" {
-            let page = log["page"].as_u64().unwrap_or(1).max(1);
-            let page_count = log["page_count"].as_u64().unwrap_or(1).max(page);
-            let page_rows = log["page_rows"].as_u64().unwrap_or(300).max(1);
-            let remaining = log["remaining"].as_u64().unwrap_or(0);
-            let busy = self.online_usage_pending_source.is_some()
-                || self.online_usage_pending_action.is_some()
-                || self.logs_control_pending.is_some()
-                || self.logs_id.is_some();
-            let next_busy = matches!(
-                self.online_usage_pending_action,
-                Some("logs.next_page" | "logs.load_more")
-            );
-            Some((page, page_count, page_rows, remaining, busy, next_busy))
-        } else {
-            None
+        let ink = ui.tokens().muted_foreground;
+        let row = egui::Layout::left_to_right(egui::Align::Center);
+        let width = ui.available_width();
+        let status_label = |ui: &mut egui::Ui, width: f32| {
+            kit::value_label(ui, RichText::new(&status).size(12.).color(ink), width, 26.);
         };
-        let tokens = ui.tokens();
-
-        ui.horizontal_centered(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.;
-            if !status.is_empty() {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(status)
-                            .size(12.)
-                            .color(tokens.muted_foreground),
-                    )
-                    .truncate(),
-                );
+        if tab != "online-usage" {
+            ui.horizontal_centered(|ui| status_label(ui, width));
+            return;
+        }
+        let page = log["page"].as_u64().unwrap_or(1).max(1);
+        let page_count = log["page_count"].as_u64().unwrap_or(1).max(page);
+        let page_rows = log["page_rows"].as_u64().unwrap_or(300).max(1);
+        let remaining = log["remaining"].as_u64().unwrap_or(0);
+        let pending = self.online_usage_pending_action;
+        // An ordinary background poll can be superseded by a page change.
+        let enabled = self.online_usage_pending_source.is_none()
+            && pending.is_none()
+            && self.logs_control_pending.is_none();
+        let stacked = self.log_footer_height(width) > 30.;
+        let sizes = [50_u64, 100, 200, 300, 500, 1000];
+        let labels = sizes.map(|n| {
+            if en {
+                format!("{n} per page")
+            } else {
+                format!("每页 {n} 条")
             }
-            if let Some((page, page_count, page_rows, remaining, busy, next_busy)) = controls {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let page_sizes = [50_u64, 100, 200, 300, 500, 1000];
-                    let page_labels: Vec<String> = page_sizes
-                        .iter()
-                        .map(|rows| {
-                            if en {
-                                format!("{rows} per page")
-                            } else {
-                                format!("每页 {rows} 条")
-                            }
-                        })
-                        .collect();
-                    let page_label_refs: Vec<&str> =
-                        page_labels.iter().map(String::as_str).collect();
-                    let mut selected_rows = page_sizes
-                        .iter()
-                        .position(|rows| *rows == page_rows)
-                        .unwrap_or(1);
-                    if crate::kit::select(
-                        ui,
-                        "online-usage-page-rows",
-                        &mut selected_rows,
-                        &page_label_refs,
-                        108.,
-                        !busy,
-                        crate::STATUS_SELECT_SIZE,
-                    ) {
-                        let rows = page_sizes[selected_rows];
-                        self.control_logs(
-                            api,
-                            "online-usage",
-                            "logs.set_page_rows",
-                            json!({"rows_per_page": rows}),
-                        );
-                    }
-                    if logs_busy_button(
-                        ui,
-                        if en { "Last" } else { "末页" },
-                        egui::vec2(44., 20.),
-                        false,
-                        !busy && page < page_count,
-                        false,
-                    ) {
-                        self.control_logs(api, "online-usage", "logs.last_page", json!({}));
-                    }
-                    let next_label = if en { "Next" } else { "下一页" };
-                    if logs_busy_button(
-                        ui,
-                        next_label,
-                        egui::vec2(44., 20.),
-                        next_busy,
-                        !busy && remaining > 0,
-                        true,
-                    ) {
-                        self.control_logs(api, "online-usage", "logs.next_page", json!({}));
-                    }
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("/ {page_count}"))
-                                .size(12.)
-                                .color(tokens.muted_foreground),
-                        )
-                        .truncate(),
-                    );
-                    let page_response = native_text_field(
+        });
+        let mut selected = sizes
+            .iter()
+            .position(|size| *size == page_rows)
+            .unwrap_or(3);
+        let summary = |ui: &mut egui::Ui| {
+            ui.spacing_mut().item_spacing.x = 6.;
+            status_label(ui, (ui.available_width() - 128.).max(0.));
+            if kit::select(
+                ui,
+                "online-usage-page-rows",
+                &mut selected,
+                &labels.each_ref().map(String::as_str),
+                122.,
+                enabled,
+                crate::STATUS_SELECT_SIZE,
+            ) {
+                Some((
+                    "logs.set_page_rows",
+                    json!({"rows_per_page":sizes[selected]}),
+                ))
+            } else {
+                None
+            }
+        };
+        let mut pager = |ui: &mut egui::Ui| {
+            use shadcn_egui::icons::lucide;
+            ui.spacing_mut().item_spacing.x = 4.;
+            let mut change = None;
+            let mut jump = None;
+            let total = format!("/ {page_count}");
+            let total_width = ui
+                .painter()
+                .layout_no_wrap(total.clone(), egui::FontId::proportional(12.), ink)
+                .size()
+                .x
+                .min((ui.available_width() - 176.).max(18.));
+            // Reserve the four 24 pt navigation buttons and five gaps.
+            ui.add_space(((ui.available_width() - 116. - 56. - total_width) * 0.5).max(0.));
+            for (action, label, icon, available) in [
+                (
+                    "logs.first_page",
+                    if en { "First page" } else { "首页" },
+                    &lucide::CHEVRONS_LEFT,
+                    page > 1,
+                ),
+                (
+                    "logs.previous_page",
+                    if en { "Previous page" } else { "上一页" },
+                    &lucide::CHEVRON_LEFT,
+                    page > 1,
+                ),
+                (
+                    "logs.next_page",
+                    if en { "Next page" } else { "下一页" },
+                    &lucide::CHEVRON_RIGHT,
+                    remaining > 0,
+                ),
+                (
+                    "logs.last_page",
+                    if en { "Last page" } else { "末页" },
+                    &lucide::CHEVRONS_RIGHT,
+                    page < page_count,
+                ),
+            ] {
+                if action == "logs.next_page" {
+                    let field = native_text_field(
                         ui,
                         "online-usage-page",
                         &mut self.online_usage_page_draft,
-                        58.,
-                        !busy && page_count > 1,
+                        56.,
+                        enabled && page_count > 1,
                         "",
                     );
-                    if page_response.lost_focus() {
+                    kit::tooltip(ui, &field, if en { "Go to page" } else { "跳转到页码" });
+                    if field.lost_focus() && enabled {
                         let target = self
                             .online_usage_page_draft
                             .trim()
                             .parse::<f64>()
                             .ok()
-                            .filter(|value| value.is_finite() && *value >= 1.)
-                            .map(|value| (value.round() as u64).clamp(1, page_count));
-                        self.online_usage_page_draft = target.unwrap_or(page).to_string();
-                        if let Some(target) = target
-                            && target != page
-                        {
-                            self.control_logs(
-                                api,
-                                "online-usage",
-                                "logs.goto_page",
-                                json!({"page":target}),
-                            );
+                            .filter(|v| v.is_finite() && *v >= 1.)
+                            .map(|v| (v.round() as u64).clamp(1, page_count))
+                            .unwrap_or(page);
+                        self.online_usage_page_draft = target.to_string();
+                        if target != page {
+                            jump = Some(("logs.goto_page", json!({"page":target})));
                         }
                     }
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(if en { "Page" } else { "页码" })
-                                .size(12.)
-                                .color(tokens.muted_foreground),
-                        )
-                        .truncate(),
+                    kit::value_label(
+                        ui,
+                        RichText::new(&total).size(12.).color(ink),
+                        total_width + 1.,
+                        24.,
                     );
-                    if logs_busy_button(
-                        ui,
-                        if en { "Prev" } else { "上一页" },
-                        egui::vec2(44., 20.),
-                        false,
-                        !busy && page > 1,
-                        false,
-                    ) {
-                        self.control_logs(api, "online-usage", "logs.previous_page", json!({}));
-                    }
-                    if logs_busy_button(
-                        ui,
-                        if en { "First" } else { "首页" },
-                        egui::vec2(44., 20.),
-                        false,
-                        !busy && page > 1,
-                        false,
-                    ) {
-                        self.control_logs(api, "online-usage", "logs.first_page", json!({}));
-                    }
-                });
+                }
+                let busy = pending == Some(action)
+                    || (action == "logs.next_page" && pending == Some("logs.load_more"));
+                if kit::busy_tool_button(ui, icon, label, enabled && available, busy).clicked() {
+                    change = Some((action, json!({})));
+                }
             }
-        });
+            change.or(jump)
+        };
+        let change = if stacked {
+            ui.spacing_mut().item_spacing.y = 0.;
+            let size = egui::vec2(width, 30.);
+            let rows = ui.allocate_ui_with_layout(size, row, summary).inner;
+            let nav = ui.allocate_ui_with_layout(size, row, pager).inner;
+            rows.or(nav)
+        } else {
+            ui.horizontal_centered(|ui| {
+                let rows = ui
+                    .allocate_ui_with_layout(egui::vec2(width - 270., 30.), row, summary)
+                    .inner;
+                let nav = pager(ui);
+                rows.or(nav)
+            })
+            .inner
+        };
+        if let Some((action, payload)) = change {
+            self.control_logs(api, "online-usage", action, payload);
+        }
     }
 
     fn route_trace_log(&mut self, ui: &mut egui::Ui, requests: &[RouteTraceRequest], en: bool) {
@@ -3777,15 +3867,10 @@ impl Settings {
         }
         let selected_index = self.log_selected.unwrap_or(0);
         self.log_selected = Some(selected_index);
-        let height = ui.available_height().max(280.);
-        let workspace_width = ui.available_width();
-        let sidebar_width = (workspace_width * 0.31).clamp(252., 360.);
-        let detail_width = (workspace_width - sidebar_width - 6.).max(240.);
         let tokens = ui.tokens();
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.;
+        log_workspace(ui, "route-trace", |ui, panes| {
             ui.allocate_ui_with_layout(
-                egui::vec2(sidebar_width, height),
+                panes.list,
                 egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
                     egui::Frame::NONE
@@ -3797,7 +3882,7 @@ impl Settings {
                             ui.spacing_mut().item_spacing.y = 0.;
                             let sidebar = crate::scroll::PersistentVertical::new()
                                 .id_salt("route-trace-sidebar")
-                                .max_height(height - 2.)
+                                .max_height(panes.list.y - 2.)
                                 .auto_shrink([false, false])
                                 .show_rows(ui, 72., requests.len(), |ui, visible| {
                                     for index in visible {
@@ -3867,20 +3952,34 @@ impl Settings {
                                         // the route and the outcome follow, each
                                         // on one line that ends in an ellipsis
                                         // where it does not fit.
-                                        clip.text(
-                                            rect.left_top() + egui::vec2(12., 9.),
-                                            egui::Align2::LEFT_TOP,
+                                        let clock = single_line_galley(
+                                            ui,
+                                            time,
+                                            11.,
+                                            muted,
+                                            inset.width() * 0.48,
+                                        );
+                                        let clock_pos = egui::pos2(
+                                            inset.right() - clock.size().x,
+                                            inset.top() + 10.,
+                                        );
+                                        clip.galley(clock_pos, clock, muted);
+                                        let name = egui::Rect::from_min_max(
+                                            inset.left_top() + egui::vec2(0., 7.),
+                                            egui::pos2(clock_pos.x - 6., inset.top() + 27.),
+                                        );
+                                        if kit::truncated_line(
+                                            ui,
+                                            name,
                                             model,
                                             crate::medium_font(13.),
                                             ink,
-                                        );
-                                        clip.text(
-                                            rect.right_top() + egui::vec2(-12., 10.),
-                                            egui::Align2::RIGHT_TOP,
-                                            time,
-                                            egui::FontId::proportional(11.),
-                                            muted,
-                                        );
+                                        ) {
+                                            kit::tooltip(ui, &response, model);
+                                        }
+                                        if response.has_focus() {
+                                            kit::focus_ring(ui, rect, 2.);
+                                        }
                                         let route = single_line_galley(
                                             ui,
                                             summary,
@@ -3937,10 +4036,9 @@ impl Settings {
                         });
                 },
             );
-            ui.add_space(6.);
             let request = &requests[selected_index];
             ui.allocate_ui_with_layout(
-                egui::vec2(detail_width, height),
+                panes.inspector,
                 egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
                     egui::Frame::NONE
@@ -3950,7 +4048,7 @@ impl Settings {
                         .show(ui, |ui| {
                             ui.set_min_size(ui.available_size());
                             ui.visuals_mut().clip_rect_margin = 0.;
-                            use shadcn_egui::components::label::{Label, description};
+                            use shadcn_egui::components::label::Label;
                             let model = if request.model.is_empty() {
                                 if en { "N/A" } else { "不适用" }
                             } else {
@@ -3971,86 +4069,31 @@ impl Settings {
                                     bottom: 14,
                                 })
                                 .show(ui, |ui| {
+                                    let original_label = if en { "Original Log Record" } else { "日志原文" };
+                                    let small = ui.available_width() < 430.;
                                     ui.horizontal(|ui| {
-                                        ui.vertical(|ui| {
-                                            ui.spacing_mut().item_spacing.y = 2.;
-                                            ui.label(
-                                                RichText::new(model).size(15.).semibold(),
-                                            );
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 6.;
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(time)
-                                                            .size(12.)
-                                                            .color(tokens.muted_foreground),
-                                                    )
-                                                    .truncate(),
-                                                );
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new("·")
-                                                            .size(12.)
-                                                            .color(tokens.muted_foreground),
-                                                    ),
-                                                );
-                                                let (dot, _) = ui.allocate_exact_size(
-                                                    egui::vec2(8., 12.),
-                                                    egui::Sense::hover(),
-                                                );
-                                                ui.painter().circle_filled(
-                                                    dot.center(),
-                                                    3.,
-                                                    trace_state_color(
-                                                        tokens,
-                                                        &request.outcome,
-                                                    ),
-                                                );
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(trace_outcome_label(
-                                                            &request.outcome,
-                                                            en,
-                                                        ))
-                                                        .size(12.)
-                                                        .color(tokens.muted_foreground),
-                                                    )
-                                                    .truncate(),
-                                                );
-                                            });
+                                        let button_space = if small { 32. } else if en { 184. } else { 124. };
+                                        let name_width = (ui.available_width() - button_space - ui.spacing().item_spacing.x).max(0.);
+                                        kit::value_label(ui, RichText::new(model).size(15.).semibold(), name_width, 26.);
+                                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                            let icon = &shadcn_egui::icons::lucide::FILE_TEXT;
+                                            let original = if small {
+                                                kit::tool_button(ui, icon, original_label, true)
+                                            } else {
+                                                ui.add(shadcn_egui::components::button::Button::new(original_label)
+                                                    .icon(icon)
+                                                    .variant(shadcn_egui::components::button::ButtonVariant::Outline)
+                                                    .size(shadcn_egui::components::button::ButtonSize::Sm))
+                                            };
+                                            if original.clicked() { self.show_log_detail(Value::Array(request.rows.clone()), 0); }
                                         });
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                let original_label = if en {
-                                                    "Original Log Record"
-                                                } else {
-                                                    "日志原文"
-                                                };
-                                                if ui
-                                                    .add(
-                                                        shadcn_egui::components::button::Button::new(
-                                                            original_label,
-                                                        )
-                                                        .icon(
-                                                            &shadcn_egui::icons::lucide::FILE_TEXT,
-                                                        )
-                                                        .variant(
-                                                            shadcn_egui::components::button::ButtonVariant::Outline,
-                                                        )
-                                                        .size(
-                                                            shadcn_egui::components::button::ButtonSize::Sm,
-                                                        ),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    self.show_log_detail(
-                                                        Value::Array(request.rows.clone()),
-                                                        0,
-                                                    );
-                                                }
-                                            },
-                                        );
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.;
+                                        ui.add(egui::Label::new(RichText::new(time).size(12.).color(tokens.muted_foreground)).truncate());
+                                        let (dot, _) = ui.allocate_exact_size(egui::vec2(8., 12.), egui::Sense::hover());
+                                        ui.painter().circle_filled(dot.center(), 3., trace_state_color(tokens, &request.outcome));
+                                        ui.add(egui::Label::new(RichText::new(trace_outcome_label(&request.outcome, en)).size(12.).color(tokens.muted_foreground)).truncate());
                                     });
                                 });
                             ui.add(shadcn_egui::components::separator::Separator::new());
@@ -4087,25 +4130,17 @@ impl Settings {
                                             },
                                         );
                                     });
-                                    description(
-                                        ui,
-                                        if request.route_summary.is_empty() {
-                                            if en {
-                                                "No upstream route"
-                                            } else {
-                                                "未选择上游路由"
-                                            }
-                                        } else {
-                                            request.route_summary.as_str()
-                                        },
-                                    );
+                                    let summary = if request.route_summary.is_empty() {
+                                        if en { "No upstream route" } else { "未选择上游路由" }
+                                    } else { request.route_summary.as_str() };
+                                    ui.add(egui::Label::new(RichText::new(summary).size(12.).color(tokens.muted_foreground)).truncate().selectable(true));
                                 });
                             ui.add(shadcn_egui::components::separator::Separator::new());
                             // The timeline: one step per route attempt, in a
                             // scroller of its own that never scrolls sideways.
                             let timeline = crate::scroll::PersistentVertical::new()
                                 .id_salt("route-trace-timeline")
-                                .max_height(ui.available_height().max(120.))
+                                .max_height(ui.available_height().max(1.))
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
                                     egui::Frame::NONE
@@ -4216,14 +4251,10 @@ impl Settings {
         }
         let selected_index = self.log_selected.unwrap_or(0);
         self.log_selected = Some(selected_index);
-        let height = ui.available_height().max(260.);
         let now_ms = web_time::SystemTime::now()
             .duration_since(web_time::UNIX_EPOCH)
             .map(|time| time.as_millis() as i64)
             .unwrap_or_default();
-        let workspace_width = ui.available_width();
-        let sidebar_width = (workspace_width * 0.31).clamp(252., 360.);
-        let detail_width = (workspace_width - sidebar_width - 6.).max(240.);
         let selected_record = &records[selected_index];
         let history = selected_record["history"]
             .as_array()
@@ -4236,10 +4267,9 @@ impl Settings {
             self.log_run_selected = None;
         }
         let tokens = ui.tokens();
-        ui.horizontal_top(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.;
+        log_workspace(ui, "scheduled-tasks", |ui, panes| {
             ui.allocate_ui_with_layout(
-                egui::vec2(sidebar_width, height),
+                panes.list,
                 egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
                     egui::Frame::NONE
@@ -4251,7 +4281,7 @@ impl Settings {
                             ui.spacing_mut().item_spacing.y = 0.;
                             crate::scroll::PersistentVertical::new()
                                 .id_salt("scheduled-task-sidebar")
-                                .max_height(height - 2.)
+                                .max_height(panes.list.y - 2.)
                                 .auto_shrink([false, false])
                                 .show_rows(ui, 52., records.len(), |ui, visible| {
                                     for index in visible {
@@ -4327,7 +4357,7 @@ impl Settings {
             );
             let record = &records[selected_index];
             ui.allocate_ui_with_layout(
-                egui::vec2(detail_width, height),
+                panes.inspector,
                 egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
                     egui::Frame::NONE
@@ -4387,8 +4417,13 @@ impl Settings {
                                                 }),
                                         ),
                                     ];
-                                    let fact_width = ((ui.available_width() - 16.) / 3.).max(60.);
-                                    ui.horizontal(|ui| {
+                                    let narrow = ui.available_width() < 360.;
+                                    let fact_width = if narrow {
+                                        ui.available_width()
+                                    } else {
+                                        (ui.available_width() - 16.) / 3.
+                                    };
+                                    ui.horizontal_wrapped(|ui| {
                                         ui.spacing_mut().item_spacing.x = 8.;
                                         for (index, (label, value)) in facts.into_iter().enumerate()
                                         {
@@ -4396,6 +4431,7 @@ impl Settings {
                                                 egui::vec2(fact_width, 36.),
                                                 egui::Layout::top_down(egui::Align::LEFT),
                                                 |ui| {
+                                                    ui.set_width(fact_width);
                                                     ui.add(
                                                         egui::Label::new(
                                                             RichText::new(label)
@@ -4469,73 +4505,90 @@ impl Settings {
                                     .any(|key| run[*key].is_number())
                             });
                             let content_width = ui.available_width();
-                            let inner_width = (content_width - 48.).max(180.);
+                            let inner_width = (content_width - 48.).max(0.);
                             let gap = 8.;
-                            let unit = ((inner_width - gap * 3.) / 6.2).max(1.);
-                            let time_width = unit * 1.5;
-                            let result_width = unit;
-                            let first_x = 24.;
+                            let time_width = 106.;
+                            let result_width = if en { 80. } else { 58. };
+                            let counts_width = if !show_counts {
+                                0.
+                            } else if en {
+                                208.
+                            } else {
+                                130.
+                            };
+                            let compact = inner_width
+                                < 2. * time_width + result_width + 3. * gap + counts_width;
+                            let first_x = if compact { 14. } else { 24. };
                             let second_x = first_x + time_width + gap;
                             let result_x = second_x + time_width + gap;
                             let counts_x = result_x + result_width + gap;
-                            let (header, _) = ui.allocate_exact_size(
-                                egui::vec2(content_width, 30.),
-                                egui::Sense::hover(),
-                            );
-                            ui.painter().rect_filled(header, 0., tokens.background);
-                            ui.painter().hline(
-                                header.x_range(),
-                                header.top(),
-                                egui::Stroke::new(1.0_f32, tokens.border),
-                            );
-                            ui.painter().hline(
-                                header.x_range(),
-                                header.bottom(),
-                                egui::Stroke::new(1.0_f32, tokens.border),
-                            );
-                            let header_ink = tokens.muted_foreground;
-                            let header_font = egui::FontId::proportional(12.);
-                            ui.painter().text(
-                                header.left_center() + egui::vec2(first_x, 0.),
-                                egui::Align2::LEFT_CENTER,
-                                if en { "Started" } else { "开始时间" },
-                                header_font.clone(),
-                                header_ink,
-                            );
-                            ui.painter().text(
-                                header.left_center() + egui::vec2(second_x, 0.),
-                                egui::Align2::LEFT_CENTER,
-                                if en { "Finished" } else { "结束时间" },
-                                header_font.clone(),
-                                header_ink,
-                            );
-                            ui.painter().text(
-                                header.left_center() + egui::vec2(result_x, 0.),
-                                egui::Align2::LEFT_CENTER,
-                                if en { "Result" } else { "结果" },
-                                header_font.clone(),
-                                header_ink,
-                            );
-                            if show_counts {
+                            if !compact {
+                                let (header, _) = ui.allocate_exact_size(
+                                    egui::vec2(content_width, 30.),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().rect_filled(header, 0., tokens.background);
+                                ui.painter().hline(
+                                    header.x_range(),
+                                    header.top(),
+                                    egui::Stroke::new(1.0_f32, tokens.border),
+                                );
+                                ui.painter().hline(
+                                    header.x_range(),
+                                    header.bottom(),
+                                    egui::Stroke::new(1.0_f32, tokens.border),
+                                );
+                                let header_ink = tokens.muted_foreground;
+                                let header_font = egui::FontId::proportional(12.);
                                 ui.painter().text(
-                                    header.left_center() + egui::vec2(counts_x, 0.),
+                                    header.left_center() + egui::vec2(first_x, 0.),
                                     egui::Align2::LEFT_CENTER,
-                                    if en { "Counts" } else { "处理统计" },
-                                    header_font,
+                                    if en { "Started" } else { "开始时间" },
+                                    header_font.clone(),
                                     header_ink,
                                 );
+                                ui.painter().text(
+                                    header.left_center() + egui::vec2(second_x, 0.),
+                                    egui::Align2::LEFT_CENTER,
+                                    if en { "Finished" } else { "结束时间" },
+                                    header_font.clone(),
+                                    header_ink,
+                                );
+                                ui.painter().text(
+                                    header.left_center() + egui::vec2(result_x, 0.),
+                                    egui::Align2::LEFT_CENTER,
+                                    if en { "Result" } else { "结果" },
+                                    header_font.clone(),
+                                    header_ink,
+                                );
+                                if show_counts {
+                                    ui.painter().text(
+                                        header.left_center() + egui::vec2(counts_x, 0.),
+                                        egui::Align2::LEFT_CENTER,
+                                        if en { "Counts" } else { "处理统计" },
+                                        header_font,
+                                        header_ink,
+                                    );
+                                }
                             }
+                            let row_height = if !compact {
+                                31.
+                            } else if show_counts {
+                                86.
+                            } else {
+                                68.
+                            };
                             ui.spacing_mut().item_spacing.y = 0.;
                             crate::scroll::PersistentVertical::new()
                                 .id_salt("scheduled-task-history")
-                                .max_height((height - 150.).max(120.))
+                                .max_height(ui.available_height().max(1.))
                                 .auto_shrink([false, false])
-                                .show_rows(ui, 31., history.len(), |ui, visible| {
+                                .show_rows(ui, row_height, history.len(), |ui, visible| {
                                     for run_index in visible {
                                         let run = &history[run_index];
                                         let selected_run = self.log_run_selected == Some(run_index);
                                         let (rect, response) = ui.allocate_exact_size(
-                                            egui::vec2(ui.available_width(), 31.),
+                                            egui::vec2(ui.available_width(), row_height),
                                             egui::Sense::click(),
                                         );
                                         if selected_run {
@@ -4574,21 +4627,6 @@ impl Settings {
                                         } else {
                                             tokens.foreground
                                         };
-                                        let font = egui::FontId::proportional(13.);
-                                        ui.painter().text(
-                                            rect.left_center() + egui::vec2(first_x, 0.),
-                                            egui::Align2::LEFT_CENTER,
-                                            started,
-                                            font.clone(),
-                                            ink,
-                                        );
-                                        ui.painter().text(
-                                            rect.left_center() + egui::vec2(second_x, 0.),
-                                            egui::Align2::LEFT_CENTER,
-                                            finished,
-                                            font.clone(),
-                                            ink,
-                                        );
                                         let outcome_ink = if selected_run {
                                             tokens.menu_ink(true)
                                         } else if run["outcome"] == "failed" {
@@ -4600,13 +4638,60 @@ impl Settings {
                                         } else {
                                             ink
                                         };
-                                        ui.painter().text(
-                                            rect.left_center() + egui::vec2(result_x, 0.),
-                                            egui::Align2::LEFT_CENTER,
-                                            outcome,
-                                            font.clone(),
-                                            outcome_ink,
-                                        );
+                                        let cell =
+                                            |x: f32, y: f32, width: f32, text: &str, color| {
+                                                let line = egui::Rect::from_min_size(
+                                                    rect.left_top() + egui::vec2(x, y - 10.),
+                                                    egui::vec2(width, 20.),
+                                                );
+                                                kit::truncated_line(
+                                                    ui,
+                                                    line,
+                                                    text,
+                                                    egui::FontId::proportional(if compact {
+                                                        12.
+                                                    } else {
+                                                        13.
+                                                    }),
+                                                    color,
+                                                )
+                                            };
+                                        let full = rect.width() - 2. * first_x;
+                                        if compact {
+                                            cell(first_x, 15., full, outcome, outcome_ink);
+                                            let from = if en { "Started" } else { "开始" };
+                                            let to = if en { "Finished" } else { "结束" };
+                                            cell(
+                                                first_x,
+                                                34.,
+                                                full,
+                                                &format!("{from}   {started}"),
+                                                ink,
+                                            );
+                                            cell(
+                                                first_x,
+                                                52.,
+                                                full,
+                                                &format!("{to}   {finished}"),
+                                                ink,
+                                            );
+                                        } else {
+                                            cell(first_x, 15.5, time_width, &started, ink);
+                                            cell(second_x, 15.5, time_width, &finished, ink);
+                                            cell(
+                                                result_x,
+                                                15.5,
+                                                result_width,
+                                                outcome,
+                                                outcome_ink,
+                                            );
+                                        }
+                                        let mut hint = if en {
+                                            "Double-click to view the original record"
+                                        } else {
+                                            "双击查看原始记录"
+                                        }
+                                        .to_owned();
                                         if show_counts {
                                             let counts = ["succeeded", "failed", "skipped"]
                                                 .into_iter()
@@ -4635,22 +4720,35 @@ impl Settings {
                                                 })
                                                 .collect::<Vec<_>>()
                                                 .join(" · ");
-                                            ui.painter()
-                                                .with_clip_rect(egui::Rect::from_min_max(
-                                                    egui::pos2(rect.left() + counts_x, rect.top()),
-                                                    egui::pos2(rect.right() - 16., rect.bottom()),
-                                                ))
-                                                .text(
-                                                    rect.left_center() + egui::vec2(counts_x, 0.),
-                                                    egui::Align2::LEFT_CENTER,
-                                                    counts,
-                                                    font,
-                                                    if selected_run {
-                                                        tokens.menu_ink(true)
-                                                    } else {
-                                                        tokens.muted_foreground
-                                                    },
-                                                );
+                                            let (x, y, width) = if compact {
+                                                (first_x, 70., full)
+                                            } else {
+                                                (counts_x, 15.5, inner_width + first_x - counts_x)
+                                            };
+                                            if cell(
+                                                x,
+                                                y,
+                                                width,
+                                                &counts,
+                                                if selected_run {
+                                                    ink
+                                                } else {
+                                                    tokens.muted_foreground
+                                                },
+                                            ) {
+                                                hint = format!("{counts}\n{hint}");
+                                            }
+                                        }
+                                        response.widget_info(|| {
+                                            egui::WidgetInfo::selected(
+                                                egui::WidgetType::SelectableLabel,
+                                                true,
+                                                selected_run,
+                                                format!("{started} – {finished} · {outcome}"),
+                                            )
+                                        });
+                                        if response.has_focus() {
+                                            kit::focus_ring(ui, rect, 2.);
                                         }
                                         if response.clicked() {
                                             self.log_run_selected = Some(run_index);
@@ -4694,11 +4792,7 @@ impl Settings {
                                                 0,
                                             );
                                         }
-                                        response.on_hover_text(if en {
-                                            "Double-click to view the original record"
-                                        } else {
-                                            "双击查看原始记录"
-                                        });
+                                        response.on_hover_text(hint);
                                     }
                                 });
                         });
@@ -4885,11 +4979,7 @@ impl Settings {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn general_web_address_link(ui: &mut egui::Ui, address: &str) -> egui::Response {
-    let ink = if ui.visuals().dark_mode {
-        egui::Color32::from_rgb(100, 180, 255)
-    } else {
-        egui::Color32::from_rgb(0, 102, 204)
-    };
+    let ink = ui.tokens().primary;
     ui.add(
         egui::Label::new(RichText::new(address).size(13.).color(ink).underline())
             .sense(egui::Sense::click())
@@ -6103,7 +6193,7 @@ fn timeline_step(
                     // A frame keeps the layout of the row it sits in; the
                     // card stacks its own lines.
                     ui.vertical(|ui| {
-                        ui.set_min_width((ui.available_width() - 2.).max(160.));
+                        ui.set_min_width((ui.available_width() - 2.).max(0.));
                         ui.horizontal(|ui| {
                             ui.add(
                                 egui::Label::new(RichText::new(title).size(13.).semibold())
@@ -7970,6 +8060,7 @@ pub(crate) fn native_text_area(
             .min_size(egui::vec2(width, height))
             .desired_rows(rows)
             .text_color(tokens.foreground)
+            .horizontal_align(egui::Align::Min)
             .font(if code {
                 egui::TextStyle::Monospace
             } else {
@@ -8767,7 +8858,7 @@ fn log_column_divider_reports_horizontal_drag_delta() {
 fn decision_buttons_treat_return_as_the_default_answer() {
     use egui::{Event, Key, Modifiers, RawInput};
 
-    for primary_blue in [true, false] {
+    for primary_action in [true, false] {
         let context = egui::Context::default();
         let answer = std::cell::Cell::new(DecisionResult::Open);
         let _ = context.run(
@@ -8790,12 +8881,12 @@ fn decision_buttons_treat_return_as_the_default_answer() {
                     answer.set(decision_buttons(
                         ui,
                         "Keep Editing",
-                        if primary_blue {
+                        if primary_action {
                             "Reload"
                         } else {
                             "Discard changes"
                         },
-                        primary_blue,
+                        primary_action,
                     ));
                 });
             },
@@ -9441,6 +9532,244 @@ fn request_table_caches_only_visible_cells_and_refreshes_same_indices() {
     }
 }
 
+// A poll that brings rows with longer values than the page the columns were
+// fitted to must widen them; otherwise the new cells stay cut ("已…") until
+// the reader leaves the tab or resizes the window. Rows that are short again
+// must not narrow them, or the widths breathe with every poll.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn request_columns_widen_for_new_rows_and_hold_there() {
+    let ctx = egui::Context::default();
+    crate::install_style(&ctx);
+    let mut api = Api::new(ctx.clone(), "http://127.0.0.1:9".into(), None, None);
+    let mut settings = Settings::default();
+    let row = |key: &str| {
+        json!({
+            "time": "12-29 13:23:43",
+            "status": "success",
+            "public_model": "default-chat",
+            "upstream_model": "chat-model",
+            "provider": "default",
+            "api_key_name": key,
+        })
+    };
+    let run = |settings: &mut Settings, api: &mut Api, id: u64, records: Vec<Value>| {
+        settings.logs_id = Some(id);
+        api.insert_test_reply(
+            id,
+            Ok(json!({"revision": id, "log": {"tab": "requests", "records": records}})),
+        );
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1710., 1008.),
+                )),
+                ..Default::default()
+            },
+            |ui| settings.logs(ui, api),
+        )
+    };
+    let key_width = |settings: &Settings| {
+        settings
+            .log_layout_columns
+            .iter()
+            .find(|column| column.2 == "key_name")
+            .map(|column| column.1)
+            .unwrap_or_default()
+    };
+    run(&mut settings, &mut api, 1, vec![row("default"); 3]);
+    let fitted_to_short_keys = key_width(&settings);
+    let output = run(
+        &mut settings,
+        &mut api,
+        2,
+        vec![row("default"), row("default"), row("long-configured")],
+    );
+    assert!(
+        key_width(&settings) > fitted_to_short_keys,
+        "the key column grows for the new row: {} -> {}",
+        fitted_to_short_keys,
+        key_width(&settings)
+    );
+    let elided = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == "long-configured" => {
+                Some(text.galley.elided)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(elided, vec![false], "the new key name shows in full");
+    let widened = key_width(&settings);
+    run(&mut settings, &mut api, 3, vec![row("default"); 3]);
+    assert_eq!(
+        key_width(&settings),
+        widened,
+        "short rows keep the width the long row needed"
+    );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn open_trace_detail_is_drawn_while_the_next_snapshot_is_grouping() {
+    let ctx = egui::Context::default();
+    crate::install_style(&ctx);
+    let mut api = Api::new(ctx.clone(), "http://127.0.0.1:9".into(), None, None);
+    api.snapshot = json!({"language":"en"}).into();
+    let mut settings = Settings::default();
+    settings.open_logs_tab("route-trace");
+    settings.log = Some(json!({"tab":"route-trace", "records":[]}).into());
+    settings.logs_id = Some(42);
+    let (_tx, rx) = std::sync::mpsc::channel();
+    settings.route_trace_scroll.pending = Some((true, rx));
+    settings.show_log_detail(json!({"status":"ok"}), 0);
+    for _ in 0..3 {
+        let _ = ctx.run_ui(Default::default(), |ui| settings.logs(ui, &mut api));
+        assert!(settings.log_detail_open);
+        assert!(settings.log_detail_text.is_some());
+    }
+}
+
+#[test]
+fn log_explorers_stack_without_losing_the_detail_pane() {
+    let ctx = egui::Context::default();
+    crate::install_style(&ctx);
+    let trace = RouteTraceRequest {
+        time: "12-30 09:15:40".into(),
+        model: "long-model-variant-2026".repeat(4),
+        attempts: vec![],
+        rows: vec![],
+        route_summary: "upstream".repeat(10),
+        outcome: "succeeded".into(),
+    };
+    let log = json!({"records":[{"id":"test", "history":[{
+        "started_at":"12-30 09:15:40", "finished_at":"12-30 09:15:55", "outcome":"succeeded", "succeeded":77, "failed":0, "skipped":2
+    }]}]});
+    for en in [false, true] {
+        for width in [296., 351., 660., 782., 990.] {
+            for tasks in [true, false] {
+                let mut settings = Settings::default();
+                let size = egui::vec2(width, 630.);
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                    ..Default::default()
+                };
+                let output = ctx.run_ui(input, |ui| {
+                    if tasks {
+                        settings.scheduled_tasks_log(ui, &log, en);
+                    } else {
+                        settings.route_trace_log(ui, std::slice::from_ref(&trace), en);
+                    }
+                    assert!(
+                        ui.min_rect().width() <= width + 1.,
+                        "{en} {tasks} {width}: {:?}",
+                        ui.min_rect()
+                    );
+                    assert!(
+                        ui.min_rect().height() <= size.y + 1.,
+                        "{en} {tasks} {width}: {:?}",
+                        ui.min_rect()
+                    );
+                });
+                if tasks && !en && width == 782. {
+                    let position = |label: &str| {
+                        output
+                            .shapes
+                            .iter()
+                            .find_map(|shape| match &shape.shape {
+                                egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos),
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| panic!("missing {label}"))
+                    };
+                    let status = position("状态");
+                    let interval = position("执行间隔");
+                    let next = position("下次执行");
+                    assert!(interval.x - status.x > 120. && next.x - interval.x > 120.);
+                    assert!((status.y - next.y).abs() <= 1., "facts must share a row");
+                    assert!(position("处理统计").x > position("结果").x);
+                }
+                let label = match (tasks, en) {
+                    (true, true) => "Recent Runs",
+                    (true, false) => "近期执行记录",
+                    (false, true) => "Routes involved",
+                    (false, false) => "参与线路",
+                };
+                let pos = output
+                    .shapes
+                    .iter()
+                    .find_map(|s| match &s.shape {
+                        egui::Shape::Text(t)
+                            if t.galley.text() == label && s.clip_rect.contains(t.pos) =>
+                        {
+                            Some(t.pos)
+                        }
+                        _ => None,
+                    })
+                    .expect("visible detail heading");
+                if width < kit::WorkspaceLayout::SPLIT_WIDTH {
+                    assert!(pos.y > 158. && pos.x < 80., "{pos:?}");
+                } else {
+                    assert!(pos.x > 252., "{pos:?}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn online_usage_pager_fits_its_reserved_height_and_keeps_total_pages() {
+    let ctx = egui::Context::default();
+    crate::install_style(&ctx);
+    let mut api = Api::new(ctx.clone(), "http://127.0.0.1:9".into(), None, None);
+    let mut settings = Settings::default();
+    settings.open_logs_tab("online-usage");
+    settings.log = Some(json!({"tab":"online-usage", "page":2,"page_count":132,"remaining":130,"page_rows":1000, "records":[]}).into());
+    settings.online_usage_page_draft = "2".into();
+    settings.logs_id = Some(42);
+    for language in ["zh-Hans", "en"] {
+        api.snapshot = json!({"language":language}).into();
+        for width in [256., 296., 351., 659., 660., 920.] {
+            let height = settings.log_footer_height(width);
+            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(rect),
+                    ..Default::default()
+                },
+                |ui| {
+                    settings.log_status_bar(ui, &mut api);
+                    assert!(
+                        rect.expand(1.).contains_rect(ui.min_rect()),
+                        "{language} {rect:?}: {:?}",
+                        ui.min_rect()
+                    );
+                },
+            );
+            assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "/ 132" && !t.galley.elided && rect.contains(t.pos))));
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 620.));
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| {
+                    settings.logs(ui, &mut api);
+                    assert!(
+                        ui.min_rect().width() <= width + 1.,
+                        "{language} {width}: {:?}",
+                        ui.min_rect()
+                    );
+                },
+            );
+        }
+    }
+}
+
 #[test]
 fn scheduled_history_only_paints_visible_runs() {
     let ctx = egui::Context::default();
@@ -9570,7 +9899,7 @@ fn general_web_address_is_underlined_and_interactive() {
     };
 
     let (color, underline, cursor) = run(None);
-    assert!(color.b() > color.r() && color.b() > color.g());
+    assert_eq!(color, ctx.tokens().primary);
     assert!(underline > 0.);
     assert_eq!(cursor, egui::CursorIcon::Default);
 
@@ -9686,6 +10015,52 @@ fn recovery_details_translate_every_structured_field_and_drop_bad_units() {
 }
 
 #[cfg(test)]
+#[test]
+fn webdav_remote_filename_is_aligned_with_the_input_column() {
+    let ctx = egui::Context::default();
+    crate::install_style(&ctx);
+    let mut api = Api::new(ctx.clone(), "http://127.0.0.1:9".into(), None, None);
+    for language in ["en", "zh-Hans"] {
+        let dav = json!({
+            "enabled":false,
+            "url":"https://dav.example/folder",
+            "username":"test-user",
+            "remote_name":"young-router-config.json",
+            "sync_interval_minutes":30,
+            "timeout_seconds":30
+        });
+        api.snapshot = json!({"language":language,"domains":{"webdav":dav}}).into();
+        let mut settings = Settings::default();
+        let output = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600., 800.),
+                )),
+                ..Default::default()
+            },
+            |ui| settings.webdav_form(ui, &mut api),
+        );
+        let left = |value: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == value => Some(text.pos.x),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {value}"))
+        };
+        assert!(
+            (left("https://dav.example/folder") - left("young-router-config.json") - 8.).abs()
+                <= 1.,
+            "{language}: URL {}, filename {}",
+            left("https://dav.example/folder"),
+            left("young-router-config.json")
+        );
+    }
+}
+
 #[test]
 fn webdav_conflict_rows_use_remote_as_baseline_and_preserve_content() {
     let rows = webdav_conflict_rows(
