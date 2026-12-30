@@ -85,12 +85,25 @@ async function loadFont() {
       clearTimeout(timer);
     }
   }
+  // The last available copy can take minutes over a slow link. Bound idle
+  // time, not total transfer time, while the origin is still sending data.
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 30000);
+  let timer;
+  const resetTimer = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => controller.abort(), 30000);
+  };
   try {
+    resetTimer();
     const response = await fetch('./NotoSansSC.ttf', {signal: controller.signal});
-    if (!response.ok) throw new Error('Font HTTP ' + response.status);
-    return new Uint8Array(await response.arrayBuffer());
+    if (!response.ok || !response.body) throw new Error('Font HTTP ' + response.status);
+    const body = response.body.pipeThrough(new TransformStream({
+      transform(chunk, output) {
+        resetTimer();
+        output.enqueue(chunk);
+      },
+    }));
+    return new Uint8Array(await new Response(body).arrayBuffer());
   } catch (cause) {
     console.error(cause);
     return null;
