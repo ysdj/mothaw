@@ -420,7 +420,7 @@ async fn mid_stream_sse_error_frame_before_output_retries_the_next_route() {
 }
 
 #[tokio::test]
-async fn http_403_before_stream_retries_the_next_route() {
+async fn sticky_messages_http_403_before_stream_retries_the_next_route() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let first_hits = Arc::new(AtomicUsize::new(0));
@@ -432,7 +432,11 @@ async fn http_403_before_stream_retries_the_next_route() {
         let second_counter = second_counter.clone();
         async move {
             if body["model"].as_str().unwrap_or_default().contains("upstream-one") {
-                first_counter.fetch_add(1, Ordering::SeqCst);
+                match first_counter.fetch_add(1, Ordering::SeqCst) {
+                    0 | 2 => return completed_response("resp-first"),
+                    1 => return (StatusCode::FORBIDDEN, "content policy violation").into_response(),
+                    _ => {}
+                }
                 return (
                     StatusCode::FORBIDDEN,
                     Json(json!({"error":{"message":"Request rejected by upstream policy","type":"permission_error"}})),
@@ -444,19 +448,46 @@ async fn http_403_before_stream_retries_the_next_route() {
         }
     });
     let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
-    let server = Server::start(&fallback_config(addr));
-    let response = server
-        .http
-        .post(format!("{}/v1/responses", server.base))
-        .bearer_auth("client")
-        .json(&json!({"model":"Fallback","input":"hello","stream":true}))
-        .send()
-        .await
-        .unwrap();
+    let server = Server::start_with_env(
+        &fallback_config(addr),
+        &[(
+            "YOUNG_ROUTER_SESSION_DEPLOYMENT_AFFINITY".into(),
+            "1".into(),
+        )],
+    );
+    let send = || {
+        server
+            .http
+            .post(format!("{}/v1/messages", server.base))
+            .bearer_auth("client")
+            .json(&json!({
+                "model":"Fallback", "messages":[{"role":"user","content":"hi"}],
+                "metadata":{"session_id":"sticky-403"}, "max_tokens":64, "stream":true
+            }))
+            .send()
+    };
+    let first = send().await.unwrap().text().await.unwrap();
+    assert!(first.contains("event: message_stop"));
+    assert_eq!(send().await.unwrap().status(), StatusCode::FORBIDDEN);
+    assert_eq!(first_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(second_hits.load(Ordering::SeqCst), 0);
+    // The terminal error cleared affinity. Establish it again before the retryable 403.
+    assert!(
+        send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap()
+            .contains("event: message_stop")
+    );
+    let response = send().await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let text = response.text().await.unwrap();
-    assert!(text.contains("recovered"), "{text}");
-    assert_eq!(first_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(text.matches("event: message_stop").count(), 1);
+    assert_eq!(first_hits.load(Ordering::SeqCst), 4);
+    let log = fs::read_to_string(server.dir.path().join("server.log")).unwrap();
+    assert_eq!(log.matches("\"session_affinity_applied\":true").count(), 2);
     assert_eq!(second_hits.load(Ordering::SeqCst), 1);
     task.abort();
 }

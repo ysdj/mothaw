@@ -6471,7 +6471,8 @@ async fn serve_inner(
                                 .and_then(|v| v.to_str().ok())
                                 .unwrap_or("")
                                 .to_string();
-                            if retry && balance_refused && session_affinity_applied && messages {
+                            let retry_sticky = retry && session_affinity_applied && messages;
+                            if retry_sticky {
                                 // The failed sticky route was the only selected candidate.
                                 // Its claim excludes it when we reopen the group without affinity.
                                 deferred_peers.retain(|route| route.name != name);
@@ -6480,7 +6481,7 @@ async fn serve_inner(
                             }
                             if retry && (!candidates.is_empty() || !groups.is_empty()
                                 || balance_refused && !deferred_peers.is_empty()) {
-                                if balance_refused {
+                                if balance_refused || retry_sticky {
                                     request_attempt.http_failure(
                                         status.as_u16(),
                                         consumed_error_body.as_deref().unwrap_or_default(),
@@ -7682,11 +7683,9 @@ async fn serve_inner(
                     status.as_u16(),
                     &opening_bytes,
                 );
-            let deployment_refusal = opening_eligible && matches!(status.as_u16(), 401 | 402 | 403);
             if !(matches!(status.as_u16(), 408 | 429) || status.is_server_error())
                 && !channel_refused_single_route
                 && !refusal_about_the_body
-                && !deployment_refusal
             {
                 return response;
             }
