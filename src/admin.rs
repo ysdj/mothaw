@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
-    io::Write as _,
+    io::{Read as _, Seek as _, SeekFrom, Write as _},
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -806,7 +806,7 @@ fn asset_stream(reader: impl std::io::Read + Send + 'static) -> Body {
 fn open_ui_asset(path: PathBuf, mime: &'static str, gzip: bool) -> std::io::Result<Response> {
     // A raw file in a custom or development directory is authoritative, even
     // if a previous build left a compressed sibling behind.
-    let (file, packed) = match fs::File::open(&path) {
+    let (mut file, packed) = match fs::File::open(&path) {
         Ok(file) => (file, false),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             (fs::File::open(path.with_added_extension("gz"))?, true)
@@ -821,7 +821,17 @@ fn open_ui_asset(path: PathBuf, mime: &'static str, gzip: bool) -> std::io::Resu
         .header(header::CONTENT_TYPE, mime)
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
     if packed {
-        response = response.header(header::VARY, "Accept-Encoding");
+        // Fetch decodes Content-Encoding before exposing chunks, so the wire
+        // Content-Length is not the decoded size. Publish the gzip trailer's
+        // ISIZE so the loader can still show determinate progress.
+        file.seek(SeekFrom::End(-4))?;
+        let mut size = [0u8; 4];
+        file.read_exact(&mut size)?;
+        file.seek(SeekFrom::Start(0))?;
+        response = response.header(header::VARY, "Accept-Encoding").header(
+            "x-uncompressed-length",
+            u32::from_le_bytes(size).to_string(),
+        );
         if !gzip {
             // The archive length isn't the decoded length. Let HTTP frame it.
             let body = asset_stream(flate2::read::GzDecoder::new(file));

@@ -265,6 +265,7 @@ async fn packed_ui_assets_negotiate_encoding_only_for_live_sessions() {
             assert_eq!(headers["x-content-type-options"], "nosniff");
             assert_eq!(headers["cache-control"], "no-store");
             assert_eq!(headers["vary"], "Accept-Encoding");
+            assert_eq!(headers["x-uncompressed-length"], raw.len().to_string());
             if compressed {
                 assert_eq!(headers["content-encoding"], "gzip");
                 assert_eq!(response.content_length(), Some(packed.len() as u64));

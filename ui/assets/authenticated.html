@@ -10,11 +10,13 @@ function setProgress(value) {
 
 function trackBody(response, asset, onChunk = () => {}) {
   if (!response.ok || !response.body) throw new Error('Asset HTTP ' + response.status);
-  // Fetch decodes HTTP compression before exposing chunks, so a compressed
-  // Content-Length cannot be compared with the decoded byte count.
+  // Fetch decodes HTTP compression before exposing chunks. The server sends
+  // X-Uncompressed-Length from the gzip trailer so decoded chunks still have
+  // a real total to compare against.
   const encoding = response.headers.get('content-encoding');
-  const total = !encoding || encoding === 'identity'
-    ? Number(response.headers.get('content-length')) : 0;
+  const decoded = Number(response.headers.get('x-uncompressed-length')) || 0;
+  const total = decoded > 0 ? decoded
+    : !encoding || encoding === 'identity' ? Number(response.headers.get('content-length')) : 0;
   let loaded = 0;
   const update = fraction => {
     transfers[asset] = fraction;

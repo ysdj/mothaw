@@ -161,3 +161,19 @@ test('HTTP compression and unknown lengths wait for completion instead of overst
     assert.equal(app.progress.value, 49);
   }
 });
+
+test('compressed downloads use the decoded length header for byte progress', async () => {
+  const app = loader(() => {});
+  let body;
+  const response = new Response(new ReadableStream({start(controller) {body = controller;}}), {
+    headers: {'content-encoding': 'gzip', 'content-length': '1', 'x-uncompressed-length': '4'},
+  });
+  const result = new Response(app.track(response, 'font')).arrayBuffer();
+  body.enqueue(font.slice(0, 2));
+  await setImmediate();
+  assert.equal(app.progress.value, 24);
+  body.enqueue(font.slice(2));
+  body.close();
+  await result;
+  assert.equal(app.progress.value, 49);
+});
