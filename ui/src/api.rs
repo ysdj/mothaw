@@ -63,6 +63,8 @@ pub(crate) struct Api {
     event_retry_delay: Duration,
     auto_apply_request: Option<(u64, String)>,
     language_pending: Option<LanguageChange>,
+    #[cfg(target_arch = "wasm32")]
+    browser_language: String,
     system_english: bool,
     tx: mpsc::Sender<Completion>,
     rx: mpsc::Receiver<Completion>,
@@ -134,6 +136,10 @@ impl Api {
             event_retry_delay: Duration::from_secs(1),
             auto_apply_request: None,
             language_pending: None,
+            #[cfg(target_arch = "wasm32")]
+            browser_language: eframe::web::storage::local_storage_get("ui.language")
+                .filter(|choice| matches!(choice.as_str(), "en" | "zh-Hans"))
+                .unwrap_or_else(|| "system".into()),
             system_english: system_prefers_english(),
             tx,
             rx,
@@ -253,12 +259,32 @@ impl Api {
         id
     }
     pub fn language_choice(&self) -> Option<&str> {
+        #[cfg(target_arch = "wasm32")]
+        return Some(&self.browser_language);
+        #[cfg(not(target_arch = "wasm32"))]
         self.language_pending
             .as_ref()
             .map(|change| change.selected.as_str())
             .or_else(|| self.snapshot["language"].as_str())
     }
     pub fn set_language(&mut self, choice: &str) {
+        #[cfg(target_arch = "wasm32")]
+        {
+            self.browser_language = choice.to_owned();
+            eframe::web::storage::local_storage_set("ui.language", choice);
+            if let Some(doc) = web_sys::window().and_then(|w| w.document()) {
+                let english = self.english();
+                if let Some(root) = doc.document_element() {
+                    let _ = root.set_attribute("lang", if english { "en" } else { "zh-CN" });
+                }
+                doc.set_title(if english {
+                    "Young Router"
+                } else {
+                    "漾路由 · Young Router"
+                });
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
         if let Some(change) = &mut self.language_pending {
             change.selected = choice.to_owned();
         } else {

@@ -8,8 +8,41 @@ import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
 
 const source = readFileSync(new URL('../ui/assets/authenticated.html', import.meta.url), 'utf8');
+const shell = readFileSync(new URL('../ui/assets/index.html', import.meta.url), 'utf8');
 const revision = 'a'.repeat(40);
 const font = Uint8Array.of(0, 1, 0, 0);
+
+async function openPage(locale, choice, authenticated) {
+  const script = shell.split('<script type="module">')[1].split('</script>')[0];
+  const element = { addEventListener() {}, setAttribute() {}, focus() {} };
+  const form = { ...element, hidden: shell.includes('<form method="post" hidden>'), querySelector: () => element };
+  const status = {};
+  const document = {
+    documentElement: {}, querySelector: () => form,
+    getElementById: id => id === 'status' ? status : element,
+  };
+  const states = [form.hidden];
+  await runInNewContext('(async () => {' + script + '})()', {
+    document, navigator: { language: locale }, localStorage: { getItem: () => choice },
+    location: { hash: '' }, URLSearchParams,
+    startApp: authenticated ? () => states.push(form.hidden) : undefined,
+  });
+  return { states, hidden: form.hidden, status: status.textContent };
+}
+
+test('only anonymous visitors see the password field', async () => {
+  assert.equal((await openPage('en-US', null, false)).hidden, false);
+  assert.deepEqual((await openPage('zh-CN', null, true)).states, [true, true]);
+});
+
+test('loading follows the browser unless the user selected a language', async () => {
+  for (const [locale, choice, expected] of [
+    ['zh-TW', null, '正在加载…'], ['en-US', 'system', 'Loading…'],
+    ['zh-CN', 'en', 'Loading…'], ['fr-FR', 'zh-Hans', '正在加载…'],
+  ]) {
+    assert.equal((await openPage(locale, choice, true)).status, expected);
+  }
+});
 
 function loader(fetch, commit = revision) {
   let now = 0;

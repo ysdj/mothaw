@@ -18,35 +18,11 @@ async function loadUi() {
     });
     const timer = setTimeout(() => controller.abort(), 30000);
     try {
-      progress.hidden = false;
-      progress.removeAttribute('value');
-      status.textContent = en ? 'Loading interface code from CDN…' : '正在从 CDN 加载界面代码…';
       const [ui, compressed] = await Promise.all([
         Promise.race([import(cdnBase + 'young_router_ui.js'), timeout]),
         cdnAsset('young_router_ui_bg.wasm.gz', controller.signal),
       ]);
-      const total = Number(compressed.headers.get('content-length')) || 0;
-      progress.max = total || 1;
-      let loaded = 0;
-      const tracked = new TransformStream({
-        transform(chunk, output) {
-          loaded += chunk.byteLength;
-          if (total) progress.value = loaded;
-          const current = (loaded / 1048576).toFixed(1) + ' MB';
-          const expected = total
-            ? (total / 1048576).toFixed(1) + ' MB (' + Math.min(100, Math.floor(loaded * 100 / total)) + '%)'
-            : '';
-          status.textContent = en
-            ? 'Downloading UI from CDN ' + current + (expected ? ' / ' + expected : '')
-            : '正在从 CDN 下载界面 ' + current + (expected ? ' / ' + expected : '');
-          output.enqueue(chunk);
-        },
-        flush() {
-          progress.removeAttribute('value');
-          status.textContent = en ? 'Starting interface…' : '正在启动界面…';
-        },
-      });
-      const body = compressed.body.pipeThrough(tracked).pipeThrough(new DecompressionStream('gzip'));
+      const body = compressed.body.pipeThrough(new DecompressionStream('gzip'));
       await Promise.race([ui.default({module_or_path: new Response(body, {
         headers: {'Content-Type': 'application/wasm'},
       })}), timeout]);
@@ -58,9 +34,6 @@ async function loadUi() {
       clearTimeout(timer);
     }
   }
-  progress.hidden = false;
-  progress.removeAttribute('value');
-  status.textContent = en ? 'Loading interface from the original server…' : '正在从原站加载界面…';
   const [ui, wasm] = await Promise.all([
     import('./young_router_ui.js'), fetch('./young_router_ui_bg.wasm'),
   ]);
@@ -113,18 +86,15 @@ async function loadFont() {
 }
 
 async function startApp() {
-  status.textContent = en ? 'Loading management interface…' : '正在加载管理界面…';
   document.title = en ? 'Young Router' : '漾路由 · Young Router';
   try {
     const font = loadFont();
     const start = await loadUi();
-    status.textContent = en ? 'Loading interface font…' : '正在加载界面字体…';
     const bytes = await font;
     if (!bytes?.length) {
       showStartError(en ? 'Unable to load the interface font. Retry or check the web assets.' : '无法加载界面字体，请重试或检查网页资源。');
       return;
     }
-    status.textContent = en ? 'Starting interface…' : '正在启动界面…';
     await start(document.getElementById('canvas'), bytes);
     document.getElementById('loading').remove();
   } catch (cause) {
@@ -134,7 +104,6 @@ async function startApp() {
 }
 
 function showStartError(message) {
-  progress.hidden = true;
   status.textContent = '';
   error.textContent = message;
   retry.hidden = false;

@@ -29,8 +29,7 @@ button:disabled{opacity:.65;cursor:wait}
 button:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
 @media(forced-colors:active){input:focus{outline:2px solid Highlight}button{border:1px solid ButtonText}}
 p{margin:12px 0 0;color:var(--muted-foreground);line-height:1.5;overflow-wrap:anywhere}
-#progress{display:block;width:100%;height:5px;margin:14px 0 0;accent-color:var(--primary)}
-#progress[hidden]{display:none}
+#status{margin:0;text-align:center}
 #error{color:var(--destructive)}
 p:empty,[hidden]{display:none}
 </style>
@@ -38,26 +37,27 @@ p:empty,[hidden]{display:none}
 <body>
 <main id="loading">
   <section>
-    <form method="post">
+    <form method="post" hidden>
       <input id="password" type="password" aria-label="密码" autocomplete="current-password" aria-describedby="error" required>
       <button type="submit" aria-label="继续"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m12 5 7 7-7 7M5 12h14"/></svg></button>
     </form>
     <button id="retry" hidden>重试</button>
     <p id="status" role="status"></p>
-    <progress id="progress" hidden></progress>
     <p id="error" role="alert"></p>
   </section>
 </main>
 <canvas id="canvas"></canvas>
 <script type="module">
-const en = !navigator.language.toLowerCase().startsWith('zh');
+let language;
+try { language = localStorage.getItem('ui.language'); } catch { /* Storage is disabled. */ }
+const en = language === 'en' || (language !== 'zh-Hans' && !navigator.language.toLowerCase().startsWith('zh'));
+const loading = en ? 'Loading…' : '正在加载…';
 const form = document.querySelector('form');
 const password = document.getElementById('password');
 const submit = form.querySelector('button');
 const status = document.getElementById('status');
 const error = document.getElementById('error');
 const retry = document.getElementById('retry');
-const progress = document.getElementById('progress');
 if (en) {
   document.documentElement.lang = 'en';
   password.setAttribute('aria-label', 'Password');
@@ -66,6 +66,12 @@ if (en) {
 }
 
 /* authenticated */
+
+function showForm() {
+  status.textContent = '';
+  form.hidden = false;
+  password.focus();
+}
 
 async function authenticate(path, params) {
   error.textContent = '';
@@ -77,14 +83,12 @@ async function authenticate(path, params) {
       body: JSON.stringify(params), redirect: 'error',
     });
     if (response.status === 401) {
-      status.textContent = '';
       if (path === 'web/login') {
         password.setAttribute('aria-invalid', 'true');
         error.textContent = en ? 'Unable to verify.' : '验证失败。';
       }
       if (path === 'web/launch') error.textContent = en ? 'The launch link has expired.' : '启动链接已失效。';
-      form.hidden = false;
-      password.focus();
+      showForm();
       return;
     }
     if (response.status === 429) {
@@ -95,7 +99,6 @@ async function authenticate(path, params) {
     }
     if (!response.ok || !(await response.json()).ok) throw new Error();
   } catch {
-    progress.hidden = true;
     status.textContent = '';
     error.textContent = en ? 'Unable to connect to the service.' : '无法连接管理服务。';
     retry.hidden = !form.hidden;
@@ -105,8 +108,8 @@ async function authenticate(path, params) {
   }
 
   form.hidden = true;
-  if (typeof startApp === 'function') await startApp();
-  else location.reload();
+  status.textContent = loading;
+  location.reload();
 }
 
 retry.addEventListener('click', () => location.reload());
@@ -118,7 +121,16 @@ form.addEventListener('submit', event => {
 });
 const launch = new URLSearchParams(location.hash.slice(1)).get('launch');
 if (launch !== null) history.replaceState(null, '', location.pathname + location.search);
-await (launch ? authenticate('web/launch', {launch}) : authenticate('hello', {}));
+// Only a page served for a valid session contains the application loader.
+if (typeof startApp === 'function') {
+  status.textContent = loading;
+  await startApp();
+} else if (launch) {
+  status.textContent = loading;
+  await authenticate('web/launch', {launch});
+} else {
+  showForm();
+}
 </script>
 </body>
 </html>
