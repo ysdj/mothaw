@@ -683,31 +683,33 @@ impl Providers {
         self.relay_resources_requested
             .retain(|id, _| present.contains(id));
 
-        let recheck = relay_snapshot_domain(&snapshot)["session_recheck_seconds"]
-            .as_f64()
-            .filter(|value| *value >= 0.)
-            .unwrap_or(60.);
-        let mut restore_payload = None;
-        for raw in &raw_accounts {
-            let id = text(&raw["id"]).to_owned();
-            let fingerprint = relay_probe_fingerprint(raw);
-            if self.relay_checks.get(&id) != Some(&fingerprint) {
-                if let Some(status) = relay_check_status(raw, recheck) {
-                    if self.relay_restore.is_some() || self.relay.login_in_flight() {
+        if !api.is_web() {
+            let recheck = relay_snapshot_domain(&snapshot)["session_recheck_seconds"]
+                .as_f64()
+                .filter(|value| *value >= 0.)
+                .unwrap_or(60.);
+            let mut restore_payload = None;
+            for raw in &raw_accounts {
+                let id = text(&raw["id"]).to_owned();
+                let fingerprint = relay_probe_fingerprint(raw);
+                if self.relay_checks.get(&id) != Some(&fingerprint) {
+                    if let Some(status) = relay_check_status(raw, recheck) {
+                        if self.relay_restore.is_some() || self.relay.login_in_flight() {
+                            break;
+                        }
+                        self.relay_checks.insert(id, fingerprint);
+                        restore_payload = Some(relay_restore_payload(raw, status));
                         break;
                     }
-                    self.relay_checks.insert(id, fingerprint);
-                    restore_payload = Some(relay_restore_payload(raw, status));
-                    break;
                 }
             }
-        }
-        if let Some(payload) = restore_payload {
-            let account_id = text(&payload["account_id"]).to_owned();
-            let request = api.host("/host/relay/restore", payload);
-            self.relay_restore = Some((request, account_id));
-            api.context().request_repaint();
-            return;
+            if let Some(payload) = restore_payload {
+                let account_id = text(&payload["account_id"]).to_owned();
+                let request = api.host("/host/relay/restore", payload);
+                self.relay_restore = Some((request, account_id));
+                api.context().request_repaint();
+                return;
+            }
         }
         if self.group_refresh.is_some()
             || self.pending_group_account.is_some()
@@ -4947,6 +4949,49 @@ mod relay_key_panel_tests {
         assert_eq!(relay_check_status(&account, 60.), Some("signed_out"));
         account["login_status"] = "expired".into();
         assert_eq!(relay_check_status(&account, 60.), Some("expired"));
+    }
+
+    #[test]
+    fn relay_startup_only_restores_native_sessions_and_keeps_web_resource_refresh() {
+        for native in [false, true] {
+            for resource_status in ["ready", "idle"] {
+                let ctx = egui::Context::default();
+                let mut api = Api::new(
+                    ctx,
+                    "http://127.0.0.1:9".into(),
+                    native.then(|| "test-native-session".into()),
+                    None,
+                );
+                api.snapshot = json!({
+                    "revision":1,
+                    "domains":{
+                        "providers_models":{"providers":[{
+                            "id":"provider-a","relay_station_id":"station-a"
+                        }]},
+                        "relay_accounts":{"accounts":[{
+                            "id":"account-a","type":"newapi","label":"Test station",
+                            "station_id":"station-a","origin":"https://example.test",
+                            "login_status":"signed_in","login_observed_seconds_ago":120,
+                            "resource_status":resource_status
+                        }]}
+                    }
+                })
+                .into();
+                let mut providers = Providers::default();
+                providers.selected_provider = "provider-a".into();
+                providers.auto_probe_relay_accounts(&mut api, true);
+                assert_eq!(
+                    providers.relay_restore.is_some(),
+                    native && resource_status == "ready",
+                    "native={native}, resources={resource_status}"
+                );
+                assert_eq!(
+                    providers.relay_resource_requests.len(),
+                    usize::from(resource_status == "idle"),
+                    "native={native}, resources={resource_status}"
+                );
+            }
+        }
     }
 
     #[test]
