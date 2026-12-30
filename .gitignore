@@ -7,3 +7,6 @@
 /model-contexts.json
 /GOAL.md
 .env
+
+# Local Claude Code state (launch config and worktrees)
+.claude/
