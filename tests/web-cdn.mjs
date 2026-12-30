@@ -142,6 +142,9 @@ test('byte progress includes both downloads and reserves 100 percent for startup
   assert.equal(app.progress.value, 49);
   await new Response(app.track(new Response(font), 'font')).arrayBuffer();
   assert.equal(app.progress.value, 99);
+  await new Response(app.track(new Response(font), 'wasm')).arrayBuffer();
+  assert.equal(app.progress.value, 99);
+  assert.equal(app.percentage.textContent, '99%');
 });
 
 test('HTTP compression and unknown lengths wait for completion instead of overstating bytes', async () => {

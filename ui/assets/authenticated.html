@@ -4,8 +4,8 @@ const cdnBase = /^[a-f0-9]{40}$/i.test(cdnCommit) && 'DecompressionStream' in wi
 
 const transfers = {wasm: 0, font: 0};
 function setProgress(value) {
-  progress.value = value;
-  percentage.textContent = value + '%';
+  progress.value = Math.max(progress.value, value);
+  percentage.textContent = progress.value + '%';
 }
 
 function trackBody(response, asset, onChunk = () => {}) {
