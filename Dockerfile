@@ -1,6 +1,12 @@
 FROM rust:1.100.1-bookworm AS base
 WORKDIR /src
 ENV CARGO_BUILD_JOBS=2
+# Deployment builds use parallel codegen: the manifest's ThinLTO and single
+# codegen unit settings are for local release packaging and make every rebuild
+# several times slower.
+ENV CARGO_PROFILE_RELEASE_LTO=false \
+    CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+    CARGO_PROFILE_RELEASE_OPT_LEVEL=3
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 
 FROM base AS upstream-build
@@ -16,7 +22,9 @@ RUN YR_BUILD_METADATA=/tmp/releases yr-upstream-check
 
 FROM base AS web-build
 RUN rustup target add wasm32-unknown-unknown
-RUN cargo install --locked --version 0.2.130 wasm-bindgen-cli
+# The tool is reinstalled from source on most cache misses; keep its build
+# artifacts in a BuildKit cache too.
+RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/tmp/wasm-bindgen-target CARGO_TARGET_DIR=/tmp/wasm-bindgen-target cargo install --locked --version 0.2.130 wasm-bindgen-cli
 COPY build.rs ./
 COPY ui ./ui
 COPY scripts/build-web.sh ./scripts/
