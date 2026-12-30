@@ -2,6 +2,37 @@ const cdnCommit = '__YR_CDN_COMMIT__';
 const cdnBase = /^[a-f0-9]{40}$/i.test(cdnCommit) && 'DecompressionStream' in window
   ? 'https://cdn.jsdelivr.net/gh/ysdj/young-router@' + cdnCommit + '/' : '';
 
+const transfers = {wasm: 0, font: 0};
+function setProgress(value) {
+  progress.value = value;
+  percentage.textContent = value + '%';
+}
+
+function trackBody(response, asset, onChunk = () => {}) {
+  if (!response.ok || !response.body) throw new Error('Asset HTTP ' + response.status);
+  // Fetch decodes HTTP compression before exposing chunks, so a compressed
+  // Content-Length cannot be compared with the decoded byte count.
+  const encoding = response.headers.get('content-encoding');
+  const total = !encoding || encoding === 'identity'
+    ? Number(response.headers.get('content-length')) : 0;
+  let loaded = 0;
+  const update = fraction => {
+    transfers[asset] = fraction;
+    // Reserve completion for WASM initialization and the first application frame.
+    setProgress(Math.floor((transfers.wasm + transfers.font) * 49.5));
+  };
+  update(0);
+  return response.body.pipeThrough(new TransformStream({
+    transform(chunk, output) {
+      onChunk();
+      loaded += chunk.byteLength;
+      if (total > 0) update(Math.min(1, loaded / total));
+      output.enqueue(chunk);
+    },
+    flush() { update(1); },
+  }));
+}
+
 async function cdnAsset(name, signal) {
   const response = await fetch(cdnBase + name, {
     credentials: 'omit', referrerPolicy: 'no-referrer', signal,
@@ -22,7 +53,7 @@ async function loadUi() {
         Promise.race([import(cdnBase + 'young_router_ui.js'), timeout]),
         cdnAsset('young_router_ui_bg.wasm.gz', controller.signal),
       ]);
-      const body = compressed.body.pipeThrough(new DecompressionStream('gzip'));
+      const body = trackBody(compressed, 'wasm').pipeThrough(new DecompressionStream('gzip'));
       await Promise.race([ui.default({module_or_path: new Response(body, {
         headers: {'Content-Type': 'application/wasm'},
       })}), timeout]);
@@ -37,7 +68,10 @@ async function loadUi() {
   const [ui, wasm] = await Promise.all([
     import('./young_router_ui.js'), fetch('./young_router_ui_bg.wasm'),
   ]);
-  await ui.default({module_or_path: wasm});
+  const response = await wasm;
+  await ui.default({module_or_path: new Response(trackBody(response, 'wasm'), {
+    headers: {'Content-Type': 'application/wasm'},
+  })});
   return ui.start;
 }
 
@@ -49,7 +83,7 @@ async function loadFont() {
     const timer = setTimeout(() => controller.abort(), 30000);
     try {
       const compressed = await cdnAsset('NotoSansSC.ttf.gz', controller.signal);
-      const body = compressed.body.pipeThrough(new DecompressionStream('gzip'));
+      const body = trackBody(compressed, 'font').pipeThrough(new DecompressionStream('gzip'));
       const bytes = new Uint8Array(await new Response(body).arrayBuffer());
       if (bytes.length) return bytes;
     } catch (cause) {
@@ -69,13 +103,7 @@ async function loadFont() {
   try {
     resetTimer();
     const response = await fetch('./NotoSansSC.ttf', {signal: controller.signal});
-    if (!response.ok || !response.body) throw new Error('Font HTTP ' + response.status);
-    const body = response.body.pipeThrough(new TransformStream({
-      transform(chunk, output) {
-        resetTimer();
-        output.enqueue(chunk);
-      },
-    }));
+    const body = trackBody(response, 'font', resetTimer);
     return new Uint8Array(await new Response(body).arrayBuffer());
   } catch (cause) {
     console.error(cause);
@@ -86,6 +114,8 @@ async function loadFont() {
 }
 
 async function startApp() {
+  progressGroup.hidden = false;
+  setProgress(0);
   document.title = en ? 'Young Router' : '漾路由 · Young Router';
   try {
     const font = loadFont();
@@ -96,6 +126,7 @@ async function startApp() {
       return;
     }
     await start(document.getElementById('canvas'), bytes);
+    setProgress(100);
     document.getElementById('loading').remove();
   } catch (cause) {
     console.error(cause);
@@ -104,6 +135,7 @@ async function startApp() {
 }
 
 function showStartError(message) {
+  progressGroup.hidden = true;
   status.textContent = '';
   error.textContent = message;
   retry.hidden = false;

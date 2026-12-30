@@ -30,6 +30,10 @@ button:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
 @media(forced-colors:active){input:focus{outline:2px solid Highlight}button{border:1px solid ButtonText}}
 p{margin:12px 0 0;color:var(--muted-foreground);line-height:1.5;overflow-wrap:anywhere}
 #status{margin:0;text-align:center}
+#load-progress{display:flex;align-items:center;gap:12px;margin-top:14px}
+#progress{display:block;flex:1;min-width:0;height:6px;accent-color:var(--primary)}
+#percentage{width:4ch;text-align:right;color:var(--muted-foreground);font-variant-numeric:tabular-nums}
+#load-progress[hidden]{display:none}
 #error{color:var(--destructive)}
 p:empty,[hidden]{display:none}
 </style>
@@ -43,6 +47,10 @@ p:empty,[hidden]{display:none}
     </form>
     <button id="retry" hidden>重试</button>
     <p id="status" role="status"></p>
+    <div id="load-progress" hidden>
+      <progress id="progress" max="100" value="0" aria-label="加载进度"></progress>
+      <output id="percentage" aria-hidden="true">0%</output>
+    </div>
     <p id="error" role="alert"></p>
   </section>
 </main>
@@ -58,11 +66,15 @@ const submit = form.querySelector('button');
 const status = document.getElementById('status');
 const error = document.getElementById('error');
 const retry = document.getElementById('retry');
+const progressGroup = document.getElementById('load-progress');
+const progress = document.getElementById('progress');
+const percentage = document.getElementById('percentage');
 if (en) {
   document.documentElement.lang = 'en';
   password.setAttribute('aria-label', 'Password');
   submit.setAttribute('aria-label', 'Continue');
   retry.textContent = 'Retry';
+  progress.setAttribute('aria-label', 'Loading progress');
 }
 
 /* authenticated */

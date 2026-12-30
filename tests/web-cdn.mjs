@@ -47,14 +47,19 @@ test('loading follows the browser unless the user selected a language', async ()
 function loader(fetch, commit = revision) {
   let now = 0;
   const timers = new Map();
-  const load = runInNewContext(source.replace('__YR_CDN_COMMIT__', commit) + '\nloadFont', {
+  const progress = {value: 0};
+  const percentage = {textContent: '0%'};
+  const api = runInNewContext(source.replace('__YR_CDN_COMMIT__', commit) + '\n({loadFont, trackBody})', {
     window: { DecompressionStream }, DecompressionStream, TransformStream, Response,
     AbortController, fetch, console: { warn() {}, error() {} },
+    progress, percentage,
     setTimeout(fn, ms) { timers.set(fn, now + ms); return fn; },
     clearTimeout(fn) { timers.delete(fn); },
   });
   return {
-    load,
+    load: api.loadFont,
+    track: api.trackBody,
+    progress, percentage,
     async advance(ms) {
       await setImmediate();
       now += ms;
@@ -111,4 +116,45 @@ test('without a CDN, a stalled origin is cancelled', async () => {
   assert.equal(await pending, null);
   assert.deepEqual(requests, ['./NotoSansSC.ttf']);
   assert.equal(app.timers.size, 0);
+});
+
+test('loading bar always has a numeric percentage', () => {
+  assert.ok(shell.includes('<progress id="progress" max="100" value="0"'));
+  assert.ok(shell.includes('id="load-progress" hidden'));
+  assert.ok(shell.includes('>0%</output>'));
+  assert.ok(!source.includes("removeAttribute('value')"));
+});
+
+test('byte progress includes both downloads and reserves 100 percent for startup', async () => {
+  const app = loader(() => {});
+  let body;
+  const response = new Response(new ReadableStream({start(controller) {body = controller;}}), {
+    headers: {'content-length': '4'},
+  });
+  const result = new Response(app.track(response, 'wasm')).arrayBuffer();
+  body.enqueue(font.slice(0, 2));
+  await setImmediate();
+  assert.equal(app.progress.value, 24);
+  assert.equal(app.percentage.textContent, '24%');
+  body.enqueue(font.slice(2));
+  body.close();
+  await result;
+  assert.equal(app.progress.value, 49);
+  await new Response(app.track(new Response(font), 'font')).arrayBuffer();
+  assert.equal(app.progress.value, 99);
+});
+
+test('HTTP compression and unknown lengths wait for completion instead of overstating bytes', async () => {
+  for (const headers of [{}, {'content-encoding': 'gzip', 'content-length': '1'}]) {
+    const app = loader(() => {});
+    let body;
+    const response = new Response(new ReadableStream({start(controller) {body = controller;}}), {headers});
+    const result = new Response(app.track(response, 'font')).arrayBuffer();
+    body.enqueue(font);
+    await setImmediate();
+    assert.equal(app.progress.value, 0);
+    body.close();
+    await result;
+    assert.equal(app.progress.value, 49);
+  }
 });
