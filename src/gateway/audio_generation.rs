@@ -240,6 +240,57 @@ struct RouteParams {
     api_key: String,
     model: String,
     extra_headers: Vec<(String, String)>,
+    ephone_task: bool,
+}
+
+impl RouteParams {
+    fn status_url(&self, task_id: &str) -> String {
+        let path = if self.ephone_task {
+            "task"
+        } else {
+            "audio/generations"
+        };
+        format!("{}/{}/{}", self.api_base, path, quote_component(task_id))
+    }
+}
+
+fn ephone_request(mut body: Map<String, Value>, model: &str) -> Option<Map<String, Value>> {
+    let input = if let Some(input) = body.remove("input") {
+        input.as_object()?.clone()
+    } else {
+        if !has_prompt(&body) {
+            return None;
+        }
+        body.remove("model");
+        body.remove("mode");
+        body
+    };
+    Some(Map::from_iter([
+        ("model".into(), model.into()),
+        ("input".into(), Value::Object(input)),
+    ]))
+}
+
+fn has_prompt(body: &Map<String, Value>) -> bool {
+    body.get("prompt")
+        .and_then(Value::as_str)
+        .is_some_and(|prompt| !prompt.trim().is_empty())
+}
+
+fn normalize_ephone_output(payload: &mut Map<String, Value>) {
+    let result = payload
+        .get("outputs")
+        .and_then(Value::as_array)
+        .and_then(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .find(|url| url.starts_with("https://") || url.starts_with("http://"))
+        })
+        .map(str::to_owned);
+    if let Some(url) = result {
+        payload.insert("result_url".into(), url.into());
+    }
 }
 
 fn json_result(status: u16, payload: &Value, headers: &[(&str, &str)]) -> Response {
@@ -543,6 +594,7 @@ async fn route_params(app: &Shared, cfg: &Config, route: &Route) -> Result<Route
         api_key,
         model,
         extra_headers,
+        ephone_task: row.is_some_and(|row| row["model_info"]["audio_task_protocol"] == "ephone"),
     })
 }
 
@@ -673,11 +725,7 @@ async fn create(
             &[],
         );
     };
-    let prompt = body
-        .get("prompt")
-        .and_then(Value::as_str)
-        .is_some_and(|prompt| !prompt.trim().is_empty());
-    if !prompt {
+    if !has_prompt(&body) && !body.get("input").is_some_and(Value::is_object) {
         return error_result(
             400,
             "`prompt` must be a non-empty string.",
@@ -708,13 +756,39 @@ async fn create(
         Ok(params) => params,
         Err(response) => return response,
     };
-    let upstream_model = mode_upstream_model(&params.model, body.get("mode"));
-    body.insert("model".into(), Value::String(upstream_model));
+    let path = if params.ephone_task {
+        let Some(converted) = ephone_request(body, &params.model) else {
+            return error_result(
+                400,
+                "Expected an input object or a non-empty prompt.",
+                "invalid_request_error",
+                "invalid_audio_input",
+                Some("input"),
+                &[],
+            );
+        };
+        body = converted;
+        "task/submit"
+    } else {
+        if !has_prompt(&body) {
+            return error_result(
+                400,
+                "`prompt` must be a non-empty string.",
+                "invalid_request_error",
+                "missing_prompt",
+                Some("prompt"),
+                &[],
+            );
+        }
+        let upstream_model = mode_upstream_model(&params.model, body.get("mode"));
+        body.insert("model".into(), Value::String(upstream_model));
+        "audio/generations"
+    };
     let client = match audio_client(120) {
         Ok(client) => client,
         Err(response) => return response,
     };
-    let url = format!("{}/audio/generations", params.api_base);
+    let url = format!("{}/{path}", params.api_base);
     let (status, mut payload) = match upstream_json_request(
         &client,
         reqwest::Method::POST,
@@ -743,6 +817,9 @@ async fn create(
             &[],
         );
     };
+    if params.ephone_task {
+        normalize_ephone_output(&mut payload);
+    }
     let public_id = encode_task_id(&params.deployment_id, &model, &task_id);
     payload.insert("id".into(), Value::String(public_id.clone()));
     if payload.contains_key("result_url") {
@@ -796,11 +873,7 @@ async fn status(app: &Shared, cfg: &Config, headers: &HeaderMap, task_id: &str) 
         Ok(client) => client,
         Err(response) => return response,
     };
-    let url = format!(
-        "{}/audio/generations/{}",
-        params.api_base,
-        quote_component(&decoded.upstream)
-    );
+    let url = params.status_url(&decoded.upstream);
     let (upstream_status, mut payload) = match upstream_json_request(
         &client,
         reqwest::Method::GET,
@@ -814,9 +887,12 @@ async fn status(app: &Shared, cfg: &Config, headers: &HeaderMap, task_id: &str) 
         Ok(result) => result,
         Err(response) => return response,
     };
+    if params.ephone_task {
+        normalize_ephone_output(&mut payload);
+    }
     payload.insert("id".into(), Value::String(task_id.to_owned()));
     let completed = payload.get("status").and_then(Value::as_str) == Some("completed");
-    if completed || payload.contains_key("result_url") {
+    if (completed && !params.ephone_task) || payload.contains_key("result_url") {
         payload.insert(
             "result_url".into(),
             Value::String(public_result_url(&public_base(headers), task_id)),
@@ -1003,12 +1079,8 @@ async fn content(app: &Shared, cfg: &Config, task_id: &str) -> Response {
         Ok(client) => client,
         Err(response) => return response,
     };
-    let status_url = format!(
-        "{}/audio/generations/{}",
-        params.api_base,
-        quote_component(&decoded.upstream)
-    );
-    let (_, status_payload) = match upstream_json_request(
+    let status_url = params.status_url(&decoded.upstream);
+    let (_, mut status_payload) = match upstream_json_request(
         &client,
         reqwest::Method::GET,
         &status_url,
@@ -1021,6 +1093,9 @@ async fn content(app: &Shared, cfg: &Config, task_id: &str) -> Response {
         Ok(result) => result,
         Err(response) => return response,
     };
+    if params.ephone_task {
+        normalize_ephone_output(&mut status_payload);
+    }
     match status_payload.get("status").and_then(Value::as_str) {
         Some("completed") => {}
         Some("failed") => {
@@ -1175,6 +1250,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ephone_task_uses_native_input_and_normalizes_output() {
+        let input = json!({"model":"public","input":{"text":"hello","voice_id":"v"}});
+        let request = ephone_request(input.as_object().unwrap().clone(), "vendor/model").unwrap();
+        assert_eq!(
+            Value::Object(request),
+            json!({"model":"vendor/model","input":{"text":"hello","voice_id":"v"}})
+        );
+        let flat = json!({"model":"public","prompt":"hello","mode":"text","duration":2});
+        let request = ephone_request(flat.as_object().unwrap().clone(), "vendor/model").unwrap();
+        assert_eq!(
+            Value::Object(request),
+            json!({"model":"vendor/model","input":{"prompt":"hello","duration":2}})
+        );
+        let mut payload = json!({"status":"completed","outputs":["https://example.com/song.mp3"]});
+        normalize_ephone_output(payload.as_object_mut().unwrap());
+        assert_eq!(payload["result_url"], "https://example.com/song.mp3");
+        let mut transcript = json!({"status":"completed","outputs":["transcribed text"]});
+        normalize_ephone_output(transcript.as_object_mut().unwrap());
+        assert!(transcript.get("result_url").is_none());
+        assert_eq!(transcript["outputs"][0], "transcribed text");
+    }
+
+    #[test]
     fn task_ids_round_trip_with_stable_payload_shape() {
         let id = encode_task_id("deploy-1", "seed-audio-1.5", "task_abc");
         assert!(id.starts_with("aud_"));
@@ -1276,6 +1374,7 @@ mod tests {
             api_key: "upstream-secret".into(),
             model: "MF-SeedAudio-1.5-Video".into(),
             extra_headers: vec![("X-Provider-Marker".into(), "routing".into())],
+            ephone_task: false,
         };
         let same = download_headers(&params, true);
         assert_eq!(

@@ -62,6 +62,15 @@ async fn upstream_fallback(
         body: parsed.clone(),
     });
     match (method.as_str(), uri.path()) {
+        ("POST", "/v1/task/submit") => json_response(
+            StatusCode::OK,
+            json!({"id":"audio_task", "status":"queued"}),
+        ),
+        ("GET", "/v1/task/audio_task") => json_response(
+            StatusCode::OK,
+            json!({"id":"audio_task", "status":"completed",
+                "outputs":[format!("{}/v1/tasks/task_same/content",state.base)]}),
+        ),
         ("POST", "/v1/audio/generations") => {
             let prompt = parsed["prompt"].as_str().unwrap_or_default();
             if prompt == "provider-error" {
@@ -204,6 +213,73 @@ fn audio_config(base: &str) -> String {
         ),
         base = base
     )
+}
+
+#[tokio::test]
+async fn ephone_task_keeps_exact_model_and_uses_task_status_for_download() {
+    let (mock, upstream_task) = start_upstream().await;
+    let config = audio_config(&mock.base)
+        .replace("MF-SeedAudio-1.5-Video", "Vendor/Voice-v4")
+        .replace(
+            "mode: audio_generation",
+            "mode: audio_generation, audio_task_protocol: ephone",
+        );
+    let server = Server::start(&config);
+    let endpoint = format!("{}/v1/audio/generations", server.base);
+    let created: Value = server
+        .http
+        .post(&endpoint)
+        .bearer_auth("client")
+        .json(&json!({"model":"Voice", "input":{"text":"test", "voice_id":"one"}}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let id = created["id"].as_str().unwrap();
+    assert_eq!(decode_audio_task(id)["i"], "audio_task");
+    let status: Value = server
+        .http
+        .get(format!("{endpoint}/{id}"))
+        .bearer_auth("client")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(status["id"], id);
+    assert_eq!(status["status"], "completed");
+    assert_eq!(status["result_url"], format!("{endpoint}/{id}/content"));
+    let media = server
+        .http
+        .get(status["result_url"].as_str().unwrap())
+        .bearer_auth("client")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(&media[..], b"RIFFsame-audio");
+    let requests = mock.requests.lock().unwrap();
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[0].path, "/v1/task/submit");
+    assert_eq!(
+        requests[0].body,
+        json!({"model":"Vendor/Voice-v4", "input":{"text":"test", "voice_id":"one"}})
+    );
+    assert_eq!(requests[1].path, "/v1/task/audio_task");
+    assert_eq!(requests[2].path, "/v1/task/audio_task");
+    assert_eq!(requests[3].path, "/v1/tasks/task_same/content");
+    upstream_task.abort();
 }
 
 #[tokio::test]
