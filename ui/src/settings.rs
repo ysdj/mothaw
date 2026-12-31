@@ -261,8 +261,12 @@ impl RouteTraceScrollState {
 enum SecretStep {
     ReadCapability,
     ReadValue,
-    StageCapability { value: String, clear: bool },
-    StageValue,
+    WriteCapability {
+        value: String,
+        clear: bool,
+        path: &'static str,
+    },
+    WriteValue,
 }
 
 #[derive(Default)]
@@ -278,7 +282,7 @@ pub(crate) struct SecretField {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SecretOutcome {
     Loaded,
-    Staged,
+    Written,
     Failed,
 }
 
@@ -411,6 +415,29 @@ impl SecretField {
         target: &str,
         clear: bool,
     ) {
+        self.write(api, domain, field, target, clear, "/host/secret/stage");
+    }
+
+    pub(crate) fn save_provider_key(&mut self, api: &mut Api, target: &str) {
+        self.write(
+            api,
+            "providers_models",
+            "api_key",
+            target,
+            self.value.trim().is_empty(),
+            "/host/secret/save",
+        );
+    }
+
+    fn write(
+        &mut self,
+        api: &mut Api,
+        domain: &str,
+        field: &str,
+        target: &str,
+        clear: bool,
+        path: &'static str,
+    ) {
         if self.pending.is_some() {
             return;
         }
@@ -421,9 +448,10 @@ impl SecretField {
         }
         self.pending = Some((
             api.host("/host/secret/capability", payload),
-            SecretStep::StageCapability {
+            SecretStep::WriteCapability {
                 value: self.value.trim().to_owned(),
                 clear,
+                path,
             },
         ));
     }
@@ -438,7 +466,7 @@ impl SecretField {
                 self.pending,
                 Some((
                     _,
-                    SecretStep::StageCapability { .. } | SecretStep::StageValue
+                    SecretStep::WriteCapability { .. } | SecretStep::WriteValue
                 ))
             )
     }
@@ -523,7 +551,7 @@ impl SecretField {
                 self.error = Some(error);
                 Some(SecretOutcome::Failed)
             }
-            (SecretStep::StageCapability { value, clear }, Ok(capability)) => {
+            (SecretStep::WriteCapability { value, clear, path }, Ok(capability)) => {
                 let Some(token) = capability["secret_token"].as_str() else {
                     self.error = Some(if api.english() {
                         "The service did not issue a secret write lease.".into()
@@ -537,17 +565,14 @@ impl SecretField {
                 } else {
                     json!({"secret_token":token,"value":value})
                 };
-                self.pending = Some((
-                    api.host("/host/secret/stage", payload),
-                    SecretStep::StageValue,
-                ));
+                self.pending = Some((api.host(path, payload), SecretStep::WriteValue));
                 None
             }
-            (SecretStep::StageCapability { .. }, Err(error)) => {
+            (SecretStep::WriteCapability { .. }, Err(error)) => {
                 self.error = Some(error);
                 Some(SecretOutcome::Failed)
             }
-            (SecretStep::StageValue, Ok(value)) => {
+            (SecretStep::WriteValue, Ok(value)) => {
                 self.present = value["present"] == true;
                 if !self.present {
                     self.value.clear();
@@ -555,9 +580,9 @@ impl SecretField {
                 self.baseline.clone_from(&self.value);
                 self.error = None;
                 api.refresh();
-                Some(SecretOutcome::Staged)
+                Some(SecretOutcome::Written)
             }
-            (SecretStep::StageValue, Err(error)) => {
+            (SecretStep::WriteValue, Err(error)) => {
                 self.error = Some(error);
                 Some(SecretOutcome::Failed)
             }
@@ -608,7 +633,7 @@ impl Settings {
         if let Some(outcome) = self.general_master_key.poll(api) {
             match outcome {
                 SecretOutcome::Loaded => {}
-                SecretOutcome::Staged => api.notice(if en { "Saved." } else { "已保存。" }),
+                SecretOutcome::Written => api.notice(if en { "Saved." } else { "已保存。" }),
                 SecretOutcome::Failed => {
                     if let Some(error) = self.general_master_key.error.clone() {
                         api.error(error)
@@ -619,7 +644,7 @@ impl Settings {
         if let Some(outcome) = self.general_web_key.poll(api) {
             match outcome {
                 SecretOutcome::Loaded => {}
-                SecretOutcome::Staged => api.notice(if en { "Saved." } else { "已保存。" }),
+                SecretOutcome::Written => api.notice(if en { "Saved." } else { "已保存。" }),
                 SecretOutcome::Failed => {
                     if let Some(error) = self.general_web_key.error.clone() {
                         api.error(error)
@@ -1315,7 +1340,7 @@ impl Settings {
         let secret_keys: Vec<String> = self.runtime_secrets.keys().cloned().collect();
         for key in secret_keys {
             if let Some(field) = self.runtime_secrets.get_mut(&key) {
-                if let Some(SecretOutcome::Staged) = field.poll(api) {
+                if let Some(SecretOutcome::Written) = field.poll(api) {
                     if key == DSH_VISION_ROUTER_CONFIG_KEY && field.value.is_empty() {
                         let fallback = api.snapshot["domains"]["runtime"]["settings"]
                             .as_array()
@@ -1975,7 +2000,7 @@ impl Settings {
         if let Some(outcome) = self.webdav_password.poll(api) {
             match outcome {
                 SecretOutcome::Loaded => {}
-                SecretOutcome::Staged => {
+                SecretOutcome::Written => {
                     self.webdav_secret_staged = true;
                     self.webdav_error = None;
                 }
@@ -2652,8 +2677,7 @@ impl Settings {
                         self.log_last_poll = Some(now);
                         self.request_logs(api, current_tab);
                     }
-                    self.log_error = Some(e.clone());
-                    api.error(e);
+                    self.log_error = Some(e);
                 }
             }
         }
@@ -2712,8 +2736,10 @@ impl Settings {
                             .into(),
                         );
                     }
-                    self.log_error = Some(error.clone());
-                    api.error(error);
+                    if action != "logs.load_older" {
+                        api.error(error.clone());
+                    }
+                    self.log_error = Some(error);
                 }
             }
         }
@@ -3414,9 +3440,15 @@ impl Settings {
                                 response.widget_info(|| {
                                     egui::WidgetInfo::selected(
                                         egui::WidgetType::SelectableLabel,
-                                        true,
+                                        response.enabled(),
                                         selected,
-                                        if en { "Log row" } else { "日志行" },
+                                        log_table_label(
+                                            row,
+                                            current_tab,
+                                            labels[self.tab],
+                                            row_index,
+                                            en,
+                                        ),
                                     )
                                 });
                                 kit::row_background(ui, &response, selected, false);
@@ -3485,7 +3517,7 @@ impl Settings {
                                 if response.clicked() {
                                     self.log_selected = Some(row_index);
                                 }
-                                if response.double_clicked() {
+                                if response.double_clicked() || log_row_activated(&response) {
                                     self.log_selected = Some(row_index);
                                     self.show_log_detail(
                                         row.clone(),
@@ -3561,6 +3593,7 @@ impl Settings {
             _ => "requests",
         };
         let Some(log) = self.log.as_deref().filter(|log| !log.is_null()) else {
+            crate::idle_status(ui, en);
             return;
         };
         let line_count = log["line_count"]
@@ -3580,7 +3613,7 @@ impl Settings {
             if trace.grouped.is_some() || !trace.visible.is_empty() {
                 route_trace_totals(log, en, trace.visible.len())
             } else {
-                String::new()
+                return crate::idle_status(ui, en);
             }
         } else if line_count >= limit {
             if en {
@@ -3815,14 +3848,6 @@ impl Settings {
                                             rect.bottom(),
                                             egui::Stroke::new(1.0_f32, tokens.border),
                                         );
-                                        response.widget_info(|| {
-                                            egui::WidgetInfo::selected(
-                                                egui::WidgetType::SelectableLabel,
-                                                true,
-                                                selected,
-                                                if en { "Route trace" } else { "路由跟踪" },
-                                            )
-                                        });
                                         let model = if request.model.is_empty() {
                                             if en { "N/A" } else { "不适用" }
                                         } else {
@@ -3899,6 +3924,18 @@ impl Settings {
                                             muted,
                                         );
                                         let outcome = trace_outcome_label(&request.outcome, en);
+                                        response.widget_info(|| {
+                                            egui::WidgetInfo::selected(
+                                                egui::WidgetType::SelectableLabel,
+                                                response.enabled(),
+                                                selected,
+                                                log_row_label(
+                                                    if en { "Route trace" } else { "路由跟踪" },
+                                                    index,
+                                                    &[time, model, outcome],
+                                                ),
+                                            )
+                                        });
                                         let outcome_ink = if selected {
                                             muted
                                         } else {
@@ -3927,6 +3964,12 @@ impl Settings {
                                         );
                                         if response.clicked() {
                                             self.log_selected = Some(index);
+                                            if log_row_activated(&response) {
+                                                self.show_log_detail(
+                                                    Value::Array(request.rows.clone()),
+                                                    0,
+                                                );
+                                            }
                                         }
                                     }
                                 });
@@ -4228,17 +4271,6 @@ impl Settings {
             .duration_since(web_time::UNIX_EPOCH)
             .map(|time| time.as_millis() as i64)
             .unwrap_or_default();
-        let selected_record = &records[selected_index];
-        let history = selected_record["history"]
-            .as_array()
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        if self
-            .log_run_selected
-            .is_some_and(|index| index >= history.len())
-        {
-            self.log_run_selected = None;
-        }
         let tokens = ui.tokens();
         log_workspace(ui, "scheduled-tasks", |ui, panes| {
             ui.allocate_ui_with_layout(
@@ -4299,10 +4331,26 @@ impl Settings {
                                             .unwrap_or_else(|| {
                                                 if en { "N/A" } else { "不适用" }.into()
                                             });
+                                        let task = scheduled_task_label(&record["id"], en);
+                                        response.widget_info(|| {
+                                            egui::WidgetInfo::selected(
+                                                egui::WidgetType::SelectableLabel,
+                                                response.enabled(),
+                                                selected,
+                                                log_row_label(
+                                                    if en { "Task" } else { "定时任务" },
+                                                    index,
+                                                    &[&task, &last, &next],
+                                                ),
+                                            )
+                                        });
+                                        if response.has_focus() {
+                                            kit::focus_ring(ui, rect, 2.);
+                                        }
                                         ui.painter().text(
                                             rect.left_top() + egui::vec2(9., 8.),
                                             egui::Align2::LEFT_TOP,
-                                            scheduled_task_label(&record["id"], en),
+                                            &task,
                                             egui::FontId::proportional(13.),
                                             ink,
                                         );
@@ -4328,7 +4376,19 @@ impl Settings {
                         });
                 },
             );
-            let record = &records[selected_index];
+            // The task's detail view is its inspector; use the row activated
+            // by pointer, Enter or Space this frame, not the previous task.
+            let record = &records[self.log_selected.unwrap_or(selected_index)];
+            let history = record["history"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            if self
+                .log_run_selected
+                .is_some_and(|index| index >= history.len())
+            {
+                self.log_run_selected = None;
+            }
             ui.allocate_ui_with_layout(
                 panes.inspector,
                 egui::Layout::top_down(egui::Align::LEFT),
@@ -4660,9 +4720,9 @@ impl Settings {
                                             );
                                         }
                                         let mut hint = if en {
-                                            "Double-click to view the original record"
+                                            "Double-click or press Enter or Space to view the original record"
                                         } else {
-                                            "双击查看原始记录"
+                                            "双击或按回车键、空格键查看原始记录"
                                         }
                                         .to_owned();
                                         if show_counts {
@@ -4715,9 +4775,9 @@ impl Settings {
                                         response.widget_info(|| {
                                             egui::WidgetInfo::selected(
                                                 egui::WidgetType::SelectableLabel,
-                                                true,
+                                                response.enabled(),
                                                 selected_run,
-                                                format!("{started} – {finished} · {outcome}"),
+                                                log_row_label(if en { "Run" } else { "执行记录" }, run_index, &[&started, &finished, outcome]),
                                             )
                                         });
                                         if response.has_focus() {
@@ -4726,7 +4786,7 @@ impl Settings {
                                         if response.clicked() {
                                             self.log_run_selected = Some(run_index);
                                         }
-                                        if response.double_clicked() {
+                                        if response.double_clicked() || log_row_activated(&response) {
                                             self.log_run_selected = Some(run_index);
                                             let failure_not_recorded = run["detail"].is_null()
                                                 && run["issues"]
@@ -7427,6 +7487,60 @@ fn log_cell_tooltip(row: &Value, tab: &str, field: &str, en: bool) -> String {
     }
 }
 
+// Only announce short display metadata, never a detail, raw log line, key or
+// account. Some legacy cells fall back to arbitrary strings or serialized JSON.
+fn log_row_label(section: &str, index: usize, metadata: &[&str]) -> String {
+    let mut label = format!("{section} {}", index + 1);
+    for part in metadata {
+        let part = part.trim();
+        if part.is_empty()
+            || part.len() > 96
+            || !part
+                .chars()
+                .all(|c| c.is_alphanumeric() || " -_.:/[]()&".contains(c))
+            || part.contains("://")
+            || part.split([' ', '/']).any(|word| {
+                let word = word.to_ascii_lowercase();
+                word.starts_with("sk-")
+                    || matches!(word.as_str(), "bearer" | "basic" | "authorization:")
+            })
+        {
+            continue;
+        }
+        label.push_str(" · ");
+        label.push_str(part);
+    }
+    label
+}
+
+fn log_table_label(row: &Value, tab: &str, section: &str, index: usize, en: bool) -> String {
+    let time = log_cell(row, "time", en);
+    let (subject, status) = match tab {
+        "requests" => ("client_model", "request_status"),
+        "recovery" => ("client_model", "recovery_status"),
+        "online-usage" => ("online_model", "online_status"),
+        "actions" if row.is_object() => ("action", "status"),
+        "service" => ("source", "status"),
+        // On a plain-text action row the action cell is the entire message.
+        _ => return log_row_label(section, index, &[&time]),
+    };
+    log_row_label(
+        section,
+        index,
+        &[
+            &time,
+            &log_cell(row, subject, en),
+            &log_cell(row, status, en),
+        ],
+    )
+}
+
+// egui reports Enter/Space on a focused click target and AccessKit activation
+// as non-pointer clicks. A single pointer click only selects the row.
+fn log_row_activated(response: &egui::Response) -> bool {
+    response.clicked() && !response.clicked_by(egui::PointerButton::Primary)
+}
+
 fn log_cell(row: &Value, field: &str, en: bool) -> String {
     if let Some(line) = row.as_str()
         && matches!(field, "detail_service" | "action")
@@ -8210,10 +8324,33 @@ fn settings_row_heading(
     }
 }
 
+fn runtime_label(item: &Value, en: bool) -> &str {
+    [
+        localized(item, en, "label", "label_zh"),
+        txt(item, "label"),
+        txt(item, "key"),
+    ]
+    .into_iter()
+    .find(|label| !label.is_empty())
+    .unwrap_or_default()
+}
+
+// Keep the widget's own role, selection, value and password masking intact.
+fn name_runtime_control(response: &egui::Response, item: &Value, en: bool, action: Option<&str>) {
+    response.ctx.accesskit_node_builder(response.id, |node| {
+        let label = runtime_label(item, en);
+        if let Some(action) = action {
+            node.set_label(format!("{action} {label}"));
+        } else {
+            node.set_label(label);
+        }
+    });
+}
+
 fn runtime_row_heading(ui: &mut egui::Ui, item: &Value, en: bool, hint: Option<&str>) {
     settings_row_heading(
         ui,
-        localized(item, en, "label", "label_zh"),
+        runtime_label(item, en),
         localized(item, en, "help", "help_zh"),
         hint,
         Some(runtime_default_display(item, en)),
@@ -8341,13 +8478,27 @@ fn runtime_reset_button(ui: &mut egui::Ui, en: bool) -> egui::Response {
 
 /// The trailing 24 pt slot of every row: holds the reset tool when the
 /// setting differs from its default, so the controls line up across rows.
-fn runtime_reset_slot(ui: &mut egui::Ui, modified: bool, en: bool) -> bool {
+fn runtime_reset_slot(ui: &mut egui::Ui, item: &Value, modified: bool, en: bool) -> bool {
     ui.allocate_ui_with_layout(
         egui::Vec2::splat(kit::TOOL_SIZE),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
             ui.set_min_size(egui::Vec2::splat(kit::TOOL_SIZE));
-            modified && runtime_reset_button(ui, en).clicked()
+            if !modified {
+                return false;
+            }
+            let response = runtime_reset_button(ui, en);
+            name_runtime_control(
+                &response,
+                item,
+                en,
+                Some(if en {
+                    "Reset to default:"
+                } else {
+                    "恢复默认值："
+                }),
+            );
+            response.clicked()
         },
     )
     .inner
@@ -8361,6 +8512,15 @@ fn runtime_clear_label(item: &Value, en: bool) -> &'static str {
     } else {
         "清除"
     }
+}
+
+fn runtime_clear_button(ui: &mut egui::Ui, item: &Value, en: bool, busy: bool) -> bool {
+    let action = runtime_clear_label(item, en);
+    let response = kit::Button::destructive(action)
+        .enabled(item["retained"] == true && item["will_clear"] != true && !busy)
+        .show(ui);
+    name_runtime_control(&response, item, en, Some(action));
+    response.clicked()
 }
 
 fn runtime_secret_control(
@@ -8394,17 +8554,12 @@ fn runtime_secret_control(
                 enabled,
                 "",
             );
+            name_runtime_control(&response, item, en, None);
             commit |= field.changed()
                 && (response.lost_focus()
                     || response.has_focus()
                         && ui.input(|input| input.key_pressed(egui::Key::Enter)));
-            if kit::Button::destructive(runtime_clear_label(item, en))
-                .enabled(item["retained"] == true && item["will_clear"] != true && !field.busy())
-                .show(ui)
-                .clicked()
-            {
-                clear = true;
-            }
+            clear |= runtime_clear_button(ui, item, en, field.busy());
         },
     );
     if let Some(error) = &field.error {
@@ -8447,13 +8602,7 @@ fn runtime_json_control(
         modified,
         |ui| runtime_row_heading(ui, item, en, None),
         |ui| {
-            if kit::Button::destructive(runtime_clear_label(item, en))
-                .enabled(item["retained"] == true && item["will_clear"] != true && !field.busy())
-                .show(ui)
-                .clicked()
-            {
-                clear = true;
-            }
+            clear |= runtime_clear_button(ui, item, en, field.busy());
         },
     );
     ui.add_space(10.);
@@ -8467,6 +8616,7 @@ fn runtime_json_control(
             .desired_width(f32::INFINITY)
             .invalid(invalid),
     );
+    name_runtime_control(&response, item, en, None);
     crate::form::edit_menu(ui, &mut response, &mut field.value, false, true);
     if response.lost_focus() && field.loaded() && !field.busy() {
         let next = field.value.trim();
@@ -8504,6 +8654,50 @@ fn runtime_json_control(
     (clear, commit)
 }
 
+fn runtime_number_error(item: &Value, value: &str, en: bool) -> Option<String> {
+    let text = value.trim();
+    let storage = txt(item, "storage_kind");
+    if text.is_empty() && storage.starts_with("optional") {
+        return None;
+    }
+    let integer = matches!(storage, "integer" | "int" | "optional_int")
+        || matches!(txt(item, "kind"), "integer" | "int");
+    if integer && !text.is_empty() && text.parse::<i64>().is_err() {
+        return Some(
+            if en {
+                "Enter a whole number"
+            } else {
+                "请输入整数"
+            }
+            .into(),
+        );
+    }
+    let Some(number) = text.parse::<f64>().ok().filter(|n| n.is_finite()) else {
+        return Some(
+            if en {
+                "Enter a number"
+            } else {
+                "请输入数字"
+            }
+            .into(),
+        );
+    };
+    let min = item["minimum"].as_f64();
+    let max = item["maximum"].as_f64();
+    if min.is_some_and(|min| number < min) || max.is_some_and(|max| number > max) {
+        return Some(match (min, max) {
+            (Some(min), Some(max)) if en => format!("Enter a value between {min} and {max}"),
+            (Some(min), Some(max)) => format!("请输入 {min} - {max} 之间的值"),
+            (Some(min), _) if en => format!("Enter a value of at least {min}."),
+            (Some(min), _) => format!("请输入不小于 {min} 的值。"),
+            (_, Some(max)) if en => format!("Enter a value no greater than {max}."),
+            (_, Some(max)) => format!("请输入不大于 {max} 的值。"),
+            _ => unreachable!(),
+        });
+    }
+    None
+}
+
 fn runtime_control(
     ui: &mut egui::Ui,
     item: &Value,
@@ -8529,7 +8723,12 @@ fn runtime_control(
             | "optional_mb"
     ) || matches!(kind, "number" | "integer" | "int" | "float");
     let optional = storage_kind.starts_with("optional");
-    let modified = !value.is_empty()
+    let mut validation = if numeric && !boolean && !select {
+        runtime_number_error(item, value, en)
+    } else {
+        None
+    };
+    let modified = (validation.is_some() || !value.is_empty())
         && if boolean {
             let current = if boolean_truth(value.as_str()) {
                 "1"
@@ -8542,7 +8741,6 @@ fn runtime_control(
             value != default
         };
     let mut commit: Option<String> = None;
-    let mut validation: Option<String> = None;
     let mut reset = false;
     runtime_row(
         ui,
@@ -8551,7 +8749,9 @@ fn runtime_control(
         |ui| {
             if boolean {
                 let mut enabled = boolean_truth(value.as_str());
-                if switch(ui, &mut enabled).changed() {
+                let response = switch(ui, &mut enabled);
+                name_runtime_control(&response, item, en, None);
+                if response.changed() {
                     let next = match (kind, enabled) {
                         ("bool_auto", true) => "auto",
                         ("bool_auto", false) => "off",
@@ -8577,39 +8777,21 @@ fn runtime_control(
                     .iter()
                     .position(|option| *option == value.as_str())
                     .unwrap_or(options.len());
-                if ui
-                    .add(
-                        shadcn_egui::components::select::Select::new(
-                            "runtime-choice",
-                            &mut selected,
-                            &labels,
-                        )
-                        .placeholder(option_label(key, value, en)),
+                let response = ui.add(
+                    shadcn_egui::components::select::Select::new(
+                        "runtime-choice",
+                        &mut selected,
+                        &labels,
                     )
-                    .changed()
+                    .placeholder(option_label(key, value, en)),
+                );
+                name_runtime_control(&response, item, en, None);
+                if response.changed()
                     && let Some(option) = options.get(selected)
                 {
                     commit = Some((*option).to_owned());
                 }
             } else {
-                let trimmed_now = value.trim();
-                let parsed_now = trimmed_now.parse::<f64>().ok();
-                let invalid = numeric
-                    && ((!optional && trimmed_now.is_empty())
-                        || (!trimmed_now.is_empty()
-                            && (if matches!(storage_kind, "integer" | "int") {
-                                trimmed_now.parse::<i64>().is_err()
-                            } else {
-                                parsed_now.is_none()
-                            }))
-                        || item["minimum"]
-                            .as_f64()
-                            .zip(parsed_now)
-                            .is_some_and(|(min, number)| number < min)
-                        || item["maximum"]
-                            .as_f64()
-                            .zip(parsed_now)
-                            .is_some_and(|(max, number)| number > max));
                 let hint = if optional {
                     if en { "Use default" } else { "使用默认值" }
                 } else {
@@ -8622,8 +8804,12 @@ fn runtime_control(
                     if numeric { 96. } else { 220. },
                     true,
                     hint,
-                    invalid,
+                    validation.is_some(),
                 );
+                name_runtime_control(&response, item, en, None);
+                if numeric && response.changed() {
+                    validation = runtime_number_error(item, value, en);
+                }
                 if !unit.is_empty() {
                     ui.add(
                         egui::Label::new(
@@ -8632,89 +8818,24 @@ fn runtime_control(
                         .truncate(),
                     );
                 }
-                if response.changed() {
-                    validation = None;
-                }
-                if response.lost_focus()
-                    || response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                if validation.is_none()
+                    && (response.lost_focus()
+                        || response.has_focus()
+                            && ui.input(|input| input.key_pressed(egui::Key::Enter)))
                 {
-                    let trimmed = value.trim();
-                    if numeric {
-                        if trimmed.is_empty() {
-                            if optional {
-                                commit = Some(String::new());
-                            } else {
-                                validation = Some(
-                                    if en {
-                                        "Enter a number"
-                                    } else {
-                                        "请输入数字"
-                                    }
-                                    .into(),
-                                );
-                            }
-                        } else if matches!(storage_kind, "integer" | "int")
-                            && trimmed.parse::<i64>().is_err()
-                        {
-                            validation = Some(
-                                if en {
-                                    "Enter a whole number"
-                                } else {
-                                    "请输入整数"
-                                }
-                                .into(),
-                            );
-                        } else if let Ok(number) = trimmed.parse::<f64>() {
-                            if item["minimum"].as_f64().is_some_and(|min| number < min)
-                                || item["maximum"].as_f64().is_some_and(|max| number > max)
-                            {
-                                validation = Some(
-                                    match (item["minimum"].as_f64(), item["maximum"].as_f64()) {
-                                        (Some(min), Some(max)) if en => {
-                                            format!("Enter a value between {min} and {max}")
-                                        }
-                                        (Some(min), Some(max)) => {
-                                            format!("请输入 {min} - {max} 之间的值")
-                                        }
-                                        (Some(min), _) if en => {
-                                            format!("Enter a value of at least {min}.")
-                                        }
-                                        (Some(min), _) => {
-                                            format!("请输入不小于 {min} 的值。")
-                                        }
-                                        (_, Some(max)) if en => {
-                                            format!("Enter a value no greater than {max}.")
-                                        }
-                                        (_, Some(max)) => {
-                                            format!("请输入不大于 {max} 的值。")
-                                        }
-                                        _ => if en {
-                                            "Enter a number"
-                                        } else {
-                                            "请输入数字"
-                                        }
-                                        .into(),
-                                    },
-                                );
-                            } else if value.trim() != txt(item, "value") {
-                                commit = Some(value.clone());
-                            }
-                        } else {
-                            validation = Some(
-                                if en {
-                                    "Enter a number"
-                                } else {
-                                    "请输入数字"
-                                }
-                                .into(),
-                            );
-                        }
-                    } else if value != txt(item, "value") {
+                    let current = if numeric {
+                        value.trim()
+                    } else {
+                        value.as_str()
+                    };
+                    if numeric && optional && current.is_empty() {
+                        commit = Some(String::new());
+                    } else if current != txt(item, "value") {
                         commit = Some(value.clone());
                     }
                 }
             }
-            if runtime_reset_slot(ui, modified, en) {
+            if runtime_reset_slot(ui, item, modified, en) {
                 reset = true;
             }
         },
@@ -8913,6 +9034,295 @@ fn return_only_confirms_a_non_destructive_default() {
         },
     );
     assert_eq!(answer.get(), DecisionResult::Open);
+}
+
+#[cfg(test)]
+mod settings_interactions {
+    use super::*;
+    use egui::{
+        Event, Key, Modifiers,
+        accesskit::{Action, ActionRequest, NodeId, Role, TreeId, TreeUpdate},
+    };
+
+    fn context() -> egui::Context {
+        let ctx = egui::Context::default();
+        crate::install_style(&ctx);
+        ctx.enable_accesskit();
+        ctx
+    }
+
+    fn frame(
+        ctx: &egui::Context,
+        events: Vec<Event>,
+        draw: impl FnMut(&mut egui::Ui),
+    ) -> TreeUpdate {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(990., 660.),
+                )),
+                events,
+                ..Default::default()
+            },
+            draw,
+        )
+        .platform_output
+        .accesskit_update
+        .unwrap()
+    }
+
+    fn id(tree: &TreeUpdate, role: Role, label: &str) -> NodeId {
+        tree.nodes
+            .iter()
+            .find(|(_, node)| {
+                node.role() == role && !node.is_disabled() && node.label() == Some(label)
+            })
+            .unwrap_or_else(|| panic!("missing {role:?} named {label}"))
+            .0
+    }
+
+    fn action(target_node: NodeId, action: Action) -> Event {
+        Event::AccessKitActionRequest(ActionRequest {
+            target_node,
+            action,
+            target_tree: TreeId::ROOT,
+            data: None,
+        })
+    }
+
+    fn key(key: Key) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn runtime_number_error_survives_blur_until_correction_or_reset() {
+        let ctx = context();
+        let item = json!({"key":"limit", "label":"Limit", "kind":"integer", "storage_kind":"int", "value":"3", "default":"3", "minimum":1, "maximum":10});
+        let draw = |value: &mut String, events| {
+            let mut commit = None;
+            let tree = frame(&ctx, events, |ui| {
+                commit = runtime_control(ui, &item, value, true)
+            });
+            (tree, commit)
+        };
+        let error = |tree: &TreeUpdate| {
+            tree.nodes.iter().any(|(_, n)| {
+                n.role() == Role::Label && n.value() == Some("Enter a value between 1 and 10")
+            })
+        };
+        let mut draft = String::from("3");
+        let input = id(&draw(&mut draft, vec![]).0, Role::TextInput, "Limit");
+        assert_eq!(
+            draw(&mut draft, vec![action(input, Action::Focus)]).0.focus,
+            input
+        );
+        assert!(draw(&mut draft, vec![Event::Text("9".into())]).1.is_none());
+        let (blur, commit) = draw(&mut draft, vec![key(Key::Tab)]);
+        assert_ne!(blur.focus, input);
+        assert!(commit.is_none() && error(&blur));
+        for _ in 0..3 {
+            let (tree, commit) = draw(&mut draft, vec![]);
+            assert!(error(&tree) && commit.is_none());
+        }
+        draw(&mut draft, vec![action(input, Action::Focus)]);
+        let mut select = key(Key::A);
+        if let Event::Key { modifiers, .. } = &mut select {
+            *modifiers = Modifiers::COMMAND;
+        }
+        let (fixed, commit) = draw(&mut draft, vec![select, Event::Text("5".into())]);
+        assert!(!error(&fixed) && commit.is_none());
+        assert_eq!(
+            draw(&mut draft, vec![key(Key::Enter)]).1.as_deref(),
+            Some("5")
+        );
+        draft.clear();
+        let tree = draw(&mut draft, vec![]).0;
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, n)| n.value() == Some("Enter a number"))
+        );
+        let reset = id(&tree, Role::Button, "Reset to default: Limit");
+        let (tree, commit) = draw(&mut draft, vec![action(reset, Action::Click)]);
+        assert_eq!(commit.as_deref(), Some("3"));
+        assert_eq!(draft, "3");
+        assert!(
+            !tree
+                .nodes
+                .iter()
+                .any(|(_, n)| n.value() == Some("Enter a number"))
+        );
+    }
+
+    #[test]
+    fn runtime_numeric_rules_respect_optional_whole_numbers_and_finite_bounds() {
+        let int = json!({"storage_kind":"optional_int", "minimum":1, "maximum":5});
+        for valid in ["", "  ", "1", " 5 "] {
+            assert!(runtime_number_error(&int, valid, true).is_none());
+        }
+        assert_eq!(
+            runtime_number_error(&int, "1.5", false).as_deref(),
+            Some("请输入整数")
+        );
+        let float = json!({"storage_kind":"float", "minimum":0.25});
+        for invalid in ["", "NaN", "inf", "-inf", "1e999", "0.1"] {
+            assert!(runtime_number_error(&float, invalid, true).is_some());
+        }
+        assert!(runtime_number_error(&float, "0.25", true).is_none());
+        assert!(runtime_number_error(&json!({"maximum":3}), "3.5", true).is_some());
+    }
+
+    #[test]
+    fn runtime_controls_have_localized_names_and_keep_password_masking() {
+        for en in [true, false] {
+            let ctx = context();
+            let tree = frame(&ctx, vec![], |ui| {
+                for (kind, name, zh, value) in [
+                    ("toggle", "Parallel", "并行", "1"),
+                    ("choice", "Mode", "模式", "auto"),
+                    ("text", "Path", "路径", "local"),
+                    ("secret", "Token", "密钥", "private-placeholder"),
+                    ("json", "Config", "配置", "{}"),
+                ] {
+                    let item = json!({"key":kind, "kind":kind, "label":name, "label_zh":zh, "options":["auto","manual"], "retained":true});
+                    ui.push_id(kind, |ui| {
+                        let mut field = SecretField::default();
+                        field.adopt(value.into());
+                        match kind {
+                            "secret" => {
+                                runtime_secret_control(ui, &item, &mut field, en);
+                            }
+                            "json" => {
+                                runtime_json_control(ui, &item, &mut field, en);
+                            }
+                            _ => {
+                                runtime_control(ui, &item, &mut field.value, en);
+                            }
+                        }
+                    });
+                }
+            });
+            for (role, name, zh) in [
+                (Role::CheckBox, "Parallel", "并行"),
+                (Role::ComboBox, "Mode", "模式"),
+                (Role::TextInput, "Path", "路径"),
+                (Role::PasswordInput, "Token", "密钥"),
+                (Role::MultilineTextInput, "Config", "配置"),
+                (Role::Button, "Clear Token", "清除 密钥"),
+                (Role::Button, "Clear Config", "清除 配置"),
+                (Role::Button, "Reset to default: Path", "恢复默认值： 路径"),
+            ] {
+                id(&tree, role, if en { name } else { zh });
+            }
+            assert!(tree.nodes.iter().all(|(_, n)| {
+                [n.label(), n.value()]
+                    .into_iter()
+                    .flatten()
+                    .all(|s| !s.contains("private-placeholder"))
+            }));
+        }
+    }
+
+    #[test]
+    fn log_labels_exclude_bodies_credentials_and_unstructured_lines() {
+        let row = json!({"time":"12-30 09:15:40", "model":"sample", "action":"open-logs", "status":"success", "source":"worker", "api_key_name":"private", "key":"private", "message":"private", "detail":"private", "source_account":"private"});
+        for tab in ["requests", "service", "actions", "recovery", "online-usage"] {
+            let name = log_table_label(&row, tab, "日志", 2, false);
+            assert!(
+                name.contains("09:15:40") && name.contains("成功") && !name.contains("private")
+            );
+        }
+        assert_eq!(
+            log_table_label(&json!("raw private line"), "actions", "Menu", 0, true),
+            "Menu 1"
+        );
+        let malformed = json!({"model":{"detail":"private"}, "status":"Bearer private", "time":"https://private"});
+        assert_eq!(
+            log_table_label(&malformed, "requests", "Requests", 0, true),
+            "Requests 1"
+        );
+    }
+
+    #[test]
+    fn focused_log_rows_open_the_matching_record_or_inspector() {
+        for activation in [Key::Enter, Key::Space] {
+            let ctx = context();
+            let mut api = Api::new(ctx.clone(), "http://127.0.0.1:9".into(), None, None);
+            api.snapshot = json!({"language":"en"}).into();
+            for (tab, section, mode) in [
+                ("requests", "Requests", 0),
+                ("online-usage", "Online Usage", 1),
+            ] {
+                let mut settings = Settings::default();
+                settings.open_logs_tab(tab);
+                settings.logs_id = Some(42);
+                settings.log = Some(json!({"tab":tab, "records":[{"model":"target", "status":"success", "detail":"private"},{"model":"newer"}]}).into());
+                let mut draw = |events| frame(&ctx, events, |ui| settings.logs(ui, &mut api));
+                let row = id(
+                    &draw(vec![]),
+                    Role::Button,
+                    &format!("{section} 2 · target · Success"),
+                );
+                assert_eq!(draw(vec![action(row, Action::Focus)]).focus, row);
+                draw(vec![key(activation)]);
+                assert_eq!(settings.log_selected, Some(1));
+                assert!(settings.log_detail_open && settings.log_detail_mode == mode);
+                assert_eq!(settings.log_detail.unwrap()["model"], "target");
+            }
+            let mut settings = Settings::default();
+            let trace = |model: &str| RouteTraceRequest {
+                time: "09:10:11".into(),
+                model: model.into(),
+                attempts: vec![],
+                rows: vec![json!({"model":model})],
+                route_summary: "private".into(),
+                outcome: "failed".into(),
+            };
+            let traces = [trace("first"), trace("second")];
+            let mut draw = |events| {
+                frame(&ctx, events, |ui| {
+                    settings.route_trace_log(ui, &traces, true)
+                })
+            };
+            let row = id(
+                &draw(vec![]),
+                Role::Button,
+                "Route trace 2 · 09:10:11 · second · Route failed",
+            );
+            draw(vec![action(row, Action::Focus)]);
+            draw(vec![key(activation)]);
+            assert_eq!(settings.log_detail.unwrap()[0]["model"], "second");
+            let mut settings = Settings::default();
+            let log = json!({"records":[{"id":"relay-login"},{"id":"webdav-sync","history":[{"started_at":"09:20:00","outcome":"failed"}]}]});
+            let mut draw = |events| {
+                frame(&ctx, events, |ui| {
+                    settings.scheduled_tasks_log(ui, &log, true)
+                })
+            };
+            let task = id(
+                &draw(vec![]),
+                Role::Button,
+                "Task 2 · WebDAV Sync · 09:20:00 · N/A",
+            );
+            draw(vec![action(task, Action::Focus)]);
+            let inspector = draw(vec![key(activation)]);
+            let run = id(&inspector, Role::Button, "Run 1 · 09:20:00 · Failed");
+            draw(vec![action(run, Action::Focus)]);
+            draw(vec![key(activation)]);
+            assert_eq!(settings.log_selected, Some(1));
+            assert_eq!(settings.log_run_selected, Some(0));
+            let detail = settings.log_detail.unwrap();
+            assert_eq!(detail["task"]["id"], "webdav-sync");
+            assert!(detail["execution"]["detail"]["note"].is_string());
+        }
+    }
 }
 
 #[test]

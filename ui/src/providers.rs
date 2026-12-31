@@ -41,6 +41,12 @@ use forms::{Confirm, Editor};
 use probe::ProbePanel;
 use wizard::Wizard;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RequestSource {
+    Background,
+    User,
+}
+
 #[derive(Default)]
 pub(crate) struct Providers {
     editor: Option<Editor>,
@@ -53,8 +59,8 @@ pub(crate) struct Providers {
     relay_checks: BTreeMap<String, String>,
     relay_resources_requested: BTreeMap<String, String>,
     relay_resource_retry_at: BTreeMap<String, web_time::Instant>,
-    relay_resource_requests: Vec<(u64, String, String)>,
-    relay_restore: Option<(u64, String)>,
+    relay_resource_requests: Vec<(u64, String)>,
+    relay_restore: Option<(u64, String, RequestSource)>,
     auto_login_attempted: BTreeSet<String>,
     relay_probe_scope: String,
     cleanup_after_delete: Option<String>,
@@ -89,7 +95,7 @@ pub(crate) struct Providers {
     integration_models: Option<std::sync::Arc<Value>>,
     integration_models_provider: String,
     integration_models_pending: Option<(u64, String)>,
-    integration_requests: Vec<(u64, String)>,
+    integration_requests: Vec<(u64, String, RequestSource)>,
     auth_statuses: BTreeMap<String, Value>,
     auth_requests: Vec<(u64, String, String)>,
     auth_poll_at: BTreeMap<String, web_time::Instant>,
@@ -270,15 +276,15 @@ impl Providers {
         self.enabled_edits.retain(|_, edit| edit.pending(api));
         for (key, field) in &mut self.key_secrets {
             match field.poll(api) {
-                Some(SecretOutcome::Staged) => {
+                Some(SecretOutcome::Written) => {
                     api.notice(if english {
-                        "Key change staged. Review pending changes to apply it."
+                        "Key saved."
                     } else {
-                        "密钥更改已暂存，请检查待处理更改后应用。"
+                        "密钥已保存。"
                     });
                     self.key_name_drafts.remove(key);
                 }
-                Some(SecretOutcome::Failed) => {
+                Some(SecretOutcome::Failed) if field.changed() => {
                     if let Some(error) = field.error.clone() {
                         api.error(error);
                     }
@@ -296,12 +302,14 @@ impl Providers {
             self.catalog.open(&outcome.provider, outcome.service, "");
         }
         self.pending.retain(|id| api.take(*id).is_none());
-        self.integration_requests.retain(|(id, provider)| {
+        self.integration_requests.retain(|(id, provider, source)| {
             if let Some(result) = api.take(*id) {
                 match result {
                     Ok(value) => {
                         let answer = operation_summary(value);
-                        if answer["operation"] == "workbuddy_login" {
+                        if *source == RequestSource::User
+                            && answer["operation"] == "workbuddy_login"
+                        {
                             self.integration_status_provider.clear();
                             api.notice(if api.english() {
                                 "WorkBuddy was opened. Its account is being re-read."
@@ -314,8 +322,11 @@ impl Providers {
                         }
                     }
                     Err(error) => {
+                        self.integration_status = None;
                         self.integration_status_provider = provider.clone();
-                        api.error(error);
+                        if *source == RequestSource::User {
+                            api.error(error);
+                        }
                     }
                 }
                 false
@@ -332,9 +343,9 @@ impl Providers {
                     self.integration_models = Some(operation_summary(value).into());
                     self.integration_models_provider = provider;
                 }
-                Err(error) => {
+                Err(_) => {
+                    self.integration_models = None;
                     self.integration_models_provider = provider;
-                    api.error(error);
                 }
             }
         }
@@ -381,6 +392,7 @@ impl Providers {
                             self.auth_statuses.insert(account.clone(), summary);
                         }
                     }
+                    Err(_) if method == "service_provider.auth_status" => {}
                     Err(error) => api.error(error),
                 }
                 false
@@ -524,7 +536,7 @@ impl Providers {
                         group_id.as_deref(),
                         enabled,
                     );
-                    let id = api.dispatch_apply("relay_accounts", "api_key.create", payload);
+                    let id = api.save_relay_key("api_key.create", payload);
                     self.api_key_create_request = Some(id);
                 }
             }
@@ -568,46 +580,47 @@ impl Providers {
         }
         if let Some(id) = self.api_key_create_request.take() {
             match api.take(id) {
-                Some(Ok(_)) => api.notice(if english {
-                    "The remote API key is created after the automatic save."
-                } else {
-                    "远端 API 密钥将在自动保存后创建。"
-                }),
-                Some(Err(error)) => api.error(error),
+                Some(_) => (),
                 None => self.api_key_create_request = Some(id),
             }
         }
         let resource_requests = std::mem::take(&mut self.relay_resource_requests);
-        for (id, account_id, key) in resource_requests {
+        for (id, account_id) in resource_requests {
             match api.take(id) {
-                Some(Ok(_)) => api.refresh(),
-                Some(Err(error)) => {
+                Some(Ok(_)) => {
+                    self.relay.clear_login_issue(&account_id);
+                    api.refresh();
+                }
+                Some(Err(_)) => {
                     self.relay_resources_requested.remove(&account_id);
                     self.relay_resource_retry_at.insert(
                         account_id,
                         web_time::Instant::now() + std::time::Duration::from_secs(60),
                     );
-                    api.error(error);
                 }
-                None => self.relay_resource_requests.push((id, account_id, key)),
+                None => self.relay_resource_requests.push((id, account_id)),
             }
         }
-        if let Some((id, account_id)) = self.relay_restore.take() {
+        if let Some((id, account_id, source)) = self.relay_restore.take() {
             match api.take(id) {
                 Some(Ok(_)) => {
                     self.relay.clear_login_issue(&account_id);
-                    api.notice(if english {
-                        "The saved password restored the station session."
-                    } else {
-                        "已使用本机保存的密码恢复站点登录态。"
-                    });
+                    if source == RequestSource::User {
+                        api.notice(if english {
+                            "Station session restored."
+                        } else {
+                            "站点登录态已恢复。"
+                        });
+                    }
                     api.refresh();
                 }
                 Some(Err(error)) => {
                     self.relay.mark_login_unconfirmed(&account_id, &error);
-                    api.error(error);
+                    if source == RequestSource::User {
+                        api.error(error);
+                    }
                 }
-                None => self.relay_restore = Some((id, account_id)),
+                None => self.relay_restore = Some((id, account_id, source)),
             }
         }
         if let Some((account_id, username)) = self.relay.take_completed_login() {
@@ -692,10 +705,10 @@ impl Providers {
         {
             return;
         }
-        self.auto_probe_relay_accounts(api, english);
+        self.auto_probe_relay_accounts(api);
     }
 
-    fn auto_probe_relay_accounts(&mut self, api: &mut Api, english: bool) {
+    fn auto_probe_relay_accounts(&mut self, api: &mut Api) {
         if self.relay_probe_scope != self.selected_provider {
             self.relay_probe_scope.clone_from(&self.selected_provider);
             self.relay_checks.clear();
@@ -766,7 +779,7 @@ impl Providers {
                 } else {
                     api.host("/host/relay/restore", payload)
                 };
-                self.relay_restore = Some((request, account_id));
+                self.relay_restore = Some((request, account_id, RequestSource::Background));
                 api.context().request_repaint();
                 return;
             }
@@ -785,7 +798,7 @@ impl Providers {
                 && !self
                     .relay_resource_requests
                     .iter()
-                    .any(|(_, account, _)| account == id)
+                    .any(|(_, account)| account == id)
                 && self
                     .relay_resource_retry_at
                     .get(id)
@@ -798,15 +811,10 @@ impl Providers {
                     "resources.refresh",
                     json!({"account_id": id, "force": false}),
                 );
-                self.relay_resource_requests.push((
-                    request,
-                    id.to_owned(),
-                    relay_probe_fingerprint(raw),
-                ));
+                self.relay_resource_requests.push((request, id.to_owned()));
                 return;
             }
         }
-        let _ = english;
     }
 
     fn poll_speed(&mut self, api: &mut Api) {
@@ -1162,7 +1170,7 @@ impl Providers {
                         if kit::tool_button(ui, &lucide::PLUS, if en { "Add model" } else { "添加模型" }, !busy).clicked()
                         {
                             self.model_search.clear();
-                            self.sync_media_filters(filter::MediaFilter::default());
+                            self.sync_media_filters(ui.ctx(), filter::MediaFilter::default());
                             let name = unique_model_name(
                                 models
                                     .iter()
@@ -1445,9 +1453,8 @@ impl Providers {
                         self.inspector_name_dirty |= response.changed();
                         if response.lost_focus() && self.inspector_name_dirty && !self.inspector_name.trim().is_empty() {
                             self.pending.push(if let Some(station) = &station {
-                                api.dispatch(
-                                    "relay_accounts",
-                                    "station.update",
+                                api.dispatch_live(
+                                    "provider.relay_station_update",
                                     json!({
                                         "id":station.id,
                                         "name":self.inspector_name.trim(),
@@ -1507,9 +1514,8 @@ impl Providers {
                             self.inspector_endpoint_dirty |= response.changed();
                             if response.lost_focus() && self.inspector_endpoint_dirty && !self.inspector_endpoint.trim().is_empty() {
                                 self.pending.push(if let Some(station) = &station {
-                                    api.dispatch(
-                                        "relay_accounts",
-                                        "station.update",
+                                    api.dispatch_live(
+                                        "provider.relay_station_update",
                                         json!({
                                             "id":station.id,
                                             "name":self.inspector_name.trim(),
@@ -1538,14 +1544,14 @@ impl Providers {
                     integration_methods(&self.selected_provider, auth_kind, text(&provider["channel"]));
                 if let Some((integration_provider, status_method, models_method, workbuddy)) = integration {
                     if self.integration_status_provider != self.selected_provider
-                        && !self.integration_requests.iter().any(|(_, provider)| provider == &self.selected_provider)
+                        && !self.integration_requests.iter().any(|(_, provider, _)| provider == &self.selected_provider)
                     {
                         let id = api.operation(
                             "providers_models",
                             status_method,
                             json!({"provider":integration_provider}),
                         );
-                        self.integration_requests.push((id, self.selected_provider.clone()));
+                        self.integration_requests.push((id, self.selected_provider.clone(), RequestSource::Background));
                     }
                     if self.integration_models_provider != self.selected_provider
                         && self.integration_models_pending.is_none()
@@ -1569,7 +1575,7 @@ impl Providers {
                                     status_method,
                                     json!({"provider":integration_provider,"refresh":workbuddy}),
                                 );
-                                self.integration_requests.push((id, self.selected_provider.clone()));
+                                self.integration_requests.push((id, self.selected_provider.clone(), RequestSource::User));
                             }
                         });
                     });
@@ -1646,7 +1652,7 @@ impl Providers {
                                 json!({"provider":integration_provider}),
                             );
                             self.integration_requests
-                                .push((id, self.selected_provider.clone()));
+                                .push((id, self.selected_provider.clone(), RequestSource::User));
                         }
                     }
                     if !workbuddy {
@@ -1680,7 +1686,7 @@ impl Providers {
                                     json!({"provider":integration_provider}),
                                 );
                                 self.integration_status_provider.clear();
-                                self.integration_requests.push((id, self.selected_provider.clone()));
+                                self.integration_requests.push((id, self.selected_provider.clone(), RequestSource::User));
                             }
                         });
                     }
@@ -1918,8 +1924,7 @@ impl Providers {
                                             }),
                                         ));
                                     } else {
-                                        self.pending.push(api.dispatch(
-                                            "relay_accounts",
+                                        self.pending.push(api.save_relay_key(
                                             "api_key.update",
                                             json!({
                                                 "account_id": choice.account_id,
@@ -1975,14 +1980,7 @@ impl Providers {
                                     || response.has_focus()
                                         && ui.input(|input| input.key_pressed(egui::Key::Enter)))
                             {
-                                let clear = secret.value.trim().is_empty();
-                                secret.stage(
-                                    api,
-                                    &choice.secret_domain,
-                                    "api_key",
-                                    &choice.secret_target,
-                                    clear,
-                                );
+                                secret.save_provider_key(api, &choice.secret_target);
                             }
                             if let Some(error) = &secret.error {
                                 ui.colored_label(ui.tokens().destructive, error);
@@ -2051,7 +2049,7 @@ impl Providers {
                             let checking = self
                                 .relay_restore
                                 .as_ref()
-                                .is_some_and(|(_, account_id)| account_id == &account.id);
+                                .is_some_and(|(_, account_id, _)| account_id == &account.id);
                             let signing = self.relay.login_account_id() == Some(account.id.as_str());
                             let raw = raw_relay_account(&api.snapshot, &account.id);
                             let status = relay_account_status_label(
@@ -2136,7 +2134,7 @@ impl Providers {
                         let checking = self
                             .relay_restore
                             .as_ref()
-                            .is_some_and(|(_, account_id)| account_id == &account.id);
+                            .is_some_and(|(_, account_id, _)| account_id == &account.id);
                         let signing = self.relay.login_account_id() == Some(account.id.as_str());
                         let raw = raw_relay_account(&api.snapshot, &account.id).cloned();
                         let row_width = ui.available_width();
@@ -2259,14 +2257,8 @@ impl Providers {
                                     );
                                 }
                             }
-                            if signed && raw["resource_status"] != "ready" {
-                                let message = if raw["resource_status"] == "idle" {
-                                    if en {
-                                        "Loading API resources automatically…"
-                                    } else {
-                                        "正在自动加载 API 资源…"
-                                    }
-                                } else if en {
+                            if signed && raw["resource_status"] == "unavailable" {
+                                let message = if en {
                                     "API resources could not be loaded. Retrying automatically."
                                 } else {
                                     "无法加载 API 资源，稍后自动重试。"
@@ -2665,7 +2657,7 @@ impl Providers {
                 "先尝试使用本机保存的密码自动登录，再打开登录页面。"
             };
             let request = api.host("/host/relay/auto-login", json!({"account_id":account.id}));
-            self.relay_restore = Some((request, account.id.clone()));
+            self.relay_restore = Some((request, account.id.clone(), RequestSource::User));
             api.notice(message);
             return;
         }
@@ -2759,7 +2751,7 @@ impl Providers {
     fn retry_relay_restore(&mut self, api: &mut Api, raw: &Value) {
         let payload = relay_restore_retry_payload(raw);
         let request = api.host("/host/relay/restore", payload);
-        self.relay_restore = Some((request, text(&raw["id"]).to_owned()));
+        self.relay_restore = Some((request, text(&raw["id"]).to_owned(), RequestSource::User));
     }
 
     fn confirm_remove_account(
@@ -2922,15 +2914,22 @@ impl Providers {
         {
             query.refresh();
             let media = query.media();
-            self.sync_media_filters(media);
+            self.sync_media_filters(ui.ctx(), media);
         }
     }
 
-    fn sync_media_filters(&mut self, media: filter::MediaFilter) {
+    fn sync_media_filters(&mut self, ctx: &egui::Context, media: filter::MediaFilter) {
         for query in [&mut self.model_search, &mut self.route_search] {
             if query.media() != media {
                 query.set_media(media);
             }
+        }
+        filter::store_media_filter(ctx, media);
+    }
+
+    pub(crate) fn restore_media_filters(&mut self, ctx: &egui::Context) {
+        if let Some(media) = filter::load_media_filter(ctx) {
+            self.sync_media_filters(ctx, media);
         }
     }
 
@@ -2999,7 +2998,7 @@ impl Providers {
                 );
                 media.include_audio_video = !hide_audio_video;
                 if media != self.model_search.media() {
-                    self.sync_media_filters(media);
+                    self.sync_media_filters(ui.ctx(), media);
                 }
             });
     }
@@ -3420,10 +3419,13 @@ mod control_layout_tests {
         page.selected_model = "img".into();
         page.selected_models.insert("img".into());
         for include in [true, false, true] {
-            page.sync_media_filters(filter::MediaFilter {
-                include_images: include,
-                ..Default::default()
-            });
+            page.sync_media_filters(
+                &ctx,
+                filter::MediaFilter {
+                    include_images: include,
+                    ..Default::default()
+                },
+            );
             let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
                 page.provider_workbench(ui, &mut api, std::slice::from_ref(&provider));
             });
@@ -5045,7 +5047,7 @@ mod relay_key_panel_tests {
 
         providers.start_account_login(&mut api, &account, &station);
 
-        let (request, account_id) = providers
+        let (request, account_id, _) = providers
             .relay_restore
             .as_ref()
             .expect("saved-password login should be tracked")
@@ -5087,6 +5089,7 @@ mod relay_key_panel_tests {
         providers.poll_relay_actions(&mut api, true, "providers");
         assert!(providers.relay_restore.is_none());
         assert!(!providers.relay.login_issue_for("account-a"));
+        assert!(matches!(&api.message, Some((false, text)) if text.contains("restored")));
 
         providers.auto_login_attempted.remove("account-a");
         providers.start_account_login(&mut api, &account, &station);
@@ -5095,6 +5098,66 @@ mod relay_key_panel_tests {
         providers.poll_relay_actions(&mut api, true, "providers");
         assert!(providers.relay_restore.is_none());
         assert!(providers.relay.login_issue_for("account-a"));
+        assert_eq!(api.message, Some((true, "saved password rejected".into())));
+    }
+
+    #[test]
+    fn background_relay_checks_preserve_user_feedback_even_after_navigation() {
+        for password in [true, false] {
+            for success in [false, true] {
+                let mut api = Api::new(
+                    egui::Context::default(),
+                    "http://ui-fixture.invalid".into(),
+                    Some("native".into()),
+                    None,
+                );
+                api.snapshot = json!({
+                    "domains": {
+                        "providers_models":{"providers":[{"id":"p","relay_station_id":"s"}]},
+                        "relay_accounts":{"accounts":[{
+                            "id":"a","station_id":"s","type":"sub2api","label":"Station",
+                            "origin":"https://example.test","login_status":"signed_in",
+                            "login_observed_seconds_ago":120,"resource_status":"ready",
+                            "remember_password":password,"password_saved":password
+                        }]}
+                    }
+                })
+                .into();
+                let mut providers = Providers::default();
+                providers.selected_provider = "p".into();
+                providers.auto_probe_relay_accounts(&mut api);
+                let id = providers.relay_restore.as_ref().unwrap().0;
+                api.notice("Saved.");
+                api.insert_test_reply(
+                    id,
+                    if success {
+                        Ok(json!({"login_status":"signed_in"}))
+                    } else {
+                        Err("check failed".into())
+                    },
+                );
+                providers.poll_relay_actions(&mut api, true, "settings");
+                assert_eq!(api.message, Some((false, "Saved.".into())));
+                assert_eq!(providers.relay.login_issue_for("a"), !success);
+                assert!(providers.relay_restore.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn background_resource_failure_only_schedules_a_retry() {
+        let mut api = Api::new(
+            egui::Context::default(),
+            "http://ui-fixture.invalid".into(),
+            None,
+            None,
+        );
+        let mut providers = Providers::default();
+        providers.relay_resource_requests.push((42, "a".into()));
+        api.insert_test_reply(42, Err("unavailable".into()));
+        providers.poll_relay_actions(&mut api, true, "providers");
+        assert!(api.message.is_none());
+        assert!(providers.relay_resource_retry_at.contains_key("a"));
     }
 
     #[test]
@@ -5241,7 +5304,7 @@ mod relay_key_panel_tests {
                 .into();
                 let mut providers = Providers::default();
                 providers.selected_provider = "provider-a".into();
-                providers.auto_probe_relay_accounts(&mut api, true);
+                providers.auto_probe_relay_accounts(&mut api);
                 assert_eq!(
                     providers.relay_restore.is_some(),
                     native && resource_status == "ready",

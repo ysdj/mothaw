@@ -193,9 +193,10 @@ pub(crate) fn request_prompt_cache_key(body: &Value) -> Option<&str> {
         })
 }
 
-/// Derive a stable upstream cache namespace when a native Responses client
-/// omits one. A session id isolates sessions; otherwise the key follows the
-/// fixed tool and initial instruction/question prefix as turns are appended.
+/// Provide an upstream cache namespace for native Responses clients that omit
+/// one. Prefer the caller's session id; otherwise identify the conversation by
+/// its stable initial input and tool definitions so appended turns keep the
+/// same key without sharing it across unrelated prompts.
 pub(crate) fn derived_prompt_cache_key(
     body: &Value,
     model: &str,
@@ -769,25 +770,28 @@ mod tests {
             key,
             derived_prompt_cache_key(&follow_up, "gpt-6.3-astra", None).unwrap()
         );
-        assert!(key.starts_with("yrpc_"));
-        assert!(key.len() <= 64);
-
-        let single_turn = json!({"input":[{"role":"user","content":"first turn"}]});
-        let later_turn = json!({"input":[
-            {"role":"user","content":"first turn"},
-            {"role":"assistant","content":"answer"},
-            {"role":"user","content":"second turn"}
-        ]});
+        let single_turn = json!({
+            "input":[{"role":"user","content":"first turn"}]
+        });
+        let later_turn = json!({
+            "input":[
+                {"role":"user","content":"first turn"},
+                {"role":"assistant","content":"answer"},
+                {"role":"user","content":"second turn"}
+            ]
+        });
         assert_eq!(
             derived_prompt_cache_key(&single_turn, "gpt-6.3-astra", None),
             derived_prompt_cache_key(&later_turn, "gpt-6.3-astra", None)
         );
+        assert!(key.starts_with("yrpc_"));
+        assert!(key.len() <= 64);
 
+        let other_session =
+            derived_prompt_cache_key(&first, "gpt-6.3-astra", Some("session-b")).unwrap();
         let session_a =
             derived_prompt_cache_key(&first, "gpt-6.3-astra", Some("session-a")).unwrap();
-        let session_b =
-            derived_prompt_cache_key(&first, "gpt-6.3-astra", Some("session-b")).unwrap();
-        assert_ne!(session_a, session_b);
+        assert_ne!(session_a, other_session);
         assert_ne!(
             key,
             derived_prompt_cache_key(&first, "gpt-6.3-astra(pro)", None).unwrap()

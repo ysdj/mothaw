@@ -121,7 +121,7 @@ pub async fn run(app: &App, params: &Value) -> Result<Value, Failure> {
             .lock()
             .map_err(|_| ("core_error", "Core unavailable"))?;
         let revision = core.rev;
-        if !core.finish_probe(&route.id, sequence, &result)? {
+        if !core.finish_probe(app, &route.id, sequence, &result)? {
             return Ok(
                 json!({"ok":false,"protocols":[],"status":"cancelled","detail":"The route changed or a newer press replaced this check"}),
             );

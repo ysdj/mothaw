@@ -2730,6 +2730,104 @@ async fn relay_remember_answer_keeps_the_login_and_consumes_the_password_choice(
 }
 
 #[tokio::test]
+async fn relay_auto_login_retries_a_slow_session_read_and_preserves_ready_resources() {
+    use axum::{Json, Router, routing::get};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::SeqCst},
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let reads = Arc::new(AtomicUsize::new(0));
+    let count = reads.clone();
+    let router = Router::new().route(
+        "/api/v1/auth/me",
+        get(move || {
+            let first = count.fetch_add(1, SeqCst) == 0;
+            async move {
+                if first {
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                }
+                Json(json!({"code":0,"data":{"id":77}}))
+            }
+        }),
+    );
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let server = Server::start(include_str!("../../config.example.yaml"));
+    let cookie = server.login_cookie().await;
+    let file = relay_fixture(server.dir.path());
+    fs::write(
+        &file,
+        json!({
+            "version":3,
+            "stations":[{"id":"site","name":"Test","type":"sub2api","origin":origin}],
+            "accounts":[{
+                "id":"account","station_id":"site","type":"sub2api","label":"Test",
+                "username":"fixture@example.test","remember_session":true,
+                "remember_password":true,"password":"fixture-pass","login_status":"signed_in",
+                "session":{"access_token":"fixture-session"},"resource_status":"ready",
+                "resource_error":"no_api_keys"
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let result = server
+        .http
+        .post(format!("{}/ipc/host/relay/auto-login", server.base))
+        .header("cookie", &cookie)
+        .json(&json!({"account_id":"account"}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    task.abort();
+    assert_eq!(result["login_status"], "signed_in");
+    assert_eq!(reads.load(SeqCst), 2);
+    let saved: Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    assert_eq!(saved["accounts"][0]["resource_status"], "ready");
+    assert_eq!(saved["accounts"][0]["resource_error"], "no_api_keys");
+    assert_eq!(saved["accounts"][0]["auto_login_unconfirmed"], false);
+}
+
+#[tokio::test]
+async fn relay_auto_login_reports_a_failed_profile_read_without_blaming_the_password() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    drop(listener);
+    let server = Server::start(include_str!("../../config.example.yaml"));
+    let cookie = server.login_cookie().await;
+    let file = relay_fixture(server.dir.path());
+    let original = json!({
+        "version":3,
+        "stations":[{"id":"site","name":"Test","type":"sub2api","origin":origin}],
+        "accounts":[{
+            "id":"account","station_id":"site","type":"sub2api","label":"Test",
+            "username":"fixture@example.test","remember_session":true,
+            "remember_password":true,"password":"fixture-pass","login_status":"signed_in",
+            "session":{"access_token":"fixture-session"},"resource_status":"ready"
+        }]
+    })
+    .to_string();
+    fs::write(&file, &original).unwrap();
+    let result = server
+        .http
+        .post(format!("{}/ipc/host/relay/auto-login", server.base))
+        .header("cookie", &cookie)
+        .json(&json!({"account_id":"account"}))
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(result["error"]["code"], "relay_unreachable");
+    assert_eq!(fs::read_to_string(file).unwrap(), original);
+}
+
+#[tokio::test]
 async fn relay_retry_limit_spends_one_password_attempt_and_clears_the_cap() {
     use axum::{
         Json, Router,

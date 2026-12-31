@@ -5,6 +5,7 @@ use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Stroke, Vec2};
 use super::viewport::ChildViewport;
 use super::wizard::{Service, sync_revision};
 use super::{Api, Value, json, projection};
+use crate::api::SERVICE_CONNECTION_ERROR_PREFIX;
 use crate::kit;
 use crate::theme::ThemeTokens;
 
@@ -60,7 +61,6 @@ pub(super) struct Catalog {
     chooser: Option<Chooser>,
     save_request: Option<u64>,
     import_request: Option<u64>,
-    import_apply_request: Option<u64>,
     last_height: f32,
 }
 
@@ -105,6 +105,7 @@ impl Catalog {
                     sync_revision(api, &value);
                     self.receive_models(api, context, &value);
                 }
+                Err(error) if error.starts_with(SERVICE_CONNECTION_ERROR_PREFIX) => {}
                 Err(error) => {
                     let en = api.english();
                     api.error(format!(
@@ -130,28 +131,6 @@ impl Catalog {
                     if let Some(chooser) = self.chooser.as_mut() {
                         chooser.context.slot_id = text(&summary["slot_id"]).to_owned();
                         chooser.context.api_key_name = text(&summary["api_key_name"]).to_owned();
-                    }
-                    self.import_apply_request = Some(api.ipc(
-                        "apply",
-                        json!({"domain":"providers_models","revision":value["revision"]}),
-                    ));
-                }
-                Err(error) => {
-                    if let Some(chooser) = self.chooser.as_mut() {
-                        chooser.saving = false;
-                        chooser.status = Some(error);
-                    }
-                }
-            }
-        }
-        if let Some(id) = self.import_apply_request
-            && let Some(result) = api.take(id)
-        {
-            self.import_apply_request = None;
-            match result {
-                Ok(value) => {
-                    sync_revision(api, &value);
-                    if let Some(chooser) = self.chooser.as_mut() {
                         chooser.context.relay_source = None;
                         chooser.saving = false;
                     }
@@ -173,7 +152,6 @@ impl Catalog {
                 Ok(value) => {
                     sync_revision(api, &value);
                     self.chooser = None;
-                    api.commit("providers_models", true);
                 }
                 Err(error) => {
                     if let Some(chooser) = self.chooser.as_mut() {
@@ -488,8 +466,7 @@ impl Catalog {
         }
         if let Some(source) = &chooser.context.relay_source {
             chooser.saving = true;
-            self.import_request = Some(api.operation(
-                "providers_models",
+            self.import_request = Some(api.dispatch_live(
                 "provider.import_relay_key",
                 json!({"provider_id": chooser.context.provider_id, "source": source}),
             ));
@@ -529,7 +506,7 @@ impl Catalog {
         } else {
             "正在保存…".to_owned()
         });
-        self.save_request = Some(api.operation("providers_models", operation, payload));
+        self.save_request = Some(api.dispatch_live(operation, payload));
     }
 
     fn selected_model_payload(chooser: &Chooser, slot_id: &str) -> Value {
@@ -813,11 +790,11 @@ impl Catalog {
                         .max_rect(list_rect.shrink(2.))
                         .layout(egui::Layout::top_down(egui::Align::Min)),
                 );
+                child.spacing_mut().item_spacing.y = 0.;
                 crate::scroll::PersistentVertical::new()
                     .id_salt("model-chooser-list")
                     .auto_shrink([false, false])
                     .show_rows(&mut child, ROW_HEIGHT, visible.len(), |ui, rows| {
-                        ui.spacing_mut().item_spacing.y = 0.;
                         for position in rows {
                             let model = &chooser.models[visible[position]];
                             let mut checked = chooser.selected.contains(&model.id);
@@ -1054,7 +1031,7 @@ mod tests {
             json!([])
         };
         api.snapshot = json!({
-            "language":"en","revision":1,
+            "language":"en","revision":1,"core_instance_id":"catalog-test",
             "domains":{
                 "providers_models":{"providers":[{
                     "id":"demo","api_base":"https://relay.example/v1","relay_station_id":"site","key_states":keys
@@ -1078,6 +1055,34 @@ mod tests {
         );
         catalog.poll(&mut api);
         (api, catalog)
+    }
+
+    #[test]
+    fn model_fetch_keeps_provider_errors_visible_without_a_connection_banner() {
+        let (mut api, mut catalog) = relay_catalog_fixture(true);
+        let (id, _) = catalog.fetch_request.as_ref().unwrap();
+        api.insert_test_reply(
+            *id,
+            Err(format!(
+                "{SERVICE_CONNECTION_ERROR_PREFIX}connection refused"
+            )),
+        );
+        catalog.poll(&mut api);
+        assert!(!catalog.fetching());
+        assert!(api.message.is_none());
+
+        catalog.open("demo", Service::None, "custom:slot");
+        catalog.poll(&mut api);
+        let (id, _) = catalog.fetch_request.as_ref().unwrap();
+        api.insert_test_reply(*id, Err("Invalid provider key".to_owned()));
+        catalog.poll(&mut api);
+        assert_eq!(
+            api.message,
+            Some((
+                true,
+                "Could not fetch models: Invalid provider key".to_owned()
+            ))
+        );
     }
 
     #[test]
@@ -1122,13 +1127,6 @@ mod tests {
         }})));
         catalog.poll(&mut api);
         assert!(catalog.import_request.is_none());
-        assert!(catalog.save_request.is_none());
-        let apply_id = catalog
-            .import_apply_request
-            .expect("materialize before adding models");
-        api.insert_test_reply(apply_id, Ok(json!({"revision":4,"applied":true})));
-        catalog.poll(&mut api);
-        assert!(catalog.import_apply_request.is_none());
         assert!(catalog.save_request.is_some());
         let chooser = catalog.chooser.as_ref().unwrap();
         let payload = Catalog::selected_model_payload(chooser, &chooser.context.slot_id);
@@ -1157,6 +1155,78 @@ mod tests {
         catalog.begin_add(&mut api);
         assert!(catalog.import_request.is_none());
         assert!(catalog.save_request.is_some());
+    }
+
+    #[test]
+    fn chooser_fills_the_viewport_and_scrolls_to_the_last_model() {
+        let ctx = egui::Context::default();
+        crate::install_style(&ctx);
+        let models: Vec<_> = (1..=25).map(|i| format!("Model-{i:02}")).collect();
+        let render = |events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(500., 550.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    let mut child = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(Rect::from_min_size(Pos2::ZERO, Vec2::new(480., 484.)))
+                            .layout(egui::Layout::top_down(egui::Align::Min)),
+                    );
+                    child.spacing_mut().item_spacing.y = 0.;
+                    crate::scroll::PersistentVertical::new()
+                        .id_salt("chooser-viewport-regression")
+                        .auto_shrink([false, false])
+                        .show_rows(&mut child, ROW_HEIGHT, models.len(), |ui, rows| {
+                            for position in rows {
+                                ui.allocate_exact_size(
+                                    Vec2::new(ui.available_width(), ROW_HEIGHT),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().text(
+                                    Pos2::new(8., ui.min_rect().bottom() - ROW_HEIGHT / 2.),
+                                    egui::Align2::LEFT_CENTER,
+                                    &models[position],
+                                    FontId::proportional(14.),
+                                    Color32::BLACK,
+                                );
+                            }
+                        });
+                },
+            )
+            .shapes
+            .into_iter()
+            .filter_map(|shape| match shape.shape {
+                egui::Shape::Text(text)
+                    if text.galley.text().starts_with("Model-")
+                        && shape.clip_rect.contains_rect(text.visual_bounding_rect()) =>
+                {
+                    Some((text.galley.text().to_owned(), text.visual_bounding_rect()))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+        };
+
+        render(vec![]);
+        let first = render(vec![]);
+        assert_eq!(first.len(), 17);
+        assert_eq!(first.first().unwrap().0, "Model-01");
+        assert_eq!(first.last().unwrap().0, "Model-17");
+
+        render(vec![egui::Event::PointerMoved(first[8].1.center())]);
+        render(vec![egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: Vec2::new(0., -1000.),
+            phase: egui::TouchPhase::Move,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let last = render(vec![]);
+        assert_eq!(last.len(), 17);
+        assert_eq!(last.first().unwrap().0, "Model-09");
+        assert_eq!(last.last().unwrap().0, "Model-25");
     }
 
     #[test]

@@ -163,6 +163,23 @@ general_settings: {master_key: sk-router-test}
     assert_eq!(logout["ok"], true, "{logout}");
     assert!(!first_dir.join("auth.json").exists());
     assert!(second_dir.join("auth.json").exists());
+    let state = server.ipc(&cookie, "snapshot", json!({})).await;
+    assert_eq!(
+        state["result"]["snapshot"]["drafts"]["providers_models"]["dirty"],
+        false
+    );
+    let stored: Value =
+        serde_yaml::from_str(&fs::read_to_string(server.dir.path().join("router.yaml")).unwrap())
+            .unwrap();
+    assert!(
+        stored["providers"]["codex-one"]["auth_accounts"]
+            .as_array()
+            .is_none_or(Vec::is_empty)
+    );
+    assert_eq!(
+        stored["providers"]["codex-two"]["auth_accounts"][0]["ref"],
+        "acct-two"
+    );
     let sibling = server
         .ipc(
             &cookie,

@@ -61,6 +61,12 @@ impl Upstream {
                         }]})
                     }
                     ("first", First::RouteChanges) => route_change_reply(&body),
+                    (_,First::DraftTask) if !body["tools"].as_array().unwrap().iter().any(|t|t["function"]["name"]=="draft_scheduled_task")=>{
+                        assert!(body["tools"].as_array().unwrap().iter().all(|t|matches!(t["function"]["name"].as_str(),Some("list_routes"|"get_app_status"|"list_chat_models"|"read_logs"|"list_scheduled_tasks"))));
+                        assert!(body["messages"].as_array().unwrap().iter().any(|m|m["role"]=="user"&&m["content"]=="Count routes"));
+                        json!({"role":"assistant","content":"agent completed"})
+                    }
+                    ("first", First::Diagnostics) => diagnostics_reply(&body),
                     ("first", First::DraftTask) => {
                         assert_eq!(body["reasoning_effort"], "high");
                         let tools = body["tools"].as_array().unwrap();
@@ -178,10 +184,56 @@ enum First {
     HeldToolCall,
     RouteChanges,
     DraftTask,
+    Diagnostics,
+}
+
+fn diagnostics_reply(body: &Value) -> Value {
+    let messages = body["messages"].as_array().unwrap();
+    let user = messages.iter().rposition(|m| m["role"] == "user").unwrap();
+    let tools: Vec<_> = messages[user + 1..]
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .collect();
+    let names: Vec<&str> = body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .collect();
+    assert!(names.contains(&"read_logs") && names.contains(&"list_scheduled_tasks"));
+    match tools.as_slice() {
+        [] => json!({"role":"assistant","tool_calls":[{
+            "id":"fixture_logs","type":"function","function":{
+                "name":"read_logs","arguments":json!({"tab":"requests","limit":5}).to_string()
+            }
+        }]}),
+        [logs] => {
+            let answer: Value = serde_json::from_str(logs["content"].as_str().unwrap()).unwrap();
+            assert_eq!(answer["tab"], "requests");
+            assert!(answer["line_count"].as_u64().unwrap() >= 1);
+            let records = answer["records"].as_array().unwrap();
+            assert!(
+                records
+                    .iter()
+                    .any(|record| record["public_model"] == PUBLIC && record["status"] == "failure")
+            );
+            json!({"role":"assistant","tool_calls":[{
+                "id":"fixture_tasks","type":"function","function":{
+                    "name":"list_scheduled_tasks","arguments":"{}"
+                }
+            }]})
+        }
+        [_, tasks] => {
+            let answer: Value = serde_json::from_str(tasks["content"].as_str().unwrap()).unwrap();
+            assert_eq!(answer["tasks"], json!([]));
+            json!({"role":"assistant","content":"Diagnostics complete."})
+        }
+        _ => panic!("unexpected number of diagnostic tools"),
+    }
 }
 
 fn check_draft() -> Value {
-    json!({"title":"Fixture check", "interval_minutes":1, "script":"has_model(\"Routes[1m]\")"})
+    json!({"title":"Fixture check", "interval_minutes":1, "prompt":"Check model availability"})
 }
 
 fn route_change_reply(body: &Value) -> Value {
@@ -298,7 +350,9 @@ async fn task_draft_is_owned_by_its_chat_and_only_explicit_save_schedules_it() {
     assert_eq!(status, 200);
     let answer = terminal(&server, &cookie, &first).await;
     assert_eq!(answer["state"], "complete");
-    assert!(answer["task_draft"] == check_draft());
+    let mut expected = check_draft();
+    expected["model"] = PUBLIC.into();
+    assert!(answer["task_draft"] == expected);
     upstream.expect("first").await;
     upstream.expect("first").await;
     let (_, second) = chat(
@@ -325,19 +379,20 @@ async fn task_draft_is_owned_by_its_chat_and_only_explicit_save_schedules_it() {
         200
     );
     assert_eq!(chat(&server, &cookie, "poll", ids(&second)).await.0, 404);
-    assert!(terminal(&server, &cookie, &first).await["task_draft"] == check_draft());
+    assert!(terminal(&server, &cookie, &first).await["task_draft"] == expected);
     assert_eq!(
         chat(&server, &cookie, "tasks", list.clone()).await.1["tasks"],
         json!([])
     );
     let mut draft = answer["task_draft"].clone();
-    draft["script"] = json!("route_count - model_count");
+    draft["prompt"] = json!("Count routes");
     let mut unnamed = draft.clone();
     unnamed["title"] = json!("");
     let preview = json!({"action":"preview", "draft":unnamed});
     let (status, result) = chat(&server, &cookie, "tasks", preview).await;
     assert_eq!(status, 200);
-    assert_eq!(result["result"], "1");
+    assert_eq!(result["result"], "agent completed");
+    upstream.expect("first").await;
     let invalid = json!({"action":"save", "draft":unnamed, "enabled":true});
     assert_eq!(chat(&server, &cookie, "tasks", invalid).await.0, 400);
     assert_eq!(
@@ -376,7 +431,8 @@ async fn task_draft_is_owned_by_its_chat_and_only_explicit_save_schedules_it() {
     })
     .await
     .expect("scheduler did not run the persisted task");
-    assert!(row["id"] == id && row["revision"] == 1 && row["last_result"] == "1");
+    assert!(row["id"] == id && row["revision"] == 1 && row["last_result"] == "agent completed");
+    upstream.expect("first").await;
     assert!(row["next_run_at"].as_u64().unwrap() > row["last_run_at"].as_u64().unwrap());
     let pause = json!({"action":"save","id":id,"revision":1,"draft":draft,"enabled":false});
     let (_, paused) = chat(&server, &cookie, "tasks", pause.clone()).await;
@@ -395,6 +451,50 @@ async fn task_draft_is_owned_by_its_chat_and_only_explicit_save_schedules_it() {
 }
 
 #[tokio::test]
+async fn diagnostic_tools_read_sanitized_requests_and_scheduled_tasks() {
+    let mut upstream = Upstream::start(First::Diagnostics).await;
+    let server = upstream.server();
+    fs::write(
+        server.dir.path().join("recent-requests.jsonl"),
+        format!(
+            "{}\n",
+            json!({
+                "ts":"2026-08-01T04:10:00Z",
+                "request_id":"diag-1",
+                "status":"failure",
+                "public_model":PUBLIC,
+                "deployment_id":FIRST,
+                "error":{"status_code":503,"reason":"upstream timed out"}
+            })
+        ),
+    )
+    .unwrap();
+    let cookie = server.login_cookie().await;
+    let (status, turn) = chat(
+        &server,
+        &cookie,
+        "start",
+        json!({"model":PUBLIC,"deployment_id":FIRST,"message":"diagnose latest failure"}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let answer = terminal(&server, &cookie, &turn).await;
+    assert_eq!(answer["state"], "complete");
+    assert_eq!(answer["reply"], "Diagnostics complete.");
+    let records = answer["activities"].as_array().unwrap();
+    assert!(
+        records
+            .iter()
+            .any(|a| a["name"] == "read_logs" && a["state"] == "complete")
+    );
+    assert!(records.iter().any(|a| a["name"] == "list_scheduled_tasks"));
+    upstream.expect("first").await;
+    upstream.expect("first").await;
+    upstream.expect("first").await;
+    upstream.no_pending_calls();
+}
+
+#[tokio::test]
 async fn selected_child_never_fails_over_and_chat_omits_content_from_logs() {
     let mut upstream = Upstream::start(First::Busy).await;
     let server = upstream.server();
@@ -406,11 +506,11 @@ async fn selected_child_never_fails_over_and_chat_omits_content_from_logs() {
     assert_eq!(models[0]["id"], PUBLIC);
     assert_eq!(
         models[0]["deployments"][0],
-        json!({"id":FIRST,"name":"first"})
+        json!({"id":FIRST,"name":"local / Default · first"})
     );
     assert_eq!(
         models[0]["deployments"][1],
-        json!({"id":SECOND,"name":"second"})
+        json!({"id":SECOND,"name":"local / Default · second"})
     );
     assert_eq!(models[1]["id"], "Fallback");
     for (model, deployment) in [
@@ -544,7 +644,7 @@ async fn removed_child_is_revalidated_before_the_next_rig_inference() {
     let (_, picker) = chat(&server, &cookie, "models", json!({})).await;
     assert_eq!(
         picker["models"][0]["deployments"],
-        json!([{"id":SECOND,"name":"second"}])
+        json!([{"id":SECOND,"name":"local / Default · second"}])
     );
     upstream.release_tool_call.notify_one();
     let reply = terminal(&server, &cookie, &turn).await;
@@ -615,8 +715,14 @@ async fn propose_change(
         reply["error"]["code"]
     );
     assert_eq!(reply["proposal"]["enabled"], enabled);
-    assert_eq!(reply["proposal"]["revision"], snapshot["result"]["snapshot"]["revision"]);
-    assert!(matches!(reply["proposal"]["remaining_ms"].as_u64(), Some(1..=300_000)));
+    assert_eq!(
+        reply["proposal"]["revision"],
+        snapshot["result"]["snapshot"]["revision"]
+    );
+    assert!(matches!(
+        reply["proposal"]["remaining_ms"].as_u64(),
+        Some(1..=300_000)
+    ));
     assert_eq!(reply["reply"], "Review the route change.");
     let mut confirmation = ids(&turn);
     confirmation["token"] = reply["proposal"]["token"].clone();

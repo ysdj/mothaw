@@ -682,7 +682,10 @@ impl Activity {
         if !expired_accounts.is_empty() {
             let mut renewed = false;
             for account_id in expired_accounts {
-                if crate::relay::remote::login::relogin_saved_password(app, &account_id).await {
+                if crate::relay::remote::login::relogin_saved_password(app, &account_id)
+                    .await
+                    .is_ok()
+                {
                     renewed = true;
                 }
             }

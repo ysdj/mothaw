@@ -179,24 +179,24 @@
       "properties": {
         "action": {"$ref": "#/$defs/dispatchAction"},
         "revision": {"$ref": "#/$defs/revision"},
-        "apply": {"const": true, "description": "Commits only a supported providers_models action, never an existing draft. Omit to preserve staging."}
+        "apply": {"const": true, "description": "Commits only the specified provider or relay key action, never an existing draft."}
       },
       "if": {"required": ["apply"]},
       "then": {
         "required": ["revision"],
         "properties": {"action": {
           "required": ["domain"],
-          "properties": {
-            "domain": {"const": "providers_models"},
-            "type": {"$ref": "#/$defs/immediateProviderAction"}
-          }
+          "oneOf": [
+            {"properties": {"domain": {"const": "providers_models"}, "type": {"$ref": "#/$defs/immediateProviderAction"}}},
+            {"properties": {"domain": {"const": "relay_accounts"}, "type": {"enum": ["api_key.create", "api_key.update"]}}}
+          ]
         }}
       }
     },
     "immediateProviderAction": {
       "type": "string",
       "description": "Action names are trimmed and normalized case-insensitively, with dot, slash, hyphen, or underscore separators.",
-      "pattern": "^[\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*(?:[mM][oO][dD][eE][lL][_.\\/-](?:[pP][aA][tT][cC][hH]|[aA][dD][dD]|[dD][uU][pP][lL][iI][cC][aA][tT][eE]|[dD][eE][lL][eE][tT][eE](?:[_.\\/-][mM][aA][nN][yY])?|[mM][oO][vV][eE][_.\\/-][pP][rR][oO][vV][iI][dD][eE][rR])|(?:[pP][aA][tT][cC][hH]|[aA][dD][dD])[_.\\/-][mM][oO][dD][eE][lL]|[dD][eE][lL][eE][tT][eE][_.\\/-][mM][oO][dD][eE][lL][sS]?|[pP][uU][bB][lL][iI][cC][_.\\/-][mM][oO][dD][eE][lL][sS]?[_.\\/-](?:[pP][aA][tT][cC][hH]|[dD][eE][lL][eE][tT][eE])|[dD][eE][lL][eE][tT][eE][_.\\/-][pP][uU][bB][lL][iI][cC][_.\\/-][mM][oO][dD][eE][lL]|[rR][oO][uU][tT][eE][sS]?[_.\\/-][rR][eE][oO][rR][dD][eE][rR][_.\\/-][gG][rR][oO][uU][pP]|[pP][rR][oO][vV][iI][dD][eE][rR][_.\\/-](?:[pP][aA][tT][cC][hH]|[dD][eE][lL][eE][tT][eE]|[kK][eE][yY][_.\\/-](?:[aA][dD][dD]|[pP][aA][tT][cC][hH]|[dD][eE][lL][eE][tT][eE]))|(?:[pP][aA][tT][cC][hH]|[dD][eE][lL][eE][tT][eE])[_.\\/-][pP][rR][oO][vV][iI][dD][eE][rR]|[sS][eE][rR][vV][iI][cC][eE][_.\\/-](?:[pP][rR][oO][vV][iI][dD][eE][rR][_.\\/-](?:[pP][aA][tT][cC][hH]|[dD][eE][lL][eE][tT][eE])|(?:[pP][aA][tT][cC][hH]|[dD][eE][lL][eE][tT][eE])[_.\\/-][pP][rR][oO][vV][iI][dD][eE][rR]))[\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*$"
+      "pattern": "^[\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*(?:[mM][oO][dD][eE][lL][_.\\/-][aA][dD][dD][_.\\/-][mM][aA][nN][yY]|[mM][oO][dD][eE][lL][_.\\/-][iI][mM][pP][oO][rR][tT][_.\\/-][sS][eE][rR][vV][iI][cC][eE][_.\\/-][cC][aA][tT][aA][lL][oO][gG]|[mM][oO][dD][eE][lL][_.\\/-][sS][eE][lL][eE][cC][tT][_.\\/-][rR][eE][lL][aA][yY][_.\\/-][rR][eE][sS][oO][uU][rR][cC][eE]|[pP][rR][oO][vV][iI][dD][eE][rR][_.\\/-][iI][mM][pP][oO][rR][tT][_.\\/-][rR][eE][lL][aA][yY][_.\\/-][kK][eE][yY]|[pP][rR][oO][vV][iI][dD][eE][rR][_.\\/-][aA][dD][dD]|[sS][eE][rR][vV][iI][cC][eE][_.\\/-][pP][rR][oO][vV][iI][dD][eE][rR][_.\\/-][aA][dD][dD]|[pP][rR][oO][vV][iI][dD][eE][rR][_.\\/-][sS][eE][lL][eE][cC][tT][_.\\/-][rR][eE][lL][aA][yY][_.\\/-][sS][tT][aA][tT][iI][oO][nN]|[pP][rR][oO][vV][iI][dD][eE][rR][_.\\/-][rR][eE][lL][aA][yY][_.\\/-][sS][tT][aA][tT][iI][oO][nN][_.\\/-][uU][pP][dD][aA][tT][eE]|[pP][rR][oO][vV][iI][dD][eE][rR][_.\\/-][rR][eE][lL][aA][yY][_.\\/-][aA][cC][cC][oO][uU][nN][tT][_.\\/-][rR][eE][mM][oO][vV][eE]|[mM][oO][dD][eE][lL][_.\\/-](?:[pP][aA][tT][cC][hH]|[aA][dD][dD]|[dD][uU][pP][lL][iI][cC][aA][tT][eE]|[dD][eE][lL][eE][tT][eE](?:[_.\\/-][mM][aA][nN][yY])?|[mM][oO][vV][eE][_.\\/-][pP][rR][oO][vV][iI][dD][eE][rR])|(?:[pP][aA][tT][cC][hH]|[aA][dD][dD])[_.\\/-][mM][oO][dD][eE][lL]|[dD][eE][lL][eE][tT][eE][_.\\/-][mM][oO][dD][eE][lL][sS]?|[pP][uU][bB][lL][iI][cC][_.\\/-][mM][oO][dD][eE][lL][sS]?[_.\\/-](?:[pP][aA][tT][cC][hH]|[dD][eE][lL][eE][tT][eE])|[dD][eE][lL][eE][tT][eE][_.\\/-][pP][uU][bB][lL][iI][cC][_.\\/-][mM][oO][dD][eE][lL]|[rR][oO][uU][tT][eE][sS]?[_.\\/-][rR][eE][oO][rR][dD][eE][rR][_.\\/-][gG][rR][oO][uU][pP]|[pP][rR][oO][vV][iI][dD][eE][rR][_.\\/-](?:[pP][aA][tT][cC][hH]|[dD][eE][lL][eE][tT][eE]|[kK][eE][yY][_.\\/-](?:[aA][dD][dD]|[pP][aA][tT][cC][hH]|[dD][eE][lL][eE][tT][eE]))|(?:[pP][aA][tT][cC][hH]|[dD][eE][lL][eE][tT][eE])[_.\\/-][pP][rR][oO][vV][iI][dD][eE][rR]|[sS][eE][rR][vV][iI][cC][eE][_.\\/-](?:[pP][rR][oO][vV][iI][dD][eE][rR][_.\\/-](?:[pP][aA][tT][cC][hH]|[dD][eE][lL][eE][tT][eE])|(?:[pP][aA][tT][cC][hH]|[dD][eE][lL][eE][tT][eE])[_.\\/-][pP][rR][oO][vV][iI][dD][eE][rR]))[\\u0009-\\u000d\\u0020\\u0085\\u00a0\\u1680\\u2000-\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000]*$"
     },
     "subscribeParams": {"type": "object", "additionalProperties": false, "properties": {"topics": {"type": "array", "maxItems": 32, "uniqueItems": true, "items": {"enum": ["snapshot", "patch", "resync", "job"]}}}},
     "domainRevisionParams": {"type": "object", "additionalProperties": false, "required": ["domain"], "properties": {"domain": {"$ref": "#/$defs/domain"}, "revision": {"$ref": "#/$defs/revision"}}},

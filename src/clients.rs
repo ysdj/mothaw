@@ -109,13 +109,16 @@ fn local_claude_endpoint(configured: &str, endpoint: &str) -> bool {
     if configured.trim().is_empty() || endpoint.trim().is_empty() {
         return false;
     }
-    let normalize = |value: &str| value.trim().trim_end_matches('/').to_ascii_lowercase();
-    let configured = normalize(configured);
-    let endpoint = normalize(endpoint);
-    configured == endpoint
-        || endpoint
-            .strip_suffix("/v1")
-            .is_some_and(|root| configured == root)
+    // Match model-list-plugin's endpoint_root: either spelling may carry the
+    // /v1 suffix or a trailing slash for the same gateway.
+    let root = |value: &str| {
+        let mut root = value.trim().trim_end_matches('/').to_ascii_lowercase();
+        if root.ends_with("/v1") {
+            root.truncate(root.len() - 3);
+        }
+        root.trim_end_matches('/').to_owned()
+    };
+    root(configured) == root(endpoint)
 }
 
 fn claude_messages_base(value: &str) -> String {
@@ -8374,6 +8377,35 @@ impl Documents {
 #[cfg(test)]
 mod snapshot_tests {
     use super::*;
+
+    #[test]
+    fn claude_endpoint_matches_its_root_with_or_without_v1_on_either_side() {
+        assert!(local_claude_endpoint(
+            "http://127.0.0.1:12390/v1",
+            "http://127.0.0.1:12390"
+        ));
+        assert!(local_claude_endpoint(
+            "http://127.0.0.1:12390",
+            "http://127.0.0.1:12390/v1"
+        ));
+        assert!(local_claude_endpoint(
+            "http://127.0.0.1:12390/v1/",
+            "http://127.0.0.1:12390"
+        ));
+        assert!(local_claude_endpoint(
+            "HTTP://127.0.0.1:12390/V1",
+            "http://127.0.0.1:12390"
+        ));
+        assert!(!local_claude_endpoint(
+            "http://127.0.0.1:12391",
+            "http://127.0.0.1:12390"
+        ));
+        assert!(!local_claude_endpoint(
+            "http://127.0.0.1:12390/v1x",
+            "http://127.0.0.1:12390"
+        ));
+        assert!(!local_claude_endpoint("", "http://127.0.0.1:12390"));
+    }
 
     #[test]
     fn legacy_codex_token_budget_is_removed_once_and_later_user_value_survives() {

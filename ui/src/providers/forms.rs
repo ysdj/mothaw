@@ -291,7 +291,9 @@ impl Confirm {
                         | "model.delete_many"
                         | "provider.key_delete",
                     ) => api.dispatch_live(self.action, self.payload.take()),
-                    // Relay operations and provider sign-out have separate owners.
+                    ("relay_accounts", "account.delete") => {
+                        api.dispatch_live("provider.relay_account_remove", self.payload.take())
+                    }
                     _ => api.dispatch(self.domain, self.action, self.payload.take()),
                 }),
             ),

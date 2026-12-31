@@ -10,7 +10,8 @@ const REFRESH: Duration = Duration::from_secs(15);
 pub(super) struct Draft {
     title: String,
     interval: u64,
-    script: String,
+    prompt: String,
+    model: String,
 }
 
 impl Draft {
@@ -18,13 +19,14 @@ impl Draft {
         let draft = Self {
             title: value["title"].as_str()?.into(),
             interval: value["interval_minutes"].as_u64()?,
-            script: value["script"].as_str()?.into(),
+            model: value["model"].as_str()?.into(),
+            prompt: value["prompt"].as_str()?.into(),
         };
         draft.valid().then_some(draft)
     }
 
-    fn valid_script(&self) -> bool {
-        self.script.len() <= 4096 && !self.script.trim().is_empty()
+    fn valid_prompt(&self) -> bool {
+        !self.model.is_empty() && self.prompt.len() <= 4096 && !self.prompt.trim().is_empty()
     }
 
     fn valid(&self) -> bool {
@@ -32,15 +34,15 @@ impl Draft {
             && self.title.len() <= 160
             && !self.title.chars().any(char::is_control)
             && (1..=10080).contains(&self.interval)
-            && self.valid_script()
+            && self.valid_prompt()
     }
 
     fn body(&self) -> Value {
-        json!({"title":self.title.trim(),"interval_minutes":self.interval,"script":self.script})
+        json!({"title":self.title.trim(),"interval_minutes":self.interval,"model":self.model,"prompt":self.prompt})
     }
 
     pub(super) fn bytes(&self) -> usize {
-        self.title.len() + self.script.len()
+        self.title.len() + self.prompt.len()
     }
 
     fn cadence(&self, en: bool) -> String {
@@ -64,7 +66,7 @@ impl Draft {
                 self.cadence(en)
             ),
         );
-        kit::Button::secondary(text(en, "Review script", "查看并编辑脚本"))
+        kit::Button::secondary(text(en, "Review prompt", "查看并编辑提示词"))
             .icon(&lucide::CALENDAR_CLOCK)
             .show(ui)
             .clicked()
@@ -115,6 +117,13 @@ fn timestamp(seconds: i64) -> String {
         .unwrap_or_default()
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Revision {
+    Current,
+    NeedsRefresh,
+    Review,
+}
+
 struct Editor {
     draft: Draft,
     original: Draft,
@@ -122,9 +131,8 @@ struct Editor {
     from_chat: bool,
     preview: Option<String>,
     fields: Vec<egui::Id>,
-    conflicted: bool,
-    latest_checked: bool,
-    latest: Option<Key>,
+    confirm_discard: bool,
+    revision: Revision,
 }
 
 impl Editor {
@@ -136,13 +144,61 @@ impl Editor {
             from_chat,
             preview: None,
             fields: Vec::new(),
-            conflicted: false,
-            latest_checked: false,
-            latest: None,
+            confirm_discard: false,
+            revision: Revision::Current,
         }
     }
 
-    fn fields(&mut self, ui: &mut egui::Ui, en: bool) -> (bool, bool) {
+    fn dirty(&self) -> bool {
+        self.from_chat || self.draft != self.original || self.revision != Revision::Current
+    }
+
+    fn latest<'a>(&self, rows: &'a [Task]) -> Option<&'a Task> {
+        let id = &self.key.as_ref()?.id;
+        rows.iter().find(|task| &task.key.id == id)
+    }
+
+    fn review_revision(&mut self, ui: &mut egui::Ui, en: bool, rows: &[Task]) {
+        if self.revision != Revision::Review {
+            return;
+        }
+        let Some(latest) = self.latest(rows) else {
+            return;
+        };
+        kit::divider(ui);
+        ui.label(egui::RichText::new(text(en, "Current saved task", "当前保存的任务")).semibold());
+        ui.add(egui::Label::new(&latest.draft.title).wrap());
+        let status = if latest.enabled {
+            text(en, "Enabled", "已启用")
+        } else {
+            text(en, "Paused", "已暂停")
+        };
+        kit::hint(ui, &format!("{status}  {}", latest.draft.cadence(en)));
+        ui.add(
+            egui::Label::new(egui::RichText::new(&latest.draft.prompt).monospace())
+                .wrap()
+                .selectable(true),
+        );
+        kit::hint(
+            ui,
+            text(
+                en,
+                "Saving your draft will replace this version.",
+                "保存草稿将替换此版本。",
+            ),
+        );
+        if kit::Button::secondary(text(en, "Reviewed, keep my draft", "已核对，保留我的草稿"))
+            .show(ui)
+            .clicked()
+        {
+            self.key = Some(latest.key.clone());
+            self.original = latest.draft.clone();
+            self.revision = Revision::Current;
+            self.confirm_discard = false;
+        }
+    }
+
+    fn fields(&mut self, ui: &mut egui::Ui, en: bool) -> bool {
         let draft = &mut self.draft;
         let name = ui.label(text(en, "Task name", "任务名称"));
         let too_long = draft.title.len() > 160;
@@ -167,24 +223,27 @@ impl Editor {
                 response
             })
             .inner;
-        let script_label = ui.horizontal(|ui| {
-            let label = ui.label(text(en, "Rhai script", "Rhai 脚本"));
-            kit::help_button(ui, text(en,
-                "Read-only: gateway_state, model_count, route_count (chat deployments), has_model(\"Public ID\"). Return text, a number or a boolean. No shell, files or network.",
-                "只读：gateway_state、model_count、route_count（对话部署数）、has_model(\"公开模型名\")。结果为文本、数字或布尔值，不访问 Shell、文件或网络。"), en);
-            label
-        }).inner;
-        let mut script = ui
+        ui.label(format!(
+            "{} · {}",
+            text(en, "Agent", "执行模型"),
+            draft.model
+        ));
+        let prompt_label = ui.label(text(en, "Task prompt", "任务提示词"));
+        let mut prompt = ui
             .add(
-                egui::TextEdit::multiline(&mut draft.script)
-                    .id_salt("task-script")
-                    .font(egui::TextStyle::Monospace)
+                egui::TextEdit::multiline(&mut draft.prompt)
+                    .id_salt("task-prompt")
+                    .hint_text(text(
+                        en,
+                        "What should the agent do?",
+                        "希望助手定时做什么？",
+                    ))
                     .desired_width(ui.available_width())
                     .desired_rows(6),
             )
-            .labelled_by(script_label.id);
-        crate::form::edit_menu(ui, &mut script, &mut draft.script, false, true);
-        self.fields = vec![title.id, interval.id, script.id];
+            .labelled_by(prompt_label.id);
+        crate::form::edit_menu(ui, &mut prompt, &mut draft.prompt, false, true);
+        self.fields = vec![title.id, interval.id, prompt.id];
         if draft.title.trim().is_empty() {
             kit::hint(
                 ui,
@@ -195,27 +254,27 @@ impl Editor {
                 ),
             );
         }
-        if draft.script.trim().is_empty() {
+        if draft.prompt.trim().is_empty() {
             kit::hint(
                 ui,
                 text(
                     en,
-                    "Add a script before running a preview.",
-                    "试运行前请填写脚本。",
+                    "Add a prompt before running a preview.",
+                    "试运行前请填写提示词。",
                 ),
             );
         }
-        if draft.script.len() > 4096 || draft.title.len() > 160 {
+        if draft.prompt.len() > 4096 || draft.title.len() > 160 {
             kit::error_text(
                 ui,
                 text(
                     en,
-                    "Maximum: 160 bytes for the name, 4,096 for the script.",
-                    "名称最多 160 字节，脚本最多 4096 字节。",
+                    "Maximum: 160 bytes for the name, 4,096 for the prompt.",
+                    "名称最多 160 字节，提示词最多 4096 字节。",
                 ),
             );
         }
-        (title.changed() || interval.changed(), script.changed())
+        prompt.changed()
     }
 }
 
@@ -226,7 +285,6 @@ enum Operation {
     Save,
     Pause,
     Delete,
-    CheckRevision,
 }
 
 #[derive(Default)]
@@ -238,6 +296,7 @@ pub(super) struct Tasks {
     request: Option<(Request, Operation)>,
     refresh_at: Option<Instant>,
     error: Option<String>,
+    list_error: Option<String>,
 }
 
 impl Tasks {
@@ -290,7 +349,9 @@ impl Tasks {
             return;
         }
         self.discard(api);
-        self.error = None;
+        if op != Operation::List {
+            self.error = None;
+        }
         self.request = Some((Request::send(api, "tasks", body), op));
     }
 
@@ -302,6 +363,11 @@ impl Tasks {
 
     fn refresh(&mut self, api: &mut Api) {
         if self.request.is_none() {
+            if let Some(editor) = &mut self.editor {
+                if editor.revision != Revision::Current {
+                    editor.revision = Revision::NeedsRefresh;
+                }
+            }
             self.send(api, Operation::List, json!({"action":"list"}));
         }
     }
@@ -319,8 +385,14 @@ impl Tasks {
     pub(super) fn poll(&mut self, api: &mut Api, visible: bool) {
         if let Some((request, op)) = self.request.take() {
             let reply = if let Some(reply) = api.take(request.id) {
-                successful(reply)
-            } else if request.sent.elapsed() >= REQUEST_TIMEOUT {
+                reply
+            } else if request.sent.elapsed()
+                >= if op == Operation::Preview {
+                    super::TURN_TIMEOUT
+                } else {
+                    REQUEST_TIMEOUT
+                }
+            {
                 api.discard_read(request.id);
                 Err(text(
                     api.english(),
@@ -334,17 +406,35 @@ impl Tasks {
                     .request_repaint_after(Duration::from_millis(100));
                 return;
             };
-            self.refresh_at = Some(Instant::now() + REFRESH);
-            let outcome = reply.and_then(|value| self.accept(api, op, &value));
-            if outcome.is_err() && op != Operation::List {
-                self.error = outcome.err();
-            } else if op == Operation::List {
-                self.error = outcome.err();
+            let conflict = matches!(op, Operation::Save | Operation::Pause | Operation::Delete)
+                && reply.as_ref().is_ok_and(|value| {
+                    value["ok"] == false && value["error"]["code"] == "task_revision_conflict"
+                });
+            let outcome = successful(reply).and_then(|value| self.accept(api, op, &value));
+            if op == Operation::List {
+                self.list_error = outcome.err();
+                self.refresh_at = Some(Instant::now() + REFRESH);
             } else {
-                self.error = None;
+                if outcome.is_ok() && op != Operation::Preview {
+                    self.list_error = None;
+                    self.refresh_at = Some(Instant::now() + REFRESH);
+                }
+                self.error = outcome.err();
+            }
+            if conflict {
+                if let Some(editor) = self.editor.as_mut().filter(|editor| editor.key.is_some()) {
+                    editor.revision = Revision::NeedsRefresh;
+                }
+                self.refresh(api);
             }
         }
-        if visible && self.open && self.editor.is_none() {
+        let needs_list = self.editor.is_none()
+            || self.list_error.is_some()
+            || self
+                .editor
+                .as_ref()
+                .is_some_and(|editor| editor.revision == Revision::NeedsRefresh);
+        if visible && self.open && needs_list && self.request.is_none() {
             let delay = self
                 .refresh_at
                 .unwrap_or_else(Instant::now)
@@ -378,6 +468,10 @@ impl Tasks {
                 .ok_or_else(invalid)?;
             if op == Operation::Save {
                 self.clear_editor(api.context());
+            } else if let Some(editor) = &mut self.editor {
+                if editor.revision != Revision::Current {
+                    editor.revision = Revision::Review;
+                }
             }
             if self
                 .confirming
@@ -390,8 +484,20 @@ impl Tasks {
         Ok(())
     }
 
+    fn leave_editor(&mut self, api: &mut Api) {
+        self.open = self.editor.as_ref().is_some_and(|editor| !editor.from_chat);
+        if self.pending(Operation::Preview) {
+            self.discard(api);
+        }
+        self.clear_editor(api.context());
+        self.confirming = None;
+        if self.open {
+            self.refresh(api);
+        }
+    }
+
     /// The only navigation that fills the chat composer is an explicit request for a draft.
-    pub(super) fn show(&mut self, ui: &mut egui::Ui, api: &mut Api) -> bool {
+    pub(super) fn show(&mut self, ui: &mut egui::Ui, api: &mut Api, model: &str) -> bool {
         let en = api.english();
         let editing = self.editor.is_some();
         let mut back = false;
@@ -415,7 +521,13 @@ impl Tasks {
                 text(en, "Scheduled tasks", "定时任务")
             };
             ui.label(egui::RichText::new(title).size(kit::TITLE_SIZE).semibold());
-            if !editing {
+            let refreshable = !editing
+                || self.list_error.is_some()
+                || self
+                    .editor
+                    .as_ref()
+                    .is_some_and(|editor| editor.revision != Revision::Current);
+            if refreshable {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if kit::busy_tool_button(
                         ui,
@@ -432,19 +544,59 @@ impl Tasks {
             }
         });
         if back {
-            self.open = self.editor.as_ref().is_some_and(|editor| !editor.from_chat);
-            if self.pending(Operation::Preview) {
-                self.discard(api);
+            if let Some(editor) = self.editor.as_mut().filter(|editor| editor.dirty()) {
+                editor.confirm_discard = true;
+            } else {
+                self.leave_editor(api);
+                return false;
             }
-            self.clear_editor(ui.ctx());
-            self.confirming = None;
-            if self.open {
-                self.refresh(api);
-            }
-            return false;
         }
         ui.add_space(4.);
         kit::divider(ui);
+        ui.add_space(6.);
+        // Keep request failures outside the scrolling prompt/list surface.
+        for error in [&self.error, &self.list_error].into_iter().flatten() {
+            kit::error_text(ui, error);
+        }
+        if let Some(editor) = &self.editor {
+            if editor.revision != Revision::Current {
+                kit::hint(
+                    ui,
+                    if editor.revision == Revision::Review && editor.latest(&self.rows).is_none() {
+                        text(
+                            en,
+                            "This task was deleted. Your draft is retained.",
+                            "此任务已删除，草稿仍保留。",
+                        )
+                    } else {
+                        text(
+                            en,
+                            "Review the current saved task below before saving again.",
+                            "再次保存前，请核对下方当前保存的任务。",
+                        )
+                    },
+                );
+            }
+        }
+        let mut discard = false;
+        if let Some(editor) = self.editor.as_mut().filter(|editor| editor.confirm_discard) {
+            ui.label(text(en, "Discard unsaved changes?", "放弃未保存的更改？"));
+            ui.horizontal_wrapped(|ui| {
+                if kit::Button::secondary(text(en, "Keep editing", "继续编辑"))
+                    .show(ui)
+                    .clicked()
+                {
+                    editor.confirm_discard = false;
+                }
+                discard = kit::Button::destructive(text(en, "Discard changes", "放弃更改"))
+                    .show(ui)
+                    .clicked();
+            });
+        }
+        if discard {
+            self.leave_editor(api);
+            return false;
+        }
         crate::scroll::PersistentVertical::new()
             .id_salt(("task-view", editing))
             .auto_shrink([false, false])
@@ -452,15 +604,11 @@ impl Tasks {
                 ui.set_max_width(
                     (ui.available_width() - crate::scroll::SCROLLER_STRIP_WIDTH).max(0.),
                 );
-                ui.add_space(6.);
-                if let Some(error) = &self.error {
-                    kit::error_text(ui, error);
-                }
                 if editing {
                     self.edit(ui, api);
                     false
                 } else {
-                    self.list(ui, api)
+                    self.list(ui, api, model)
                 }
             })
             .inner
@@ -469,26 +617,33 @@ impl Tasks {
     fn edit(&mut self, ui: &mut egui::Ui, api: &mut Api) {
         let en = api.english();
         let saving = self.pending(Operation::Save);
-        let (metadata_changed, script_changed) = ui
-            .add_enabled_ui(!saving, |ui| self.editor.as_mut().unwrap().fields(ui, en))
+        let discarding = self.editor.as_ref().unwrap().confirm_discard;
+        if self.editor.as_ref().unwrap().revision != Revision::Current {
+            self.editor
+                .as_mut()
+                .unwrap()
+                .review_revision(ui, en, &self.rows);
+            ui.add_space(8.);
+        }
+        let prompt_changed = ui
+            .add_enabled_ui(!saving && !discarding, |ui| {
+                self.editor.as_mut().unwrap().fields(ui, en)
+            })
             .inner;
-        if script_changed {
+        if prompt_changed {
             if self.pending(Operation::Preview) {
                 self.discard(api);
             }
             self.editor.as_mut().unwrap().preview = None;
         }
-        if metadata_changed || script_changed {
-            self.error = None;
-        }
         let editor = self.editor.as_ref().unwrap();
-        let idle = self.request.is_none();
-        let can_save = idle && editor.draft.valid();
+        let idle = self.request.is_none() && !discarding;
+        let can_save = idle && editor.draft.valid() && editor.revision == Revision::Current;
         let mut save = None;
         ui.add_space(4.);
         let preview = kit::Button::secondary(text(en, "Run preview", "试运行"))
             .icon(&lucide::PLAY)
-            .enabled(idle && editor.draft.valid_script())
+            .enabled(idle && editor.draft.valid_prompt())
             .busy(self.pending(Operation::Preview))
             .show(ui)
             .clicked();
@@ -499,7 +654,7 @@ impl Tasks {
                     ui.label(
                         egui::RichText::new(text(en, "Preview result", "试运行结果")).semibold(),
                     );
-                    ui.add(egui::Label::new(result).wrap().selectable(true));
+                    super::files::markdown(ui, result);
                 });
             });
         }
@@ -513,15 +668,8 @@ impl Tasks {
                 save = Some(false);
             }
             let enable = kit::Button::primary(text(en, "Save and enable", "保存并启用"))
-                .enabled(can_save && editor.preview.is_some())
+                .enabled(can_save)
                 .show(ui);
-            if editor.preview.is_none() {
-                kit::tooltip(
-                    ui,
-                    &enable,
-                    text(en, "Run a preview first", "请先试运行当前脚本"),
-                );
-            }
             if enable.clicked() {
                 save = Some(true);
             }
@@ -539,7 +687,7 @@ impl Tasks {
         }
     }
 
-    fn list(&mut self, ui: &mut egui::Ui, api: &mut Api) -> bool {
+    fn list(&mut self, ui: &mut egui::Ui, api: &mut Api, model: &str) -> bool {
         let en = api.english();
         let available = !self.writing();
         let ask = ui
@@ -548,7 +696,7 @@ impl Tasks {
                     .icon(&lucide::MESSAGE_SQUARE_TEXT)
                     .show(ui)
                     .clicked();
-                if kit::Button::secondary(text(en, "Write script", "手写脚本"))
+                if kit::Button::secondary(text(en, "New task", "新建任务"))
                     .icon(&lucide::SQUARE_PEN)
                     .enabled(available)
                     .show(ui)
@@ -557,7 +705,8 @@ impl Tasks {
                     let draft = Draft {
                         title: String::new(),
                         interval: 60,
-                        script: "gateway_state".into(),
+                        prompt: String::new(),
+                        model: model.into(),
                     };
                     self.editor = Some(Editor::new(draft, None, false));
                 }
@@ -570,7 +719,7 @@ impl Tasks {
             return true;
         }
         ui.add_space(10.);
-        if self.rows.is_empty() && self.error.is_none() {
+        if self.rows.is_empty() && self.error.is_none() && self.list_error.is_none() {
             kit::hint(
                 ui,
                 if self.pending(Operation::List) {
@@ -626,8 +775,12 @@ impl Tasks {
         }
         if self.editor.is_some() {
             self.confirming = None;
-            self.error = None;
-            if self.pending(Operation::List) {
+            if self.pending(Operation::List)
+                && self
+                    .editor
+                    .as_ref()
+                    .is_none_or(|editor| editor.revision == Revision::Current)
+            {
                 self.discard(api);
             }
         }
@@ -636,5 +789,464 @@ impl Tasks {
             self.send(api, op, body);
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{chat_frame, click_at, click_label, control_rect, fixture};
+    use super::*;
+
+    fn draft() -> Draft {
+        Draft {
+            title: "Local check".into(),
+            interval: 60,
+            model: "Exact-Model[1m]".into(),
+            prompt: "model_count".into(),
+        }
+    }
+
+    fn row(revision: u64) -> Value {
+        json!({"id":"task-a","revision":revision,"title":"Local check",
+            "interval_minutes":60,"model":"Exact-Model[1m]","prompt":"model_count","enabled":true})
+    }
+
+    fn reply(chat: &mut super::super::Chatbox, api: &mut Api, value: Result<Value, String>) {
+        let id = chat.tasks.request_id().expect("pending task request");
+        api.insert_test_reply(id, value);
+        chat.tasks.poll(api, false);
+    }
+
+    fn load(chat: &mut super::super::Chatbox, api: &mut Api) {
+        api.context().enable_accesskit();
+        chat.tasks.open_list(api);
+        reply(chat, api, Ok(json!({"ok":true,"tasks":[row(1)]})));
+    }
+
+    #[test]
+    fn back_keeps_edited_drafts_until_discard_is_confirmed() {
+        for from_chat in [false, true] {
+            let (mut chat, mut api) = fixture();
+            api.context().enable_accesskit();
+            chat.tasks.open = true;
+            let mut editor = Editor::new(draft(), None, from_chat);
+            editor.draft.title = "Unsaved name".into();
+            editor.draft.interval = 17;
+            editor.draft.prompt = "route_count".into();
+            let edited = editor.draft.clone();
+            chat.tasks.editor = Some(editor);
+            click_label(
+                &mut chat,
+                &mut api,
+                if from_chat {
+                    "Back to chat"
+                } else {
+                    "Back to tasks"
+                },
+            );
+            assert!(
+                chat.tasks.open && chat.tasks.editor.is_some(),
+                "Back retains unsaved edits"
+            );
+            assert!(chat.tasks.editor.as_ref().unwrap().draft == edited);
+            click_label(&mut chat, &mut api, "Keep editing");
+            assert!(chat.tasks.editor.as_ref().unwrap().draft == edited);
+            click_label(
+                &mut chat,
+                &mut api,
+                if from_chat {
+                    "Back to chat"
+                } else {
+                    "Back to tasks"
+                },
+            );
+            click_label(&mut chat, &mut api, "Discard changes");
+            assert!(chat.tasks.editor.is_none());
+            assert_eq!(chat.tasks.open, !from_chat);
+        }
+    }
+
+    #[test]
+    fn list_refresh_retains_failed_action_error() {
+        let (mut chat, mut api) = fixture();
+        load(&mut chat, &mut api);
+        click_label(&mut chat, &mut api, "Pause task");
+        reply(
+            &mut chat,
+            &mut api,
+            Err("Task storage is unavailable.".into()),
+        );
+        click_label(&mut chat, &mut api, "Refresh tasks");
+        reply(&mut chat, &mut api, Ok(json!({"ok":true,"tasks":[row(1)]})));
+        let out = chat_frame(&mut chat, &mut api, vec![]);
+        assert!(
+            out.platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .any(
+                    |(_, node)| node.value() == Some("Task storage is unavailable.")
+                        || node.label() == Some("Task storage is unavailable.")
+                ),
+            "background read success retains the write failure"
+        );
+    }
+
+    #[test]
+    fn deleted_conflict_keeps_editor_and_never_creates_a_replacement() {
+        let (mut chat, mut api) = fixture();
+        load(&mut chat, &mut api);
+        click_label(&mut chat, &mut api, "Edit task");
+        chat.tasks.editor.as_mut().unwrap().draft.prompt = "route_count".into();
+        click_label(&mut chat, &mut api, "Save paused");
+        reply(
+            &mut chat,
+            &mut api,
+            Ok(json!({"ok":false,"error":{
+                "code":"task_revision_conflict","message":"Changed","retryable":false
+            }})),
+        );
+        reply(&mut chat, &mut api, Ok(json!({"ok":true,"tasks":[]})));
+        let out = chat_frame(&mut chat, &mut api, vec![]);
+        let enabled = |label| {
+            out.platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some(label))
+                .is_some_and(|(_, node)| !node.is_disabled())
+        };
+        assert!(chat.tasks.editor.is_some());
+        assert_eq!(
+            chat.tasks.editor.as_ref().unwrap().draft.prompt,
+            "route_count"
+        );
+        assert!(!enabled("Save paused") && !enabled("Save and enable"));
+        assert!(
+            !out.platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Reviewed, keep my draft"))
+        );
+        assert!(chat.tasks.error.is_some());
+        assert!(
+            chat.tasks.request_id().is_none(),
+            "no implicit create is sent"
+        );
+    }
+
+    #[test]
+    fn list_errors_retry_and_clear_after_success() {
+        let (mut chat, mut api) = fixture();
+        chat.tasks.open = true;
+        chat.tasks.list_error = Some("offline".into());
+        chat.tasks.refresh_at = Some(Instant::now() - REFRESH);
+        chat.tasks.poll(&mut api, true);
+        let first = chat.tasks.request_id().unwrap();
+        assert_eq!(
+            api.recorded_test_request(first),
+            Some(("/host/chat/tasks", &json!({"action":"list"})))
+        );
+        reply(&mut chat, &mut api, Err("still offline".into()));
+        assert_eq!(chat.tasks.list_error.as_deref(), Some("still offline"));
+        let delay = chat
+            .tasks
+            .refresh_at
+            .unwrap()
+            .saturating_duration_since(Instant::now());
+        assert!(delay <= REFRESH && delay > Duration::from_secs(14));
+        chat.tasks.refresh_at = Some(Instant::now() - Duration::from_secs(1));
+        chat.tasks.poll(&mut api, true);
+        assert!(
+            chat.tasks.pending(Operation::List),
+            "failed list schedules another retry"
+        );
+        reply(&mut chat, &mut api, Ok(json!({"ok":true,"tasks":[]})));
+        assert!(chat.tasks.list_error.is_none());
+    }
+
+    #[test]
+    fn pause_and_delete_conflicts_refresh_without_hidden_recreation() {
+        for op in [Operation::Pause, Operation::Delete] {
+            let (mut chat, mut api) = fixture();
+            load(&mut chat, &mut api);
+            if op == Operation::Pause {
+                chat.tasks.send(
+                    &mut api,
+                    Operation::Pause,
+                    json!({"action":"save","draft":draft().body(),"enabled":false,"id":"task-a","revision":1}),
+                );
+            } else {
+                chat.tasks.send(
+                    &mut api,
+                    Operation::Delete,
+                    json!({"action":"delete","id":"task-a","revision":1}),
+                );
+            }
+            reply(
+                &mut chat,
+                &mut api,
+                Ok(
+                    json!({"ok":false,"error":{"code":"task_revision_conflict","message":"Changed","retryable":false}}),
+                ),
+            );
+            let list = chat.tasks.request_id().unwrap();
+            assert_eq!(
+                api.recorded_test_request(list),
+                Some(("/host/chat/tasks", &json!({"action":"list"})))
+            );
+            if op == Operation::Delete {
+                assert!(chat.tasks.confirming.is_none());
+            }
+            reply(&mut chat, &mut api, Ok(json!({"ok":true,"tasks":[]})));
+            assert!(chat.tasks.editor.is_none());
+            assert!(
+                chat.tasks.request_id().is_none(),
+                "a conflicting delete cannot save or recreate"
+            );
+            assert!(chat.tasks.error.is_some());
+        }
+    }
+
+    #[test]
+    fn save_conflict_retains_draft_until_current_task_is_reviewed() {
+        let (mut chat, mut api) = fixture();
+        load(&mut chat, &mut api);
+        click_label(&mut chat, &mut api, "Edit task");
+        chat.tasks.editor.as_mut().unwrap().draft.prompt = "route_count".into();
+        click_label(&mut chat, &mut api, "Save paused");
+        reply(
+            &mut chat,
+            &mut api,
+            Ok(
+                json!({"ok":false,"error":{"code":"task_revision_conflict","message":"Changed","retryable":false}}),
+            ),
+        );
+        let list = chat
+            .tasks
+            .request_id()
+            .expect("conflict fetches current list");
+        assert_eq!(
+            api.recorded_test_request(list),
+            Some(("/host/chat/tasks", &json!({"action":"list"})))
+        );
+        let pending = chat_frame(&mut chat, &mut api, vec![]);
+        assert!(
+            !pending
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Reviewed, keep my draft"))
+        );
+        reply(
+            &mut chat,
+            &mut api,
+            Ok(json!({"ok":true,"tasks":[{
+                "id":"task-a","revision":2,"title":"Server version","interval_minutes":90,
+                "model":"Exact-Model[1m]","prompt":"model_count + 1","enabled":true
+            }]})),
+        );
+        let reviewed = chat_frame(&mut chat, &mut api, vec![]);
+        assert!(
+            reviewed
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Reviewed, keep my draft"))
+        );
+        assert_eq!(
+            chat.tasks.editor.as_ref().unwrap().draft.prompt,
+            "route_count"
+        );
+        click_label(&mut chat, &mut api, "Reviewed, keep my draft");
+        assert_eq!(
+            chat.tasks
+                .editor
+                .as_ref()
+                .unwrap()
+                .key
+                .as_ref()
+                .unwrap()
+                .revision,
+            2
+        );
+        assert_eq!(
+            chat.tasks.editor.as_ref().unwrap().draft.prompt,
+            "route_count"
+        );
+        click_label(&mut chat, &mut api, "Save paused");
+        let save = chat.tasks.request_id().unwrap();
+        assert_eq!(
+            api.recorded_test_request(save),
+            Some((
+                "/host/chat/tasks",
+                &json!({
+                    "action":"save","enabled":false,"id":"task-a","revision":2,
+                    "draft":{"title":"Local check","interval_minutes":60,"model":"Exact-Model[1m]","prompt":"route_count"}
+                })
+            ))
+        );
+    }
+
+    #[test]
+    fn failed_conflict_refresh_keeps_review_blocked_until_retry_succeeds() {
+        let (mut chat, mut api) = fixture();
+        load(&mut chat, &mut api);
+        chat.tasks.editor = Some(Editor::new(
+            draft(),
+            Some(Key {
+                id: "task-a".into(),
+                revision: 1,
+            }),
+            false,
+        ));
+        chat.tasks.editor.as_mut().unwrap().draft.prompt = "route_count".into();
+        chat.tasks
+            .send(&mut api, Operation::Save, json!({"action":"save"}));
+        reply(
+            &mut chat,
+            &mut api,
+            Ok(
+                json!({"ok":false,"error":{"code":"task_revision_conflict","message":"Changed","retryable":false}}),
+            ),
+        );
+        reply(&mut chat, &mut api, Err("offline".into()));
+        let pending = chat_frame(&mut chat, &mut api, vec![]);
+        assert!(pending.platform_output.accesskit_update.as_ref().unwrap().nodes.iter().any(
+            |(_, node)| node.label() == Some("offline") || node.value() == Some("offline")
+        ));
+        assert!(
+            !pending
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Reviewed, keep my draft"))
+        );
+        chat.tasks.refresh_at = Some(Instant::now() - REFRESH);
+        chat.tasks.poll(&mut api, true);
+        reply(&mut chat, &mut api, Ok(json!({"ok":true,"tasks":[row(2)]})));
+        assert_eq!(
+            chat.tasks.editor.as_ref().unwrap().revision,
+            Revision::Review
+        );
+    }
+
+    #[test]
+    fn action_error_stays_visible_while_prompt_content_scrolls() {
+        let (mut chat, mut api) = fixture();
+        api.context().enable_accesskit();
+        chat.tasks.open = true;
+        chat.tasks.error = Some("Save failed".into());
+        chat.tasks.editor = Some(Editor::new(
+            Draft {
+                title: "Long prompt".into(),
+                interval: 60,
+                model: "Exact-Model[1m]".into(),
+                prompt: "model_count\n".repeat(300),
+            },
+            None,
+            true,
+        ));
+        let out = chat_frame(&mut chat, &mut api, vec![]);
+        let error = control_rect(&out, |node| {
+            node.label() == Some("Save failed") || node.value() == Some("Save failed")
+        });
+        let prompt = control_rect(&out, |node| {
+            node.role() == egui::accesskit::Role::MultilineTextInput
+        });
+        assert!(
+            error.bottom() < prompt.top(),
+            "error stays above scroll surface: {error:?} {prompt:?}"
+        );
+        chat_frame(
+            &mut chat,
+            &mut api,
+            vec![
+                egui::Event::PointerMoved(egui::pos2(prompt.center().x, prompt.top() + 20.)),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0., -20.),
+                    phase: egui::TouchPhase::Move,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let scrolled = chat_frame(&mut chat, &mut api, vec![]);
+        let moved_prompt = control_rect(&scrolled, |node| {
+            node.role() == egui::accesskit::Role::MultilineTextInput
+        });
+        assert_eq!(
+            error,
+            control_rect(&scrolled, |node| {
+                node.label() == Some("Save failed") || node.value() == Some("Save failed")
+            })
+        );
+        assert!(
+            moved_prompt.top() < prompt.top(),
+            "prompt scrolls while error remains fixed"
+        );
+    }
+
+    #[test]
+    fn title_change_keeps_preview_but_prompt_change_clears_it() {
+        let (mut chat, mut api) = fixture();
+        api.context().enable_accesskit();
+        chat.tasks.open = true;
+        let mut editor = Editor::new(draft(), None, true);
+        editor.preview = Some("2".into());
+        chat.tasks.editor = Some(editor);
+        let out = chat_frame(&mut chat, &mut api, vec![]);
+        let title = control_rect(&out, |node| node.role() == egui::accesskit::Role::TextInput);
+        chat_frame(&mut chat, &mut api, click_at(title.center()));
+        chat_frame(
+            &mut chat,
+            &mut api,
+            vec![egui::Event::Text(" renamed".into())],
+        );
+        assert_eq!(
+            chat.tasks.editor.as_ref().unwrap().preview.as_deref(),
+            Some("2")
+        );
+        let out = chat_frame(&mut chat, &mut api, vec![]);
+        let prompt = control_rect(&out, |node| {
+            node.role() == egui::accesskit::Role::MultilineTextInput
+        });
+        chat_frame(&mut chat, &mut api, click_at(prompt.center()));
+        chat_frame(&mut chat, &mut api, vec![egui::Event::Text(" ".into())]);
+        assert!(chat.tasks.editor.as_ref().unwrap().preview.is_none());
+    }
+
+    #[test]
+    fn clean_back_closes_without_confirmation() {
+        let (mut chat, mut api) = fixture();
+        api.context().enable_accesskit();
+        chat.tasks.open = true;
+        chat.tasks.editor = Some(Editor::new(
+            draft(),
+            Some(Key {
+                id: "task-a".into(),
+                revision: 1,
+            }),
+            false,
+        ));
+        click_label(&mut chat, &mut api, "Back to tasks");
+        assert!(chat.tasks.open);
+        assert!(chat.tasks.editor.is_none());
     }
 }

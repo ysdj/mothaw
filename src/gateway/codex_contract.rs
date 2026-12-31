@@ -799,6 +799,7 @@ fn descendant_state(body: &Value) -> Option<&'static str> {
     let mut explicitly_interrupted = HashSet::new();
     let mut waited_for_descendants = false;
     let mut snapshot_valid = false;
+    let mut had_lifecycle_call = false;
     let mut pending_lifecycle_calls: HashMap<usize, Option<String>> = HashMap::new();
     let mut final_positions: HashMap<String, usize> = HashMap::new();
 
@@ -828,6 +829,7 @@ fn descendant_state(body: &Value) -> Option<&'static str> {
             snapshot_interrupted.clear();
             known_active.clear();
             snapshot_valid = false;
+            had_lifecycle_call = false;
             pending_lifecycle_calls.clear();
             waited_for_descendants = false;
             final_positions.clear();
@@ -863,6 +865,7 @@ fn descendant_state(body: &Value) -> Option<&'static str> {
             }
             if let Some(name) = name {
                 if DESCENDANT_LIFECYCLE_TOOLS.contains(&name) {
+                    had_lifecycle_call = true;
                     lifecycle_batches.insert(batch);
                     pending_lifecycle_calls
                         .insert(position, target.as_ref().map(|(_, target)| target.clone()));
@@ -980,7 +983,9 @@ fn descendant_state(body: &Value) -> Option<&'static str> {
         }
         return Some("active_descendants");
     }
-    (!snapshot_valid).then_some("snapshot_missing")
+    // Without a snapshot, only matching final answers can have cleared this
+    // turn's pending calls. Prior-turn history alone still needs a snapshot.
+    (!snapshot_valid && !had_lifecycle_call).then_some("snapshot_missing")
 }
 
 fn descendant_final_authors(body: &Value, items: &[Value]) -> HashSet<String> {
@@ -4621,6 +4626,19 @@ mod tests {
         assert!(restore_unsupported_injected_tool_choice(&other, "openai/chat").is_none());
     }
 
+    fn descendant_final(name: &str) -> Value {
+        json!({
+            "type":"agent_message",
+            "id":format!("amsg_{name}_final"),
+            "author":format!("/root/{name}"),
+            "recipient":"/root",
+            "content":[{
+                "type":"input_text",
+                "text":format!("Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/{name}\nPayload:\nAudit complete.")
+            }]
+        })
+    }
+
     fn root_request_with_descendant_final() -> Value {
         let mut request = as_root(root_request());
         append_call(
@@ -4630,17 +4648,44 @@ mod tests {
             "{}",
             &snapshot(&["/root/audit"], &[]),
         );
-        request["input"].as_array_mut().unwrap().push(json!({
-            "type":"agent_message",
-            "id":"amsg_audit_final",
-            "author":"/root/audit",
-            "recipient":"/root",
-            "content":[{
-                "type":"input_text",
-                "text":"Message Type: FINAL_ANSWER\nTask name: /root\nSender: /root/audit\nPayload:\nAudit complete."
-            }]
-        }));
+        request["input"]
+            .as_array_mut()
+            .unwrap()
+            .push(descendant_final("audit"));
         request
+    }
+
+    #[test]
+    fn parallel_spawns_settle_without_an_initial_snapshot() {
+        let mut request = as_root(root_request());
+        for name in ["audit", "review"] {
+            append_call(
+                &mut request,
+                name,
+                "spawn_agent",
+                "{}",
+                &json!({"task_name":format!("/root/{name}")}).to_string(),
+            );
+        }
+        let items = request["input"].as_array_mut().unwrap();
+        let len = items.len();
+        items.swap(len - 3, len - 2);
+        items.push(descendant_final("review"));
+        assert_eq!(descendant_state(&request), Some("snapshot_invalidated"));
+        request["input"]
+            .as_array_mut()
+            .unwrap()
+            .push(descendant_final("audit"));
+        let bridged =
+            crate::gateway::reasoning_replay::with_agent_message_items_as_user_messages(&request)
+                .unwrap()
+                .body;
+        for mut body in [request, bridged] {
+            assert_eq!(descendant_state(&body), None);
+            prepare(&mut body, &HeaderMap::new()).unwrap();
+            assert_eq!(body["tool_choice"], "auto");
+            assert_eq!(required_tool_call_choice(&body), None);
+        }
     }
 
     #[test]

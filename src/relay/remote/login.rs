@@ -6,6 +6,10 @@ const RESTORE: Failure = (
     "Relay session could not be restored",
 );
 const DENIED: Failure = ("relay_login_rejected", "Relay login was rejected");
+const UNCONFIRMED: Failure = (
+    "relay_login_unconfirmed",
+    "The saved password did not restore a confirmed station session",
+);
 const EMAIL_REQUIRED: Failure = (
     "relay_login_email_required",
     "Relay login requires the account's email address",
@@ -217,39 +221,25 @@ fn identity(doc: &mut Value, p: &Value, pending: bool) -> Result<usize, Failure>
 /// `OnlineUsageReader._relogin` callback's owner: Core alone may rotate the
 /// stored session, so a page read reports the refusal and this function does
 /// the probe/renew/saved-password work once before the same page is read again.
-pub(crate) async fn relogin_saved_password(app: &Shared, account_id: &str) -> bool {
-    relogin_saved_password_inner(app, account_id)
-        .await
-        .unwrap_or(false)
-}
-
-async fn relogin_saved_password_inner(app: &Shared, account_id: &str) -> Result<bool, Failure> {
+pub(crate) async fn relogin_saved_password(app: &Shared, account_id: &str) -> Result<(), Failure> {
     let mut session_lock = app.relay_sessions.lock(account_id).await;
     if session_lock.is_some() {
-        return Ok(false);
+        return Err(CONFLICT);
     }
     let baseline = {
         let core = app.core.lock().map_err(|_| IO)?;
         if core.relay.dirty() {
-            return Ok(false);
+            return Err(CONFLICT);
         }
-        read(&app.file)?
-    };
-    let Some(baseline) = baseline else {
-        return Ok(false);
+        read(&app.file)?.ok_or(LOGIN)?
     };
     let mut doc = parse(Some(&baseline))?;
-    let Some(index) = rows(&doc, "accounts")
+    let index = rows(&doc, "accounts")
         .iter()
         .position(|account| account["id"] == account_id)
-    else {
-        return Ok(false);
-    };
+        .ok_or(LOGIN)?;
     let original = doc["accounts"][index].clone();
-    let station = match Station::new(app, &doc, &original) {
-        Ok(station) => station,
-        Err(_) => return Ok(false),
-    };
+    let station = Station::new(app, &doc, &original)?;
     let mut used_password = false;
     let mut values = None;
     let session = match station.profile().await {
@@ -262,22 +252,18 @@ async fn relogin_saved_password_inner(app: &Shared, account_id: &str) -> Result<
                     || text(&original["username"]).is_empty()
                     || text(&original["password"]).is_empty()
                 {
-                    return Ok(false);
+                    return Err(UNCONFIRMED);
                 }
-                let origin_value = rows(&doc, "stations")
-                    .iter()
-                    .find(|station| station["id"] == original["station_id"])
-                    .and_then(|station| station["origin"].as_str())
-                    .unwrap_or_else(|| original["origin"].as_str().unwrap_or_default());
-                if recovery::session_limited(&original, &app.settings)
-                    || app.relay_sessions.waiting(account_id, &app.settings)
-                {
-                    return Ok(false);
+                if recovery::session_limited(&original, &app.settings) {
+                    return Err(LIMIT);
+                }
+                if app.relay_sessions.waiting(account_id, &app.settings) {
+                    return Err(recovery::RETRY);
                 }
                 let answer = automatic_login(
                     app,
                     account_id,
-                    &origin(&json!(origin_value))?,
+                    &station.base,
                     text(&original["type"]),
                     text(&original["username"]),
                     text(&original["password"]),
@@ -298,19 +284,19 @@ async fn relogin_saved_password_inner(app: &Shared, account_id: &str) -> Result<
                     }
                     Err(LIMIT) => {
                         save_session_limit(app, &baseline, &mut doc, index)?;
-                        return Ok(false);
+                        return Err(LIMIT);
                     }
-                    Err(_) => return Ok(false),
+                    Err(error) => return Err(error),
                 }
             }
-            Err(_) => return Ok(false),
+            Err(error) => return Err(error),
         },
-        Err(_) => return Ok(false),
+        Err(error) => return Err(error),
     };
     if original["remember_session"] == false
         || session.as_object().is_none_or(|object| object.is_empty())
     {
-        return Ok(false);
+        return Err(UNCONFIRMED);
     }
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let issued_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
@@ -318,14 +304,16 @@ async fn relogin_saved_password_inner(app: &Shared, account_id: &str) -> Result<
     if account["session"] != session {
         account["session_issued_at"] = issued_at.into();
     }
+    if account["session"] != session || account["login_status"] != "signed_in" {
+        account["resource_status"] = "idle".into();
+        account["resource_error"] = "none".into();
+    }
     account["session"] = session;
     account["login_status"] = "signed_in".into();
     account["login_observed_at"] = now.clone().into();
     account["last_updated_at"] = now.into();
     account["session_limit_at"] = "".into();
     account["auto_login_unconfirmed"] = used_password.into();
-    account["resource_status"] = "idle".into();
-    account["resource_error"] = "none".into();
     if let Some(answer) = values {
         let username = text(&answer["username"]).trim();
         if !username.is_empty() {
@@ -337,7 +325,7 @@ async fn relogin_saved_password_inner(app: &Shared, account_id: &str) -> Result<
     }
     let mut core = app.core.lock().map_err(|_| IO)?;
     if core.relay.dirty() || read(&app.file)?.as_deref() != Some(baseline.as_str()) {
-        return Ok(false);
+        return Err(CONFLICT);
     }
     save(
         &crate::relay::data_path(&app.file, "relay-accounts.json"),
@@ -348,7 +336,7 @@ async fn relogin_saved_password_inner(app: &Shared, account_id: &str) -> Result<
     core.rev += 1;
     app.activity.publish(core.rev, "relay.login");
     *session_lock = None;
-    Ok(true)
+    Ok(())
 }
 
 async fn update_inner(
@@ -894,16 +882,13 @@ pub async fn handle(
                 false,
             );
         }
-        return if relogin_saved_password(&app, account_id).await {
-            Json(json!({"account_id":account_id,"login_status":"signed_in"})).into_response()
-        } else {
-            crate::admin::ipc_error(
-                StatusCode::BAD_REQUEST,
-                "invalid",
-                "relay_login_unconfirmed",
-                "The saved password did not restore a confirmed station session",
-                false,
-            )
+        return match relogin_saved_password(&app, account_id).await {
+            Ok(()) => {
+                Json(json!({"account_id":account_id,"login_status":"signed_in"})).into_response()
+            }
+            Err((code, message)) => {
+                crate::admin::ipc_error(StatusCode::BAD_REQUEST, "invalid", code, message, false)
+            }
         };
     }
     match update(&app, &headers, &op, &body).await {

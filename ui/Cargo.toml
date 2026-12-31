@@ -20,7 +20,9 @@ strip = "debuginfo"
 crate-type = ["rlib", "cdylib"]
 [dependencies]
 chrono = "0.4"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+egui_commonmark = { version = "0.23", default-features = false, features = ["embedded_image"] }
+egui_extras = { version = "0.34.3", default-features = false, features = ["image"] }
 serde_json = "1"
 regex = "1.13"
 globset = "0.4"
@@ -30,11 +32,12 @@ rhai = { version = "1", features = ["sync"] }
 toml = "0.9"
 base64 = "0.22"
 rfd = "0.15"
-eframe = { version = "0.34.3", default-features = false, features = ["accesskit", "default_fonts", "wgpu", "wayland", "x11"] }
+eframe = { version = "0.34.3", default-features = false, features = ["accesskit", "default_fonts", "persistence", "wgpu", "wayland", "x11"] }
 shadcn-egui = "0.7.0"
 web-time = "1"
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-arboard = { version = "3.6", default-features = false }
+arboard = { version = "3.6", default-features = false, features = ["image-data"] }
+tempfile = "3"
 reqwest = { version = "0.12", features = ["blocking", "json"] }
 [target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
 tray-icon = "0.21"

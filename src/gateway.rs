@@ -587,6 +587,7 @@ pub(super) struct WebsocketBridgeTurn;
 /// concurrent reload to turn a missing public name into an alias or fallback.
 #[derive(Clone)]
 pub(crate) struct ChatSelection {
+    pub scheduled: bool,
     pub config: std::sync::Arc<crate::config::Config>,
     pub deployment_id: Option<String>,
 }
@@ -906,6 +907,7 @@ async fn serve_inner(
     let websocket_bridge_turn = request.extensions().get::<WebsocketBridgeTurn>().is_some();
     let chat = request.extensions_mut().remove::<ChatSelection>();
     let exact_chat_model = chat.is_some();
+    let scheduled_chat = chat.as_ref().is_some_and(|selection| selection.scheduled);
     let method = request.method().clone();
     let route_path = request.uri().path().to_string();
     if route_path.starts_with("/antigravity/") {
@@ -1486,7 +1488,7 @@ async fn serve_inner(
         generation_protocol = Some(generation_requests::Protocol::Gemini);
         generation_owned = exposure.owned;
         gemini_generation_request = (!generation_owned.is_empty()).then_some(exposed);
-    } else if let Some(protocol) = generation_protocol {
+    } else if !scheduled_chat && let Some(protocol) = generation_protocol {
         let available = generation::available_routes(&app, &cfg);
         let codex_client =
             client_wire == Wire::Responses && generation::codex_client(&headers, &client_body);
@@ -3504,9 +3506,7 @@ async fn serve_inner(
                             } else if client_wire == Wire::Responses
                                 && wire == Wire::Responses
                                 && operation == "responses"
-                                && client_body
-                                    .get("previous_response_id")
-                                    .is_none_or(Value::is_null)
+                                && client_body.get("previous_response_id").is_none_or(Value::is_null)
                                 && translated["input"].is_array()
                                 && let Some(cache_key) = generated_prompt_cache_key.as_ref()
                             {

@@ -1,3 +1,4 @@
+use eframe::egui;
 use globset::{GlobBuilder, GlobMatcher};
 use pest::{Parser, iterators::Pair};
 use pest_derive::Parser;
@@ -31,6 +32,9 @@ pub(super) struct MediaFilter {
     pub include_audio_video: bool,
 }
 
+const INCLUDE_IMAGES_ID: &str = "provider-filter-include-images";
+const INCLUDE_AUDIO_VIDEO_ID: &str = "provider-filter-include-audio-video";
+
 impl Default for MediaFilter {
     fn default() -> Self {
         Self {
@@ -48,6 +52,27 @@ impl MediaFilter {
             _ => true,
         }
     }
+}
+
+pub(super) fn load_media_filter(ctx: &egui::Context) -> Option<MediaFilter> {
+    ctx.data_mut(|data| {
+        let include_images = data.get_persisted::<bool>(egui::Id::new(INCLUDE_IMAGES_ID));
+        let include_audio_video = data.get_persisted::<bool>(egui::Id::new(INCLUDE_AUDIO_VIDEO_ID));
+        (include_images.is_some() || include_audio_video.is_some()).then(|| MediaFilter {
+            include_images: include_images.unwrap_or(true),
+            include_audio_video: include_audio_video.unwrap_or(true),
+        })
+    })
+}
+
+pub(super) fn store_media_filter(ctx: &egui::Context, media: MediaFilter) {
+    ctx.data_mut(|data| {
+        data.insert_persisted(egui::Id::new(INCLUDE_IMAGES_ID), media.include_images);
+        data.insert_persisted(
+            egui::Id::new(INCLUDE_AUDIO_VIDEO_ID),
+            media.include_audio_video,
+        );
+    });
 }
 
 #[derive(Default)]
@@ -75,7 +100,7 @@ pub(super) fn model_kind(model: &Value) -> &'static str {
     } else if model["serves_audio"] == true
         || matches!(
             mode,
-            "audio_generation" | "audio_speech" | "audio_transcription"
+            "audio_generation" | "audio_speech" | "audio_transcription" | "realtime"
         )
     {
         "audio"

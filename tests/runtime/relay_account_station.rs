@@ -1182,6 +1182,105 @@ async fn automatic_grouping_shows_pending_row_until_refresh_then_reapplies_edits
 }
 
 #[tokio::test]
+async fn main_key_actions_write_through_without_relay_drafts() {
+    use axum::{
+        Json, Router,
+        http::{Method, StatusCode, Uri},
+        response::IntoResponse,
+    };
+    use std::sync::{Arc, Mutex};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let key = Arc::new(Mutex::new(Value::Null));
+    let router = Router::new().fallback(move |method: Method, uri: Uri, body: String| {
+        let key = key.clone();
+        async move {
+            let mut key = key.lock().unwrap();
+            match (method.as_str(), uri.path()) {
+                ("POST", "/api/v1/keys") => {
+                    let mut row: Value = serde_json::from_str(&body).unwrap();
+                    row["id"] = 1.into();
+                    row["status"] = "active".into();
+                    *key = row;
+                    Json(json!({"data":{"id":1}})).into_response()
+                }
+                ("PUT", "/api/v1/keys/1") => {
+                    let patch: Value = serde_json::from_str(&body).unwrap();
+                    if patch["name"] == "Rejected" {
+                        return StatusCode::BAD_REQUEST.into_response();
+                    }
+                    key.as_object_mut()
+                        .unwrap()
+                        .extend(patch.as_object().unwrap().clone());
+                    StatusCode::NO_CONTENT.into_response()
+                }
+                ("GET", "/api/v1/keys") => Json(json!({"data":{"items":[*key]}})).into_response(),
+                _ => StatusCode::NOT_FOUND.into_response(),
+            }
+        }
+    });
+    let upstream = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let server = Server::start(include_str!("../../config.example.yaml"));
+    let cookie = server.login_cookie().await;
+    let file = relay_fixture(server.dir.path());
+    fs::write(
+        &file,
+        json!({
+            "version":3,"stations":[{"id":"s","type":"sub2api","origin":origin}],
+            "accounts":[{"id":"a","station_id":"s","type":"sub2api","label":"Fixture",
+                "login_status":"signed_in","session":{"cookie":"fixture=session"},
+                "groups":[{"id":"7","name":"Group"}],"resources":[]}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let mut rev = 0;
+    for (kind, payload, expected, success) in [
+        (
+            "api_key.create",
+            json!({"account_id":"a","name":"First","group_id":"7","enabled":false}),
+            "First",
+            true,
+        ),
+        (
+            "api_key.update",
+            json!({"account_id":"a","resource_id":"sub2api-1","name":"Second"}),
+            "Second",
+            true,
+        ),
+        (
+            "api_key.update",
+            json!({"account_id":"a","resource_id":"sub2api-1","name":"Rejected"}),
+            "Second",
+            false,
+        ),
+    ] {
+        let reply = server.ipc(&cookie,"dispatch",json!({
+            "revision":rev,"apply":true,"action":{"domain":"relay_accounts","type":kind,"payload":payload}
+        })).await;
+        assert_eq!(reply["ok"], success, "{reply}");
+        if success {
+            assert_eq!(reply["result"]["action_summary"]["applied"], true);
+            rev += 1;
+            assert_eq!(revision(&reply), rev);
+        }
+        let snapshot = server.ipc(&cookie, "snapshot", json!({})).await;
+        let snapshot = &snapshot["result"]["snapshot"];
+        assert_eq!(snapshot["drafts"]["relay_accounts"]["dirty"], false);
+        let relay = &snapshot["domains"]["relay_accounts"];
+        assert_eq!(relay["pending_operation_count"], 0);
+        let key = &relay["accounts"][0]["resources"][0];
+        assert_eq!(key["name"], expected);
+        assert_eq!(key["enabled"], false);
+        assert_eq!(key["group_id"], "7");
+        let disk: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(disk["accounts"][0]["resources"][0]["name"], expected);
+    }
+    upstream.abort();
+}
+
+#[tokio::test]
 async fn uncertain_create_does_not_block_a_staged_delete() {
     use axum::{
         Json, Router,

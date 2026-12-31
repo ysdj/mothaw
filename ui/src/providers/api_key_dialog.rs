@@ -119,15 +119,18 @@ impl ApiKeyCreateDialog {
             .frame(frame)
             .show(ctx, |ui| {
                 ui.set_width(width);
-                let title = if english { "New API key" } else { "新建 API 密钥" };
+                let title = if english {
+                    "New API key"
+                } else {
+                    "新建 API 密钥"
+                };
                 let description = if english {
                     "Enter the key details; the key is created on the relay once you confirm."
                 } else {
                     "填写密钥信息；确认后会在中转站创建。"
                 };
                 let close_label = if english { "Close" } else { "关闭" };
-                let (header, _) =
-                    ui.allocate_exact_size(Vec2::new(width, 54.), Sense::hover());
+                let (header, _) = ui.allocate_exact_size(Vec2::new(width, 54.), Sense::hover());
                 let icon = Rect::from_center_size(
                     Pos2::new(header.left() + 14. + 14., header.center().y),
                     Vec2::splat(28.),
@@ -149,8 +152,12 @@ impl ApiKeyCreateDialog {
                         .max_rect(close_rect)
                         .layout(egui::Layout::left_to_right(egui::Align::Center)),
                 );
-                let close_response =
-                    crate::kit::tool_button(&mut close_ui, &shadcn_egui::icons::lucide::X, close_label, !busy);
+                let close_response = crate::kit::tool_button(
+                    &mut close_ui,
+                    &shadcn_egui::icons::lucide::X,
+                    close_label,
+                    !busy,
+                );
                 if close_response.clicked() && !busy {
                     action = ApiKeyDialogAction::Close;
                 }
@@ -176,8 +183,11 @@ impl ApiKeyCreateDialog {
                 let title_height = title_galley.size().y;
                 let block_height = title_height + 1. + desc_galley.size().y;
                 let block_top = header.center().y - block_height * 0.5;
-                ui.painter()
-                    .galley(Pos2::new(title_x, block_top), title_galley, tokens.foreground);
+                ui.painter().galley(
+                    Pos2::new(title_x, block_top),
+                    title_galley,
+                    tokens.foreground,
+                );
                 ui.painter().galley(
                     Pos2::new(title_x, block_top + title_height + 1.),
                     desc_galley,
@@ -189,16 +199,6 @@ impl ApiKeyCreateDialog {
                     Stroke::new(1_f32, tokens.border),
                 );
 
-                let stage_label = if english {
-                    "Pending creation"
-                } else {
-                    "待创建"
-                };
-                let stage_hint = if english {
-                    "Confirming saves the change and creates the key on the relay."
-                } else {
-                    "确认后会自动保存，并在远端创建此密钥。"
-                };
                 let details_label = if english {
                     "Key settings"
                 } else {
@@ -221,14 +221,14 @@ impl ApiKeyCreateDialog {
                     "创建后启用"
                 };
                 let preview_title = if english {
-                    "Created on save"
+                    "Key preview"
                 } else {
-                    "保存后创建"
+                    "密钥预览"
                 };
                 let preview_hint = if english {
-                    "The relay generates the real key when the change is saved; it is not stored or shown here in advance."
+                    "The relay generates the key when you confirm."
                 } else {
-                    "真实密钥由中转站在保存时生成，不会提前写入本地或显示在此处。"
+                    "确认后由中转站生成密钥。"
                 };
                 let rate_label = if english { "Rate" } else { "倍率" };
                 let none_label = if english { "None" } else { "无" };
@@ -237,43 +237,11 @@ impl ApiKeyCreateDialog {
                     .inner_margin(Margin::symmetric(14, 14))
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 10.;
-                        egui::Frame::NONE
-                            .fill(tokens.muted)
-                            .stroke(Stroke::new(1_f32, tokens.primary))
-                            .corner_radius(7.)
-                            .inner_margin(Margin::symmetric(10, 7))
-                            .show(ui, |ui| {
-                                ui.horizontal_top(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 8.;
-                                    let (dot_area, _) = ui.allocate_exact_size(
-                                        Vec2::new(8., 18.),
-                                        Sense::hover(),
-                                    );
-                                    ui.painter().circle_filled(
-                                        Pos2::new(dot_area.left() + 4., dot_area.top() + 7.),
-                                        4.,
-                                        tokens.primary,
-                                    );
-                                    ui.vertical(|ui| {
-                                        ui.spacing_mut().item_spacing.y = 1.;
-                                        ui.add(egui::Label::new(
-                                            RichText::new(stage_label)
-                                                .size(crate::UI_FONT_SIZE)
-                                                .semibold(),
-                                        ));
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(stage_hint).size(12.).color(tokens.muted_foreground),
-                                            )
-                                            .wrap(),
-                                        );
-                                    });
-                                });
-                            });
                         let available = ui.available_width();
                         let gap = 8.;
                         let extra = (available - gap - 280. - 250.).max(0.);
-                        let form_outer = (280. + extra / 2.).min((available - gap - 160.).max(160.));
+                        let form_outer =
+                            (280. + extra / 2.).min((available - gap - 160.).max(160.));
                         let preview_outer = (available - gap - form_outer).max(0.);
                         ui.spacing_mut().item_spacing.x = gap;
                         ui.horizontal_top(|ui| {
@@ -327,9 +295,8 @@ impl ApiKeyCreateDialog {
                                                     (group.id.clone(), group.label(english))
                                                 })
                                                 .collect();
-                                            let selected_label = self
-                                                .selected_group()
-                                                .label(english);
+                                            let selected_label =
+                                                self.selected_group().label(english);
                                             let current = self.group_id.clone();
                                             let mut chosen = None;
                                             ui.add_enabled_ui(!busy, |ui| {
@@ -400,43 +367,22 @@ impl ApiKeyCreateDialog {
                                                 ui.set_width((preview_width - 18.).max(0.));
                                                 ui.allocate_ui_with_layout(
                                                     Vec2::new(ui.available_width(), 22.),
-                                                    egui::Layout::right_to_left(
+                                                    egui::Layout::left_to_right(
                                                         egui::Align::Center,
                                                     ),
                                                     |ui| {
-                                                        egui::Frame::NONE
-                                                            .fill(tokens.muted)
-                                                            .corner_radius(4.)
-                                                            .inner_margin(Margin::symmetric(5, 2))
-                                                            .show(ui, |ui| {
-                                                                ui.label(
-                                                                    RichText::new(stage_label)
-                                                                        .size(crate::UI_FONT_SIZE)
-                                                                        .semibold()
-                                                                        .color(tokens.primary),
-                                                                );
-                                                            });
-                                                        ui.with_layout(
-                                                            egui::Layout::left_to_right(
-                                                                egui::Align::Center,
-                                                            ),
-                                                            |ui| {
-                                                                let name = if self.name.trim().is_empty() {
-                                                                    name_hint
-                                                                } else {
-                                                                    self.name.trim()
-                                                                };
-                                                                ui.add(
-                                                                    egui::Label::new(
-                                                                        RichText::new(name)
-                                                                            .size(
-                                                                                crate::UI_FONT_SIZE,
-                                                                            )
-                                                                            .semibold(),
-                                                                    )
-                                                                    .truncate(),
-                                                                );
-                                                            },
+                                                        let name = if self.name.trim().is_empty() {
+                                                            name_hint
+                                                        } else {
+                                                            self.name.trim()
+                                                        };
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                RichText::new(name)
+                                                                    .size(crate::UI_FONT_SIZE)
+                                                                    .semibold(),
+                                                            )
+                                                            .truncate(),
                                                         );
                                                     },
                                                 );
@@ -497,9 +443,12 @@ impl ApiKeyCreateDialog {
                                 } else {
                                     "创建 API 密钥"
                                 };
-                                let create_enabled =
-                                    !busy && !self.name.trim().is_empty();
-                                if crate::kit::Button::primary(create_label).enabled(create_enabled).busy(busy).show(ui).clicked()
+                                let create_enabled = !busy && !self.name.trim().is_empty();
+                                if crate::kit::Button::primary(create_label)
+                                    .enabled(create_enabled)
+                                    .busy(busy)
+                                    .show(ui)
+                                    .clicked()
                                     && create_enabled
                                 {
                                     action = ApiKeyDialogAction::Create {
@@ -510,7 +459,10 @@ impl ApiKeyCreateDialog {
                                         enabled: self.enabled,
                                     };
                                 }
-                                if crate::kit::Button::secondary(close_label).enabled(!busy).show(ui).clicked()
+                                if crate::kit::Button::secondary(close_label)
+                                    .enabled(!busy)
+                                    .show(ui)
+                                    .clicked()
                                     && !busy
                                 {
                                     action = ApiKeyDialogAction::Close;
@@ -694,14 +646,13 @@ mod tests {
                 &[
                     "New API key",
                     "Close",
-                    "Pending creation",
                     "Key settings",
                     "API key name",
                     "Name this API key",
                     "Group",
                     "default",
                     "Enabled after creation",
-                    "Created on save",
+                    "Key preview",
                     "×1.5",
                     "Enable",
                     "Create Key",
@@ -712,14 +663,13 @@ mod tests {
                 &[
                     "新建 API 密钥",
                     "关闭",
-                    "待创建",
                     "密钥设置",
                     "API 密钥名称",
                     "为此 API 密钥命名",
                     "分组",
                     "default",
                     "创建后启用",
-                    "保存后创建",
+                    "密钥预览",
                     "×1.5",
                     "启用",
                     "创建 API 密钥",
@@ -756,6 +706,11 @@ mod tests {
                     })
                     .collect();
             }
+            assert!(
+                !texts
+                    .iter()
+                    .any(|s| matches!(s.as_str(), "Pending creation" | "待创建"))
+            );
             for expected in expected {
                 assert!(
                     texts.iter().any(|text| text == expected),

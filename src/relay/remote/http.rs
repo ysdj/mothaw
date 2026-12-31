@@ -315,6 +315,28 @@ impl RelayHttp {
         .await
     }
 
+    // The same profile endpoint can be an optional balance read. Session
+    // verification needs the normal GET retry budget before reporting failure.
+    pub(super) async fn session_profile(
+        &self,
+        client: &Client,
+        origin: &str,
+        path: &str,
+        headers: HeaderMap,
+    ) -> Result<RelayResponse, super::Failure> {
+        self.request_with(
+            client,
+            origin,
+            Method::GET,
+            path,
+            headers,
+            None,
+            self.inner.read_attempts.clone(),
+            MAX_RESPONSE_BYTES,
+        )
+        .await
+    }
+
     pub(crate) async fn request(
         &self,
         client: &Client,

@@ -620,10 +620,21 @@ pub(crate) async fn selected_key_catalog(
 pub(crate) async fn prepare_provider_relay_credentials(
     app: &Shared,
     include_existing: bool,
+    selection: Option<&Value>,
 ) -> Result<(), Failure> {
     let (sources, relay_doc, stored) = {
         let core = app.core.lock().map_err(|_| IO)?;
-        let sources = core.unmaterialized_relay_sources(include_existing)?;
+        let sources = if let Some(params) = selection {
+            if !core.revision_is_current(&params["revision"]) || core.relay.dirty() {
+                return Err(CONFLICT);
+            }
+            vec![
+                core.relay
+                    .binding_source(&app.file, &params["action"]["payload"])?,
+            ]
+        } else {
+            core.unmaterialized_relay_sources(include_existing)?
+        };
         if sources.is_empty() {
             return Ok(());
         }
@@ -639,7 +650,7 @@ pub(crate) async fn prepare_provider_relay_credentials(
     let mut missing: std::collections::BTreeMap<String, Vec<(String, String)>> =
         std::collections::BTreeMap::new();
     for source in sources {
-        if text(&source["kind"]) != "relay" {
+        if selection.is_none() && text(&source["kind"]) != "relay" {
             continue;
         }
         let account_id = text(&source["account_id"]).trim().to_owned();
@@ -713,6 +724,9 @@ pub(crate) async fn prepare_provider_relay_credentials(
     }
     if !resolved.is_empty() {
         let mut core = app.core.lock().map_err(|_| IO)?;
+        if selection.is_some_and(|p| !core.revision_is_current(&p["revision"])) {
+            return Err(CONFLICT);
+        }
         for (account_id, resource_id, key) in resolved {
             core.relay
                 .remember_resource_key(account_id, resource_id, key);
@@ -1195,12 +1209,19 @@ impl Station {
     }
     async fn profile(&self) -> Result<Value, Failure> {
         let profile = match self
-            .get_json(if self.newapi {
-                "/api/user/self"
-            } else {
-                "/api/v1/auth/me"
-            })
+            .http
+            .session_profile(
+                &self.client,
+                &self.base,
+                if self.newapi {
+                    "/api/user/self"
+                } else {
+                    "/api/v1/auth/me"
+                },
+                self.headers.clone(),
+            )
             .await
+            .and_then(decode)
         {
             Ok(profile) => profile,
             Err(INVALID_RESPONSE) => return Err(PROFILE_INVALID),
@@ -1711,6 +1732,27 @@ fn check_failure(caller: Caller<'_>, error: Failure) -> Failure {
     }
 }
 async fn refresh_account(app: &Shared, caller: Caller<'_>, p: &Value) -> Result<Value, Failure> {
+    sync_account(app, caller, p, None).await
+}
+
+pub(crate) async fn save_account_key(
+    app: &Shared,
+    headers: &HeaderMap,
+    params: &Value,
+) -> Result<Value, Failure> {
+    let action = &params["action"];
+    let query =
+        json!({"account_id": action["payload"]["account_id"], "revision":params["revision"]});
+    let result = sync_account(app, Caller::Interactive(headers), &query, Some(action)).await?;
+    Ok(json!({"revision": result["revision"], "action_summary":{"applied":true}}))
+}
+
+async fn sync_account(
+    app: &Shared,
+    caller: Caller<'_>,
+    p: &Value,
+    key_edit: Option<&Value>,
+) -> Result<Value, Failure> {
     let id = p["account_id"]
         .as_str()
         .filter(|v| !v.is_empty())
@@ -1732,7 +1774,8 @@ async fn refresh_account(app: &Shared, caller: Caller<'_>, p: &Value) -> Result<
         let baseline = read(&app.file)?.ok_or(BAD)?;
         let persisted = parse(Some(&baseline))?;
         if core.rev != revision
-            || core.relay.dirty() && !core.relay.has_operations_only_over(&persisted)
+            || core.relay.dirty()
+                && (key_edit.is_some() || !core.relay.has_operations_only_over(&persisted))
         {
             return Err(CONFLICT);
         }
@@ -1752,7 +1795,16 @@ async fn refresh_account(app: &Shared, caller: Caller<'_>, p: &Value) -> Result<
     {
         *pending = None;
     }
-    let mut resources = if pending.is_some() {
+    let mut resources = if let Some(action) = key_edit {
+        if pending.is_some() || doc["version"] != 3 {
+            return Err(CONFLICT);
+        }
+        if !caller.authorized(app) {
+            return Err(("unauthorized", "Authentication required"));
+        }
+        let keys = mutations::save_key(&station, account, action).await?;
+        Ok(station.resources_from_rows(account, false, &keys).await?)
+    } else if pending.is_some() {
         Err(REJECTED)
     } else {
         station

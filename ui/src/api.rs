@@ -40,6 +40,7 @@ struct Completion {
 
 struct LiveEdit {
     id: u64,
+    domain: &'static str,
     kind: String,
     payload: Value,
 }
@@ -69,6 +70,8 @@ struct LanguageChange {
     sent: String,
     selected: String,
 }
+
+pub(crate) const SERVICE_CONNECTION_ERROR_PREFIX: &str = "无法连接服务：";
 
 pub(crate) struct Api {
     pub snapshot: Arc<Value>,
@@ -357,10 +360,17 @@ impl Api {
         self.replies.insert(id, result);
     }
 
-    /// Fully formed edits from the main provider/route interface only. Wizards,
-    /// imports, secret staging and explicit editors keep their existing lifecycle.
+    /// Fully formed provider and route edits, including confirmed wizard steps.
     /// Each action is independent. A rejected edit does not cancel later edits.
     pub fn dispatch_live(&mut self, kind: &str, payload: Value) -> u64 {
+        self.enqueue_live("providers_models", kind, payload)
+    }
+
+    pub fn save_relay_key(&mut self, kind: &str, payload: Value) -> u64 {
+        self.enqueue_live("relay_accounts", kind, payload)
+    }
+
+    fn enqueue_live(&mut self, domain: &'static str, kind: &str, payload: Value) -> u64 {
         let id = self.reserve_live_id();
         let error = if self.login || self.busy || self.snapshot.is_null() {
             Some(self.live_error(LiveError::SignedOut))
@@ -392,6 +402,7 @@ impl Api {
         };
         let edit = LiveEdit {
             id,
+            domain,
             kind: kind.to_owned(),
             payload,
         };
@@ -420,7 +431,8 @@ impl Api {
         id
     }
 
-    pub fn live_saving(&self) -> bool {
+    #[cfg(test)]
+    fn live_saving(&self) -> bool {
         self.live_batch.is_some()
     }
 
@@ -469,7 +481,7 @@ impl Api {
             json!({
                 "revision": revision,
                 "apply": true,
-                "action": {"domain":"providers_models","type":edit.kind,"payload":edit.payload}
+                "action": {"domain":edit.domain,"type":edit.kind,"payload":edit.payload}
             }),
             Purpose::LiveWrite(edit.id),
         );
@@ -625,7 +637,7 @@ impl Api {
             ehttp::fetch(req, move |response| {
                 let unauthorized = response.as_ref().is_ok_and(|r| r.status == 401);
                 let result = response.map_or_else(
-                    |error| Err(format!("无法连接服务：{error}")),
+                    |error| Err(format!("{SERVICE_CONNECTION_ERROR_PREFIX}{error}")),
                     |response| {
                         if host {
                             decode_host(response.status, &response.bytes)
@@ -657,14 +669,16 @@ impl Api {
                                 .redirect(reqwest::redirect::Policy::none())
                                 .connect_timeout(Duration::from_secs(10))
                                 .build()
-                                .map_err(|e| format!("无法连接服务：{e}"))
+                                .map_err(|e| format!("{SERVICE_CONNECTION_ERROR_PREFIX}{e}"))
                         });
                     let client = CLIENT.as_ref().map_err(Clone::clone)?;
                     let mut request = client.post(url).json(&body);
                     if let Some(token) = token {
                         request = request.bearer_auth(token);
                     }
-                    let response = request.send().map_err(|e| format!("无法连接服务：{e}"))?;
+                    let response = request
+                        .send()
+                        .map_err(|e| format!("{SERVICE_CONNECTION_ERROR_PREFIX}{e}"))?;
                     let status = response.status().as_u16();
                     let bytes = response
                         .bytes()
@@ -778,15 +792,13 @@ impl Api {
                             self.snapshot_id = self.rpc("snapshot", json!({}), Purpose::Snapshot);
                         } else {
                             self.event_subscription = false;
-                            self.error("服务没有返回有效的状态订阅。");
                             self.loading = true;
                             self.snapshot_id = self.rpc("snapshot", json!({}), Purpose::Snapshot);
                             self.schedule_event_retry();
                         }
                     }
-                    Err(error) => {
+                    Err(_) => {
                         self.event_subscription = false;
-                        self.error(error);
                         self.loading = true;
                         self.snapshot_id = self.rpc("snapshot", json!({}), Purpose::Snapshot);
                         self.schedule_event_retry();
@@ -876,12 +888,13 @@ impl Api {
                             }
                             self.login = false;
                         }
-                        Ok(_) => {
+                        Ok(_) if self.snapshot.is_null() => {
                             self.error("服务没有返回有效的配置快照。");
                         }
-                        Err(error) => {
+                        Err(error) if self.snapshot.is_null() => {
                             self.error(error);
                         }
+                        _ => {}
                     }
                     if std::mem::take(&mut self.refresh_pending) {
                         self.refresh();
@@ -1210,6 +1223,49 @@ fn should_refresh_for_event(event: &Value) -> bool {
 mod event_tests {
     use super::should_refresh_for_event;
     use serde_json::json;
+
+    #[test]
+    fn host_errors_remain_structured_and_ordinary_ipc_keeps_its_result_shape() {
+        let error = json!({"ok":false,"error":{"code":"invalid_model","message":"choose again","retryable":false}});
+        let bytes = serde_json::to_vec(&error).unwrap();
+        let mut api = test_api();
+        let id = api.host("/host/chat/start", json!({"message":"fixture"}));
+        api.tx
+            .send(super::Completion {
+                id,
+                purpose: super::Purpose::Call,
+                unauthorized: false,
+                subscription_expired: false,
+                event_generation: None,
+                result: super::decode_host(400, &bytes),
+            })
+            .unwrap();
+        api.poll();
+        assert_eq!(api.take(id), Some(Ok(error)));
+        assert_eq!(
+            super::decode(400, &bytes, true, true),
+            Err("choose again".into())
+        );
+        assert!(super::decode_host(502, b"<html>upstream unavailable</html>").is_err());
+        assert!(super::decode_host(502, br#"{"ok":true}"#).is_err());
+    }
+
+    #[test]
+    fn saved_password_rejection_uses_a_localized_recovery_message() {
+        let bytes = serde_json::to_vec(&json!({
+            "ok":false,
+            "error":{"code":"relay_login_unconfirmed","message":"English server fallback"}
+        }))
+        .unwrap();
+        assert_eq!(
+            super::decode(400, &bytes, true, false).unwrap_err(),
+            "已保存的密码未能确认站点会话，请在站点登录后重试。"
+        );
+        assert_eq!(
+            super::decode(400, &bytes, true, true).unwrap_err(),
+            "The saved password could not confirm a station session. Sign in at the station and try again."
+        );
+    }
 
     #[test]
     fn only_state_events_request_a_snapshot_refresh() {
@@ -1661,6 +1717,26 @@ mod live_tests {
     }
 
     #[test]
+    fn relay_key_edits_share_the_live_revision_without_a_separate_apply() {
+        let mut api = fixture();
+        api.dispatch_live("provider.patch", json!({}));
+        let write = live_request(&mut api);
+        let key = api.save_relay_key("api_key.update", json!({"name":"New"}));
+        accept_write(&mut api, &write, 8);
+        let write = live_request(&mut api);
+        assert_eq!(
+            write.body["params"],
+            json!({
+                "revision":8,"apply":true,
+                "action":{"domain":"relay_accounts","type":"api_key.update","payload":{"name":"New"}}
+            })
+        );
+        accept_write(&mut api, &write, 9);
+        assert!(api.take(key).unwrap().is_ok());
+        assert!(api.auto_apply_requests.is_empty() && !api.committing);
+    }
+
+    #[test]
     fn live_saves_finish_on_write_ack_and_continue_the_queue_without_readback() {
         let mut api = fixture();
         let first = api.dispatch_live(
@@ -1874,18 +1950,19 @@ mod live_tests {
     }
 
     #[test]
-    fn snapshot_failure_does_not_relabel_a_confirmed_write() {
+    fn background_snapshot_failure_keeps_feedback_from_a_confirmed_write() {
         let mut api = fixture();
         let first = api.dispatch_live("model.patch", json!({}));
         let write = live_request(&mut api);
         let second = api.dispatch_live("model.patch", json!({}));
         accept_write(&mut api, &write, 8);
         let read = api.snapshot_id;
+        let feedback = api.message.clone();
         complete(&api, read, Purpose::Snapshot, Err("unavailable".into()));
         api.poll();
         assert!(api.take(first).unwrap().is_ok());
         assert_eq!(live_request(&mut api).purpose, Purpose::LiveWrite(second));
-        assert!(api.message.as_ref().is_some_and(|(error, _)| *error));
+        assert_eq!(api.message, feedback);
     }
 
     #[test]
@@ -2097,11 +2174,18 @@ fn decode(status: u16, bytes: &[u8], ipc: bool, english: bool) -> Reply {
             "relay_login_rejected" => {
                 "The station rejected the login. Check the username and password."
             }
+            "relay_login_unconfirmed" => {
+                "The saved password could not confirm a station session. Sign in at the station and try again."
+            }
             "relay_session_limit" => "The station session limit has been reached.",
-            "relay_login_verification_required" => {
+            "relay_login_verification_required" | "relay_verification_required" => {
                 "Additional verification is required at the station."
             }
             "relay_unreachable" => "Cannot connect to the station.",
+            "relay_login_backoff" => "Sign-in was recently refused. Try again later.",
+            "relay_rate_limited" => "The station is rate limiting requests. Try again later.",
+            "relay_invalid_session_profile" => "The station returned an invalid account profile.",
+            "relay_request_rejected" => "The station declined the request.",
             "relay_session_rejected" => "The station session expired. Sign in again.",
             "invalid_config" => "Configuration validation failed. Check the fields and format.",
             _ => error["message"]
@@ -2118,9 +2202,16 @@ fn decode(status: u16, bytes: &[u8], ipc: bool, english: bool) -> Reply {
         "relay_dependencies" => "密钥仍被线路使用，请先处理关联线路。",
         "relay_write_unconfirmed" => "站点操作尚未确认，请再次应用以核对结果。",
         "relay_login_rejected" => "站点拒绝登录，请核对账号和密码。",
+        "relay_login_unconfirmed" => "已保存的密码未能确认站点会话，请在站点登录后重试。",
         "relay_session_limit" => "已达到站点的会话上限。",
-        "relay_login_verification_required" => "需要在站点完成额外验证。",
+        "relay_login_verification_required" | "relay_verification_required" => {
+            "需要在站点完成额外验证。"
+        }
         "relay_unreachable" => "无法连接站点。",
+        "relay_login_backoff" => "站点刚刚拒绝登录，请稍后重试。",
+        "relay_rate_limited" => "站点已限制请求频率，请稍后重试。",
+        "relay_invalid_session_profile" => "站点返回的账号信息无效。",
+        "relay_request_rejected" => "站点拒绝了请求。",
         "relay_session_rejected" => "站点会话已失效，请重新登录。",
         "invalid_config" => "配置未通过校验，请检查格式和字段。",
         _ => error["message"]
@@ -2132,8 +2223,8 @@ fn decode(status: u16, bytes: &[u8], ipc: bool, english: bool) -> Reply {
 }
 
 fn decode_host(status: u16, bytes: &[u8]) -> Reply {
-    let value: Value = serde_json::from_slice(bytes)
-        .map_err(|_| format!("无法读取服务响应（HTTP {status}）"))?;
+    let value: Value =
+        serde_json::from_slice(bytes).map_err(|_| format!("无法读取服务响应（HTTP {status}）"))?;
     // Chat owns structured rejections and transport uncertainty together.
     if (200..300).contains(&status) && value["ok"] == true
         || value["ok"] == false && value["error"]["code"].is_string()

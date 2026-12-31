@@ -2,9 +2,9 @@ use crate::kit;
 use crate::theme::ThemeTokens;
 use eframe::egui::{self, RichText, Vec2};
 
-use super::model_text::ModelTextKind;
+use super::model_text::{ModelTextKind, model_text_row};
 use super::probe::{self, ProbeKind};
-use super::routes::protocol_label;
+use super::routes::{protocol_label, public_model_description};
 use super::{
     Api, Providers, Value, json, model_rate, native_checkbox, native_field_label, native_input,
     native_picker, projection, rate_text, text,
@@ -162,7 +162,7 @@ impl Providers {
                         },
                     );
                 }
-                let can_probe = !controls_busy || probe_view.probing;
+                let can_probe = model_mode != "realtime" && (!controls_busy || probe_view.probing);
                 if serves_generation {
                     let response =
                         probe::probe_action_button(ui, probe_title, probe_view.probing, can_probe);
@@ -249,6 +249,7 @@ impl Providers {
             "embedding" | "embeddings" => "embedding",
             "image_generation" | "image_edit" => "image_generation",
             "video_generation" => "video_generation",
+            "realtime" => "realtime",
             "audio_generation" | "audio_speech" | "audio_transcription" => "audio_generation",
             _ => "auto",
         };
@@ -276,6 +277,8 @@ impl Providers {
                     ("video_generation", false) => "视频生成",
                     ("audio_generation", true) => "Audio generation",
                     ("audio_generation", false) => "音频生成",
+                    ("realtime", true) => "Realtime voice",
+                    ("realtime", false) => "实时语音",
                     ("embedding", true) => "Embeddings",
                     ("embedding", false) => "向量嵌入",
                     (_, true) => "Automatic",
@@ -294,6 +297,7 @@ impl Providers {
                                 "image_generation",
                                 "video_generation",
                                 "audio_generation",
+                                "realtime",
                                 "embedding",
                             ] {
                                 ui.selectable_value(
@@ -357,11 +361,7 @@ impl Providers {
                         })
                         .clicked()
                     {
-                        self.selected_public = public_name.to_owned();
-                        self.selected_model.clear();
-                        self.selected_models.clear();
-                        self.public_return_model = id.to_owned();
-                        self.open_routes = true;
+                        self.open_public_model(api, providers, public_name, id);
                     }
                     kit::help_button(
                         ui,
@@ -560,11 +560,7 @@ impl Providers {
                                 }),
                             ));
                         } else if choice.2.is_empty() && selected.starts_with("relay:") {
-                            // Selecting a remote credential is an explicit staged flow.
-                            // Apply acquires it outside Core and must never be triggered
-                            // implicitly by an unrelated main-page edit.
-                            self.pending.push(api.dispatch(
-                                "providers_models",
+                            self.pending.push(api.dispatch_live(
                                 "model.select_relay_resource",
                                 json!({
                                     "provider_id":provider_id,
@@ -645,6 +641,25 @@ impl Providers {
             ModelTextKind::Remark,
             json!({"provider_id": provider_id, "model_id": id}),
         );
+        if !public_name.is_empty() {
+            ui.add_space(2.);
+            if model_text_row(
+                ui,
+                if english {
+                    "Public desc."
+                } else {
+                    "公开描述"
+                },
+                &public_model_description(providers, public_name),
+                label_width,
+                english,
+                kit::Button::secondary(if english { "Settings" } else { "去设置" }),
+            )
+            .clicked()
+            {
+                self.open_public_model(api, providers, public_name, id);
+            }
+        }
         ui.add_space(4.);
 
         if let Some(tokens) = model["upstream_context_window"].as_u64() {

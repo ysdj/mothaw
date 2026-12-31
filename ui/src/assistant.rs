@@ -2714,7 +2714,7 @@ impl Assistant {
                 SecretOutcome::Loaded => {
                     direct.error = None;
                 }
-                SecretOutcome::Staged if direct.saving => {
+                SecretOutcome::Written if direct.saving => {
                     let present = direct.key.present();
                     let mut payload = json!({
                         "base_url": direct.base_url.trim(),
@@ -2729,7 +2729,7 @@ impl Assistant {
                     }
                     direct.pending = Some(api.operation(client, "use_direct_api", payload));
                 }
-                SecretOutcome::Staged => {}
+                SecretOutcome::Written => {}
                 SecretOutcome::Failed => {
                     let was_saving = direct.saving;
                     direct.saving = false;

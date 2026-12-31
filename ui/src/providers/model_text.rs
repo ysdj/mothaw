@@ -83,39 +83,47 @@ impl ModelTextEdit {
         english: bool,
         enabled: bool,
     ) {
-        let width = ui.available_width();
-        ui.allocate_ui_with_layout(
-            Vec2::new(width, 26.),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.spacing_mut().item_spacing.x = 0.;
-                native_field_label(ui, kind.label(english), label_width, 26.);
-                ui.add_space(6.);
-                let value_width =
-                    (width - label_width - super::INSPECTOR_ACTION_WIDTH - 12.).max(1.);
-                let label = if value.trim().is_empty() {
-                    RichText::new(if english { "Not set" } else { "未填写" })
-                        .color(ui.tokens().muted_foreground)
-                } else {
-                    RichText::new(value)
-                };
-                let response = kit::value_label(ui, label, value_width, 26.);
-                if value.contains('\n') || response.rect.width() >= value_width - 1. {
-                    kit::tooltip(ui, &response, value);
-                }
-                ui.add_space(6.);
-                if kit::Button::secondary(if english { "Edit" } else { "编辑" })
-                    .width(super::INSPECTOR_ACTION_WIDTH)
-                    .enabled(enabled && self.pending.is_none())
-                    .show(ui)
-                    .clicked()
-                {
-                    self.reset(value);
-                    self.open = true;
-                }
-            },
-        );
+        let edit = kit::Button::secondary(if english { "Edit" } else { "编辑" })
+            .enabled(enabled && self.pending.is_none());
+        if model_text_row(ui, kind.label(english), value, label_width, english, edit).clicked() {
+            self.reset(value);
+            self.open = true;
+        }
     }
+}
+
+pub(super) fn model_text_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &str,
+    label_width: f32,
+    english: bool,
+    action: kit::Button<'_>,
+) -> egui::Response {
+    let width = ui.available_width();
+    ui.allocate_ui_with_layout(
+        Vec2::new(width, 26.),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = 0.;
+            native_field_label(ui, label, label_width, 26.);
+            ui.add_space(6.);
+            let value_width = (width - label_width - super::INSPECTOR_ACTION_WIDTH - 12.).max(1.);
+            let label = if value.trim().is_empty() {
+                RichText::new(if english { "Not set" } else { "未填写" })
+                    .color(ui.tokens().muted_foreground)
+            } else {
+                RichText::new(value)
+            };
+            let response = kit::value_label(ui, label, value_width, 26.);
+            if value.contains('\n') || response.rect.width() >= value_width - 1. {
+                kit::tooltip(ui, &response, value);
+            }
+            ui.add_space(6.);
+            action.width(super::INSPECTOR_ACTION_WIDTH).show(ui)
+        },
+    )
+    .inner
 }
 
 #[cfg(test)]

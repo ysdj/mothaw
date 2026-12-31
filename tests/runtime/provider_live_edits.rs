@@ -60,7 +60,7 @@ async fn apply_edit(
     let reply = server
         .ipc(cookie, "dispatch", edit(revision, action, payload))
         .await;
-    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["ok"], true, "{action}: {reply}");
     assert_eq!(
         reply["result"]["action_summary"]["applied"], true,
         "{reply}"
@@ -68,6 +68,119 @@ async fn apply_edit(
     assert_eq!(reply["result"]["revision"], revision + 1, "{reply}");
     assert_clean(server, cookie, revision + 1).await;
     revision + 1
+}
+
+#[tokio::test]
+async fn live_station_changes_save_both_documents_and_leave_no_draft() {
+    let server = Server::start(CONFIG);
+    let cookie = server.login_cookie().await;
+    let path = relay_fixture(server.dir.path());
+    fs::write(&path, json!({
+        "version":3,
+        "stations":[{"id":"site","name":"Station","type":"newapi","origin":"https://test.example.test"}],
+        "accounts":[{"id":"account","station_id":"site","type":"newapi","label":"Sample","login_status":"signed_out"}]
+    }).to_string()).unwrap();
+    let mut rev = apply_edit(&server, &cookie, 0, "provider.add", json!({"provider":{"name":"Wizard","api_base":"https://test.example.test","create_default_api_key":false}})).await;
+    rev = apply_edit(
+        &server,
+        &cookie,
+        rev,
+        "provider.select_relay_station",
+        json!({"provider_id":"Wizard", "station_id":"site"}),
+    )
+    .await;
+    let baseline = fs::read(&path).unwrap();
+    let conflict = server
+        .ipc(
+            &cookie,
+            "dispatch",
+            edit(
+                rev,
+                "provider.relay_station_update",
+                json!({"id":"site", "name":"alpha"}),
+            ),
+        )
+        .await;
+    assert_eq!(conflict["ok"], false);
+    assert!(fs::read(&path).unwrap() == baseline);
+    assert_clean(&server, &cookie, rev).await;
+    rev = apply_edit(
+        &server,
+        &cookie,
+        rev,
+        "provider.relay_station_update",
+        json!({"id":"site", "name":"New", "origin":"https://updated.example.test"}),
+    )
+    .await;
+    assert_eq!(
+        stored(&server)["providers"]["New"]["api_base"],
+        "https://updated.example.test"
+    );
+    let account_doc = || serde_json::from_slice::<Value>(&fs::read(&path).unwrap()).unwrap();
+    assert_eq!(account_doc()["stations"][0]["name"], "New");
+    apply_edit(
+        &server,
+        &cookie,
+        rev,
+        "provider.relay_account_remove",
+        json!({"id":"account","dependency_policy":"detach"}),
+    )
+    .await;
+    assert_eq!(account_doc()["accounts"], json!([]));
+    let snapshot = server.ipc(&cookie, "snapshot", json!({})).await;
+    assert_eq!(
+        snapshot["result"]["snapshot"]["drafts"]["relay_accounts"]["dirty"],
+        false
+    );
+}
+
+#[tokio::test]
+async fn provider_secret_save_updates_routes_without_staging() {
+    let server = Server::start(CONFIG);
+    let cookie = server.login_cookie().await;
+    let secret = |op: &str, body: Value| {
+        server
+            .http
+            .post(format!("{}/ipc/host/secret/{op}", server.base))
+            .header("cookie", &cookie)
+            .json(&body)
+            .send()
+    };
+    let lease = secret(
+        "capability",
+        json!({"domain":"providers_models", "field":"api_key", "target":"alpha\u{1f}Main"}),
+    )
+    .await
+    .unwrap()
+    .json::<Value>()
+    .await
+    .unwrap();
+    let result = secret(
+        "save",
+        json!({"secret_token":lease["secret_token"],"value":"replacement"}),
+    )
+    .await
+    .unwrap()
+    .json::<Value>()
+    .await
+    .unwrap();
+    assert_eq!(result["present"], true, "{result}");
+    assert_clean(&server, &cookie, 1).await;
+    let disk = stored(&server);
+    assert_eq!(
+        disk["providers"]["alpha"]["api_keys"][0]["value"],
+        "replacement"
+    );
+    for row in &disk["model_list"].as_array().unwrap()[..2] {
+        assert_eq!(row["litellm_params"]["api_key"], "replacement");
+    }
+    assert!(
+        !server
+            .ipc(&cookie, "snapshot", json!({}))
+            .await
+            .to_string()
+            .contains("replacement")
+    );
 }
 
 #[tokio::test]
@@ -604,7 +717,7 @@ async fn legacy_dispatch_remains_staged_until_explicit_apply() {
 }
 
 #[tokio::test]
-async fn relay_resource_chooser_stages_then_acquires_only_on_explicit_apply() {
+async fn relay_resource_chooser_acquires_and_saves_without_a_draft() {
     use axum::{
         Json, Router,
         http::HeaderMap,
@@ -666,33 +779,17 @@ async fn relay_resource_chooser_stages_then_acquires_only_on_explicit_apply() {
     }).to_string()).unwrap();
     let server = Server::launch(dir);
     let cookie = server.login_cookie().await;
-    let mut params = edit(
+    let params = edit(
         0,
         "model.select_relay_resource",
         json!({
             "provider_id":"Relay","model_id":"abcdef01","station_id":"station","account_id":"account","resource_id":"newapi-21"
         }),
     );
-    let rejected = server.ipc(&cookie, "dispatch", params.clone()).await;
-    assert_eq!(rejected["error"]["code"], "invalid_request", "{rejected}");
-    assert_clean(&server, &cookie, 0).await;
-    params.as_object_mut().unwrap().remove("apply");
-    let staged = server.ipc(&cookie, "dispatch", params).await;
-    assert_eq!(staged["ok"], true, "{staged}");
-    assert_eq!(staged["result"]["revision"], 1);
-    assert_eq!(
-        state(&server, &cookie).await["drafts"]["providers_models"]["dirty"],
-        true
-    );
-    assert_eq!(
-        fs::read_to_string(server.dir.path().join("router.yaml")).unwrap(),
-        config
-    );
-    assert_eq!(key_reads.load(Ordering::SeqCst), 0);
     let request = server.http.post(format!("{}/ipc", server.base))
         .header("cookie", &cookie)
-        .json(&json!({"protocol_version":1,"request_id":uuid::Uuid::new_v4().simple().to_string(),"method":"apply",
-            "params":{"domain":"providers_models","revision":1}}));
+        .json(&json!({"protocol_version":1,"request_id":uuid::Uuid::new_v4().simple().to_string(),"method":"dispatch",
+            "params":params}));
     let applying =
         tokio::spawn(async move { request.send().await.unwrap().json::<Value>().await.unwrap() });
     tokio::time::timeout(std::time::Duration::from_secs(10), started.notified())
@@ -706,14 +803,25 @@ async fn relay_resource_chooser_stages_then_acquires_only_on_explicit_apply() {
     .await
     .unwrap();
     assert_eq!(snapshot["ok"], true, "{snapshot}");
-    assert_eq!(snapshot["result"]["snapshot"]["revision"], 1);
+    assert_eq!(snapshot["result"]["snapshot"]["revision"], 0);
+    assert_eq!(
+        snapshot["result"]["snapshot"]["drafts"]["providers_models"]["dirty"],
+        false
+    );
+    assert_eq!(
+        fs::read_to_string(server.dir.path().join("router.yaml")).unwrap(),
+        config
+    );
     release.notify_one();
     let applied = tokio::time::timeout(std::time::Duration::from_secs(15), applying)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(applied["result"]["applied"], true, "{applied}");
-    assert_clean(&server, &cookie, 2).await;
+    assert_eq!(
+        applied["result"]["action_summary"]["applied"], true,
+        "{applied}"
+    );
+    assert_clean(&server, &cookie, 1).await;
     assert_eq!(key_reads.load(Ordering::SeqCst), 1);
     let disk = stored(&server);
     assert!(

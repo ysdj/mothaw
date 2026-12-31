@@ -2394,6 +2394,13 @@ async fn ipc_uncompressed(
             && params["action"]["domain"] == "relay_accounts"
             && let Some(operation) = params["action"]["type"].as_str()
         {
+            if params["apply"] == true {
+                let _guard = app.relay_edits.lock().await;
+                return match crate::relay::remote::save_account_key(&app, &headers, params).await {
+                    Ok(result) => ipc_result(&id, "dispatch", result),
+                    Err((code, message)) => ipc_failure(&id, code, message, false),
+                };
+            }
             let normalized = operation
                 .trim()
                 .replace(['.', '-', '/'], "_")
@@ -2621,7 +2628,7 @@ async fn ipc_uncompressed(
             && let Some((operation, public_operation)) = provider_auth_action
         {
             let mut config = match app.core.lock() {
-                Ok(core) => match core.projected() {
+                Ok(core) => match core.committed_providers() {
                     Ok(config) => config,
                     Err((code, message)) => return ipc_failure(&id, code, message, false),
                 },
@@ -2671,21 +2678,18 @@ async fn ipc_uncompressed(
             // names no account allocates the next reference in the provider
             // before the device challenge begins.
             if auth_start && !has_account_ref && !requested_provider.is_empty() {
-                let mut staged_rev = None;
-                if let Ok(mut core) = app.core.lock()
-                    && let Ok(mut doc) = core.projected()
-                    && let Some(reference) =
-                        crate::providers::append_login_account(&mut doc, &requested_provider)
-                    && core.stage_projected(doc).is_ok()
-                    && let Ok(updated) = core.projected()
-                {
-                    config = updated;
+                let result = edit_auth_accounts(&app, |doc| {
+                    let Some(reference) =
+                        crate::providers::append_login_account(doc, &requested_provider)
+                    else {
+                        return false;
+                    };
+                    config = doc.clone();
                     payload["account_ref"] = reference.into();
-                    staged_rev = Some(core.rev);
-                    let _ = core.persist_metadata(&app);
-                }
-                if let Some(rev) = staged_rev {
-                    app.activity.publish(rev, "provider.auth");
+                    true
+                });
+                if let Err((code, message)) = result {
+                    return ipc_failure(&id, code, message, false);
                 }
             }
 
@@ -2759,44 +2763,36 @@ async fn ipc_uncompressed(
             // The account list follows the account itself: a completed sign-in
             // marks that account as serving, a refusal parks it, and signing one
             // account out removes it while the row keeps its other accounts.
-            let mut changed_rev = None;
-            if auth_kind == "openai_login"
-                && (auth_status || auth_logout)
-                && let Ok(mut core) = app.core.lock()
-                && let Ok(mut doc) = core.projected()
-            {
-                let mut changed = false;
-                if auth_status && !account_ref.is_empty() {
-                    changed |= crate::providers::set_login_account_serving(
-                        &mut doc,
-                        provider_id,
-                        account_ref,
-                        status == "signed_in",
-                    );
-                } else if auth_logout {
-                    if logout_all {
-                        for reference in openai_login_account_refs(&doc, provider_id) {
-                            changed |= crate::providers::remove_login_account(
-                                &mut doc,
+            if auth_kind == "openai_login" && (auth_status || auth_logout) {
+                let result = edit_auth_accounts(&app, |doc| {
+                    if auth_status {
+                        return !account_ref.is_empty()
+                            && matches!(status, "signed_in" | "signed_out" | "expired")
+                            && crate::providers::set_login_account_serving(
+                                doc,
                                 provider_id,
-                                &reference,
+                                account_ref,
+                                status == "signed_in",
                             );
-                        }
-                    } else if !account_ref.is_empty() {
-                        changed |= crate::providers::remove_login_account(
-                            &mut doc,
-                            provider_id,
-                            account_ref,
-                        );
                     }
+                    if !logout_all {
+                        return !account_ref.is_empty()
+                            && crate::providers::remove_login_account(
+                                doc,
+                                provider_id,
+                                account_ref,
+                            );
+                    }
+                    let mut changed = false;
+                    for reference in openai_login_account_refs(doc, provider_id) {
+                        changed |=
+                            crate::providers::remove_login_account(doc, provider_id, &reference);
+                    }
+                    changed
+                });
+                if let Err((code, message)) = result {
+                    return ipc_failure(&id, code, message, false);
                 }
-                if changed && core.stage_projected(doc).is_ok() {
-                    changed_rev = Some(core.rev);
-                    let _ = core.persist_metadata(&app);
-                }
-            }
-            if let Some(rev) = changed_rev {
-                app.activity.publish(rev, "provider.auth");
             }
 
             let mut summary = json!({
@@ -2997,11 +2993,22 @@ async fn ipc_uncompressed(
         } else {
             None
         };
-        if method == "apply"
-            && (providers_requested || relay_apply_domains)
-            && let Err((code, message)) =
-                crate::relay::remote::prepare_provider_relay_credentials(&app, providers_requested)
-                    .await
+        let selection = method == "dispatch"
+            && params["apply"] == true
+            && matches!(
+                crate::core::normalize_action_name(
+                    params["action"]["type"].as_str().unwrap_or_default()
+                )
+                .as_str(),
+                "provider_import_relay_key" | "model_select_relay_resource"
+            );
+        if (selection || (method == "apply" && (providers_requested || relay_apply_domains)))
+            && let Err((code, message)) = crate::relay::remote::prepare_provider_relay_credentials(
+                &app,
+                providers_requested,
+                selection.then_some(params),
+            )
+            .await
         {
             return ipc_failure(&id, code, message, false);
         }
@@ -3044,6 +3051,22 @@ async fn ipc_uncompressed(
         Some(owner) => journalled_response(owner, operation).await,
         None => operation.await,
     }
+}
+
+fn edit_auth_accounts(
+    app: &Shared,
+    edit: impl FnOnce(&mut Value) -> bool,
+) -> Result<(), crate::core::Failure> {
+    let mut core = app
+        .core
+        .lock()
+        .map_err(|_| ("core_error", "Core unavailable"))?;
+    let mut doc = core.committed_providers()?;
+    if edit(&mut doc) {
+        core.save_providers(app, doc)?;
+        app.activity.publish(core.rev, "provider.auth");
+    }
+    Ok(())
 }
 
 async fn run_core_operation(

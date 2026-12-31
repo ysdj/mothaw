@@ -305,18 +305,26 @@ fn value_valid(lease: &Lease, value: &str) -> bool {
     value.len() <= limit && !value.contains('\0') && (multiline || !value.contains(['\r', '\n']))
 }
 
-fn stage_provider(
+fn write_provider_key(
     app: &Shared,
     core: &mut crate::core::Core,
     session: &str,
     target: &str,
     value: &str,
+    save: bool,
 ) -> Result<bool, Failure> {
     if let Some((token, key_name)) = crate::core::Core::pending_secret_target(target)? {
+        if save {
+            return Err(INVALID);
+        }
         return core.stage_pending_provider_key(app, session, &token, key_name.as_deref(), value);
     }
     let value = value.trim();
-    let mut doc = core.projected()?;
+    let mut doc = if save {
+        core.committed_providers()?
+    } else {
+        core.projected()?
+    };
     let (provider, name, _, _) = locate(&doc, target)?;
     let p = &mut doc["providers"][&provider];
     if p["api_keys"].is_null() {
@@ -384,7 +392,11 @@ fn stage_provider(
     }
     // Keep empty slots addressable, including when a native dialog clears a key.
     crate::providers::rebuild_route_keys(&mut doc);
-    core.stage_projected(doc).map_err(|_| INVALID)?;
+    if save {
+        core.save_providers(app, doc)?;
+    } else {
+        core.stage_projected(doc).map_err(|_| INVALID)?;
+    }
     app.activity.publish(core.rev, "provider.secret");
     Ok(!value.is_empty())
 }
@@ -531,7 +543,7 @@ fn operate(app: &Shared, session: &str, op: &str, p: &Value) -> Result<Value, Fa
         return Ok(json!({"protocol_version":1,"value":value}));
     }
 
-    if op != "stage" {
+    if !matches!(op, "stage" | "save") {
         return Err(INVALID);
     }
     let (issued, value) = {
@@ -568,6 +580,9 @@ fn operate(app: &Shared, session: &str, op: &str, p: &Value) -> Result<Value, Fa
             "Configuration changed; request a new secret capability",
         ));
     }
+    if op == "save" && (lease.domain != "providers_models" || lease.field != "api_key") {
+        return Err(INVALID);
+    }
     if !value_valid(&lease, &value) {
         return Err(VALUE_INVALID);
     }
@@ -576,12 +591,13 @@ fn operate(app: &Shared, session: &str, op: &str, p: &Value) -> Result<Value, Fa
             core.stage_webdav_password(app, &value)?;
             !value.is_empty()
         }
-        ("providers_models", "api_key") => stage_provider(
+        ("providers_models", "api_key") => write_provider_key(
             app,
             &mut core,
             session,
             lease.target.as_deref().ok_or(INVALID)?,
             &value,
+            op == "save",
         )?,
         ("runtime", "setting") => {
             core.stage_runtime_secret(app, lease.target.as_deref().ok_or(INVALID)?, &value)?
@@ -621,7 +637,7 @@ pub async fn handle(
 ) -> Response {
     if !matches!(
         op.as_str(),
-        "capability" | "stage" | "read-capability" | "read"
+        "capability" | "stage" | "save" | "read-capability" | "read"
     ) {
         return host_failure(
             StatusCode::NOT_FOUND,
@@ -638,7 +654,7 @@ pub async fn handle(
             false,
         );
     };
-    let _guard = if op == "stage" {
+    let _guard = if matches!(op.as_str(), "stage" | "save") {
         Some(app.relay_edits.lock().await)
     } else {
         None

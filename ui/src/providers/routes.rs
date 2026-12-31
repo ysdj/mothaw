@@ -504,7 +504,7 @@ pub(super) fn context_labels(
     )
 }
 
-fn public_model_description(providers: &[Value], public_name: &str) -> String {
+pub(super) fn public_model_description(providers: &[Value], public_name: &str) -> String {
     let mut descriptions = Vec::new();
     for provider in providers {
         for model in provider["models"].as_array().into_iter().flatten() {
@@ -656,6 +656,33 @@ fn added_route_id(value: &Value) -> Option<String> {
 }
 
 impl Providers {
+    pub(super) fn open_public_model(
+        &mut self,
+        api: &Api,
+        providers: &[Value],
+        public_name: &str,
+        route_id: &str,
+    ) {
+        let media = self.route_search.media();
+        if !self.route_search.is_empty()
+            && !self
+                .route_index
+                .get(&api.snapshot, providers, &self.route_search.text, media)
+                .groups
+                .iter()
+                .any(|(name, _)| name == public_name)
+        {
+            self.route_search.clear();
+            self.route_search.set_media(media);
+        }
+        self.selected_public = public_name.to_owned();
+        self.selected_model.clear();
+        self.selected_models.clear();
+        self.public_return_model = route_id.to_owned();
+        self.route_rows.clear();
+        self.open_routes = true;
+    }
+
     fn select_route_table_key(
         &mut self,
         key: &str,
@@ -1068,7 +1095,7 @@ impl Providers {
                                             );
                                         });
                                         self.route_search.clear();
-                                        self.sync_media_filters(MediaFilter::default());
+                                        self.sync_media_filters(ui.ctx(), MediaFilter::default());
                                         self.selected_provider = target_provider_id;
                                         self.selected_public.clear();
                                         self.selected_model.clear();
@@ -2954,7 +2981,7 @@ mod tests {
     }
 
     #[test]
-    fn description_is_shown_in_public_settings_and_absent_from_route_settings() {
+    fn route_settings_preview_the_public_description_below_the_private_remark() {
         for width in [320., 500.] {
             let ctx = egui::Context::default();
             crate::install_style(&ctx);
@@ -3017,17 +3044,82 @@ mod tests {
                     true,
                 );
             }));
-            assert!(
-                !route
-                    .iter()
-                    .any(|text| text == "Description" || text == "Shared description"),
-                "{route:?}"
-            );
             assert!(route.iter().any(|text| text == "Remark"), "{route:?}");
-            assert!(
-                route.iter().any(|text| text == "Private remark"),
-                "{route:?}"
-            );
+            let position = |label| route.iter().position(|text| text == label).unwrap();
+            assert!(position("Private remark") < position("Public desc."));
+            assert!(position("Public desc.") < position("Shared description"));
+            assert!(route.iter().any(|text| text == "Settings"), "{route:?}");
         }
+    }
+
+    #[test]
+    fn public_description_button_opens_the_matching_public_model_for_audio() {
+        let ctx = egui::Context::default();
+        crate::install_style(&ctx);
+        let providers = [json!({"id":"demo","display_name":"Demo","models":[
+            {"id":"voice","model_name":"Alpha","upstream_model":"voice-v2","model_info_extra":{"mode":"audio_generation"}},
+            {"id":"other","model_name":"alpha","description":"Different case"},
+            {"id":"shared","model_name":"Alpha","description":"Shared"}
+        ]})];
+        let mut api = Api::new(ctx.clone(), "http://127.0.0.1:9".into(), None, None);
+        api.snapshot = json!({"domains":{"providers_models":{"providers":providers}}}).into();
+        let mut panel = Providers::default();
+        panel.selected_model = "voice".into();
+        panel.selected_models.insert("voice".into());
+        panel.route_search = super::super::filter::ModelFilter::new("unrelated -type:image");
+        let frame = |events| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(800., 700.),
+            )),
+            events,
+            ..Default::default()
+        };
+        let mut inspector = |ui: &mut egui::Ui| {
+            panel.route_inspector(
+                ui,
+                &mut api,
+                &providers,
+                &providers[0],
+                &providers[0]["models"][0],
+                false,
+                false,
+            );
+        };
+        let output = ctx.run_ui(frame(vec![]), &mut inspector);
+        let center = |label| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.pos + text.galley.size() / 2.)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {label}"))
+        };
+        let pos = center("去设置");
+        assert!(center("备注").y < center("公开描述").y);
+        assert!(center("Shared").x < pos.x);
+        let mut events = vec![egui::Event::PointerMoved(pos)];
+        events.extend([true, false].map(|pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        }));
+        let _ = ctx.run_ui(frame(events), inspector);
+        assert!(panel.take_open_routes());
+        let _ = ctx.run_ui(frame(vec![]), |ui| {
+            panel.routes_workspace(ui, &mut api, &providers);
+        });
+        assert_eq!(panel.selected_public, "Alpha");
+        assert_eq!(panel.public_edit.description.value, "Shared");
+        assert_eq!(panel.public_return_model, "voice");
+        assert_eq!(panel.route_search.text, "-type:image");
+        assert!(panel.selected_model.is_empty());
+        assert!(panel.selected_models.is_empty());
+        assert!(!panel.public_edit.description.open);
     }
 }

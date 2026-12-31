@@ -433,9 +433,30 @@ async fn codex_deepseek_progress_without_a_call_keeps_the_turn_open() {
 
 #[tokio::test]
 async fn codex_desktop_delivers_indented_progress_as_prose() {
-    let tail = "输入被截断，我会核对 \x60status\x60 的输出。";
-    let prose = format!("远端{tail}");
-    let indented = format!("    {prose}");
+    assert_desktop_progress([
+        "  ",
+        "  ",
+        "远",
+        "端",
+        "输入被截断，我会核对 \x60status\x60 的输出。",
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn codex_desktop_delivers_six_space_progress_with_fullwidth_colon() {
+    assert_desktop_progress([
+        "  ",
+        "    我定位到",
+        "一条会放大闪烁的路径",
+        "：",
+        "窗口会短暂消失。",
+    ])
+    .await;
+}
+
+async fn assert_desktop_progress(deltas: [&str; 5]) {
+    let indented = deltas.concat();
     let message = json!({
         "id":"msg_progress","type":"message","role":"assistant","phase":"commentary",
         "status":"completed","content":[{"type":"output_text","text":indented,"annotations":[]}]
@@ -444,7 +465,7 @@ async fn codex_desktop_delivers_indented_progress_as_prose() {
         "id":"fc_check","type":"function_call","name":"check","call_id":"call_check",
         "arguments":"{\"value\":\"    keep\"}","status":"completed"
     });
-    let frames = [
+    let mut frames = vec![
         json!({"type":"response.created","response":{"id":"resp_desktop"}}),
         json!({"type":"response.output_item.added","output_index":0,"item":{
             "id":"msg_unclosed","type":"message","role":"assistant","status":"in_progress","content":[]
@@ -456,11 +477,11 @@ async fn codex_desktop_delivers_indented_progress_as_prose() {
             "status":"in_progress","content":[]
         }}),
         json!({"type":"response.content_part.added","item_id":"msg_progress","output_index":0,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}),
-        json!({"type":"response.output_text.delta","item_id":"msg_progress","output_index":0,"content_index":0,"delta":"  "}),
-        json!({"type":"response.output_text.delta","item_id":"msg_progress","output_index":0,"content_index":0,"delta":"  "}),
-        json!({"type":"response.output_text.delta","item_id":"msg_progress","output_index":0,"content_index":0,"delta":"远"}),
-        json!({"type":"response.output_text.delta","item_id":"msg_progress","output_index":0,"content_index":0,"delta":"端"}),
-        json!({"type":"response.output_text.delta","item_id":"msg_progress","output_index":0,"content_index":0,"delta":tail}),
+    ];
+    frames.extend(deltas.map(|delta| {
+        json!({"type":"response.output_text.delta","item_id":"msg_progress","output_index":0,"content_index":0,"delta":delta})
+    }));
+    frames.extend([
         json!({"type":"response.output_text.done","item_id":"msg_progress","output_index":0,"content_index":0,"text":indented}),
         json!({"type":"response.content_part.done","item_id":"msg_progress","output_index":0,"content_index":0,"part":message["content"][0]}),
         json!({"type":"response.output_item.done","output_index":0,"item":message}),
@@ -469,7 +490,7 @@ async fn codex_desktop_delivers_indented_progress_as_prose() {
         json!({"type":"response.completed","response":{
             "id":"resp_desktop","status":"completed","output":[message,call],"output_text":indented
         }}),
-    ];
+    ]);
     let body = sse(frames.into_iter().enumerate().map(|(index, mut frame)| {
         frame["sequence_number"] = index.into();
         frame
@@ -483,7 +504,7 @@ async fn codex_desktop_delivers_indented_progress_as_prose() {
     let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
     let server = Server::start(&model_config(address));
     for (originator, expected) in [
-        ("Codex Desktop", prose.as_str()),
+        ("Codex Desktop", indented.trim_start()),
         ("codex_cli_rs", indented.as_str()),
     ] {
         let raw = server

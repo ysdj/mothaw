@@ -1,14 +1,13 @@
 //! Session-owned app chat. This view sends text and opaque confirmation tokens,
 //! never assistant/tool history or an IPC action assembled from model output.
 
+mod files;
 mod tasks;
 
 use crate::{SemiboldText, api::Api, kit, theme::ThemeTokens};
 use eframe::egui::{self, RichText, Vec2};
 use serde_json::{Value, json};
-use shadcn_egui::{
-    Icon, components::icon::paint_icon, components::select::Select, icons::lucide, style::Rung,
-};
+use shadcn_egui::{Icon, components::icon::paint_icon, icons::lucide, style::Rung};
 use std::{collections::HashSet, sync::Arc, time::Duration};
 use web_time::Instant;
 
@@ -20,7 +19,7 @@ const MAX_DISPLAY_BYTES: usize = 512 * 1024;
 const MAX_DISPLAY_MESSAGES: usize = 80;
 const STARTER_HEIGHT: f32 = 36.;
 const INPUT_HEIGHT: f32 = 48.;
-const ROUTE_FIELD_HEIGHT: f32 = 42.;
+const TOOLBAR_HEIGHT: f32 = 28.;
 const COMPOSER_PAD: i8 = 10;
 const COMPOSER_STROKE: f32 = 1.;
 const MAX_CHAT_WIDTH: f32 = 920.;
@@ -135,10 +134,20 @@ struct Turn {
     started: Instant,
 }
 
+#[derive(Clone, Default)]
+struct Activity {
+    name: String,
+    state: String,
+    detail: Option<String>,
+}
+
 struct DisplayMessage {
+    time: chrono::DateTime<chrono::Local>,
+    files: Vec<files::File>,
     user: bool,
     text: String,
     task: Option<tasks::Draft>,
+    rejected: bool,
 }
 
 impl DisplayMessage {
@@ -150,7 +159,7 @@ impl DisplayMessage {
             egui::Align::LEFT
         };
         ui.add_space(10.);
-        ui.with_layout(egui::Layout::top_down(align), |ui| {
+        let message = ui.with_layout(egui::Layout::top_down(align), |ui| {
             let name = if self.user {
                 text(en, "You", "你")
             } else {
@@ -177,11 +186,17 @@ impl DisplayMessage {
                     .corner_radius(kit::radius(ui.ctx(), Rung::Md))
                     .inner_margin(egui::Margin::symmetric(10, 7))
                     .show(ui, |ui| {
-                        ui.add(body);
+                        files::sent(ui, &self.files);
+                        if !self.text.is_empty() {
+                            ui.add(body);
+                        }
                     });
             } else {
-                ui.add(body);
+                files::markdown(ui, &self.text);
             }
+        });
+        message.response.on_hover_ui(|ui| {
+            ui.label(self.time.format("%Y-%m-%d %H:%M:%S").to_string());
         });
     }
 }
@@ -224,7 +239,8 @@ pub(crate) struct Chatbox {
     current: Conversation,
     recent: Vec<Conversation>,
     next_id: u64,
-    history_open: bool,
+    drawer_open: bool,
+    archived_open: bool,
     delete_confirming: Option<u64>,
     tasks: tasks::Tasks,
     models_request: Option<Request>,
@@ -234,6 +250,7 @@ pub(crate) struct Chatbox {
 #[derive(Default)]
 struct Conversation {
     local_id: u64,
+    archived: bool,
     selected: String,
     // None means ordinary routing. A removed pin must never turn into Auto.
     deployment_id: Option<String>,
@@ -245,7 +262,9 @@ struct Conversation {
     poll_request: Option<Request>,
     next_poll: Option<Instant>,
     messages: Vec<DisplayMessage>,
+    compactions: u64,
     input: String,
+    tray: files::Tray,
     input_id: Option<egui::Id>,
     editor_generation: u64,
     composing: bool,
@@ -253,7 +272,7 @@ struct Conversation {
     scroll_bottom: bool,
     review_task: Option<tasks::Draft>,
     proposal: Option<Proposal>,
-    activities: Vec<(String, String)>,
+    activities: Vec<Activity>,
     result: Option<ChangeResult>,
     error: Option<String>,
     poll_error: Option<String>,
@@ -267,20 +286,152 @@ fn text(en: bool, english: &'static str, chinese: &'static str) -> &'static str 
     if en { english } else { chinese }
 }
 
-fn route_field(ui: &mut egui::Ui, label: &str, width: f32, select: Select<'_>) -> egui::Response {
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = 2.;
-        ui.label(
-            RichText::new(label)
-                .size(kit::CAPTION_SIZE)
-                .color(ui.tokens().muted_foreground),
-        );
-        let response = ui.add(select.width(width).size(crate::STATUS_SELECT_SIZE));
-        ui.ctx()
-            .accesskit_node_builder(response.id, |node| node.set_label(label));
-        response
-    })
-    .inner
+fn route_trigger(
+    ui: &mut egui::Ui,
+    value: &str,
+    color: egui::Color32,
+    enabled: bool,
+) -> egui::Response {
+    let font = egui::FontId::proportional(crate::UI_FONT_SIZE);
+    let width = (ui
+        .painter()
+        .layout_no_wrap(value.to_owned(), font.clone(), color)
+        .size()
+        .x
+        .ceil()
+        + 14.)
+        .min(ui.available_width());
+    let (rect, response) = ui.allocate_exact_size(
+        Vec2::new(width, TOOLBAR_HEIGHT),
+        if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
+    );
+    if enabled && (response.hovered() || response.has_focus()) {
+        ui.painter().rect_filled(rect, 5., ui.tokens().menu_hover());
+    }
+    kit::truncated_line(ui, rect.shrink2(Vec2::new(7., 0.)), value, font, color);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, value));
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+enum RouteChoice {
+    Value(usize),
+    Deployment(Option<String>),
+}
+
+fn route_menu(
+    ui: &mut egui::Ui,
+    response: &egui::Response,
+    label: &str,
+    options: &[&str],
+    current: usize,
+    route: Option<(&Model, Option<&str>, bool)>,
+) -> Option<RouteChoice> {
+    let mut chosen = None;
+    let screen = ui.ctx().content_rect();
+    let height = (response.rect.top() - screen.top() - 24.).clamp(88., 320.);
+    let width = (screen.width() - 32.).clamp(80., 280.);
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_role(egui::accesskit::Role::ComboBox);
+        node.set_label(label);
+        if let Some(value) = options.get(current) {
+            node.set_value(*value);
+        }
+    });
+    let mode = response.id.with("deployments");
+    if response.clicked() {
+        ui.data_mut(|data| data.remove::<bool>(mode));
+    }
+    egui::Popup::menu(response)
+        .align(egui::RectAlign::TOP_END)
+        .align_alternatives(&[])
+        .gap(6.)
+        .width(width)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.set_width(width);
+            let children =
+                route.is_some() && ui.data(|data| data.get_temp::<bool>(mode).unwrap_or_default());
+            let mut rows = egui::ScrollArea::vertical()
+                .id_salt(children)
+                .max_height(height);
+            if route.is_some() {
+                rows = rows.max_height(height - 42.).auto_shrink([false, false]);
+            }
+            rows.show(ui, |ui| {
+                let mut item = |name: &str, active: bool| {
+                    let row = ui.add(
+                        egui::Button::selectable(active, name)
+                            .truncate()
+                            .min_size(Vec2::new(ui.available_width(), 26.)),
+                    );
+                    kit::tooltip(ui, &row, name);
+                    if row.clicked() {
+                        ui.close();
+                    }
+                    row.clicked()
+                };
+                if let Some((model, pin, en)) = route.filter(|_| children) {
+                    if item(
+                        text(en, "Auto (normal routing)", "自动（正常路由）"),
+                        pin.is_none(),
+                    ) {
+                        chosen = Some(RouteChoice::Deployment(None));
+                    }
+                    for child in &model.deployments {
+                        if item(&child.label, Some(child.id.as_str()) == pin) {
+                            chosen = Some(RouteChoice::Deployment(Some(child.id.clone())));
+                        }
+                    }
+                } else {
+                    for (i, option) in options.iter().enumerate() {
+                        if item(option, i == current) {
+                            chosen = Some(RouteChoice::Value(i));
+                        }
+                    }
+                }
+            });
+            if let Some((model, pin, en)) = route {
+                kit::divider(ui);
+                let value = match pin {
+                    None => text(en, "Auto", "自动"),
+                    Some(id) => model
+                        .deployments
+                        .iter()
+                        .find(|child| child.id == id)
+                        .map_or(text(en, "Unavailable", "不可用"), |child| {
+                            child.label.as_str()
+                        }),
+                };
+                let (name, icon) = if children {
+                    (model.id.clone(), &lucide::CHEVRON_LEFT)
+                } else {
+                    (
+                        format!("{}  {value}", text(en, "Deployment", "子模型")),
+                        &lucide::CHEVRON_RIGHT,
+                    )
+                };
+                let footer = kit::navigation_item(
+                    ui,
+                    Vec2::new(ui.available_width(), 30.),
+                    icon,
+                    &name,
+                    false,
+                    kit::NavLabel::Full,
+                );
+                if footer.clicked() {
+                    ui.data_mut(|data| data.insert_temp(mode, !children));
+                    ui.ctx().request_discard("deployment list");
+                }
+            }
+        });
+    if chosen.is_some() {
+        ui.ctx().request_discard("assistant route selected");
+    }
+    chosen
 }
 
 fn effort_label(en: bool, effort: &str) -> &str {
@@ -386,12 +537,12 @@ fn parse_models(value: &Value) -> Result<Vec<Model>, ()> {
             if !children.insert(id.clone()) {
                 return Err(());
             }
-            // The same upstream model can be deployed more than once.
-            let label = if name == id {
-                name
-            } else {
-                format!("{id} · {name}")
-            };
+            let mut label = name.clone();
+            let mut ordinal = 1;
+            while deployments.iter().any(|d: &Deployment| d.label == label) {
+                ordinal += 1;
+                label = format!("{name} ({ordinal})");
+            }
             deployments.push(Deployment { id, label });
         }
         models.push(Model {
@@ -420,7 +571,11 @@ fn parse_proposal(value: &Value, received: Instant) -> Result<Option<Proposal>, 
         summary: required_string(value, "summary", 4096)?,
         public_model: required_string(value, "public_model", 1024)?,
         enabled: value["enabled"].as_bool().ok_or(())?,
-        expires: received.checked_add(Duration::from_millis(value["remaining_ms"].as_u64().ok_or(())?)).ok_or(())?,
+        expires: received
+            .checked_add(Duration::from_millis(
+                value["remaining_ms"].as_u64().ok_or(())?,
+            ))
+            .ok_or(())?,
         revision: value["revision"].as_u64().ok_or(())?,
     }))
 }
@@ -461,7 +616,8 @@ impl Chatbox {
     }
 
     fn new_chat(&mut self, ctx: &egui::Context) {
-        self.history_open = false;
+        self.drawer_open = false;
+        self.delete_confirming = None;
         if !self.current.empty() && self.recent.len() + 1 < MAX_CHATS {
             self.next_id = self.next_id.wrapping_add(1);
             let next = Conversation {
@@ -488,7 +644,7 @@ impl Chatbox {
         } else {
             self.recent.insert(0, old);
         }
-        self.history_open = false;
+        self.drawer_open = false;
         self.current.focus_input = true;
     }
 }
@@ -505,6 +661,7 @@ fn forget_editor(ctx: &egui::Context, id: egui::Id) {
 impl Conversation {
     fn empty(&self) -> bool {
         self.input.is_empty()
+            && self.tray.empty()
             && self.messages.is_empty()
             && self.conversation.is_none()
             && self.pending.is_none()
@@ -604,7 +761,8 @@ impl Conversation {
             && !self.reset_required
             && self.proposal.is_none()
             && self.selected_available()
-            && !self.input.trim().is_empty()
+            && self.tray.ready()
+            && (!self.input.trim().is_empty() || !self.tray.files.is_empty())
             && self.input.chars().count() <= MAX_MESSAGE_CHARS
             && self.messages.len() < MAX_DISPLAY_MESSAGES - 1
             && self.display_bytes() + self.input.len() <= MAX_DISPLAY_BYTES
@@ -619,6 +777,10 @@ impl Conversation {
 
     fn start_body(&self, message: &str) -> Value {
         let mut body = json!({"model":self.selected,"message":message});
+        if !self.tray.files.is_empty() {
+            body["attachments"] =
+                Value::Array(self.tray.files.iter().map(files::File::body).collect());
+        }
         if let Some(pin) = &self.deployment_id {
             body["deployment_id"] = pin.as_str().into();
         }
@@ -638,9 +800,12 @@ impl Conversation {
         let message = std::mem::take(&mut self.input);
         let body = self.start_body(&message);
         self.messages.push(DisplayMessage {
+            time: chrono::Local::now(),
             user: true,
+            files: std::mem::take(&mut self.tray.files),
             text: message,
             task: None,
+            rejected: false,
         });
         self.turn = None;
         self.activities.clear();
@@ -699,7 +864,10 @@ impl Conversation {
         {
             return;
         }
+        self.archived = false;
         self.messages.clear();
+        self.compactions = 0;
+        self.tray = Default::default();
         self.review_task = None;
         self.input.clear();
         self.clear_editor(api.context());
@@ -737,6 +905,7 @@ impl Conversation {
     }
 
     fn confirm(&mut self, api: &mut Api, approve: bool) {
+        self.expire_proposal(api);
         if !Chatbox::authorized(api)
             || self.pending.is_some()
             || self.reset_required
@@ -785,7 +954,7 @@ impl Chatbox {
             self.active = visible;
             if visible {
                 self.refresh_models(api);
-                self.current.focus_input = !self.history_open && !self.tasks.open;
+                self.current.focus_input = !self.drawer_open && !self.tasks.open;
             } else {
                 self.current.blur(api.context());
                 self.tasks.blur(api.context());
@@ -816,20 +985,31 @@ impl Chatbox {
 }
 
 impl Conversation {
-    fn poll(&mut self, api: &mut Api) {
+    fn expire_proposal(&mut self, api: &Api) {
         if self.proposal.as_ref().is_some_and(|proposal| {
             Instant::now() >= proposal.expires
-                || api.snapshot["revision"].as_u64().is_some_and(|revision| revision != proposal.revision)
+                || api.snapshot["revision"]
+                    .as_u64()
+                    .is_some_and(|revision| revision > proposal.revision)
         }) {
             self.proposal = None;
-            self.error = Some(text(api.english(),
-                "The route confirmation expired or settings changed. Ask for a new proposal.",
-                "线路确认已过期或配置已变化，请重新请求操作建议。",
-            ).into());
+            self.error = Some(
+                text(
+                    api.english(),
+                    "The route confirmation expired or settings changed. Ask for a new proposal.",
+                    "线路确认已过期或配置已变化，请重新请求操作建议。",
+                )
+                .into(),
+            );
         }
         if let Some(proposal) = &self.proposal {
-            api.context().request_repaint_after(proposal.expires.saturating_duration_since(Instant::now()));
+            api.context()
+                .request_repaint_after(proposal.expires.saturating_duration_since(Instant::now()));
         }
+    }
+
+    fn poll(&mut self, api: &mut Api) {
+        self.expire_proposal(api);
         if let Some(pending) = self.pending.take() {
             if let Some(reply) = api.take(pending.request.id) {
                 let rejected = matches!(pending.operation, Operation::Start)
@@ -851,7 +1031,9 @@ impl Conversation {
         }
         if let Some(request) = self.poll_request.take() {
             if let Some(reply) = api.take(request.id) {
-                match successful(reply).and_then(|value| self.accept_poll(&value, api.english(), request.sent)) {
+                match successful(reply)
+                    .and_then(|value| self.accept_poll(&value, api.english(), request.sent))
+                {
                     Ok(()) => self.poll_error = None,
                     Err(error) => self.poll_error = Some(error),
                 }
@@ -878,6 +1060,7 @@ impl Conversation {
                 self.poll_request = Some(request);
             }
         }
+        self.expire_proposal(api);
         if self.running() && self.pending.is_none() && !self.reset_required {
             if self
                 .turn
@@ -961,23 +1144,34 @@ impl Chatbox {
 impl Conversation {
     fn explicit_start_rejection(value: &Value) -> bool {
         value["ok"] == false
-            && matches!(value["error"]["code"].as_str(), Some(
-                "invalid_request" | "gateway_unavailable" | "invalid_model" | "invalid_message"
-            ))
+            && matches!(
+                value["error"]["code"].as_str(),
+                Some(
+                    "invalid_request"
+                        | "gateway_unavailable"
+                        | "invalid_model"
+                        | "invalid_message"
+                        | "message_too_large"
+                )
+            )
     }
 
     fn restore_rejected_start(&mut self, api: &mut Api, reply: Result<Value, String>) {
+        self.refresh_models = reply
+            .as_ref()
+            .is_ok_and(|value| value["error"]["code"] == "invalid_model");
         self.error = successful(reply).err();
         self.reset_required = false;
         if self.messages.last().is_some_and(|message| message.user) {
-            let message = self.messages.pop().expect("pending user message");
-            if self.input.is_empty() {
+            if self.input.is_empty() && self.tray.empty() {
+                let message = self.messages.pop().expect("pending user message");
+                self.tray.files = message.files;
                 self.input = message.text;
-            } else {
-                self.input = format!("{}\n{}", message.text, self.input);
+                self.clear_editor(api.context());
+                self.focus_input = true;
+            } else if let Some(message) = self.messages.last_mut() {
+                message.rejected = true;
             }
-            self.clear_editor(api.context());
-            self.focus_input = true;
         }
         if std::mem::take(&mut self.reset_after_start) {
             self.send_reset(api);
@@ -1147,19 +1341,28 @@ impl Conversation {
             .flatten()
             .take(8)
             .filter_map(|activity| {
-                Some((
-                    required_string(activity, "name", 256).ok()?,
-                    required_string(activity, "state", 128).ok()?,
-                ))
+                Some(Activity {
+                    name: required_string(activity, "name", 256).ok()?,
+                    state: required_string(activity, "state", 128).ok()?,
+                    detail: activity["detail"]
+                        .as_str()
+                        .map(|detail| detail.chars().take(160).collect()),
+                })
             })
             .collect();
         self.proposal = proposal;
+        if let Some(n) = value["compactions"].as_u64() {
+            self.compactions = n;
+        }
         self.turn.as_mut().expect("owned running turn").state = state;
         if task.is_some() || reply.as_ref().is_some_and(|reply| !reply.is_empty()) {
             self.messages.push(DisplayMessage {
+                time: chrono::Local::now(),
                 user: false,
+                files: Vec::new(),
                 text: reply.unwrap_or_default(),
                 task,
+                rejected: false,
             });
         }
         if state == TurnState::Failed {
@@ -1183,271 +1386,312 @@ impl Chatbox {
         if !Self::authorized(api) || ui.available_width() <= 0. || ui.available_height() <= 0. {
             return;
         }
-        egui::Frame::NONE
-            .inner_margin(kit::page_inset(ui.available_width()))
-            .show(ui, |ui| {
-                ui.vertical_centered(|ui| {
-                    let size = Vec2::new(
-                        ui.available_width().min(MAX_CHAT_WIDTH),
-                        ui.available_height(),
-                    );
-                    ui.allocate_ui_with_layout(
-                        size,
-                        egui::Layout::top_down(egui::Align::Min),
-                        |ui| {
-                            self.contents(ui, api);
-                        },
-                    );
-                });
-            });
-    }
-
-    fn contents(&mut self, ui: &mut egui::Ui, api: &mut Api) {
-        ui.set_min_size(ui.available_size());
-        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
-        if !self.history_open {
-            self.delete_confirming = None;
-        }
+        let split = ui.available_width() >= 640.;
         let en = api.english();
-        if self.tasks.open {
-            if self.tasks.show(ui, api) {
-                self.current.insert_suggestion(
-                    ui.ctx(),
-                    text(en, "Draft a scheduled task that ", "帮我写一个定时任务："),
+        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+        let mut body = ui.available_rect_before_wrap();
+        if split || self.drawer_open {
+            let mut rect = body;
+            if split {
+                self.drawer_open = false;
+                rect.set_width((body.width() * 0.245).clamp(184., 240.));
+                body.min.x = rect.right();
+                ui.painter().vline(
+                    rect.right(),
+                    rect.y_range(),
+                    egui::Stroke::new(kit::hairline(ui.ctx()), ui.tokens().border),
                 );
             }
-            if !self.tasks.open {
-                self.current.focus_input = true;
-            }
-            return;
-        }
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 5.;
-            if self.history_open
-                && kit::tool_button(
-                    ui,
-                    &lucide::ARROW_LEFT,
-                    text(en, "Back to chat", "返回对话"),
-                    true,
-                )
-                .clicked()
-            {
-                self.history_open = false;
-                self.current.focus_input = true;
-            }
-            let title = if self.history_open {
-                text(en, "Conversations", "会话列表").to_owned()
-            } else {
-                self.current.title(en)
-            };
-            let tools = if self.history_open { 1. } else { 4. };
-            let width = (ui.available_width() - tools * (kit::TOOL_SIZE + 5.)).max(0.);
-            ui.add_sized(
-                [width, kit::TOOL_SIZE],
-                egui::Label::new(RichText::new(title).size(kit::TITLE_SIZE).semibold())
-                    .halign(egui::Align::LEFT)
-                    .truncate(),
+            let mut side = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt("threads")
+                    .max_rect(rect.shrink2(Vec2::new(10., 12.))),
             );
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if kit::tool_button(
-                    ui,
-                    &lucide::SQUARE_PEN,
-                    text(en, "New chat", "新建会话"),
-                    self.current.empty() || self.recent.len() + 1 < MAX_CHATS,
-                )
-                .clicked()
-                {
-                    self.new_chat(ui.ctx());
+            side.shrink_clip_rect(rect);
+            self.sidebar(&mut side, api, split);
+            if !split {
+                return;
+            }
+        }
+        let mut pane = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("conversation")
+                .max_rect(body),
+        );
+        pane.shrink_clip_rect(body);
+        egui::Frame::NONE
+            .inner_margin(kit::page_inset(body.width()))
+            .show(&mut pane, |ui| {
+                let mut rect = ui.available_rect_before_wrap();
+                if rect.width() > MAX_CHAT_WIDTH {
+                    rect = rect.shrink2(Vec2::new((rect.width() - MAX_CHAT_WIDTH) / 2., 0.));
                 }
-                if self.history_open {
+                let mut content = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                let ui = &mut content;
+                if self.tasks.open {
+                    if self.tasks.show(ui, api, &self.current.selected) {
+                        self.current.insert_suggestion(
+                            ui.ctx(),
+                            text(en, "Draft a scheduled task that ", "帮我写一个定时任务："),
+                        );
+                    }
+                    if !self.tasks.open {
+                        self.current.focus_input = true;
+                    }
                     return;
                 }
-                let history = if self.recent.iter().any(|chat| chat.proposal.is_some()) {
-                    &lucide::MESSAGE_SQUARE_DOT
-                } else {
-                    &lucide::HISTORY
-                };
-                if kit::tool_button(ui, history, text(en, "Conversations", "会话列表"), true)
-                    .clicked()
-                {
+                ui.horizontal(|ui| {
+                    if !split
+                        && kit::tool_button(
+                            ui,
+                            &lucide::PANEL_LEFT,
+                            text(en, "Conversations", "会话列表"),
+                            true,
+                        )
+                        .clicked()
+                    {
+                        self.current.blur(ui.ctx());
+                        self.drawer_open = true;
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(self.current.title(en))
+                                .size(kit::TITLE_SIZE)
+                                .semibold(),
+                        )
+                        .truncate(),
+                    );
+                });
+                ui.add_space(4.);
+                ui.push_id(("chat", self.current.local_id), |ui| {
+                    self.current.contents(
+                        ui,
+                        api,
+                        self.models_request.is_some(),
+                        self.models_error.as_deref(),
+                    );
+                });
+                if let Some(draft) = self.current.review_task.take() {
                     self.current.blur(ui.ctx());
-                    self.history_open = true;
-                }
-                if kit::tool_button(
-                    ui,
-                    &lucide::CALENDAR_CLOCK,
-                    text(en, "Scheduled tasks", "定时任务"),
-                    true,
-                )
-                .clicked()
-                {
-                    self.current.blur(ui.ctx());
-                    self.tasks.open_list(api);
-                }
-                if kit::busy_tool_button(
-                    ui,
-                    &lucide::REFRESH_CW,
-                    text(en, "Refresh models", "刷新模型"),
-                    self.models_request.is_none(),
-                    self.models_request.is_some(),
-                )
-                .clicked()
-                {
-                    self.refresh_models(api);
+                    self.tasks.review(api, draft);
                 }
             });
-        });
-        ui.add_space(4.);
-        kit::divider(ui);
-        if self.history_open {
-            self.history(ui, api);
-        } else {
-            ui.push_id(("chat", self.current.local_id), |ui| {
-                self.current.contents(
-                    ui,
-                    api,
-                    self.models_request.is_some(),
-                    self.models_error.as_deref(),
-                );
-            });
-            if let Some(draft) = self.current.review_task.take() {
-                self.current.blur(ui.ctx());
-                self.tasks.review(api, draft);
-            }
-        }
+        ui.advance_cursor_after_rect(body);
     }
 
-    fn history(&mut self, ui: &mut egui::Ui, api: &mut Api) {
-        let mut switch = None;
-        let mut begin_delete = None;
-        let mut confirm_delete = None;
-        let mut cancel_delete = false;
+    fn sidebar(&mut self, ui: &mut egui::Ui, api: &mut Api, split: bool) {
         let en = api.english();
+        if !split
+            && kit::tool_button(
+                ui,
+                &lucide::ARROW_LEFT,
+                text(en, "Back to chat", "返回对话"),
+                true,
+            )
+            .clicked()
+        {
+            self.drawer_open = false;
+            self.delete_confirming = None;
+            self.current.focus_input = true;
+        }
+        let size = Vec2::new(ui.available_width(), 32.);
+        let room = self.current.empty() || self.recent.len() + 1 < MAX_CHATS;
+        let new = ui
+            .add_enabled_ui(room, |ui| {
+                kit::navigation_item(
+                    ui,
+                    size,
+                    &lucide::SQUARE_PEN,
+                    text(en, "New chat", "新建会话"),
+                    false,
+                    kit::NavLabel::Full,
+                )
+            })
+            .inner;
+        if new.clicked() {
+            self.tasks.blur(ui.ctx());
+            self.tasks.open = false;
+            self.new_chat(ui.ctx());
+        }
+        if kit::navigation_item(
+            ui,
+            size,
+            &lucide::CALENDAR_CLOCK,
+            text(en, "Scheduled tasks", "定时任务"),
+            self.tasks.open,
+            kit::NavLabel::Full,
+        )
+        .clicked()
+        {
+            self.drawer_open = false;
+            self.delete_confirming = None;
+            self.current.blur(ui.ctx());
+            self.tasks.open_list(api);
+        }
+        ui.add_space(10.);
+        ui.label(
+            RichText::new(text(en, "Threads", "会话"))
+                .size(kit::CAPTION_SIZE)
+                .color(ui.tokens().muted_foreground),
+        );
+        let mut switch = None;
+        let mut archive = None;
+        let mut delete = None;
         crate::scroll::PersistentVertical::new()
             .id_salt("chat-history")
+            .min_scrolled_height(0.)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.set_max_width(
                     (ui.available_width() - crate::scroll::SCROLLER_STRIP_WIDTH).max(0.),
                 );
-                for (index, chat) in std::iter::once(&mut self.current)
-                    .chain(&mut self.recent)
-                    .enumerate()
-                {
-                    ui.push_id(chat.local_id, |ui| {
-                        ui.horizontal(|ui| {
+                for archived in [false, true] {
+                    let chats = std::iter::once(&self.current)
+                        .chain(&self.recent)
+                        .enumerate()
+                        .filter(|(_, c)| c.archived == archived && !c.empty());
+                    if archived {
+                        let count = chats.clone().count();
+                        let label = format!("{}  {count}", text(en, "Archived", "已归档"));
+                        let icon = if self.archived_open {
+                            &lucide::CHEVRON_DOWN
+                        } else {
+                            &lucide::CHEVRON_RIGHT
+                        };
+                        ui.add_space(6.);
+                        if kit::navigation_item(
+                            ui,
+                            Vec2::new(ui.available_width(), 30.),
+                            icon,
+                            &label,
+                            false,
+                            kit::NavLabel::Full,
+                        )
+                        .clicked()
+                        {
+                            self.archived_open = !self.archived_open;
+                            self.delete_confirming = None;
+                        }
+                        if !self.archived_open {
+                            break;
+                        }
+                    }
+                    for (index, chat) in chats {
+                        ui.push_id(chat.local_id, |ui| {
+                            let title = chat.title(en);
                             let status = if chat.proposal.is_some() {
                                 Some(text(en, "Pending confirmation", "待确认"))
                             } else if chat.running() || chat.pending.is_some() {
                                 Some(text(en, "Working…", "处理中…"))
                             } else if chat.reset_required {
                                 Some(text(en, "Clear to continue", "请清空会话"))
-                            } else if !chat.input.is_empty() {
+                            } else if !chat.input.is_empty() || !chat.tray.empty() {
                                 Some(text(en, "Draft", "草稿"))
                             } else {
                                 None
                             };
-                            let mut title = chat.title(en);
-                            if let Some(status) = status {
-                                title = format!("{status}  {title}");
-                            }
+                            let title =
+                                status.map_or_else(|| title.clone(), |s| format!("{s}  {title}"));
                             if self.delete_confirming == Some(chat.local_id) {
-                                let delete = kit::Button::destructive(text(en, "Delete conversation", "删除会话"));
-                                let cancel = kit::Button::secondary(text(en, "Cancel", "取消"));
-                                let width = (ui.available_width() - delete.measured_width(ui)
-                                    - cancel.measured_width(ui) - 2. * ui.spacing().item_spacing.x).max(0.);
-                                ui.add_sized([width, kit::TOOL_SIZE], egui::Label::new(title).truncate());
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if kit::Button::destructive(text(
-                                            en,
-                                            "Delete conversation",
-                                            "删除会话",
-                                        ))
-                                        .enabled(chat.pending.is_none())
+                                ui.add(egui::Label::new(title).truncate());
+                                ui.horizontal_wrapped(|ui| {
+                                    if kit::Button::secondary(text(en, "Cancel", "取消"))
                                         .show(ui)
                                         .clicked()
-                                        {
-                                            confirm_delete = Some(chat.local_id);
-                                        }
-                                        if kit::Button::secondary(text(en, "Cancel", "取消"))
-                                            .show(ui)
-                                            .clicked()
-                                        {
-                                            cancel_delete = true;
-                                        }
-                                    },
+                                    {
+                                        self.delete_confirming = None;
+                                    }
+                                    if kit::Button::destructive(text(
+                                        en,
+                                        "Confirm deletion",
+                                        "确认删除",
+                                    ))
+                                    .enabled(chat.pending.is_none())
+                                    .show(ui)
+                                    .clicked()
+                                    {
+                                        delete = Some(index);
+                                    }
+                                });
+                                return;
+                            }
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 1.;
+                                let width =
+                                    (ui.available_width() - 2. * (kit::TOOL_SIZE + 1.)).max(0.);
+                                let selected = index == 0 && !self.tasks.open;
+                                let row = ui.add_sized(
+                                    [width, 30.],
+                                    egui::Button::selectable(selected, &title).truncate(),
                                 );
-                            } else {
-                                let width = (ui.available_width()
-                                    - kit::TOOL_SIZE
-                                    - ui.spacing().item_spacing.x)
-                                    .max(0.);
-                                if kit::navigation_item(
-                                    ui,
-                                    Vec2::new(width, 36.),
-                                    &lucide::MESSAGE_SQUARE_TEXT,
-                                    &title,
-                                    index == 0,
-                                    kit::NavLabel::Full,
-                                )
-                                .clicked()
-                                {
+                                kit::tooltip(ui, &row, &title);
+                                if row.clicked() {
                                     switch = Some(index);
                                 }
-                                let can_delete = !chat.empty()
-                                    && !chat.pending.as_ref().is_some_and(|p| {
-                                        matches!(
-                                            p.operation,
-                                            Operation::Reset | Operation::Confirm { .. }
-                                        )
-                                    });
+                                let (icon, name) = if archived {
+                                    (&lucide::ARCHIVE_RESTORE, text(en, "Unarchive", "取消归档"))
+                                } else {
+                                    (&lucide::ARCHIVE, text(en, "Archive", "归档"))
+                                };
+                                if kit::tool_button(ui, icon, name, true).clicked() {
+                                    archive = Some(index);
+                                }
+                                let name = if index == 0 {
+                                    text(en, "Delete current conversation", "删除当前会话")
+                                } else {
+                                    text(en, "Delete conversation", "删除会话")
+                                };
                                 if kit::tool_button(
                                     ui,
                                     &lucide::TRASH_2,
-                                    if index == 0 {
-                                        text(en, "Delete current conversation", "删除当前会话")
-                                    } else {
-                                        text(en, "Delete conversation", "删除会话")
-                                    },
-                                    can_delete,
+                                    name,
+                                    chat.pending.is_none(),
                                 )
                                 .clicked()
                                 {
-                                    begin_delete = Some(chat.local_id);
+                                    self.delete_confirming = Some(chat.local_id);
                                 }
-                            }
+                            });
                         });
-                    });
+                    }
                 }
             });
-        if cancel_delete {
+        if let Some(i) = delete {
+            let chat = if i == 0 {
+                &mut self.current
+            } else {
+                &mut self.recent[i - 1]
+            };
+            chat.reset(api);
             self.delete_confirming = None;
         }
-        if let Some(id) = begin_delete {
-            self.delete_confirming = Some(id);
-        }
-        if let Some(id) = confirm_delete {
-            if let Some(chat) = std::iter::once(&mut self.current)
-                .chain(&mut self.recent)
-                .find(|chat| chat.local_id == id)
-            {
-                chat.reset(api);
-            }
+        if let Some(i) = archive {
             self.delete_confirming = None;
-        }
-        match switch {
-            Some(0) => {
-                self.delete_confirming = None;
-                self.history_open = false;
-                self.current.focus_input = true;
+            if i == 0 {
+                self.current.archived = !self.current.archived;
+                if self.current.archived {
+                    if let Some(next) = self.recent.iter().position(|c| !c.archived) {
+                        self.switch_chat(ui.ctx(), next);
+                    } else if room {
+                        self.new_chat(ui.ctx());
+                    } else {
+                        self.archived_open = true;
+                    }
+                }
+            } else {
+                let chat = &mut self.recent[i - 1];
+                chat.archived = !chat.archived;
             }
-            Some(i) => {
-                self.delete_confirming = None;
+        }
+        if let Some(i) = switch {
+            self.tasks.blur(ui.ctx());
+            self.tasks.open = false;
+            self.delete_confirming = None;
+            self.drawer_open = false;
+            if i > 0 {
                 self.switch_chat(ui.ctx(), i - 1);
             }
-            None => (),
+            self.current.focus_input = true;
         }
     }
 }
@@ -1462,6 +1706,13 @@ impl Conversation {
         s.trim()
             .lines()
             .next()
+            .or_else(|| {
+                self.messages
+                    .first()
+                    .map_or(&self.tray.files, |m| &m.files)
+                    .first()
+                    .map(|f| f.name.as_str())
+            })
             .unwrap_or(text(en, "New conversation", "新会话"))
             .chars()
             .take(80)
@@ -1475,11 +1726,16 @@ impl Conversation {
         refreshing: bool,
         models_error: Option<&str>,
     ) {
-        // The input, both control rows and their outline stay together.
         let gap = ui.spacing().item_spacing.y;
-        let composer_height = INPUT_HEIGHT
-            + 2. * ROUTE_FIELD_HEIGHT
-            + 2. * (COMPOSER_PAD as f32 + COMPOSER_STROKE + gap);
+        let focused = self
+            .input_id
+            .is_some_and(|id| ui.memory(|m| m.has_focus(id)));
+        self.tray.receive(ui, focused);
+        let composer_height = self.tray.height(gap)
+            + INPUT_HEIGHT
+            + TOOLBAR_HEIGHT
+            + gap
+            + 2. * (COMPOSER_PAD as f32 + COMPOSER_STROKE);
         let body_height = ui.available_height() - composer_height - gap;
         if body_height < 24. {
             crate::scroll::PersistentVertical::new()
@@ -1508,117 +1764,60 @@ impl Conversation {
     }
 
     fn model_picker(&mut self, ui: &mut egui::Ui, en: bool) {
-        let mut index = self
+        let model = self.selected_model();
+        let efforts = model.map_or(&[][..], |m| m.efforts.as_slice());
+        if !efforts.is_empty() {
+            let choices = std::iter::once(text(en, "Default", "默认"))
+                .chain(efforts.iter().map(|v| effort_label(en, v)))
+                .collect::<Vec<_>>();
+            let current = efforts
+                .iter()
+                .position(|v| Some(v) == self.effort.as_ref())
+                .map_or(0, |i| i + 1);
+            let label = text(en, "Reasoning effort", "思考强度");
+            let response = route_trigger(ui, choices[current], ui.tokens().muted_foreground, true);
+            kit::tooltip(ui, &response, label);
+            if let Some(RouteChoice::Value(i)) =
+                route_menu(ui, &response, label, &choices, current, None)
+            {
+                self.effort = i.checked_sub(1).map(|i| efforts[i].clone());
+            }
+        }
+        let choices = self
             .models
             .iter()
-            .position(|model| model.id == self.selected)
-            .unwrap_or(self.models.len());
-        let missing = !self.selected.is_empty() && index == self.models.len();
-        let effort_width = (ui.available_width() * 0.38).clamp(88., 122.);
-        let width = (ui.available_width() - effort_width - ui.spacing().item_spacing.x).max(0.);
-        ui.spacing_mut().item_spacing.y = 4.;
-        ui.allocate_ui(Vec2::new(ui.available_width(), ROUTE_FIELD_HEIGHT), |ui| {
-            let labels = self
-                .models
-                .iter()
-                .map(|model| model.id.as_str())
-                .collect::<Vec<_>>();
-            let response = route_field(
-                ui,
-                text(en, "Public model", "公开模型"),
-                width,
-                Select::new("chatbox-model", &mut index, &labels)
-                    .placeholder(if missing {
-                        text(en, "Model unavailable", "所选模型不可用")
-                    } else {
-                        text(en, "Choose model", "选择模型")
-                    })
-                    .invalid(missing)
-                    .enabled(!labels.is_empty()),
-            );
-            if response.changed()
-                && let Some(model) = self.models.get(index)
-            {
-                self.select_model(model.id.clone());
-            }
-            if let Some(model) = self.selected_model() {
-                let detail = if let Some(window) = model.context_window {
-                    format!(
-                        "{}\n{}\n{}: {window}",
-                        model.name,
-                        model.id,
-                        text(en, "Context window", "上下文窗口")
-                    )
-                } else {
-                    format!("{}\n{}", model.name, model.id)
-                };
-                kit::tooltip(ui, &response, &detail);
-            } else if missing {
-                kit::tooltip(ui, &response, &self.selected);
-            }
-            let efforts = self
-                .selected_model()
-                .map_or(&[][..], |m| m.efforts.as_slice());
-            let labels = std::iter::once(text(en, "Default", "默认强度"))
-                .chain(efforts.iter().map(|level| effort_label(en, level)))
-                .collect::<Vec<_>>();
-            let mut index = efforts
-                .iter()
-                .position(|level| Some(level) == self.effort.as_ref())
-                .map_or(0, |i| i + 1);
-            let name = text(en, "Reasoning effort", "思考强度");
-            let response = route_field(
-                ui,
-                name,
-                effort_width,
-                Select::new("chatbox-effort", &mut index, &labels).enabled(!efforts.is_empty()),
-            );
-            kit::tooltip(ui, &response, name);
-            if response.changed() {
-                self.effort = index.checked_sub(1).and_then(|i| efforts.get(i)).cloned();
-            }
-        });
-    }
-
-    fn deployment_picker(&mut self, ui: &mut egui::Ui, en: bool, width: f32) {
-        let Some(model) = self.selected_model() else {
-            ui.allocate_space(Vec2::new(width, ROUTE_FIELD_HEIGHT));
-            return;
-        };
-        let labels = std::iter::once(text(en, "Auto (normal routing)", "自动（正常路由）"))
-            .chain(model.deployments.iter().map(|child| child.label.as_str()))
+            .map(|m| m.id.as_str())
             .collect::<Vec<_>>();
-        let mut index = self.deployment_id.as_ref().map_or(0, |pin| {
-            model
-                .deployments
-                .iter()
-                .position(|child| &child.id == pin)
-                .map_or(labels.len(), |i| i + 1)
-        });
-        let unavailable = index == labels.len();
-        let label = if self.deployment_id.is_some() {
-            text(en, "Pinned", "固定部署")
+        let current = choices
+            .iter()
+            .position(|&s| s == self.selected)
+            .unwrap_or(choices.len());
+        let value = if self.selected.is_empty() {
+            text(en, "Choose model", "选择模型")
         } else {
-            text(en, "Deployment", "部署")
+            &self.selected
         };
-        let response = route_field(
-            ui,
-            label,
-            width,
-            Select::new("chatbox-deployment", &mut index, &labels)
-                .placeholder(text(en, "Deployment unavailable", "所选部署不可用"))
-                .invalid(unavailable),
-        );
-        if let Some(pin) = &self.deployment_id {
-            let detail = labels.get(index).copied().unwrap_or(pin);
-            kit::tooltip(ui, &response, detail);
+        let label = text(en, "Public model", "公开模型");
+        let response = route_trigger(ui, value, ui.tokens().foreground, !choices.is_empty());
+        if let Some(model) = self.selected_model() {
+            let mut detail = format!("{}\n{}", model.name, model.id);
+            if let Some(window) = model.context_window {
+                detail.push_str(&format!(
+                    "\n{}: {window}",
+                    text(en, "Context window", "上下文窗口")
+                ));
+            }
+            kit::tooltip(ui, &response, &detail);
         } else {
-            kit::tooltip(ui, &response, label);
+            kit::tooltip(ui, &response, value);
         }
-        if response.changed() && index < labels.len() {
-            self.deployment_id = index
-                .checked_sub(1)
-                .map(|i| model.deployments[i].id.clone());
+        let route = self
+            .selected_model()
+            .map(|model| (model, self.deployment_id.as_deref(), en));
+        match route_menu(ui, &response, label, &choices, current, route) {
+            Some(RouteChoice::Value(i)) => self.select_model(self.models[i].id.clone()),
+            Some(RouteChoice::Deployment(pin)) => self.deployment_id = pin,
+            None => (),
         }
     }
 
@@ -1711,14 +1910,14 @@ impl Conversation {
             } else if !self.selected.is_empty() {
                 text(
                     en,
-                    "Model unavailable. Select another model or refresh.",
-                    "所选模型不可用，请改选其他模型或刷新。",
+                    "Model unavailable. Select another model.",
+                    "所选模型不可用，请改选其他模型。",
                 )
             } else {
                 text(
                     en,
-                    "No chat models available. Configure a route, then refresh.",
-                    "没有可用对话模型，请配置线路后刷新。",
+                    "No chat models available. Configure a route first.",
+                    "没有可用对话模型，请先配置线路。",
                 )
             };
             kit::hint(ui, reason);
@@ -1729,13 +1928,51 @@ impl Conversation {
         {
             self.starters(ui, en, height);
         }
+        if self.compactions > 0 {
+            kit::hint(
+                ui,
+                &format!(
+                    "{} · {}",
+                    text(en, "Context condensed", "早期上下文已压缩"),
+                    self.compactions
+                ),
+            );
+        }
+        let mut restore_message = None;
         for (i, message) in self.messages.iter().enumerate() {
-            message.show(ui, en);
+            ui.push_id(i, |ui| message.show(ui, en));
+            if message.rejected {
+                kit::hint(ui, text(en, "Message not sent", "消息未发送"));
+                let edit = kit::Button::secondary(text(en, "Restore message", "恢复消息"))
+                    .enabled(self.input.is_empty() && self.tray.empty() && self.pending.is_none())
+                    .show(ui);
+                if !self.input.is_empty() {
+                    kit::tooltip(
+                        ui,
+                        &edit,
+                        text(
+                            en,
+                            "Send or clear the current draft first",
+                            "请先发送或清空当前草稿",
+                        ),
+                    );
+                }
+                if edit.clicked() {
+                    restore_message = Some(i);
+                }
+            }
             if let Some(draft) = &message.task {
                 if ui.push_id(i, |ui| draft.show(ui, en)).inner {
                     self.review_task = Some(draft.clone());
                 }
             }
+        }
+        if let Some(index) = restore_message {
+            let message = self.messages.remove(index);
+            self.tray.files = message.files;
+            self.input = message.text;
+            self.clear_editor(ui.ctx());
+            self.focus_input = true;
         }
         if self.pending.is_some() || self.running() {
             ui.add_space(8.);
@@ -1759,24 +1996,52 @@ impl Conversation {
                 };
                 kit::hint(ui, label);
             });
-            for (name, state) in &self.activities {
-                let activity = match (name.as_str(), state.as_str()) {
-                    ("get_app_status", "complete") => {
-                        text(en, "Checked gateway status", "已查看网关状态")
-                    }
-                    ("list_chat_models", "complete") => {
-                        text(en, "Checked available models", "已查看可用模型")
-                    }
-                    ("list_routes", "complete") => text(en, "Checked routes", "已查看线路"),
-                    ("draft_scheduled_task", "complete") => {
-                        text(en, "Drafted a scheduled task", "已起草定时任务")
-                    }
-                    ("propose_route_toggle", "complete") => {
-                        text(en, "Prepared a route change", "已拟定线路更改")
-                    }
+            for activity in &self.activities {
+                let (done, doing) = match activity.name.as_str() {
+                    "get_app_status" => (
+                        text(en, "Checked gateway status", "已查看网关状态"),
+                        text(en, "Checking gateway status", "正在查看网关状态"),
+                    ),
+                    "list_chat_models" => (
+                        text(en, "Checked available models", "已查看可用模型"),
+                        text(en, "Checking available models", "正在查看可用模型"),
+                    ),
+                    "list_routes" => (
+                        text(en, "Checked routes", "已查看线路"),
+                        text(en, "Checking routes", "正在查看线路"),
+                    ),
+                    "read_logs" => (
+                        text(en, "Read recent logs", "已查看日志"),
+                        text(en, "Reading recent logs", "正在查看日志"),
+                    ),
+                    "list_scheduled_tasks" => (
+                        text(en, "Checked scheduled tasks", "已查看定时任务"),
+                        text(en, "Checking scheduled tasks", "正在查看定时任务"),
+                    ),
+                    "draft_scheduled_task" => (
+                        text(en, "Drafted a scheduled task", "已起草定时任务"),
+                        text(en, "Drafting a scheduled task", "正在起草定时任务"),
+                    ),
+                    "propose_route_toggle" => (
+                        text(en, "Prepared a route change", "已拟定线路更改"),
+                        text(en, "Preparing a route change", "正在拟定线路更改"),
+                    ),
                     _ => continue,
                 };
-                kit::hint(ui, activity);
+                let label = if activity.state == "running" {
+                    doing
+                } else {
+                    done
+                };
+                let line = match activity
+                    .detail
+                    .as_deref()
+                    .filter(|detail| !detail.is_empty())
+                {
+                    Some(detail) => format!("{label} · {detail}"),
+                    None => label.to_owned(),
+                };
+                kit::hint(ui, &line);
             }
         } else if self
             .turn
@@ -1850,46 +2115,71 @@ impl Conversation {
         let mut well = egui::Frame::NONE
             .fill(tokens.background)
             .stroke(egui::Stroke::new(COMPOSER_STROKE, tokens.input))
-            .corner_radius(kit::radius(ui.ctx(), Rung::Md))
+            .corner_radius(14.)
             .inner_margin(COMPOSER_PAD)
             .begin(ui);
+        self.tray.show(&mut well.content_ui, en);
         let focused = self.editor(&mut well.content_ui, api);
         if focused {
             well.frame.stroke.color = tokens.ring;
         }
-        well.content_ui.horizontal(|ui| self.model_picker(ui, en));
         well.content_ui.horizontal(|ui| {
-            let cancelling = self.can_cancel() || self.start_pending();
-            let action = if cancelling {
-                kit::Button::secondary(text(en, "Cancel", "取消")).icon(&lucide::SQUARE)
-            } else {
-                kit::Button::primary(text(en, "Send", "发送")).icon(&lucide::ARROW_UP)
-            };
-            let width =
-                (ui.available_width() - ui.spacing().item_spacing.x - action.measured_width(ui))
-                    .max(0.);
-            self.deployment_picker(ui, en, width);
-            if cancelling {
-                let enabled = self.pending.is_none()
-                    || self.start_pending() && !self.cancel_after_start && !self.reset_after_start;
-                if action.enabled(enabled).show(ui).clicked() {
-                    self.cancel(api);
-                }
-            } else {
-                let send = action.enabled(self.can_send()).show(ui);
+            ui.spacing_mut().item_spacing.x = 3.;
+            self.tray.pick(ui, en);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let cancelling = self.can_cancel() || self.start_pending();
+                let (label, icon, enabled) = if cancelling {
+                    (
+                        text(en, "Cancel", "取消"),
+                        &lucide::SQUARE,
+                        self.pending.is_none()
+                            || self.start_pending()
+                                && !self.cancel_after_start
+                                && !self.reset_after_start,
+                    )
+                } else {
+                    (text(en, "Send", "发送"), &lucide::ARROW_UP, self.can_send())
+                };
+                let action = ui.add_enabled(
+                    enabled,
+                    egui::Button::new("")
+                        .min_size(Vec2::splat(TOOLBAR_HEIGHT))
+                        .corner_radius(TOOLBAR_HEIGHT / 2.)
+                        .fill(tokens.primary)
+                        .stroke(egui::Stroke::NONE),
+                );
+                action
+                    .ctx
+                    .accesskit_node_builder(action.id, |n| n.set_label(label));
+                paint_icon(
+                    ui.painter(),
+                    egui::Rect::from_center_size(action.rect.center(), Vec2::splat(17.)),
+                    icon,
+                    tokens.primary_foreground,
+                    1.8,
+                );
                 kit::tooltip(
                     ui,
-                    &send,
-                    text(
-                        en,
-                        "Enter to send, Shift+Enter for a new line",
-                        "Enter 发送，Shift+Enter 换行",
-                    ),
+                    &action,
+                    if cancelling {
+                        label
+                    } else {
+                        text(
+                            en,
+                            "Enter to send, Shift+Enter for a new line",
+                            "Enter 发送，Shift+Enter 换行",
+                        )
+                    },
                 );
-                if send.clicked() {
-                    self.send(api);
+                if action.clicked() {
+                    if cancelling {
+                        self.cancel(api)
+                    } else {
+                        self.send(api)
+                    }
                 }
-            }
+                self.model_picker(ui, en);
+            });
         });
         well.end(ui);
     }
@@ -1977,7 +2267,7 @@ fn plain_enter(event: &egui::Event) -> bool {
 mod tests {
     use super::*;
 
-    fn fixture() -> (Chatbox, Api) {
+    pub(super) fn fixture() -> (Chatbox, Api) {
         let ctx = egui::Context::default();
         crate::install_style(&ctx);
         let mut api = Api::new(ctx, "http://ui-fixture.invalid".into(), None, None);
@@ -1994,7 +2284,7 @@ mod tests {
                     efforts: vec!["low".into(), "high".into()],
                     deployments: vec![Deployment {
                         id: "aabb1122".into(),
-                        label: "aabb1122 · Fixture".into(),
+                        label: "Provider / Fixture".into(),
                     }],
                 }]
                 .into(),
@@ -2033,7 +2323,11 @@ mod tests {
         }
     }
 
-    fn chat_frame(chat: &mut Chatbox, api: &mut Api, events: Vec<egui::Event>) -> egui::FullOutput {
+    pub(super) fn chat_frame(
+        chat: &mut Chatbox,
+        api: &mut Api,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
         let canvas = egui::Rect::from_min_max(egui::pos2(168., 70.), egui::pos2(990., 700.));
         chat_at(chat, api, canvas, events)
     }
@@ -2067,7 +2361,7 @@ mod tests {
         control_rect(output, matches).center()
     }
 
-    fn control_rect(
+    pub(super) fn control_rect(
         output: &egui::FullOutput,
         matches: impl Fn(&egui::accesskit::Node) -> bool,
     ) -> egui::Rect {
@@ -2089,7 +2383,7 @@ mod tests {
         )
     }
 
-    fn click_at(pos: egui::Pos2) -> Vec<egui::Event> {
+    pub(super) fn click_at(pos: egui::Pos2) -> Vec<egui::Event> {
         let mut events = vec![egui::Event::PointerMoved(pos)];
         events.extend([true, false].map(|pressed| egui::Event::PointerButton {
             pos,
@@ -2117,7 +2411,7 @@ mod tests {
 
     fn check_window_transition(en: bool, size: Vec2) {
         let (chat, mut api) = fixture();
-        api.snapshot = json!({"revision":1, "language":text(en, "en", "zh-Hans"), "service":{"state":"running","route_count":2},
+        api.snapshot = json!({"revision":1, "language":text(en, "en", "zh-Hans"), "service":{"state":"running"},
             "drafts":{"providers_models":{"dirty":true}},"domains":{"providers_models":{"providers":[]}}}).into();
         let ctx = api.context().clone();
         ctx.enable_accesskit();
@@ -2136,17 +2430,7 @@ mod tests {
                 |ui| app.app(ui),
             )
         };
-        let review = text(en, "Review changes", "检查待处理更改");
         let input = text(en, "Message to assistant", "发送给助手的消息");
-        let has_footer = |out: &egui::FullOutput| {
-            out.platform_output
-                .accesskit_update
-                .as_ref()
-                .unwrap()
-                .nodes
-                .iter()
-                .any(|(_, n)| n.label() == Some(review))
-        };
         let assistant = text(en, "Assistant", "助手");
         let logs = text(en, "Tasks and logs", "任务与日志");
         let nav_rect = |out: &egui::FullOutput, name: &str| {
@@ -2155,7 +2439,7 @@ mod tests {
             })
         };
         let out = frame(&mut app, size.x, vec![]);
-        assert!(has_footer(&out));
+        assert!(app.nav == crate::Nav::Providers);
         let entry = nav_rect(&out, assistant);
         let activity = nav_rect(&out, logs);
         if size.x < 760. {
@@ -2168,7 +2452,6 @@ mod tests {
         frame(&mut app, size.x, click_at(entry.center()));
         let out = frame(&mut app, size.x, vec![]);
         assert!(app.nav == crate::Nav::Assistant && app.page == crate::Page::Assistant);
-        assert!(!has_footer(&out));
         let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
         let buttons = nodes
             .iter()
@@ -2214,7 +2497,7 @@ mod tests {
             entry.right() + 10.
         };
         assert!(
-            editor.left() >= rail && editor.width() > (size.x - rail).min(800.) - 100.,
+            editor.left() >= rail && editor.width() > (size.x - rail).min(800.) * 0.6,
             "{editor:?}"
         );
         app.chatbox.current.input = "draft".into();
@@ -2223,7 +2506,7 @@ mod tests {
         let providers = nav_rect(&out, crate::Nav::Providers.title(en));
         frame(&mut app, size.x, click_at(providers.center()));
         let out = frame(&mut app, size.x, vec![]);
-        assert!(app.nav == crate::Nav::Providers && has_footer(&out));
+        assert!(app.nav == crate::Nav::Providers);
         assert!(
             !out.platform_output
                 .accesskit_update
@@ -2237,7 +2520,7 @@ mod tests {
         for width in [1280., size.x] {
             let out = frame(&mut app, width, vec![]);
             let editor = control_rect(&out, |n| n.label() == Some(input));
-            assert!(!has_footer(&out) && app.chatbox.current.input == "draft");
+            assert_eq!(app.chatbox.current.input, "draft");
             assert!(editor.right() <= width && editor.bottom() <= size.y);
             if width >= 1280. {
                 assert!(editor.width() > 700. && editor.left() < width / 2.);
@@ -2249,7 +2532,7 @@ mod tests {
         assert!(app.api.busy && !app.chatbox.active);
     }
 
-    fn click_label(chat: &mut Chatbox, api: &mut Api, label: &str) {
+    pub(super) fn click_label(chat: &mut Chatbox, api: &mut Api, label: &str) {
         let out = chat_frame(chat, api, vec![]);
         let point = control_center(&out, |n| n.label() == Some(label) && !n.is_disabled());
         chat_frame(chat, api, click_at(point));
@@ -2304,7 +2587,18 @@ mod tests {
         assert_ne!(new, old);
         api.insert_test_reply(new, Ok(json!({"ok":true,"models":[]})));
         chat.poll(&mut api, true);
-        click_label(&mut chat, &mut api, "Refresh models");
+        let frame = chat_frame(&mut chat, &mut api, vec![]);
+        assert!(
+            !frame
+                .platform_output
+                .accesskit_update
+                .unwrap()
+                .nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Refresh models"))
+        );
+        chat.poll(&mut api, false);
+        chat.poll(&mut api, true);
         assert_eq!(chat.models_request.as_ref().unwrap().id, new + 1);
     }
 
@@ -2379,8 +2673,6 @@ mod tests {
                 && chat.current.proposal.is_none()
                 && chat.recent[0].proposal.is_some()
         );
-        click_label(&mut chat, &mut api, "Conversations");
-        assert!(chat.history_open);
         let out = chat_frame(&mut chat, &mut api, vec![]);
         let entry = control_center(&out, |n| {
             n.label()
@@ -2388,18 +2680,19 @@ mod tests {
         });
         chat_frame(&mut chat, &mut api, click_at(entry));
         chat_frame(&mut chat, &mut api, vec![]);
-        assert!(!chat.history_open && !chat.current.can_send());
+        assert!(!chat.current.can_send());
         assert_eq!(chat.current.input_id, Some(first_input));
         assert!(chat.current.input == "first draft" && chat.recent[0].input == "second draft");
         assert!(chat.current.effort.as_deref() == Some("high") && chat.recent[0].effort.is_none());
         assert!(chat.current.deployment_id.is_some() && chat.recent[0].deployment_id.is_none());
-        click_label(&mut chat, &mut api, "Conversations");
-        let out = chat_frame(&mut chat, &mut api, vec![]);
-        let delete = control_center(&out, |node| node.label() == Some("Delete current conversation"));
-        chat_frame(&mut chat, &mut api, click_at(delete));
-        chat_frame(&mut chat, &mut api, vec![]);
+        click_label(&mut chat, &mut api, "Delete current conversation");
+        assert_eq!(chat.delete_confirming, Some(chat.current.local_id));
         assert!(chat.current.pending.is_none());
-        click_label(&mut chat, &mut api, "Delete conversation");
+        click_label(&mut chat, &mut api, "Cancel");
+        assert!(chat.delete_confirming.is_none() && chat.current.pending.is_none());
+        assert!(chat.current.proposal.is_some() && chat.current.input == "first draft");
+        click_label(&mut chat, &mut api, "Delete current conversation");
+        click_label(&mut chat, &mut api, "Confirm deletion");
         let id = chat.current.pending.as_ref().unwrap().request.id;
         assert!(
             api.recorded_test_request(id)
@@ -2420,6 +2713,104 @@ mod tests {
         assert!(chat.current.empty() && chat.recent.is_empty());
     }
 
+    #[test]
+    fn hover_changes_only_route_background() {
+        let (mut chat, mut api) = fixture();
+        api.context().enable_accesskit();
+        let frame = chat_frame(&mut chat, &mut api, vec![]);
+        let positions = |f: &egui::FullOutput| {
+            f.shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t)
+                        if matches!(t.galley.text(), "Exact-Model[1m]" | "Default") =>
+                    {
+                        Some(t.pos)
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected = positions(&frame);
+        assert_eq!(expected.len(), 2);
+        for label in ["Public model", "Reasoning effort", "Message to assistant"] {
+            let pos = control_center(&frame, |n| n.label() == Some(label));
+            let hovered = chat_frame(&mut chat, &mut api, vec![egui::Event::PointerMoved(pos)]);
+            assert_eq!(positions(&hovered), expected);
+        }
+    }
+    #[test]
+    fn selecting_model_presents_new_value_without_stale_menu() {
+        let (mut chat, mut api) = fixture();
+        api.context().enable_accesskit();
+        let mut models = chat.current.models.to_vec();
+        let mut other = models[0].clone();
+        other.id = "Different".into();
+        other.efforts.clear();
+        models.push(other);
+        chat.current.models = models.into();
+        chat.current.input = "draft".into();
+        chat_frame(&mut chat, &mut api, vec![]);
+        click_label(&mut chat, &mut api, "Public model");
+        let out = chat_frame(&mut chat, &mut api, vec![]);
+        let row = control_center(&out, |n| n.label() == Some("Different"));
+        let first = chat_frame(&mut chat, &mut api, click_at(row));
+        let next = chat_frame(&mut chat, &mut api, vec![]);
+        let rect = |out: &egui::FullOutput| {
+            control_rect(out, |n| {
+                n.label() == Some("Public model") && n.value() == Some("Different")
+            })
+        };
+        assert_eq!(rect(&first), rect(&next));
+        assert!(!egui::Popup::is_any_open(api.context()));
+        assert!(chat.current.input == "draft" && chat.current.pending.is_none());
+    }
+
+    #[test]
+    fn sidebar_archives_and_restores_drafts_inline() {
+        let (mut chat, mut api) = fixture();
+        api.context().enable_accesskit();
+        chat.current.input = "draft".into();
+        chat_frame(&mut chat, &mut api, vec![]);
+        click_label(&mut chat, &mut api, "Archive");
+        assert!(chat.current.empty() && chat.recent[0].archived && !chat.archived_open);
+        click_label(&mut chat, &mut api, "Archived  1");
+        click_label(&mut chat, &mut api, "Unarchive");
+        assert!(!chat.recent[0].archived);
+        click_label(&mut chat, &mut api, "Draft  draft");
+        assert!(chat.current.input == "draft" && chat.recent.is_empty());
+    }
+
+    #[test]
+    fn files_follow_drafts_and_restore_after_rejection() {
+        let (mut chat, mut api) = fixture();
+        api.context().enable_accesskit();
+        let file = egui::DroppedFile {
+            name: "note.md".into(),
+            bytes: Some(Arc::from(&b"# Heading"[..])),
+            ..Default::default()
+        };
+        chat.current.tray.files = files::read(api.context(), vec![file], 0, 0).unwrap();
+        assert!(chat.current.can_send());
+        chat.new_chat(api.context());
+        assert!(chat.current.tray.empty());
+        chat.switch_chat(api.context(), 0);
+        let output = chat_frame(&mut chat, &mut api, vec![]);
+        let remove = control_rect(&output, |n| n.label() == Some("Remove attachment"));
+        assert!(remove.bottom() < control_rect(&output, |n| n.label() == Some("Send")).top());
+        chat.current.send(&mut api);
+        let id = chat.current.pending.as_ref().unwrap().request.id;
+        assert_eq!(
+            api.recorded_test_request(id).unwrap().1["attachments"][0]["name"],
+            "note.md"
+        );
+        api.insert_test_reply(id, Ok(json!({"ok":false,"error":{"code":"invalid_model"}})));
+        chat.poll(&mut api, false);
+        assert_eq!(chat.current.tray.files.len(), 1);
+        chat_frame(&mut chat, &mut api, vec![]);
+        click_label(&mut chat, &mut api, "Remove attachment");
+        assert!(chat.current.empty());
+    }
     #[test]
     fn rendered_effort_is_optional_and_scoped_to_the_model() {
         let (mut chat, mut api) = fixture();
@@ -2450,85 +2841,38 @@ mod tests {
     }
 
     #[test]
-    fn handwritten_task_can_preview_before_it_is_named() {
+    fn new_task_opens_an_empty_prompt() {
         let (mut chat, mut api) = fixture();
         api.context().enable_accesskit();
         chat.tasks.open_list(&mut api);
-        let list = chat.tasks.request_id().unwrap();
-        api.insert_test_reply(list, Ok(json!({"ok":true,"tasks":[]})));
+        let id = chat.tasks.request_id().unwrap();
+        api.insert_test_reply(id, Ok(json!({"ok":true,"tasks":[]})));
         chat.poll(&mut api, false);
-
-        click_label(&mut chat, &mut api, "Write script");
-        let out = chat_frame(&mut chat, &mut api, vec![]);
-        let button_enabled = |out: &egui::FullOutput, label: &str| {
-            let node = out
+        click_label(&mut chat, &mut api, "New task");
+        let frame = chat_frame(&mut chat, &mut api, vec![]);
+        assert!(
+            frame
                 .platform_output
                 .accesskit_update
-                .as_ref()
                 .unwrap()
                 .nodes
                 .iter()
-                .map(|(_, node)| node)
-                .find(|node| node.label() == Some(label))
-                .expect("task editor button is present");
-            !node.is_disabled()
-        };
-        assert!(button_enabled(&out, "Run preview"));
-        assert!(!button_enabled(&out, "Save paused"));
-        assert!(!button_enabled(&out, "Save and enable"));
-        click_label(&mut chat, &mut api, "Run preview");
-        let preview = chat.tasks.request_id().unwrap();
-        let draft = json!({"title":"","interval_minutes":60,"script":"gateway_state"});
-        assert!(
-            api.recorded_test_request(preview)
-                == Some((
-                    "/host/chat/tasks",
-                    &json!({"action":"preview","draft":draft})
-                ))
+                .any(|(_, n)| n.label() == Some("Save and enable") && n.is_disabled())
         );
-
-        let out = chat_frame(&mut chat, &mut api, vec![]);
-        let title = control_center(&out, |node| node.role() == egui::accesskit::Role::TextInput);
-        chat_frame(&mut chat, &mut api, click_at(title));
-        chat_frame(
-            &mut chat,
-            &mut api,
-            vec![egui::Event::Text("Local check".into())],
-        );
-        assert_eq!(chat.tasks.request_id(), Some(preview));
-        api.insert_test_reply(preview, Ok(json!({"ok":true,"result":"running"})));
-        chat.poll(&mut api, false);
-        assert!(chat.tasks.request_id().is_none());
-        let out = chat_frame(&mut chat, &mut api, vec![]);
-        assert!(button_enabled(&out, "Save and enable"));
-        chat_frame(&mut chat, &mut api, click_at(title));
-        chat_frame(&mut chat, &mut api, vec![egui::Event::Text(" A".into())]);
-        let out = chat_frame(&mut chat, &mut api, vec![]);
-        assert!(button_enabled(&out, "Save and enable"));
-        let script = control_center(&out, |node| {
-            node.role() == egui::accesskit::Role::MultilineTextInput
-        });
-        chat_frame(&mut chat, &mut api, click_at(script));
-        chat_frame(&mut chat, &mut api, vec![egui::Event::Text(" ".into())]);
-        let out = chat_frame(&mut chat, &mut api, vec![]);
-        assert!(!button_enabled(&out, "Save and enable"));
-        assert!(button_enabled(&out, "Save paused"));
-        assert!(chat.tasks.request_id().is_none());
     }
-
     #[test]
-    fn task_editor_needs_a_fresh_preview_and_an_explicit_save() {
+    fn task_editor_preview_is_optional_and_save_is_explicit() {
         let (mut chat, mut api) = fixture();
         api.context().enable_accesskit();
         start(&mut chat, &mut api);
-        let draft = json!({"title":"Local check","interval_minutes":60,"script":"model_count"});
+        let draft = json!({"title":"Local check","interval_minutes":60,"model":"Exact-Model[1m]","prompt":"Report the model count"});
         finish(
             &mut chat,
             &mut api,
             json!({"ok":true,"state":"complete","task_draft":draft}),
         );
         chat_frame(&mut chat, &mut api, vec![]);
-        click_label(&mut chat, &mut api, "Review script");
+        click_label(&mut chat, &mut api, "Review prompt");
         assert!(chat.tasks.open && chat.tasks.request_id().is_none());
         let disabled = |out: &egui::FullOutput| {
             out.platform_output
@@ -2539,7 +2883,7 @@ mod tests {
                 .iter()
                 .any(|(_, n)| n.label() == Some("Save and enable") && n.is_disabled())
         };
-        assert!(disabled(&chat_frame(&mut chat, &mut api, vec![])));
+        assert!(!disabled(&chat_frame(&mut chat, &mut api, vec![])));
         click_label(&mut chat, &mut api, "Run preview");
         let id = chat.tasks.request_id().unwrap();
         assert!(
@@ -2558,7 +2902,7 @@ mod tests {
         assert!(chat.tasks.request_id().is_none());
         api.insert_test_reply(id, Ok(json!({"ok":true,"result":"2"})));
         chat.poll(&mut api, false);
-        assert!(disabled(&chat_frame(&mut chat, &mut api, vec![])));
+        assert!(!disabled(&chat_frame(&mut chat, &mut api, vec![])));
         click_label(&mut chat, &mut api, "Run preview");
         let preview = chat.tasks.request_id().unwrap();
         let edited = api.recorded_test_request(preview).unwrap().1["draft"].clone();
@@ -2673,13 +3017,11 @@ mod tests {
         api.context().enable_accesskit();
         chat_frame(&mut chat, &mut api, vec![]);
         let frame = chat_frame(&mut chat, &mut api, vec![]);
-        let picker = control_center(&frame, |node| {
-            node.role() == egui::accesskit::Role::ComboBox
-                && node.value() == Some("Auto (normal routing)")
-        });
+        let picker = control_center(&frame, |node| node.label() == Some("Public model"));
         chat_frame(&mut chat, &mut api, click_at(picker));
+        click_label(&mut chat, &mut api, "Deployment  Auto");
         let frame = chat_frame(&mut chat, &mut api, vec![]);
-        let child = control_center(&frame, |node| node.label() == Some("aabb1122 · Fixture"));
+        let child = control_center(&frame, |node| node.label() == Some("Provider / Fixture"));
         chat_frame(&mut chat, &mut api, click_at(child));
         assert_eq!(chat.current.deployment_id.as_deref(), Some("aabb1122"));
 
@@ -3016,6 +3358,145 @@ mod tests {
     }
 
     #[test]
+    fn expired_or_newer_revision_proposals_cannot_be_confirmed() {
+        let (mut chat, mut api) = fixture();
+        start(&mut chat, &mut api);
+        finish(
+            &mut chat,
+            &mut api,
+            json!({"ok":true,"state":"complete","reply":"Review.","proposal":{
+                "revision":1,"remaining_ms":1,"token":"expired","summary":"Change route",
+                "public_model":"Exact-Model[1m]","enabled":true
+            }}),
+        );
+        if let Some(proposal) = &mut chat.current.proposal {
+            proposal.expires = Instant::now() - Duration::from_secs(1);
+        }
+        chat.current.poll(&mut api);
+        assert!(chat.current.proposal.is_none());
+        assert!(
+            chat.current
+                .error
+                .as_deref()
+                .is_some_and(|message| message.contains("expired"))
+        );
+
+        chat.current.error = None;
+        chat.current.proposal = Some(Proposal {
+            token: "old".into(),
+            summary: "Old change".into(),
+            public_model: "Exact-Model[1m]".into(),
+            enabled: true,
+            expires: Instant::now() + Duration::from_secs(30),
+            revision: 1,
+        });
+        Arc::make_mut(&mut api.snapshot)["revision"] = json!(2);
+        chat.current.confirm(&mut api, true);
+        assert!(chat.current.proposal.is_none() && chat.current.pending.is_none());
+        assert!(chat.current.error.is_some());
+    }
+
+    #[test]
+    fn rejected_start_keeps_new_composer_draft_separate_and_editable() {
+        let (mut chat, mut api) = fixture();
+        api.context().enable_accesskit();
+        chat.current.input = "the rejected question".into();
+        chat.current.send(&mut api);
+        let id = chat.current.pending.as_ref().unwrap().request.id;
+        chat.current.input = "a newer draft".into();
+        api.insert_test_reply(id, Ok(json!({"ok":false,"error":{
+            "code":"invalid_message","message":"A message must contain 1–8,000 characters.","retryable":false
+        }})));
+        chat.poll(&mut api, false);
+        assert_eq!(chat.current.input, "a newer draft");
+        assert_eq!(chat.current.messages.len(), 1);
+        assert!(chat.current.messages[0].rejected && chat.current.error.is_some());
+        let out = chat_frame(&mut chat, &mut api, vec![]);
+        assert!(
+            out.platform_output
+                .accesskit_update
+                .unwrap()
+                .nodes
+                .iter()
+                .any(|(_, node)| { node.label() == Some("Restore message") && node.is_disabled() })
+        );
+        chat.current.input.clear();
+        click_label(&mut chat, &mut api, "Restore message");
+        assert_eq!(chat.current.input, "the rejected question");
+        assert!(chat.current.messages.is_empty());
+        assert!(chat.current.error.is_some());
+    }
+
+    #[test]
+    fn rejected_start_restores_only_the_pending_message_and_keeps_history() {
+        for code in [
+            "gateway_unavailable",
+            "invalid_message",
+            "invalid_model",
+            "invalid_request",
+            "message_too_large",
+        ] {
+            let (mut chat, mut api) = fixture();
+            start(&mut chat, &mut api);
+            finish(
+                &mut chat,
+                &mut api,
+                json!({"ok":true,"state":"complete","reply":"previous reply"}),
+            );
+            chat.current.input = "rejected message".into();
+            chat.current.send(&mut api);
+            let id = chat.current.pending.as_ref().unwrap().request.id;
+            api.insert_test_reply(
+                id,
+                Ok(json!({"ok":false,"error":{"code":code,"message":"rejected"}})),
+            );
+            chat.poll(&mut api, false);
+            assert_eq!(chat.current.input, "rejected message");
+            assert_eq!(chat.current.messages.len(), 2);
+            assert_eq!(chat.current.messages[1].text, "previous reply");
+            assert_eq!(chat.current.conversation.as_deref(), Some("conversation-a"));
+            assert!(chat.current.can_send());
+            if code == "invalid_model" {
+                assert!(chat.models_request.is_some());
+            }
+        }
+    }
+
+    #[test]
+    fn uncertain_confirmation_refreshes_the_picker_and_keeps_the_exact_pin() {
+        let (mut chat, mut api) = fixture();
+        start(&mut chat, &mut api);
+        finish(
+            &mut chat,
+            &mut api,
+            json!({"ok":true,"state":"complete","proposal":{
+                "revision":1,"remaining_ms":300000,"token":"opaque","summary":"Change route",
+                "public_model":"Exact-Model[1m]","enabled":false
+            }}),
+        );
+        chat.current.deployment_id = Some("aabb1122".into());
+        chat.current.confirm(&mut api, true);
+        let id = chat.current.pending.as_ref().unwrap().request.id;
+        api.insert_test_reply(id, Err("connection lost".into()));
+        chat.poll(&mut api, false);
+        let models = chat.models_request.as_ref().unwrap().id;
+        assert_eq!(
+            api.recorded_test_request(models),
+            Some(("/host/chat/models", &json!({})))
+        );
+        api.insert_test_reply(
+            models,
+            Ok(json!({"ok":true,"models":[{
+                "id":"Exact-Model[1m]","name":"Model","deployments":[],"supported_efforts":[]
+            }]})),
+        );
+        chat.poll(&mut api, false);
+        assert_eq!(chat.current.deployment_id.as_deref(), Some("aabb1122"));
+        assert!(!chat.current.selected_available());
+        assert!(chat.current.error.is_some());
+    }
+
+    #[test]
     fn denied_and_applied_results_require_explicit_boolean() {
         for (approve, reply, applied) in [
             (false, json!({"ok":true,"applied":false}), Some(false)),
@@ -3094,10 +3575,13 @@ mod tests {
                 chat_at(&mut chat, &mut api, rect, vec![]);
                 let frame = chat_at(&mut chat, &mut api, rect, vec![]);
                 let panel = rect;
-                let new_chat = control_rect(&frame, |n| {
-                    n.label() == Some(text(en, "New chat", "新建会话"))
-                });
-                assert!(panel.contains_rect(new_chat), "{panel:?}: {new_chat:?}");
+                let nav = if width >= 640. {
+                    text(en, "New chat", "新建会话")
+                } else {
+                    text(en, "Conversations", "会话列表")
+                };
+                let entry = control_rect(&frame, |n| n.label() == Some(nav));
+                assert!(panel.contains_rect(entry));
                 assert!(chat.current.input_id.is_some());
                 if height < 200. {
                     continue;
@@ -3108,17 +3592,16 @@ mod tests {
                     })
                 };
                 let model = combo(&chat.current.selected);
-                let deployment = combo(&label);
-                assert!(
-                    panel.contains_rect(model) && panel.contains_rect(deployment),
-                    "{panel:?}: {model:?} {deployment:?}"
-                );
-                let effort = combo(text(en, "Default", "默认强度"));
+                assert!(panel.contains_rect(model));
+                let effort = combo(text(en, "Default", "默认"));
                 let editor = control_rect(&frame, |n| {
                     n.label() == Some(text(en, "Message to assistant", "发送给助手的消息"))
                 });
-                assert!(model.top() >= editor.bottom() && effort.left() >= model.right());
-                assert!(deployment.top() >= model.bottom() && panel.contains_rect(effort));
+                assert!(
+                    model.top() >= editor.bottom() && effort.left() >= model.right(),
+                    "{editor:?} {model:?} {effort:?}"
+                );
+                assert!(panel.contains_rect(effort));
                 let send = |frame: &egui::FullOutput, disabled| {
                     control_rect(frame, |n| {
                         n.label() == Some(text(en, "Send", "发送")) && n.is_disabled() == disabled
@@ -3141,5 +3624,27 @@ mod tests {
                 assert_eq!(chat.current.deployment_id.as_deref(), Some("missing"));
             }
         }
+    }
+
+    #[test]
+    fn activity_progress_keeps_running_state_and_detail() {
+        let (mut chat, mut api) = fixture();
+        start(&mut chat, &mut api);
+        let poll = chat.current.poll_request.as_ref().unwrap().id;
+        api.insert_test_reply(
+            poll,
+            Ok(json!({"ok":true,"state":"running","activities":[
+                {"name":"read_logs","state":"running"},
+                {"name":"list_scheduled_tasks","state":"complete","detail":"2 tasks"}
+            ]})),
+        );
+        chat.poll(&mut api, false);
+        assert_eq!(chat.current.activities.len(), 2);
+        assert_eq!(chat.current.activities[0].name, "read_logs");
+        assert_eq!(chat.current.activities[0].state, "running");
+        assert_eq!(
+            chat.current.activities[1].detail.as_deref(),
+            Some("2 tasks")
+        );
     }
 }

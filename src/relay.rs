@@ -2303,11 +2303,128 @@ fn reached_stations(v: &Value, configs: &[&Value]) -> std::collections::BTreeSet
 }
 
 pub(crate) struct StationRelease {
-    baseline: Option<String>,
-    document: Value,
+    pub(crate) baseline: Option<String>,
+    pub(crate) document: Value,
     action: Value,
 }
 impl Relay {
+    pub(crate) fn provider_edit(
+        &self,
+        path: &Path,
+        providers: &mut Value,
+        operation: &str,
+        payload: &Value,
+    ) -> Result<StationRelease, Failure> {
+        if self.dirty() {
+            return Err(CONFLICT);
+        }
+        let baseline = read(path)?;
+        let mut document = parse(baseline.as_deref())?;
+        let action = match operation {
+            "provider_relay_station_update" => {
+                let id = field(&payload["id"])?;
+                let action = update_station(&mut document, payload, &payload["id"])?;
+                let station = rows(&document, "stations")
+                    .iter()
+                    .find(|station| {
+                        station["id"] == id
+                            || same_station_origin(
+                                text(&station["origin"]),
+                                text(&payload["origin"]),
+                            )
+                    })
+                    .ok_or(BAD)?;
+                crate::providers::sync_relay_station_origin(
+                    providers,
+                    id,
+                    text(&station["id"]),
+                    text(&station["origin"]),
+                    text(&station["name"]),
+                )
+                .map_err(|error| {
+                    (
+                        "domain_error",
+                        if error.to_string().contains("already exists") {
+                            "A provider with this name already exists"
+                        } else {
+                            "Relay station is unavailable"
+                        },
+                    )
+                })?;
+                action
+            }
+            "provider_relay_account_remove" if payload["dependency_policy"] == "detach" => {
+                let account_id = text(&payload["id"]).trim().to_owned();
+                let current = rows(&document, "accounts")
+                    .iter()
+                    .find(|account| account["id"] == account_id)
+                    .cloned()
+                    .ok_or(BAD)?;
+                let station = rows(&document, "stations")
+                    .iter()
+                    .find(|station| station["id"] == current["station_id"])
+                    .cloned()
+                    .ok_or(BAD)?;
+                let action = edit(
+                    &mut document,
+                    &json!({"type":"account_delete","payload":payload}),
+                )?;
+                let result = crate::providers::apply_relay_dependency_policy(
+                    providers,
+                    &action["resources"],
+                    "detach",
+                    None,
+                )
+                .map_err(|_| {
+                    (
+                        "domain_error",
+                        "Linked model dependency handling is unavailable",
+                    )
+                })?;
+                if result["issues"]
+                    .as_array()
+                    .is_some_and(|issues| !issues.is_empty())
+                {
+                    return Err((
+                        "domain_error",
+                        "Linked model dependency handling could not be completed",
+                    ));
+                }
+                let station_id = text(&station["id"]).to_owned();
+                let retained = providers["providers"]
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .any(|(_, provider)| {
+                        provider["x-young-router-provider-source"]["station_id"] == station_id
+                            || provider["x-young-router-relay-keys"]["slots"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .any(|slot| slot["source"]["station_id"] == station_id)
+                    });
+                if retained
+                    && !rows(&document, "stations")
+                        .iter()
+                        .any(|row| row["id"] == station["id"])
+                {
+                    list(&mut document, "stations").push(station);
+                    list(&mut document, "removed_stations").retain(|row| row["id"] != station_id);
+                }
+                action
+            }
+            _ => return Err(BAD),
+        };
+        if operation != "provider_relay_station_update" {
+            check_dependencies(&parse(baseline.as_deref())?, &document, &[providers])?;
+        }
+        Ok(StationRelease {
+            baseline,
+            document,
+            action,
+        })
+    }
+
     pub(crate) fn prepare_provider_release(
         &self,
         path: &Path,
@@ -2352,6 +2469,10 @@ impl Relay {
             &serde_json::to_string_pretty(&durable_document(&r.document)).map_err(|_| IO)?,
         )
         .map_err(|_| IO)?;
+        self.accept_provider_edit(r);
+        Ok(())
+    }
+    pub(crate) fn accept_provider_edit(&mut self, r: StationRelease) {
         let accounts: std::collections::HashSet<String> = rows(&r.document, "accounts")
             .iter()
             .map(|a| text(&a["id"]).to_owned())
@@ -2365,7 +2486,6 @@ impl Relay {
         self.import_staged = false;
         self.baseline = None;
         self.last_action = r.action;
-        Ok(())
     }
 }
 impl Relay {

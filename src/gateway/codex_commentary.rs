@@ -1,8 +1,9 @@
 //! Normalize accidental indentation in Codex Desktop commentary.
 
 use super::codex_message_phase::{message_id, output_text_mirror};
+use regex::Regex;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::LazyLock};
 
 const ITEM_ADDED: &str = "response.output_item.added";
 const ITEM_DONE: &str = "response.output_item.done";
@@ -75,6 +76,28 @@ mod tests {
     }
 
     #[test]
+    fn indented_progress_handles_chinese_punctuation_and_inline_code() {
+        for prose in [
+            "我定位到一条会放大闪烁的路径：窗口会短暂消失。",
+            "已检查“窗口切换”的行为。",
+            "我先核对 \x60status\x60 的结果，再检查日志。",
+            "下一步（本地验证）会检查显示效果。",
+        ] {
+            let raw = format!("      {prose}");
+            let chunks: Vec<_> = raw
+                .char_indices()
+                .map(|(i, c)| &raw[i..i + c.len_utf8()])
+                .collect();
+            let incoming = frames("commentary", &chunks, &raw, false);
+            let mut expected = chunks;
+            expected[..6].fill("");
+            assert!(delivered(incoming) == frames("commentary", &expected, prose, false));
+            let snapshots = frames("commentary", &[prose], &raw, false);
+            assert!(delivered(snapshots) == frames("commentary", &[prose], prose, false));
+        }
+    }
+
+    #[test]
     fn close_can_resolve_the_held_prefix() {
         let prefix = "远端输入被截断";
         let prose = format!("{prefix}，我会检查设置。");
@@ -95,6 +118,12 @@ mod tests {
         for (phase, text) in [
             ("final_answer", "    远端输入被截断，我会检查设置。"),
             ("commentary", "    结果 = 函数(输入值，第二个参数)"),
+            ("commentary", r#"      更新窗口("提示：重新加载。")"#),
+            ("commentary", "      说明 = \x60状态：待检查\x60"),
+            (
+                "commentary",
+                "      \x60\x60\x60text\n进度：加载。\n      \x60\x60\x60",
+            ),
             (
                 "commentary",
                 "    # 代码示例，说明参数的作用。\n    check()",
@@ -195,23 +224,31 @@ fn classify(text: &str) -> Prefix {
         };
     }
 
-    // Require a Chinese phrase with full-width punctuation before any code or Markdown syntax.
+    // Look for punctuation after Chinese text, outside inline code. ASCII syntax
+    // before that boundary can be an indented code sample, so keep it intact.
+    static PUNCTUATION: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\p{P}").unwrap());
     let mut han = false;
+    let mut inline_code = false;
     for (index, ch) in body.char_indices() {
         if indent + index + ch.len_utf8() > MAX_PREFIX_BYTES {
             return Prefix::Other;
         }
-        if matches!(ch, '，' | '。' | '！' | '？' | '；' | '、') {
-            return if han {
-                Prefix::Prose(indent)
-            } else {
-                Prefix::Other
-            };
+        if han && ch == '`' {
+            inline_code = !inline_code;
+            continue;
         }
-        if !(ch.is_alphanumeric() || ch == ' ') {
-            return Prefix::Other;
+        if inline_code && !matches!(ch, '\r' | '\n') {
+            continue;
         }
-        han |= matches!(ch, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}');
+        if ch.is_alphanumeric() || ch == ' ' {
+            han |= matches!(ch, '\u{3400}'..='\u{4dbf}' | '\u{4e00}'..='\u{9fff}');
+            continue;
+        }
+        return if han && !ch.is_ascii() && PUNCTUATION.is_match(&body[index..]) {
+            Prefix::Prose(indent)
+        } else {
+            Prefix::Other
+        };
     }
     Prefix::Pending
 }

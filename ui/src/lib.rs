@@ -232,6 +232,17 @@ fn service_label(state: &str, port: Option<u64>, en: bool) -> String {
     }
 }
 
+fn idle_status(ui: &mut egui::Ui, en: bool) {
+    let label = if en { "Ready" } else { "就绪" };
+    ui.horizontal_centered(|ui| {
+        ui.label(
+            RichText::new(label)
+                .size(12.)
+                .color(ui.tokens().muted_foreground),
+        );
+    });
+}
+
 /// The service state stays visible even while the footer shows a transaction or a pager.
 fn service_status(ui: &mut egui::Ui, api: &Api, compact: bool) {
     use shadcn_egui::icons::lucide;
@@ -275,16 +286,6 @@ fn service_status(ui: &mut egui::Ui, api: &Api, compact: bool) {
         ink,
     );
     response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &full));
-}
-
-fn provider_draft_can_apply(api: &Api) -> bool {
-    api.snapshot["drafts"]["providers_models"]["dirty"] == true
-        && api.snapshot["drafts"]["providers_models"]["validation"]["valid"] == true
-        && api.snapshot["disk"]["providers_models"]["changed"] == false
-        && !api.busy
-        && !api.committing
-        && !api.loading
-        && !api.live_saving()
 }
 
 fn logout_button(ui: &mut egui::Ui, english: bool) -> egui::Response {
@@ -375,8 +376,33 @@ fn line_tabs(ui: &mut egui::Ui, selected: &mut usize, labels: &[&str]) {
     // Each line is its own tab list: the line holding the selection draws it
     // active, the others none. A line's indicator reaches a few points below
     // its list, so the lines are spaced to clear it.
+    let focus_key = ui.id().with("wrapped-tabs-focus");
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 6.;
+        let previous = ui
+            .data(|data| data.get_temp::<Vec<egui::Id>>(focus_key))
+            .unwrap_or_default();
+        let focused = ui.memory(|memory| memory.focused());
+        let mut key_target = None;
+        if let Some(index) = previous.iter().position(|id| Some(*id) == focused) {
+            let pressed = |key| ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, key));
+            key_target = if pressed(egui::Key::ArrowRight) {
+                Some((index + 1) % labels.len())
+            } else if pressed(egui::Key::ArrowLeft) {
+                Some((index + labels.len() - 1) % labels.len())
+            } else if pressed(egui::Key::Home) {
+                Some(0)
+            } else if pressed(egui::Key::End) {
+                Some(labels.len() - 1)
+            } else {
+                None
+            };
+            if let Some(index) = key_target {
+                *selected = index;
+                ui.memory_mut(|memory| memory.request_focus(previous[index]));
+            }
+        }
+        let mut ids = Vec::with_capacity(labels.len());
         for (from, to) in lines {
             let mut local = if (from..to).contains(&*selected) {
                 *selected - from
@@ -385,10 +411,16 @@ fn line_tabs(ui: &mut egui::Ui, selected: &mut usize, labels: &[&str]) {
             };
             let response =
                 ui.add(Tabs::new(&mut local, &labels[from..to]).variant(TabsVariant::Line));
+            ids.extend((0..to - from).map(|index| response.id.with(("tab", index))));
             if response.changed() {
                 *selected = from + local;
             }
         }
+        if let Some(index) = key_target {
+            *selected = index;
+            ui.memory_mut(|memory| memory.request_focus(ids[index]));
+        }
+        ui.data_mut(|data| data.insert_temp(focus_key, ids));
     });
 }
 
@@ -474,10 +506,7 @@ fn navigation_icons() -> Navigation {
         (Nav::External, &shadcn_egui::icons::lucide::PLUG),
         (Nav::Sync, &shadcn_egui::icons::lucide::CLOUD),
         (Nav::Activity, &shadcn_egui::icons::lucide::SCROLL_TEXT),
-        (
-            Nav::Assistant,
-            &shadcn_egui::icons::lucide::MESSAGE_SQUARE_TEXT,
-        ),
+        (Nav::Assistant, &shadcn_egui::icons::lucide::SPARKLES),
     ]
 }
 impl YoungApp {
@@ -496,13 +525,15 @@ impl YoungApp {
     }
 
     fn with_api(api: Api) -> Self {
+        let mut providers = Providers::default();
+        providers.restore_media_filters(api.context());
         Self {
             logo: sidebar_logo(api.context()),
             icons: navigation_icons(),
             api,
             nav: Nav::Providers,
             page: Page::Providers,
-            providers: Providers::default(),
+            providers,
             settings: Settings::default(),
             editor: Editor::default(),
             assistant: Assistant::default(),
@@ -808,13 +839,13 @@ impl YoungApp {
     ) {
         let en = self.api.english();
         let waiting = nav == Nav::Assistant && self.chatbox.has_proposal();
-        let icon = if waiting {
-            &shadcn_egui::icons::lucide::MESSAGE_SQUARE_DOT
-        } else {
-            icon
-        };
         let response = kit::navigation_item(ui, size, icon, nav.title(en), self.nav == nav, label);
         if waiting {
+            ui.painter().circle_filled(
+                response.rect.right_top() + egui::vec2(-8., 8.),
+                3.,
+                ui.tokens().primary,
+            );
             ui.ctx().accesskit_node_builder(response.id, |node| {
                 node.set_description(if en {
                     "Route change pending"
@@ -1032,162 +1063,73 @@ impl YoungApp {
     }
 
     fn workspace_footer(&mut self, root: &mut egui::Ui, compact: bool) -> Option<egui::Ui> {
-        if self.nav == Nav::Assistant && !self.api.snapshot.is_null() && self.api.message.is_none() {
-            return None;
-        }
-        let context = root.ctx().clone();
-        let ctx = &context;
-        let tokens = ctx.tokens();
-        let english = self.api.english();
-        let mut log_footer = None;
-        let gutter = if compact { 12 } else { kit::PAGE_GUTTER };
         let logs = self.page == Page::Logs && !self.api.snapshot.is_null();
-        let footer_height = if logs {
+        let gutter = if compact { 12 } else { kit::PAGE_GUTTER };
+        let height = if logs {
             self.settings
                 .log_footer_height(root.available_width() - 2. * f32::from(gutter))
+                .max(32.)
         } else {
-            30.
+            32.
         };
-        egui::Panel::bottom("route-status")
-            .exact_size(footer_height)
-            .show_separator_line(false)
+        egui::Panel::bottom("operation-feedback")
+            .exact_size(height)
             .frame(
                 egui::Frame::NONE
-                    .fill(tokens.background)
+                    .fill(root.tokens().background)
                     .inner_margin(egui::Margin::symmetric(gutter, 0)),
             )
             .show_inside(root, |ui| {
-                let top = ui.max_rect().top() - ui.spacing().item_spacing.y;
-                ui.painter().hline(
-                    ui.max_rect().x_range(),
-                    top,
-                    egui::Stroke::new(kit::hairline(ctx), tokens.border),
-                );
-                ui.spacing_mut().button_padding = Vec2::new(6., 1.);
-                ui.spacing_mut().interact_size.y = 20.;
-                if logs {
-                    // Reserve the panel now, then paint the count and pager after
-                    // the log body has processed tab clicks and incoming records.
-                    log_footer = Some(ui.new_child(egui::UiBuilder::new().id_salt("log-footer")));
-                    return;
-                }
-                let mut rect = ui.max_rect();
-                let saving = self.api.live_saving();
-                let busy = self.api.committing || self.api.initial_loading() || saving;
-                let staged = self.nav == Nav::Providers
-                    && self.api.snapshot["drafts"]["providers_models"]["dirty"] == true;
-                if staged && !busy {
-                    let review = kit::Button::menu_trigger(if english {
-                        "Review changes"
-                    } else {
-                        "检查待处理更改"
-                    });
-                    let width = review.measured_width(ui).min((rect.width() - 38.).max(0.));
-                    let button = egui::Rect::from_center_size(
-                        rect.right_center() - Vec2::new(width * 0.5, 0.),
-                        Vec2::new(width, kit::BUTTON_HEIGHT),
-                    );
-                    let response = review.enabled(!self.api.busy).at(ui, button, "review-provider-draft");
-                    rect.max.x = button.left() - 8.;
-                    egui::Popup::menu(&response).width(340.).show(|ui| {
-                        ui.label(RichText::new(if english {
-                            "Pending provider changes"
-                        } else {
-                            "待处理的供应商更改"
-                        }).semibold());
-                        ui.add(egui::Label::new(if english {
-                            "Main-page edits save automatically. These pending changes belong to an earlier edit, setup flow or secure key update. Finish that flow before applying them here."
-                        } else {
-                            "主界面的普通编辑会自动保存。这些待处理更改来自先前编辑、设置流程或安全密钥更新；请先完成对应流程，再决定是否在此应用。"
-                        }).wrap());
-                        let valid = provider_draft_can_apply(&self.api);
-                        provider_draft_apply_feedback(ui, &self.api, english);
-                        ui.add_space(8.);
-                        if kit::Button::primary(if english {
-                            "Apply pending changes"
-                        } else {
-                            "应用待处理更改"
-                        }).enabled(valid).show(ui).clicked() {
-                            self.api.commit("providers_models", true);
-                            ui.close();
-                        }
-                    });
-                }
-                let service = &self.api.snapshot["service"];
-                let idle;
-                let (label, color) = if busy {
-                    spinner::paint(
-                        ui,
-                        rect.left_center() + Vec2::new(8., 0.),
-                        spinner::SIZE,
-                        tokens.muted_foreground,
-                    );
-                    (
-                        if saving {
-                            if english { "Saving changes…" } else { "正在保存更改…" }
-                        } else if english {
-                            "Working…"
-                        } else {
-                            "正在处理…"
-                        },
-                        tokens.muted_foreground,
-                    )
-                } else if let Some((true, message)) = &self.api.message {
-                    (message.as_str(), tokens.destructive)
-                } else if staged {
-                    (
-                        if english {
-                            "Pending provider changes"
-                        } else {
-                            "供应商与模型有待应用的更改"
-                        },
-                        theme::WARNING,
-                    )
-                } else if let Some((false, message)) = &self.api.message {
-                    (message.as_str(), SUCCESS)
-                } else {
-                    idle = match (service["state"].as_str(), service["route_count"].as_u64()) {
-                        (Some("running"), Some(1)) if english => "1 route loaded".into(),
-                        (Some("running"), Some(count)) if english => {
-                            format!("{count} routes loaded")
-                        }
-                        (Some("running"), Some(count)) => format!("已加载 {count} 条路由"),
-                        (state, _) => service_label(state.unwrap_or_default(), None, english),
-                    };
-                    (idle.as_str(), tokens.muted_foreground)
+                let en = self.api.english();
+                let Some((error, message)) = self.api.message.as_ref() else {
+                    // Log counts and paging depend on the current frame's tab and records.
+                    if logs {
+                        return Some(ui.new_child(egui::UiBuilder::new().id_salt("log-footer")));
+                    }
+                    idle_status(ui, en);
+                    return None;
                 };
-                if !busy {
-                    use shadcn_egui::icons::lucide;
-                    let icon = match &self.api.message {
-                        Some((true, _)) => &lucide::CIRCLE_ALERT,
-                        _ if staged => &lucide::CLOCK,
-                        Some((false, _)) => &lucide::CIRCLE_CHECK,
-                        None => &lucide::ROUTE,
-                    };
-                    shadcn_egui::components::icon::paint_icon(
-                        ui.painter(),
-                        egui::Rect::from_center_size(
-                            rect.left_center() + Vec2::new(8., 0.),
-                            Vec2::splat(14.),
-                        ),
-                        icon,
-                        color,
-                        1.6,
-                    );
-                }
-                let mut line = rect;
-                line.min.x += 22.;
-                let response = ui.interact(rect, ui.id().with("status"), egui::Sense::hover());
+                let mut rect = ui.max_rect();
+                let close = egui::Rect::from_min_max(
+                    egui::pos2(rect.right() - kit::TOOL_SIZE, rect.top()),
+                    rect.max,
+                );
+                let dismiss = kit::tool_at(
+                    ui,
+                    close,
+                    "dismiss-feedback",
+                    &shadcn_egui::icons::lucide::X,
+                    if en {
+                        "Dismiss message"
+                    } else {
+                        "关闭提示"
+                    },
+                    true,
+                )
+                .clicked();
+                rect.max.x = close.left() - 8.;
+                let color = if *error {
+                    ui.tokens().destructive
+                } else {
+                    SUCCESS
+                };
+                let response =
+                    ui.interact(rect, ui.id().with("feedback-text"), egui::Sense::hover());
                 response.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label)
+                    egui::WidgetInfo::labeled(egui::WidgetType::Label, true, message)
                 });
-                if kit::truncated_line(ui, line, label, egui::FontId::proportional(12.), color)
-                    || label.contains('\n')
+                if kit::truncated_line(ui, rect, message, egui::FontId::proportional(12.), color)
+                    || message.contains('\n')
                 {
-                    kit::tooltip(ui, &response, label);
+                    kit::tooltip(ui, &response, message);
                 }
-            });
-        log_footer
+
+                if dismiss {
+                    self.api.clear_message();
+                }
+                None
+            })
+            .inner
     }
 
     fn workspace(&mut self, root: &mut egui::Ui, compact: bool) {
@@ -1464,23 +1406,73 @@ mod line_tabs_tests {
         let drawn = centers(frame(vec![]));
         frame(click(drawn["路由与故障转移"]));
         assert_eq!(selected.get(), 5);
-    }
-}
 
-fn provider_draft_apply_feedback(ui: &mut egui::Ui, api: &Api, english: bool) {
-    if api.loading {
-        ui.label(if english {
-            "Refreshing pending changes…"
-        } else {
-            "正在刷新待处理更改…"
-        });
-    } else if !provider_draft_can_apply(api) {
-        kit::error_text(
-            ui,
-            if english {
-                "Resolve validation errors or external file changes before applying."
-            } else {
-                "请先解决校验错误或外部文件变更，再应用待处理更改。"
+        let mut row_focus = None;
+        frame_for_focus(&ctx, &selected, &mut row_focus, vec![]);
+        let focus = row_focus.expect("wrapped tab focus ID");
+        let ids = ctx
+            .data(|data| data.get_temp::<Vec<egui::Id>>(focus))
+            .unwrap();
+        ctx.memory_mut(|memory| memory.request_focus(ids[5]));
+        let key = |key, pressed| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame_for_focus(
+            &ctx,
+            &selected,
+            &mut row_focus,
+            vec![key(egui::Key::ArrowRight, true)],
+        );
+        assert_eq!(selected.get(), 6, "right moves across a wrapped line");
+        assert_eq!(ctx.memory(|memory| memory.focused()), Some(ids[6]));
+        frame_for_focus(
+            &ctx,
+            &selected,
+            &mut row_focus,
+            vec![key(egui::Key::End, true)],
+        );
+        assert_eq!(
+            selected.get(),
+            LABELS.len() - 1,
+            "End reaches the last category"
+        );
+        assert_eq!(
+            ctx.memory(|memory| memory.focused()),
+            Some(ids[LABELS.len() - 1])
+        );
+        frame_for_focus(
+            &ctx,
+            &selected,
+            &mut row_focus,
+            vec![key(egui::Key::ArrowRight, true)],
+        );
+        assert_eq!(selected.get(), 0, "right wraps to the first category");
+    }
+
+    fn frame_for_focus(
+        ctx: &egui::Context,
+        selected: &Cell<usize>,
+        row_focus: &mut Option<egui::Id>,
+        events: Vec<Event>,
+    ) {
+        ctx.run_ui(
+            RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(742., 300.),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ui| {
+                *row_focus = Some(ui.id().with("wrapped-tabs-focus"));
+                let mut index = selected.get();
+                line_tabs(ui, &mut index, &LABELS);
+                selected.set(index);
             },
         );
     }
@@ -1491,50 +1483,56 @@ mod status_navigation_tests {
     use super::*;
 
     #[test]
-    fn pending_change_refresh_does_not_report_a_validation_error() {
+    fn feedback_stays_in_one_fixed_bar_before_during_and_after_save() {
         let ctx = egui::Context::default();
         install_style(&ctx);
-        let mut api = Api::new(ctx.clone(), "http://ui-fixture.invalid".into(), None, None);
-        for english in [true, false] {
-            for valid in [true, false] {
-                api.snapshot = serde_json::json!({
-                    "drafts":{"providers_models":{"dirty":true,"validation":{"valid":valid}}},
-                    "disk":{"providers_models":{"changed":false}}
+        let mut app = YoungApp::with_api(Api::new(
+            ctx.clone(),
+            "http://ui-fixture.invalid".into(),
+            None,
+            None,
+        ));
+        app.nav = Nav::Providers;
+        app.page = Page::Providers;
+        app.api.snapshot = serde_json::json!({
+            "language":"zh-Hans", "revision":1, "core_instance_id":"test",
+            "service":{"state":"running","route_count":190},
+            "domains":{"providers_models":{"providers":[]}}
+        })
+        .into();
+        let frame = |app: &mut YoungApp| {
+            let mut reserved = 0.;
+            let output = ctx.run_ui(Default::default(), |ui| {
+                let before = ui.available_height();
+                assert!(app.workspace_footer(ui, false).is_none());
+                reserved = before - ui.available_height();
+            });
+            let labels = output
+                .shapes
+                .into_iter()
+                .filter_map(|shape| match shape.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
                 })
-                .into();
-                for loading in [true, false] {
-                    api.loading = loading;
-                    let out = ctx.run_ui(egui::RawInput::default(), |ui| {
-                        provider_draft_apply_feedback(ui, &api, english);
-                    });
-                    let labels = out
-                        .shapes
-                        .iter()
-                        .filter_map(|shape| match &shape.shape {
-                            egui::Shape::Text(text) => Some(text.galley.text()),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>();
-                    let expected = match (loading, valid, english) {
-                        (true, _, true) => Some("Refreshing pending changes…"),
-                        (true, _, false) => Some("正在刷新待处理更改…"),
-                        (false, false, true) => Some(
-                            "Resolve validation errors or external file changes before applying.",
-                        ),
-                        (false, false, false) => {
-                            Some("请先解决校验错误或外部文件变更，再应用待处理更改。")
-                        }
-                        (false, true, _) => None,
-                    };
-                    assert_eq!(labels, expected.into_iter().collect::<Vec<_>>());
-                    assert_eq!(provider_draft_can_apply(&api), valid && !loading);
-                }
-            }
-        }
+                .collect::<Vec<_>>();
+            (reserved, labels)
+        };
+        let (height, idle) = frame(&mut app);
+        assert!(height >= 32.);
+        assert_eq!(idle, ["就绪"]);
+        app.api.dispatch_live(
+            "model.patch",
+            serde_json::json!({"model_id":"one","changes":{"enabled":false}}),
+        );
+        assert_eq!(frame(&mut app), (height, vec!["正在保存更改…".into()]));
+        app.api.notice("更改已实时保存。");
+        assert_eq!(frame(&mut app), (height, vec!["更改已实时保存。".into()]));
+        app.api.clear_message();
+        assert_eq!(frame(&mut app), (height, idle));
     }
 
     #[test]
-    fn compact_navigation_and_draft_feedback_fit_the_window_in_both_languages() {
+    fn idle_footer_fits_compact_navigation_and_ignores_drafts_in_both_languages() {
         let ctx = egui::Context::default();
         install_style(&ctx);
         let mut app = YoungApp::with_api(Api::new(
@@ -1546,7 +1544,7 @@ mod status_navigation_tests {
         for english in [true, false] {
             app.api.snapshot = serde_json::json!({
                 "language":if english {"en"} else {"zh-Hans"},
-                "service":{"state":"stopped","port":12390,"route_count":9},
+                "service":{"state":"stopped","port":12390},
                 "drafts":{"providers_models":{"dirty":true}},
                 "domains":{"providers_models":{"providers":[]}}
             })
@@ -1571,14 +1569,16 @@ mod status_navigation_tests {
                             _ => None,
                         })
                 };
-                let apply = text_rect(if english {
-                    "Review changes"
-                } else {
-                    "检查待处理更改"
-                })
-                .expect("draft action");
-                assert!(screen.contains_rect(apply), "{width}: {apply:?}");
-                assert!(text_rect(if english { "Ready" } else { "就绪" }).is_none());
+                for label in [
+                    "Review changes",
+                    "检查待处理更改",
+                    "Pending provider changes",
+                    "供应商与模型有待应用的更改",
+                ] {
+                    assert!(text_rect(label).is_none(), "{width}: {label}");
+                }
+                let ready = text_rect(if english { "Ready" } else { "就绪" }).unwrap();
+                assert!(screen.contains_rect(ready) && ready.bottom() > screen.bottom() - 32.);
                 assert!(
                     text_rect(&service_label("stopped", None, english)).is_some(),
                     "{width}: service state"
@@ -1601,46 +1601,6 @@ mod status_navigation_tests {
     }
 
     #[test]
-    fn draft_application_requires_an_explicit_valid_settled_snapshot() {
-        let ctx = egui::Context::default();
-        let mut api = Api::new(ctx, "http://ui-fixture.invalid".into(), None, None);
-        api.loading = false;
-        let good = serde_json::json!({
-            "drafts":{"providers_models":{"dirty":true,"validation":{"valid":true}}},
-            "disk":{"providers_models":{"changed":false}}
-        });
-        api.snapshot = good.clone().into();
-        assert!(provider_draft_can_apply(&api));
-        for (pointer, value) in [
-            ("/drafts/providers_models/dirty", serde_json::json!(false)),
-            (
-                "/drafts/providers_models/validation/valid",
-                serde_json::json!(false),
-            ),
-            (
-                "/drafts/providers_models/validation/valid",
-                serde_json::Value::Null,
-            ),
-            ("/disk/providers_models/changed", serde_json::json!(true)),
-            ("/disk/providers_models/changed", serde_json::Value::Null),
-        ] {
-            let mut snapshot = good.clone();
-            *snapshot.pointer_mut(pointer).unwrap() = value;
-            api.snapshot = snapshot.into();
-            assert!(!provider_draft_can_apply(&api), "{pointer}");
-        }
-        api.snapshot = good.into();
-        api.loading = true;
-        assert!(!provider_draft_can_apply(&api));
-        api.loading = false;
-        api.committing = true;
-        assert!(!provider_draft_can_apply(&api));
-        api.committing = false;
-        api.busy = true;
-        assert!(!provider_draft_can_apply(&api));
-    }
-
-    #[test]
     fn a_clean_main_page_has_no_manual_apply_or_review_action() {
         let ctx = egui::Context::default();
         install_style(&ctx);
@@ -1654,7 +1614,7 @@ mod status_navigation_tests {
         for english in [true, false] {
             app.api.snapshot = serde_json::json!({
                 "language":if english {"en"} else {"zh-Hans"},
-                "service":{"state":"stopped","port":12390,"route_count":9},
+                "service":{"state":"stopped","port":12390},
                 "drafts":{"providers_models":{"dirty":false,"validation":{"valid":true}}},
                 "disk":{"providers_models":{"changed":false}},
                 "domains":{"providers_models":{"providers":[]}}
@@ -1761,6 +1721,7 @@ impl eframe::App for YoungApp {
         if self.api.epoch != self.login_epoch {
             self.login_epoch = self.api.epoch;
             self.providers = Providers::default();
+            self.providers.restore_media_filters(ctx);
             self.editor = Editor::default();
             self.assistant = Assistant::default();
             self.settings = Settings::default();
@@ -2636,7 +2597,7 @@ fn navigation_icons_use_the_bundled_lucide_outline_set() {
             "plug",
             "cloud",
             "scroll-text",
-            "message-square-text",
+            "sparkles",
         ]
     );
 }

@@ -807,7 +807,12 @@ impl Wizard {
                     return None;
                 };
                 let payload = json!({"secret_token":token,"value":self.key_value.trim()});
-                let request = api.host("/host/secret/stage", payload);
+                let endpoint = if self.uses_pending_provider() {
+                    "/host/secret/stage"
+                } else {
+                    "/host/secret/save"
+                };
+                let request = api.host(endpoint, payload);
                 self.pending = Some((request, Job::StageSecret { key_name }));
             }
             (Job::StageSecret { key_name }, Ok(value)) => {
@@ -968,7 +973,7 @@ impl Wizard {
                     self.complete(api);
                     return None;
                 }
-                let request = api.operation("providers_models", "provider.import_relay_key", json!({
+                let request = api.dispatch_live("provider.import_relay_key", json!({
                     "provider_id": self.provider_id,
                     "api_key_name": self.relay_resource_name(api),
                     "source": {"kind":"relay","station_id":self.relay_station_id(api),"account_id":self.relay_account_id,"resource_id":self.relay_resource_id}
@@ -1214,7 +1219,7 @@ impl Wizard {
         }
         self.auto_refreshed_relay_accounts
             .insert(self.relay_account_id.clone());
-        let request = api.dispatch(
+        let request = api.operation(
             "relay_accounts",
             "resources.refresh",
             json!({"account_id": self.relay_account_id}),
@@ -1341,8 +1346,7 @@ impl Wizard {
             return;
         }
         self.key_ready = false;
-        let request = api.operation(
-            "providers_models",
+        let request = api.dispatch_live(
             "provider.key_add",
             json!({"provider_id": self.provider_id, "name": key_name}),
         );
@@ -1571,8 +1575,7 @@ impl Wizard {
             self.start_official_auth(api);
             return;
         }
-        let request = api.operation(
-            "providers_models",
+        let request = api.dispatch_live(
             "service_provider.add",
             json!({"kind":"openai_login","name":self.name.trim()}),
         );
@@ -1667,8 +1670,7 @@ impl Wizard {
             );
             return;
         }
-        let request = api.operation(
-            "providers_models",
+        let request = api.dispatch_live(
             "model.add_many",
             json!({"provider_id": provider_id, "models": rows}),
         );
@@ -1680,8 +1682,7 @@ impl Wizard {
             self.complete(api);
             return;
         };
-        let request = api.operation(
-            "providers_models",
+        let request = api.dispatch_live(
             "model.select_relay_resource",
             relay_model_binding_payload(
                 &self.provider_id,
@@ -1708,7 +1709,7 @@ impl Wizard {
             &self.pending_key_token,
             self.kind == Kind::Api,
         );
-        let request = api.operation("providers_models", "provider.add", payload);
+        let request = api.dispatch_live("provider.add", payload);
         self.pending = Some((request, Job::CreateProviderForFinish { add_models }));
     }
 
@@ -1721,7 +1722,7 @@ impl Wizard {
         if self.kind == Kind::OurFreeModelKilo {
             payload["channel"] = json!("kilo");
         }
-        let request = api.operation("providers_models", "service_provider.add", payload);
+        let request = api.dispatch_live("service_provider.add", payload);
         self.pending = Some((request, Job::CreateServiceProviderForFinish { add_models }));
     }
 
@@ -1771,7 +1772,7 @@ impl Wizard {
         self.retire_workbuddy_pending();
         self.error = None;
         self.login_failure = None;
-        api.commit("providers_models", true);
+        api.refresh();
         self.completed = Some((provider, Service::Completed));
     }
 
@@ -2242,8 +2243,7 @@ impl Wizard {
             self.bind_relay_station(api, add_models, import_key);
             return;
         }
-        let request = api.operation(
-            "providers_models",
+        let request = api.dispatch_live(
             "provider.add",
             json!({"provider": {
                 "name": self.name.trim(),
@@ -2264,8 +2264,7 @@ impl Wizard {
     }
 
     fn bind_relay_station(&mut self, api: &mut Api, add_models: bool, import_key: bool) {
-        let request = api.operation(
-            "providers_models",
+        let request = api.dispatch_live(
             "provider.select_relay_station",
             json!({
                 "provider_id": self.provider_id,
@@ -5500,6 +5499,7 @@ mod tests {
         );
         api.snapshot = json!({
             "revision": 1,
+            "core_instance_id": "wizard-test",
             "domains": {"relay_accounts": {"accounts": [{
                 "id": "account-a",
                 "station_id": "station-a",

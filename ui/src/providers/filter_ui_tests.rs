@@ -161,13 +161,17 @@ fn typed_media_flags_and_clear_update_both_tabs() {
 
 #[test]
 fn checkbox_state_round_trips_without_losing_boolean_or_code_queries() {
+    let ctx = egui::Context::default();
     let mut page = Providers::default();
     page.model_search = filter::ModelFilter::new("((C OR D) AND B) -mini");
     page.route_search = filter::ModelFilter::new(r#"expr: name.contains("gpt")"#);
-    page.sync_media_filters(filter::MediaFilter {
-        include_images: false,
-        include_audio_video: false,
-    });
+    page.sync_media_filters(
+        &ctx,
+        filter::MediaFilter {
+            include_images: false,
+            include_audio_video: false,
+        },
+    );
     assert_eq!(
         page.model_search.text,
         "((C OR D) AND B) -mini -type:image -type:audio-video"
@@ -176,7 +180,15 @@ fn checkbox_state_round_trips_without_losing_boolean_or_code_queries() {
         page.route_search.text,
         r#"expr: name.contains("gpt") -type:image -type:audio-video"#
     );
-    page.sync_media_filters(filter::MediaFilter::default());
+    let serialized_memory = ctx.memory(serde_json::to_string).unwrap();
+    let restored_ctx = egui::Context::default();
+    let restored_memory = serde_json::from_str(&serialized_memory).unwrap();
+    restored_ctx.memory_mut(|memory| *memory = restored_memory);
+    let mut restored = Providers::default();
+    restored.restore_media_filters(&restored_ctx);
+    assert_eq!(restored.model_search.media(), page.model_search.media());
+    assert_eq!(restored.route_search.media(), page.route_search.media());
+    page.sync_media_filters(&ctx, filter::MediaFilter::default());
     assert_eq!(page.model_search.text, "((C OR D) AND B) -mini");
     assert_eq!(page.route_search.text, r#"expr: name.contains("gpt")"#);
 }

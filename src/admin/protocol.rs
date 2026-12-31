@@ -169,15 +169,22 @@ pub(super) fn validate(method: &str, params: &Value) -> Result<(), Failure> {
             }
         }
         "dispatch" => {
+            let action = &params["action"];
+            let save_relay_key = params["apply"] == true
+                && params["revision"].is_u64()
+                && action["domain"] == "relay_accounts"
+                && matches!(
+                    action["type"].as_str(),
+                    Some("api_key.create" | "api_key.update")
+                );
             if !object_only(params, &["action", "revision", "apply"], &["action"])
                 || params
                     .get("revision")
                     .is_some_and(|revision| !is_revision(revision))
-                || crate::core::immediate_provider_dispatch(params).is_err()
+                || (!save_relay_key && crate::core::immediate_provider_dispatch(params).is_err())
             {
                 false
             } else {
-                let action = &params["action"];
                 object_only(action, &["type", "domain", "payload"], &["type"])
                     && is_string(&action["type"], 1, usize::MAX)
                     && action.get("domain").is_none_or(is_domain)
@@ -562,14 +569,19 @@ mod tests {
                 assert!(validate_schema_value(&params, contract).is_ok(), "{params}");
             }
         }
+        for kind in ["api_key.create", "api_key.update"] {
+            let params =
+                json!({"revision":0,"apply":true,"action":{"domain":"relay_accounts","type":kind}});
+            assert!(validate("dispatch", &params).is_ok());
+            assert!(validate_schema_value(&params, contract).is_ok());
+        }
         for params in [
+            json!({"revision":0,"apply":true,"action":{"domain":"relay_accounts","type":"api_key.delete"}}),
             json!({"apply":true,"action":{"domain":"providers_models","type":"model.patch"}}),
             json!({"revision":0,"apply":true,"action":{"type":"model.patch"}}),
             json!({"revision":0,"apply":true,"action":{"domain":"runtime","type":"model.patch"}}),
-            json!({"revision":0,"apply":true,"action":{"domain":"providers_models","type":"model.add_many"}}),
             json!({"revision":0,"apply":false,"action":{"domain":"providers_models","type":"model.patch"}}),
             json!({"revision":0,"apply":true,"action":{"domain":"providers_models","type":"probe"}}),
-            json!({"revision":0,"apply":true,"action":{"domain":"providers_models","type":"model.select_relay_resource"}}),
         ] {
             assert!(validate("dispatch", &params).is_err(), "{params}");
             assert!(

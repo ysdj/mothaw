@@ -124,6 +124,15 @@ pub(crate) const IMMEDIATE_PROVIDER_ACTIONS: &[&str] = &[
     "patch_model",
     "model_add",
     "add_model",
+    "model_add_many",
+    "model_import_service_catalog",
+    "model_select_relay_resource",
+    "provider_import_relay_key",
+    "provider_select_relay_station",
+    "provider_relay_station_update",
+    "provider_relay_account_remove",
+    "provider_add",
+    "service_provider_add",
     "model_duplicate",
     "model_delete",
     "delete_model",
@@ -1969,13 +1978,15 @@ impl Core {
         Ok(())
     }
 
-    // A main-page edit never enters the shared staging area. Build the complete
-    // candidate, including linked credentials, before touching durable or live
-    // state. Choosing a remote relay resource still uses explicit staging and
-    // Apply: its acquisition owner is asynchronous and must stay outside Core.
+    pub(crate) fn committed_providers(&self) -> Result<Value, Failure> {
+        Self::project_document(&self.original, self.disabled.as_deref())
+    }
+
+    // Only the selected edit is committed. Other sessions' drafts stay separate.
     fn dispatch_provider_immediately(
         &mut self,
         app: &App,
+        session: &str,
         action: &Value,
     ) -> Result<Value, Failure> {
         self.validate_provider_commit(app)?;
@@ -1986,10 +1997,39 @@ impl Core {
         } else {
             operation.clone().into()
         };
-        let before = Self::project_document(&self.original, self.disabled.as_deref())?;
+        let before = self.committed_providers()?;
+        if action["type"] == "model_delete_many" {
+            self.require_clean_provider_edit()?;
+        }
+        if action["type"] == "model_add_many"
+            && action["payload"]["models"]
+                .as_array()
+                .is_none_or(Vec::is_empty)
+        {
+            return Err(BAD);
+        }
         let mut doc = before.clone();
-        let mut summary = providers::dispatch(&mut doc, &action, None)
-            .map_err(|error| provider_action_failure(&error))?;
+        self.resolve_relay_selection(app, &operation, &mut action)?;
+        if operation == "provider_add" && !action["payload"]["provider"].is_object() {
+            return Err(BAD);
+        }
+        let (pending_token, credential) = self.provider_create_key(session, &operation, &action)?;
+        let mut relay_edit = None;
+        let mut summary = if matches!(
+            operation.as_str(),
+            "provider_relay_station_update" | "provider_relay_account_remove"
+        ) {
+            relay_edit = Some(self.relay.provider_edit(
+                &app.file,
+                &mut doc,
+                &operation,
+                &action["payload"],
+            )?);
+            json!({"operation": operation})
+        } else {
+            providers::dispatch(&mut doc, &action, credential.as_deref())
+                .map_err(|error| provider_action_failure(&error))?
+        };
         let deleting = matches!(
             operation.as_str(),
             "provider_delete"
@@ -2020,7 +2060,104 @@ impl Core {
             materialize_immediate_relay_bindings(&mut doc, &required, &credentials)?;
         }
         providers::rebuild_route_keys(&mut doc);
-        let (raw, disabled) = self.render_projected(doc)?;
+        self.save_provider_files(app, doc, relay_edit)?;
+        if let Some(token) = pending_token {
+            self.consume_pending_provider_key(session, &token);
+        }
+        if deleting {
+            let kind = summary["auth_kind"].as_str().unwrap_or("api_key");
+            let references = summary["provider_id"]
+                .as_str()
+                .map(|provider_id| providers::provider_account_refs(&before, provider_id))
+                .unwrap_or_default();
+            app.provider_auth
+                .cleanup_deleted_provider(kind, &references);
+        }
+        if !summary.is_object() {
+            summary = json!({"operation": operation});
+        }
+        summary["applied"] = true.into();
+        self.record_action_summary("providers_models", summary.clone());
+        app.activity.publish(self.rev, "dispatch");
+        Ok(json!({"revision":self.rev,"action_summary":summary}))
+    }
+
+    fn provider_create_key(
+        &self,
+        session: &str,
+        operation: &str,
+        action: &Value,
+    ) -> Result<(Option<String>, Option<String>), Failure> {
+        let pending_add = matches!(operation, "provider_add" | "add_provider");
+        let pending_token = if pending_add {
+            pending_provider_token(action)?
+        } else {
+            None
+        };
+        let pending_credential = pending_token
+            .as_deref()
+            .map(|token| {
+                self.pending_provider_create_value(session, token)?
+                    .ok_or(("domain_error", "The staged API key is unavailable"))
+            })
+            .transpose()?;
+        Ok((pending_token, pending_credential))
+    }
+
+    fn resolve_relay_selection(
+        &self,
+        app: &App,
+        operation: &str,
+        action: &mut Value,
+    ) -> Result<(), Failure> {
+        if operation == "provider_select_relay_station" {
+            let provider_id = action["payload"]["provider_id"]
+                .as_str()
+                .ok_or(BAD)?
+                .to_owned();
+            let station_id = action["payload"]
+                .get("station_id")
+                .or_else(|| action["payload"].get("id"))
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .ok_or(BAD)?
+                .to_owned();
+            let source = self.relay.station_source(&app.file, &station_id)?;
+            action["payload"] = json!({
+                "provider_id": provider_id,
+                "source": source,
+            });
+        }
+        if matches!(
+            operation,
+            "provider_import_relay_key" | "model_select_relay_resource"
+        ) {
+            let data = &action["payload"];
+            let source = self.relay.binding_source(&app.file, data)?;
+            let mut payload = json!({
+                "provider_id": data["provider_id"],
+                "source": source,
+                "api_key_name": source["api_key_name"],
+            });
+            if operation == "model_select_relay_resource" {
+                payload["model_id"] = data["model_id"].clone();
+            }
+            action["payload"] = payload;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn save_providers(&mut self, app: &App, doc: Value) -> Result<(), Failure> {
+        self.save_provider_files(app, doc, None)
+    }
+
+    fn save_provider_files(
+        &mut self,
+        app: &App,
+        doc: Value,
+        relay_edit: Option<crate::relay::StationRelease>,
+    ) -> Result<(), Failure> {
+        let (raw, disabled) = Self::render_providers(doc, &self.disabled)?;
         let (draft, staged_disabled) = self.rebase_provider_draft(&raw, &disabled)?;
         app.ensure_managed_workers_for_text(&raw);
         let prepared = (|| {
@@ -2033,6 +2170,16 @@ impl Core {
                 self.disabled.as_deref().map(str::as_bytes),
                 disabled.as_deref().map(str::as_bytes),
             )?];
+            if let Some(edit) = &relay_edit {
+                let bytes =
+                    serde_json::to_vec_pretty(&crate::relay::durable_document(&edit.document))
+                        .map_err(|_| IO)?;
+                files.push(ProviderEditFile::prepare(
+                    crate::relay::data_path(&app.file, "relay-accounts.json"),
+                    edit.baseline.as_deref().map(str::as_bytes),
+                    Some(&bytes),
+                )?);
+            }
             if self.metadata_loaded {
                 let path = app.admin.core_state_path();
                 let baseline = regular_file_bytes(path).map_err(|_| IO)?;
@@ -2064,35 +2211,17 @@ impl Core {
                 return Err(error);
             }
         };
-        let deleted_auth = deleting.then(|| {
-            (
-                summary["auth_kind"]
-                    .as_str()
-                    .unwrap_or("api_key")
-                    .to_owned(),
-                summary["provider_id"]
-                    .as_str()
-                    .map(|provider_id| providers::provider_account_refs(&before, provider_id))
-                    .unwrap_or_default(),
-            )
-        });
         self.invalidate_probes(&cfg);
         self.original = raw;
         self.disabled = disabled;
         self.draft = draft;
         self.staged_disabled = staged_disabled;
+        if let Some(edit) = relay_edit {
+            self.relay.accept_provider_edit(edit);
+            self.reset_disk_baseline(app, "relay_accounts");
+        }
         self.publish_config(app, cfg);
-        if let Some((kind, references)) = deleted_auth {
-            app.provider_auth
-                .cleanup_deleted_provider(&kind, &references);
-        }
-        if !summary.is_object() {
-            summary = json!({"operation": operation});
-        }
-        summary["applied"] = true.into();
-        self.record_action_summary("providers_models", summary.clone());
-        app.activity.publish(self.rev, "dispatch");
-        Ok(json!({"revision":self.rev,"action_summary":summary}))
+        Ok(())
     }
 
     fn rebase_provider_draft(
@@ -2226,7 +2355,13 @@ impl Core {
         self.staged_disabled = (disabled != self.disabled).then_some(disabled);
         Ok(())
     }
-    fn render_projected(&self, mut doc: Value) -> Result<(String, Option<String>), Failure> {
+    fn render_projected(&self, doc: Value) -> Result<(String, Option<String>), Failure> {
+        Self::render_providers(doc, self.staged_disabled.as_ref().unwrap_or(&self.disabled))
+    }
+    fn render_providers(
+        mut doc: Value,
+        previous: &Option<String>,
+    ) -> Result<(String, Option<String>), Failure> {
         let mut inactive = vec![];
         let mut active = vec![];
         for mut row in doc["model_list"]
@@ -2247,7 +2382,6 @@ impl Core {
             }
         }
         doc["model_list"] = active.into();
-        let previous = self.staged_disabled.as_ref().unwrap_or(&self.disabled);
         let mut side: Value = previous
             .as_deref()
             .map(serde_yaml::from_str)
@@ -2571,6 +2705,7 @@ impl Core {
     }
     pub fn finish_probe(
         &mut self,
+        app: &App,
         id: &str,
         sequence: u64,
         result: &Value,
@@ -2581,7 +2716,7 @@ impl Core {
         self.pending_probes.remove(id);
         let capture = &result["degradation"]["precision_capture"];
         if capture["status"] == "captured" {
-            let mut doc = self.projected()?;
+            let mut doc = self.committed_providers()?;
             let (_, row) = doc["model_list"]
                 .as_array_mut()
                 .ok_or(INVALID)?
@@ -2598,7 +2733,7 @@ impl Core {
                 "model": capture["model"],
                 "captured_at": capture["captured_at"],
             });
-            self.stage_projected(doc)?;
+            self.save_providers(app, doc)?;
         }
         self.probe_overlay.insert(id.to_owned(), result.clone());
         Ok(true)
@@ -2665,6 +2800,38 @@ impl Core {
         } else {
             json!({"valid":false,"issues":[{"path":"config","code":"invalid_config","message":"Configuration validation failed","severity":"error"}]})
         }
+    }
+
+    pub(crate) fn chat_routes(app: &crate::Shared) -> Option<CachedSnapshot> {
+        let core = app.core.try_lock().ok()?;
+        let revision = core.rev;
+        let source = core.source().to_owned();
+        let disabled = core
+            .staged_disabled
+            .as_ref()
+            .unwrap_or(&core.disabled)
+            .clone();
+        let probes = core.probe_overlay.clone();
+        let windows = core.listing_windows.clone();
+        let lanes = core.listing_lanes.clone();
+        drop(core);
+        let projected = Self::project_document(&source, disabled.as_deref()).ok()?;
+        let providers = providers::summary(
+            &projected,
+            revision,
+            Some(&probes),
+            &app.file,
+            &app.settings,
+            &app.provider_auth,
+            &windows,
+            &lanes,
+        );
+        (revision == app.core_head.load(std::sync::atomic::Ordering::Acquire)).then(|| {
+            CachedSnapshot {
+                projected_revision: revision,
+                result: serde_json::json!({"snapshot":{"domains":{"providers_models":providers}}}),
+            }
+        })
     }
 
     // Capture a single revision, then build the expensive provider projection
@@ -2743,7 +2910,7 @@ impl Core {
             }
             // This path persists metadata together with the provider files and
             // must not run the fallible post-publication metadata write below.
-            return self.dispatch_provider_immediately(app, &p["action"]);
+            return self.dispatch_provider_immediately(app, session, &p["action"]);
         }
         let before_revision = self.rev;
         let before_intent = self.service_intent.clone();
@@ -4151,54 +4318,9 @@ impl Core {
                         "relay": staged
                     }));
                 }
-                let pending_add = matches!(operation.as_str(), "provider_add" | "add_provider");
-                let pending_token = if pending_add {
-                    pending_provider_token(&action)?
-                } else {
-                    None
-                };
-                let pending_credential = pending_token
-                    .as_deref()
-                    .map(|token| {
-                        self.pending_provider_create_value(session, token)?
-                            .ok_or(("domain_error", "The staged API key is unavailable"))
-                    })
-                    .transpose()?;
-                if operation == "provider_select_relay_station" {
-                    let provider_id = action["payload"]["provider_id"]
-                        .as_str()
-                        .ok_or(BAD)?
-                        .to_owned();
-                    let station_id = action["payload"]
-                        .get("station_id")
-                        .or_else(|| action["payload"].get("id"))
-                        .and_then(Value::as_str)
-                        .filter(|value| !value.is_empty())
-                        .ok_or(BAD)?
-                        .to_owned();
-                    let source = self.relay.station_source(&app.file, &station_id)?;
-                    action["payload"] = json!({
-                        "provider_id": provider_id,
-                        "source": source,
-                    });
-                }
-                if matches!(
-                    operation.as_str(),
-                    "provider_import_relay_key" | "model_select_relay_resource"
-                ) {
-                    let data = p["action"]["payload"].clone();
-                    let provider_id = data["provider_id"].clone();
-                    let source = self.relay.binding_source(&app.file, &data)?;
-                    let mut payload = json!({
-                        "provider_id": provider_id,
-                        "source": source.clone(),
-                        "api_key_name": source["api_key_name"].clone(),
-                    });
-                    if operation == "model_select_relay_resource" {
-                        payload["model_id"] = data["model_id"].clone();
-                    }
-                    action["payload"] = payload;
-                }
+                let (pending_token, pending_credential) =
+                    self.provider_create_key(session, &operation, &action)?;
+                self.resolve_relay_selection(app, &operation, &mut action)?;
                 let mut summary = if matches!(
                     operation.as_str(),
                     "providers_import_selected" | "provider_import_selected" | "import_selected"
@@ -4728,7 +4850,11 @@ impl ProviderEditJournal {
         let config = std::path::absolute(config).map_err(|_| IO)?;
         let side = config.with_extension("disabled-models.yaml");
         let journal = Self::path(&config)?;
-        if self.version != 1 || !(2..=3).contains(&self.files.len()) {
+        if self.version != 1
+            || !(2..=4).contains(&self.files.len())
+            || (self.files.len() == 4
+                && self.files[1].path != crate::relay::data_path(&config, "relay-accounts.json"))
+        {
             return Err(IO);
         }
         let main = self.files.last().ok_or(IO)?;
@@ -5245,9 +5371,8 @@ mod tests {
             ("/model_list/1/model_info/max_input_tokens", json!(8192)),
         ] {
             let mut core = Core::new(serde_yaml::to_string(&baseline).unwrap(), None);
-            let complete = core.begin_probe("abcdef01");
             let result = json!({"available":true,"detail":"fixture-completed"});
-            assert_eq!(core.finish_probe("abcdef01", complete, &result), Ok(true));
+            core.probe_overlay.insert("abcdef01".into(), result.clone());
             let pending = core.begin_probe("abcdef01");
             let mut normalized = baseline.clone();
             providers::rebuild_route_keys(&mut normalized);

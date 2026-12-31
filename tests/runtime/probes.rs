@@ -936,21 +936,16 @@ async fn precision_probe_captures_compares_and_preserves_baseline_after_restart(
     assert_eq!(capture["cells"]["random-color:en"]["counts"]["gray"], 10);
     assert!(!first.to_string().contains("fixture-secret"));
     let snapshot = server.ipc(&cookie, "snapshot", json!({})).await;
-    let revision = snapshot["result"]["snapshot"]["revision"].as_u64().unwrap();
+    assert_eq!(
+        snapshot["result"]["snapshot"]["drafts"]["providers_models"]["dirty"],
+        false
+    );
     let model =
         &snapshot["result"]["snapshot"]["domains"]["providers_models"]["providers"][0]["models"][0];
     assert_eq!(
         model["probe"]["precise"]["status"], "captured",
         "{snapshot}"
     );
-    let applied = server
-        .ipc(
-            &cookie,
-            "apply",
-            json!({"revision":revision,"domain":"providers_models"}),
-        )
-        .await;
-    assert_eq!(applied["result"]["applied"], true, "{applied}");
     assert_eq!(fs::read_to_string(&side).unwrap(), disabled);
     server.child.kill().unwrap();
     server.child.wait().unwrap();

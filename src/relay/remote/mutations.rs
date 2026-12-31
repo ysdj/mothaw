@@ -414,30 +414,9 @@ pub(crate) fn reapply_remote_observation(doc: &mut Value, ops: &mut [Value]) {
     }
 }
 
-pub fn stage(
-    doc: &mut Value,
-    ops: &mut Vec<Value>,
-    kind: &str,
-    p: &Value,
-    configs: &[&Value],
-    automatic: bool,
-) -> Result<Value, Failure> {
-    let account_id = p.get("account_id").unwrap_or(&p["id"]);
-    let account_index = rows(doc, "accounts")
-        .iter()
-        .position(|account| account["id"] == *account_id)
-        .ok_or(BAD)?;
-    let account = rows(doc, "accounts")[account_index].clone();
-    if doc["version"] != 3
-        || (account["auto_grouping"] == true && !automatic)
-        || account["login_status"] != "signed_in"
-    {
-        return Err(BAD);
-    }
-    let aid = account["id"].clone();
-    let station_id = account["station_id"].clone();
-    let account_type = text(&account["type"]).to_owned();
-    let groups = account["groups"].clone();
+fn requested_changes(account: &Value, kind: &str, p: &Value) -> Result<Value, Failure> {
+    let account_type = text(&account["type"]);
+    let groups = &account["groups"];
     let mut changes = json!({});
     if kind == CREATE {
         let name = match p.get("name") {
@@ -481,6 +460,33 @@ pub fn stage(
             changes["group_id"] = group.into();
         }
     }
+    Ok(changes)
+}
+
+pub fn stage(
+    doc: &mut Value,
+    ops: &mut Vec<Value>,
+    kind: &str,
+    p: &Value,
+    configs: &[&Value],
+    automatic: bool,
+) -> Result<Value, Failure> {
+    let account_id = p.get("account_id").unwrap_or(&p["id"]);
+    let account_index = rows(doc, "accounts")
+        .iter()
+        .position(|account| account["id"] == *account_id)
+        .ok_or(BAD)?;
+    let account = rows(doc, "accounts")[account_index].clone();
+    if doc["version"] != 3
+        || (account["auto_grouping"] == true && !automatic)
+        || account["login_status"] != "signed_in"
+    {
+        return Err(BAD);
+    }
+    let aid = account["id"].clone();
+    let station_id = account["station_id"].clone();
+    let groups = account["groups"].clone();
+    let mut changes = requested_changes(&account, kind, p)?;
 
     if kind == CREATE {
         if ops.len() >= 512 {
@@ -1318,6 +1324,90 @@ async fn request(st: &Station, op: &Value) -> Result<(Method, String, Option<Val
     Ok((method, url, body))
 }
 
+async fn write_key(st: &Station, op: &Value) -> Result<Value, Failure> {
+    let (method, path, body) = request(st, op).await?;
+    let response = st
+        .http
+        .request(
+            &st.client,
+            &st.base,
+            method,
+            &path,
+            st.headers.clone(),
+            body,
+        )
+        .await?;
+    if response.status == StatusCode::NO_CONTENT.as_u16() {
+        Ok(Value::Null)
+    } else {
+        decode(response)
+    }
+}
+
+// A single confirmed edit reads back the station's keys before updating the local cache.
+pub(super) async fn save_key(
+    st: &Station,
+    account: &Value,
+    action: &Value,
+) -> Result<Vec<Value>, Failure> {
+    let kind = kind(&action["type"]).ok_or(BAD)?;
+    let payload = &action["payload"];
+    if account["login_status"] != "signed_in" || account["auto_grouping"] == true {
+        return Err(BAD);
+    }
+    let changes = requested_changes(account, kind, payload)?;
+    let mut op = json!({"kind":kind,"changes":changes});
+    let resources = rows(account, "resources");
+    match kind {
+        CREATE => {
+            op["known_resource_ids"] = resources.iter().map(|row| row["id"].clone()).collect();
+        }
+        "api_key_update" => {
+            let id = super::super::field(&payload["resource_id"])?;
+            if !resources.iter().any(|row| row["id"] == id) {
+                return Err(BAD);
+            }
+            op["resource_id"] = id.into();
+        }
+        _ => return Err(BAD),
+    }
+    let answer = write_key(st, &op).await?;
+    let mut keys = st.keys().await?;
+    if kind == CREATE {
+        if let Some(id) = resource_id(st, &answer) {
+            op["remote_resource_id"] = id.into();
+        }
+        let row = unique_created(st, &keys, &op).ok_or(FAILED)?;
+        let id = resource_id(st, row).ok_or(FAILED)?;
+        let mut updated = false;
+        for (field, action, current) in [
+            ("name", "api_key_update", row["name"].clone()),
+            ("group_id", "api_key_set_group", Value::from(group(st, row))),
+            (
+                "enabled",
+                "api_key_set_enabled",
+                Value::from(enabled(st, row)),
+            ),
+        ] {
+            if changes.get(field).is_some_and(|value| *value != current) {
+                write_key(
+                    st,
+                    &json!({"kind":action,"resource_id":id,"changes":changes}),
+                )
+                .await?;
+                updated = true;
+            }
+        }
+        if updated {
+            keys = st.keys().await?;
+        }
+    }
+    if !confirmed(st, &keys, &op) {
+        return Err(FAILED);
+    }
+    Ok(keys)
+}
+
 fn checkpoint(app: &Shared, _baseline: &Option<String>, ops: &[Value]) -> Result<(), Failure> {
     let mut core = app.core.lock().map_err(|_| IO)?;
     persist(app, ops)?;
@@ -1974,34 +2064,7 @@ async fn run(app: &Shared, caller: Caller<'_>, p: &Value) -> Result<Value, Failu
                     "resource_id": remote_id,
                     "changes": changes,
                 });
-                let Ok((method, path, body)) = request(&st, &target).await else {
-                    metadata_failed.insert(index);
-                    if retried_creates.contains(&index) {
-                        ops[index]["sends"] =
-                            (ops[index]["sends"].as_u64().unwrap_or(0) + 1).into();
-                    }
-                    ops[index]["state"] = "staged".into();
-                    ops[index]["error"] = "Relay API key change requires retry".into();
-                    boundary_try!(checkpoint(app, &baseline, &ops));
-                    continue;
-                };
-                let succeeded = match st
-                    .http
-                    .request(
-                        &st.client,
-                        &st.base,
-                        method,
-                        &path,
-                        st.headers.clone(),
-                        body,
-                    )
-                    .await
-                {
-                    Ok(response) if response.status == StatusCode::NO_CONTENT.as_u16() => true,
-                    Ok(response) => decode(response).is_ok(),
-                    Err(_) => false,
-                };
-                if !succeeded {
+                if write_key(&st, &target).await.is_err() {
                     metadata_failed.insert(index);
                     if retried_creates.contains(&index) {
                         ops[index]["sends"] =
