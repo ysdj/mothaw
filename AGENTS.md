@@ -22,6 +22,7 @@
 ## 迁移与客户端验收
 
 - 缓存问题先实测再改。区分本机和服务器，在用户实际实例上用同模型、同部署、同协议逐轮追加长历史，改前改后对照路由与终态 usage；模拟转发和部署成功不能证明命中率提升。
+- Pi 等 Responses 客户端未带会话或 `prompt_cache_key` 时，按工具与稳定初始输入派生确定性 cache key；保留显式 key，并验证同一会话追加消息时 key 不变、不同会话隔离。仅有更高命中率不够，仍需确认上游请求/响应与路由。
 - Messages/Chat 转 GPT-6.2+ Responses 时，历史 `system`/`developer` 按原位置写入 `input`，不要合并到开头或搬到顶层 `instructions`，否则追加指令会改写旧前缀。
 - 命中率按缓存读取量除以总输入量。原始 Messages 总输入为 `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`；Responses 和归一化请求日志的 `input_tokens` 已含缓存，不重复加。
 - 对照原实现时检查输入来源、默认值、冲突顺序、持久化、刷新时机和客户端实际行为。先用失败用例复现，再在修改后的进程走同一条路径；不得用源码搜索或单个 HTTP 200 证明迁移完成。

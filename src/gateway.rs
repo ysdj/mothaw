@@ -1347,7 +1347,23 @@ async fn serve_inner(
             }),
         );
     }
-    let affinity_session = crate::affinity::session_id(&headers, &client_body);
+    let request_session = crate::affinity::session_id(&headers, &client_body);
+    let generated_prompt_cache_key = (client_wire == Wire::Responses
+        && operation == "responses"
+        && client_body
+            .get("previous_response_id")
+            .is_none_or(Value::is_null)
+        && client_body["input"].is_array()
+        && crate::affinity::prompt_cache_key(&client_body).is_none())
+    .then(|| {
+        crate::affinity::derived_prompt_cache_key(&client_body, name, request_session.as_deref())
+    })
+    .flatten();
+    let affinity_session = request_session.clone().or_else(|| {
+        crate::affinity::enabled(&app.settings)
+            .then(|| generated_prompt_cache_key.clone())
+            .flatten()
+    });
     let codex_request = client_wire == Wire::Responses
         && operation == "responses"
         && !client_body["input"].as_array().is_some_and(|items| {
@@ -1719,6 +1735,8 @@ async fn serve_inner(
     let dispatch_query = query.clone();
     let dispatch_owner = file_owner.clone();
     let dispatch_session = affinity_session.clone();
+    let dispatch_generated_prompt_cache_key =
+        std::sync::Arc::new(generated_prompt_cache_key.clone());
     let dispatch_codex = codex_request;
     let dispatch_codex_desktop = codex_desktop;
     let dispatch_context_window = context_window_known;
@@ -1828,6 +1846,7 @@ async fn serve_inner(
             let operation = dispatch_operation.clone();
             let wait_for_messages_peer = messages && body_override.is_none();
             let mut client_body = body_override.unwrap_or_else(|| dispatch_body.clone());
+            let generated_prompt_cache_key = dispatch_generated_prompt_cache_key.clone();
             let native_gemini_followup = (internal_followup && dispatch_gemini_client.is_some())
                 .then(|| client_body.clone());
             let headers = dispatch_headers.clone();
@@ -3457,6 +3476,16 @@ async fn serve_inner(
                                 && let Some(replacement) = app.affinity.upstream_cache_key(session, name, &route.id, original)
                             {
                                 translated["prompt_cache_key"] = replacement.into();
+                            } else if client_wire == Wire::Responses
+                                && wire == Wire::Responses
+                                && operation == "responses"
+                                && client_body
+                                    .get("previous_response_id")
+                                    .is_none_or(Value::is_null)
+                                && translated["input"].is_array()
+                                && let Some(cache_key) = generated_prompt_cache_key.as_ref()
+                            {
+                                translated["prompt_cache_key"] = cache_key.clone().into();
                             }
                             let browser_headers_forced = browser_compatible_headers_retried
                                 || browser_compat::request_forces_browser_compatible_headers(

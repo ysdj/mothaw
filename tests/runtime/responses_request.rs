@@ -1263,7 +1263,7 @@ async fn rejected_signed_reasoning_is_not_replayed_to_the_same_deployment() {
 }
 
 #[tokio::test]
-async fn native_responses_passthrough_lifts_additional_tools_to_top_level_tools() {
+async fn native_responses_generates_a_stable_cache_key_and_lifts_additional_tools() {
     use axum::extract::State;
     let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
     let capture = seen.clone();
@@ -1293,31 +1293,75 @@ async fn native_responses_passthrough_lifts_additional_tools_to_top_level_tools(
         addr = addr
     );
     let server = Server::start(&raw);
-    let response = server
-        .http
-        .post(format!("{}/v1/responses", server.base))
-        .bearer_auth("client")
-        .json(&json!({
-            "model": "NativeLift",
-            "input": [
-                {"type":"additional_tools","tools":[{"type":"function","name":"extra_lookup","parameters":{"type":"object"}}]},
-                {"role":"user","content":"find it"}
-            ]
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(
-        response.status(),
-        StatusCode::OK,
-        "{}",
-        response.text().await.unwrap()
-    );
+    let first_input = json!([
+        {"type":"additional_tools","tools":[{"type":"function","name":"extra_lookup","parameters":{"type":"object"}}]},
+        {"role":"user","content":"find it"}
+    ]);
+    for input in [
+        first_input.clone(),
+        json!([
+            {"type":"additional_tools","tools":[{"type":"function","name":"extra_lookup","parameters":{"type":"object"}}]},
+            {"role":"user","content":"find it"},
+            {"role":"assistant","content":"done"},
+            {"role":"user","content":"find more"}
+        ]),
+    ] {
+        let response = server
+            .http
+            .post(format!("{}/v1/responses", server.base))
+            .bearer_auth("client")
+            .json(&json!({"model":"NativeLift","input":input}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "{}",
+            response.text().await.unwrap()
+        );
+    }
+    for body in [
+        json!({
+            "model":"NativeLift",
+            "prompt_cache_key":"client-owned-key",
+            "input":first_input.clone()
+        }),
+        json!({
+            "model":"NativeLift",
+            "previous_response_id":"resp_previous",
+            "input":[{"role":"user","content":"continue"}]
+        }),
+    ] {
+        let response = server
+            .http
+            .post(format!("{}/v1/responses", server.base))
+            .bearer_auth("client")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "{}",
+            response.text().await.unwrap()
+        );
+    }
     let seen = seen.lock().unwrap();
-    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert_eq!(seen.len(), 4, "{seen:?}");
     let body = &seen[0];
     assert_eq!(body["tools"][0]["name"], "extra_lookup", "{body}");
     assert_eq!(body["tools"][0]["type"], "function", "{body}");
+    assert!(
+        body["prompt_cache_key"]
+            .as_str()
+            .unwrap()
+            .starts_with("yrpc_")
+    );
+    assert_eq!(body["prompt_cache_key"], seen[1]["prompt_cache_key"]);
+    assert_eq!(seen[2]["prompt_cache_key"], "client-owned-key");
+    assert!(seen[3].get("prompt_cache_key").is_none(), "{}", seen[3]);
     let input_types: Vec<&str> = body["input"]
         .as_array()
         .unwrap()

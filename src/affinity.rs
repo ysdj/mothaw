@@ -2,6 +2,7 @@ use crate::launcher_settings::SESSION_DEPLOYMENT_AFFINITY_FILE_ENV as FILE;
 use crate::runtime::Runtime;
 use axum::http::HeaderMap;
 use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -190,6 +191,55 @@ pub(crate) fn request_prompt_cache_key(body: &Value) -> Option<&str> {
                 .as_str()
                 .filter(|value| !value.trim().is_empty())
         })
+}
+
+/// Derive a stable upstream cache namespace when a native Responses client
+/// omits one. A session id isolates sessions; otherwise the key follows the
+/// fixed tool and initial instruction/question prefix as turns are appended.
+pub(crate) fn derived_prompt_cache_key(
+    body: &Value,
+    model: &str,
+    session: Option<&str>,
+) -> Option<String> {
+    let input = body.get("input")?.as_array()?;
+    if input.is_empty() {
+        return None;
+    }
+
+    let mut hash = Sha256::new();
+    hash.update(b"young-router-prompt-cache-v1\0");
+    for value in [model.as_bytes(), session.unwrap_or("").as_bytes()] {
+        hash.update((value.len() as u64).to_be_bytes());
+        hash.update(value);
+    }
+    if session.is_none() {
+        if let Some(tools) = body.get("tools").filter(|value| !value.is_null()) {
+            let bytes = serde_json::to_vec(tools).ok()?;
+            hash.update((bytes.len() as u64).to_be_bytes());
+            hash.update(bytes);
+        }
+        let mut stable_prefix = Vec::new();
+        for item in input {
+            let role = item["role"].as_str().unwrap_or("");
+            if matches!(role, "system" | "developer") {
+                stable_prefix.push(item);
+                continue;
+            }
+            if role == "user" {
+                stable_prefix.push(item);
+            } else if stable_prefix.is_empty() {
+                stable_prefix.push(item);
+            }
+            break;
+        }
+        for value in stable_prefix {
+            let bytes = serde_json::to_vec(value).ok()?;
+            hash.update((bytes.len() as u64).to_be_bytes());
+            hash.update(bytes);
+        }
+    }
+    let digest = format!("{:x}", hash.finalize());
+    Some(format!("yrpc_{}", &digest[..48]))
 }
 
 pub(crate) fn reasoning_ids(items: Option<&Vec<Value>>) -> Vec<String> {
@@ -693,6 +743,54 @@ mod tests {
                 &json!({"prompt_cache_key":"ignored-when-explicit-session-exists"})
             ),
             Some("explicit".into())
+        );
+    }
+
+    #[test]
+    fn derived_prompt_cache_key_stays_stable_as_responses_turns_append() {
+        let first = json!({
+            "model":"gpt-6.3-astra",
+            "tools":[{"type":"function","name":"lookup"}],
+            "input":[
+                {"role":"developer","content":"stable agent instructions"},
+                {"role":"user","content":"initial question"}
+            ]
+        });
+        let mut follow_up = first.clone();
+        follow_up["input"] = json!([
+            {"role":"developer","content":"stable agent instructions"},
+            {"role":"user","content":"initial question"},
+            {"type":"function_call","name":"lookup","arguments":"{}"},
+            {"type":"function_call_output","output":"result"},
+            {"role":"user","content":"follow-up"}
+        ]);
+        let key = derived_prompt_cache_key(&first, "gpt-6.3-astra", None).unwrap();
+        assert_eq!(
+            key,
+            derived_prompt_cache_key(&follow_up, "gpt-6.3-astra", None).unwrap()
+        );
+        assert!(key.starts_with("yrpc_"));
+        assert!(key.len() <= 64);
+
+        let single_turn = json!({"input":[{"role":"user","content":"first turn"}]});
+        let later_turn = json!({"input":[
+            {"role":"user","content":"first turn"},
+            {"role":"assistant","content":"answer"},
+            {"role":"user","content":"second turn"}
+        ]});
+        assert_eq!(
+            derived_prompt_cache_key(&single_turn, "gpt-6.3-astra", None),
+            derived_prompt_cache_key(&later_turn, "gpt-6.3-astra", None)
+        );
+
+        let session_a =
+            derived_prompt_cache_key(&first, "gpt-6.3-astra", Some("session-a")).unwrap();
+        let session_b =
+            derived_prompt_cache_key(&first, "gpt-6.3-astra", Some("session-b")).unwrap();
+        assert_ne!(session_a, session_b);
+        assert_ne!(
+            key,
+            derived_prompt_cache_key(&first, "gpt-6.3-astra(pro)", None).unwrap()
         );
     }
 
