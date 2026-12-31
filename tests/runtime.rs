@@ -36,6 +36,8 @@ mod context_window;
 mod core_concurrency;
 #[path = "runtime/disk_state.rs"]
 mod disk_state;
+#[path = "runtime/ephone_media.rs"]
+mod ephone_media;
 #[path = "runtime/fingerprint.rs"]
 mod fingerprint;
 #[path = "runtime/gemini.rs"]

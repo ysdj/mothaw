@@ -579,6 +579,7 @@ use std::{collections::HashMap, sync::Mutex, time::Instant};
 struct Job {
     created: Instant,
     id: String,
+    exact_deployment: Option<String>,
     base: String,
     model: String,
     upstream: String,
@@ -586,7 +587,7 @@ struct Job {
 }
 #[derive(Default)]
 pub struct Videos(Mutex<HashMap<String, Job>>);
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 512
         && id != "."
@@ -597,6 +598,14 @@ fn valid_id(id: &str) -> bool {
 }
 impl Videos {
     pub fn register(&self, route: &Route, body: &mut Value) -> Result<()> {
+        self.register_inner(route, body, false)
+    }
+
+    pub(crate) fn register_exact(&self, route: &Route, body: &mut Value) -> Result<()> {
+        self.register_inner(route, body, true)
+    }
+
+    fn register_inner(&self, route: &Route, body: &mut Value, exact: bool) -> Result<()> {
         let id = body["id"]
             .as_str()
             .filter(|id| valid_id(id))
@@ -604,8 +613,16 @@ impl Videos {
             .to_owned();
         let mut jobs = self.0.lock().unwrap();
         jobs.retain(|_, j| j.created.elapsed().as_secs() < 86400);
-        let public = if jobs.contains_key(&id) {
-            format!("video_{}", uuid::Uuid::new_v4().simple())
+        let public = if let Some(existing) = jobs.get(&id) {
+            if exact {
+                ensure!(
+                    existing.exact_deployment.is_some() && existing.matches(route),
+                    "video task id belongs to a different deployment"
+                );
+                id.clone()
+            } else {
+                format!("video_{}", uuid::Uuid::new_v4().simple())
+            }
         } else {
             id.clone()
         };
@@ -614,6 +631,7 @@ impl Videos {
             Job {
                 created: Instant::now(),
                 id,
+                exact_deployment: exact.then(|| route.id.clone()),
                 base: route.base.clone(),
                 upstream: route.upstream.clone(),
                 model: route.name.clone(),
@@ -628,13 +646,19 @@ impl Videos {
         let job = jobs
             .get(id)
             .filter(|j| j.created.elapsed().as_secs() < 86400)?;
-        let route = cfg.routes.iter().find(|r| {
-            r.video()
-                && r.base == job.base
-                && r.upstream == job.upstream
-                && r.name == job.model
-                && r.key == job.key
-        })?;
+        let route = cfg.routes.iter().find(|r| r.video() && job.matches(r))?;
         Some((route, job.id.clone()))
+    }
+}
+
+impl Job {
+    fn matches(&self, route: &Route) -> bool {
+        self.exact_deployment
+            .as_ref()
+            .is_none_or(|id| route.id == *id && route.info["media_task_protocol"] == "ephone")
+            && route.base == self.base
+            && route.upstream == self.upstream
+            && route.name == self.model
+            && route.key == self.key
     }
 }

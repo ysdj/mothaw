@@ -200,7 +200,7 @@ pub(crate) struct Page {
     pub(crate) title: String,
     pub(crate) text: String,
 }
-fn public(ip: IpAddr) -> bool {
+pub(crate) fn is_public_ip(ip: IpAddr) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(v) => {
             let [a, b, c, _] = v.octets();
@@ -242,7 +242,7 @@ pub(crate) async fn read(url: &str) -> Option<Page> {
             .await
             .ok()?
             .collect();
-        if addresses.is_empty() || !addresses.iter().all(|a| public(a.ip())) {
+        if addresses.is_empty() || !addresses.iter().all(|a| is_public_ip(a.ip())) {
             return None;
         }
         let client = reqwest::Client::builder()

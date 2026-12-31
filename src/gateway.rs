@@ -25,6 +25,7 @@ mod auto_stream;
 mod browser_compat;
 mod capability_state;
 mod codex_contract;
+mod ephone_media;
 pub(crate) use codex_contract::route_trace_from_context as anthropic_dsml_trace;
 mod antigravity_native;
 mod codex_commentary;
@@ -1131,6 +1132,10 @@ async fn serve_inner(
         let Some((route, upstream)) = app.videos.lookup(&cfg, id) else {
             return StatusCode::NOT_FOUND.into_response();
         };
+        if ephone_media::enabled(route, "videos") {
+            return ephone_media::task(&app, route, &upstream, suffix == "/content", &headers)
+                .await;
+        }
         let url = wire::endpoint_for(&route.base, &format!("videos/{upstream}{suffix}"));
         let Some((route_key, account_id)) = upstream_key(&app, route).await else {
             return (
@@ -2672,6 +2677,16 @@ async fn serve_inner(
                                     replay_retries.len() - 1
                                 });
                             let retry_state = &mut replay_retries[retry_index].1;
+                            if !image_bridge && ephone_media::enabled(route, operation) {
+                                return ephone_media::create(
+                                    &app,
+                                    route,
+                                    operation,
+                                    &client_body,
+                                    upload.as_ref(),
+                                )
+                                .await;
+                            }
                             if !image_bridge
                                 && (video
                                     || matches!(operation, "images/generations" | "images/edits"))
@@ -9626,7 +9641,7 @@ fn local_json_validation(
             }
         }
         "images/generations" | "videos" => {
-            if !present("prompt") {
+            if !present("prompt") && !ephone_media::allows_promptless(cfg, operation, body) {
                 return missing("prompt");
             }
         }
