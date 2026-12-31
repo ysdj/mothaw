@@ -32,6 +32,10 @@ COPY --from=upstream-build /src/src/upstream/versions.json ./src/upstream/versio
 ENV YOUNG_ROUTER_UPSTREAMS_CHECKED=1
 RUN --mount=type=cache,target=/src/ui/target --mount=type=cache,target=/usr/local/cargo/registry sh scripts/build-web.sh
 
+FROM scratch AS web-assets
+COPY --from=web-build /src/ui/dist/young_router_ui.js /src/ui/dist/young_router_ui_bg.wasm.gz \
+    /src/ui/dist/NotoSansSC.ttf.gz /src/ui/dist/OFL.txt /
+
 FROM base AS core-build
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY ui/Cargo.toml ui/Cargo.toml
@@ -51,8 +55,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 WORKDIR /opt/young-router
 COPY LICENSE ./
 COPY src/upstream/NOTICES.md ./
-COPY --from=web-build /src/ui/dist/index.html /src/ui/dist/young_router_ui.js \
-    /src/ui/dist/young_router_ui_bg.wasm.gz /src/ui/dist/NotoSansSC.ttf.gz /src/ui/dist/OFL.txt web/
+COPY --from=web-assets / web/
+COPY --from=web-build /src/ui/dist/index.html web/
 COPY --from=core-build /young-router ./
 ENV HOME=/data YOUNG_ROUTER_HOME=/data YOUNG_ROUTER_PROXY_BIND=0.0.0.0 LITELLM_PORT=12390 \
     WORKBUDDY_AUTH_FILE=/data/workbuddy/auth/workbuddy-desktop.info \
