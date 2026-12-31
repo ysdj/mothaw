@@ -409,6 +409,23 @@ fn instruction_text(content: &Value) -> String {
         .join("\n")
 }
 
+fn responses_instruction_uses_input(model: &str) -> bool {
+    let name = model.rsplit('/').next().unwrap_or(model);
+    let Some(version) = name
+        .strip_prefix("gpt-")
+        .and_then(|name| name.split('-').next())
+    else {
+        return false;
+    };
+    let Some((major, minor)) = version.split_once('.') else {
+        return false;
+    };
+    let (Ok(major), Ok(minor)) = (major.parse::<u32>(), minor.parse::<u32>()) else {
+        return false;
+    };
+    major > 6 || (major == 6 && minor >= 2)
+}
+
 /// Keep complete eight-block spans stable as a Claude transcript grows.
 pub(crate) fn group_cached_text_history(body: &mut Value, model: &str) {
     let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) else {
@@ -657,7 +674,16 @@ pub fn translate(body: &Value, src: Wire, dst: Wire, model: &str) -> Value {
             }
             o.insert("input".into(), input.into());
             if !instructions.trim().is_empty() {
-                o.insert("instructions".into(), instructions.trim().into());
+                if responses_instruction_uses_input(model) {
+                    // GPT-6.2+ appends top-level instructions after input, outside
+                    // the reusable cache prefix. Keep role-based instructions first.
+                    let Value::Array(input) = o.get_mut("input").unwrap() else {
+                        unreachable!("Chat to Responses always creates an input array")
+                    };
+                    input.insert(0, json!({"role":"developer","content":instructions.trim()}));
+                } else {
+                    o.insert("instructions".into(), instructions.trim().into());
+                }
             }
             if let Some(v) = o
                 .remove("max_tokens")
@@ -961,6 +987,54 @@ mod tests {
         assert_eq!(b["instructions"], "rules");
         assert_eq!(b["input"][0]["content"], "hi");
         assert_eq!(b["max_output_tokens"], 8);
+    }
+    #[test]
+    fn gpt_62_and_newer_put_reusable_instructions_in_input() {
+        let body = json!({
+            "model":"public",
+            "messages":[
+                {"role":"system","content":"stable rules"},
+                {"role":"user","content":"hi"}
+            ]
+        });
+        for model in ["gpt-6.2", "openai/gpt-6.3-astra", "gpt-7.0"] {
+            let responses = translate(&body, Wire::Chat, Wire::Responses, model);
+            assert!(responses.get("instructions").is_none(), "{model}");
+            assert_eq!(responses["input"][0]["role"], "developer", "{model}");
+            assert_eq!(responses["input"][0]["content"], "stable rules", "{model}");
+            assert_eq!(responses["input"][1]["role"], "user", "{model}");
+        }
+        let scoped = translate(
+            &json!({
+                "instructions":"turn-scoped",
+                "messages":[{"role":"system","content":"stable rules"}]
+            }),
+            Wire::Chat,
+            Wire::Responses,
+            "gpt-6.3-astra",
+        );
+        assert_eq!(scoped["instructions"], "turn-scoped");
+        assert_eq!(scoped["input"][0]["content"], "stable rules");
+        let older = translate(&body, Wire::Chat, Wire::Responses, "gpt-6.1");
+        assert_eq!(older["instructions"], "stable rules");
+        assert_eq!(older["input"][0]["role"], "user");
+    }
+    #[test]
+    fn messages_to_gpt_63_responses_puts_system_first_in_input() {
+        let body = json!({
+            "system":"stable rules",
+            "messages":[{"role":"user","content":"hi"}]
+        });
+        let responses = translate(
+            &body,
+            Wire::Messages,
+            Wire::Responses,
+            "openai/gpt-6.3-astra",
+        );
+        assert!(responses.get("instructions").is_none());
+        assert_eq!(responses["input"][0]["role"], "developer");
+        assert_eq!(responses["input"][0]["content"], "stable rules");
+        assert_eq!(responses["input"][1]["role"], "user");
     }
     #[test]
     fn converts_effort_to_the_destination_field() {

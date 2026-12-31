@@ -1,5 +1,6 @@
 use super::*;
 use axum::{Json, Router, http::Uri, response::IntoResponse};
+use std::sync::{Arc, Mutex};
 
 #[tokio::test]
 async fn messages_bridge_preserves_nonempty_added_content() {
@@ -154,5 +155,55 @@ async fn messages_cache_controls_are_not_sent_to_responses_upstreams() {
         assert_eq!(body["input"].as_array().unwrap().len(), 3);
         assert!(rx.try_recv().is_err());
     }
+    task.abort();
+}
+
+#[tokio::test]
+async fn gpt_63_messages_bridge_puts_reusable_system_prompt_in_input() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured = Arc::new(Mutex::new(None));
+    let capture = captured.clone();
+    let router = Router::new().fallback(move |Json(body): Json<Value>| {
+        let capture = capture.clone();
+        async move {
+            *capture.lock().unwrap() = Some(body);
+            Json(json!({
+                "id":"resp_1","object":"response","status":"completed",
+                "model":"gpt-6.3-astra","output":[{
+                    "id":"msg_1","type":"message","role":"assistant","status":"completed",
+                    "content":[{"type":"output_text","text":"ok","annotations":[]}]
+                }],
+                "usage":{"input_tokens":4,"output_tokens":1,"total_tokens":5}
+            }))
+        }
+    });
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let server = Server::start(&format!(
+        "general_settings: {{master_key: client}}\nmodel_list:\n - model_name: GPT\n   litellm_params: {{model: openai/gpt-6.3-astra, api_base: http://{addr}/v1}}\n   model_info: {{upstream_protocol_mode: fixed, upstream_url_surface: openai/responses}}\n"
+    ));
+    let response = server
+        .http
+        .post(format!("{}/v1/messages", server.base))
+        .bearer_auth("client")
+        .json(&json!({
+            "model":"GPT","max_tokens":32,"stream":false,
+            "system":"stable reusable rules",
+            "messages":[{"role":"user","content":"hello"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let reply: Value = response.json().await.unwrap();
+    assert_eq!(reply["content"][0]["text"], "ok");
+    let body = captured.lock().unwrap().take().unwrap();
+    assert!(body.get("instructions").is_none(), "{body}");
+    assert_eq!(body["input"][0]["role"], "developer", "{body}");
+    assert_eq!(
+        body["input"][0]["content"], "stable reusable rules",
+        "{body}"
+    );
+    assert_eq!(body["input"][1]["role"], "user", "{body}");
     task.abort();
 }
