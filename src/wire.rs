@@ -244,6 +244,35 @@ pub(crate) fn canonical_base_url(value: &str) -> String {
     }
 }
 
+pub(crate) fn realtime_url(base: &str, model: &str) -> Option<reqwest::Url> {
+    let url = reqwest::Url::parse(base).ok()?;
+    if url.host().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || model.is_empty()
+    {
+        return None;
+    }
+    let scheme = match url.scheme() {
+        "https" => "wss",
+        "http" => "ws",
+        _ => return None,
+    };
+    let mut url = if url.path().trim_end_matches('/').ends_with("/realtime") {
+        reqwest::Url::parse(url.as_str().trim_end_matches('/')).ok()?
+    } else {
+        reqwest::Url::parse(&endpoint_for(url.as_str(), "realtime")).ok()?
+    };
+    if model == "gpt-realtime-translate" {
+        url.path_segments_mut().ok()?.push("translations");
+    }
+    url.set_scheme(scheme).ok()?;
+    url.query_pairs_mut().append_pair("model", model);
+    Some(url)
+}
+
 pub fn endpoint_for(base: &str, operation: &str) -> String {
     const SUFFIXES: [&str; 18] = [
         "/chat/completions",
@@ -920,6 +949,23 @@ fn parts(mut content: Value, dst: Wire, role: &str) -> Value {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn realtime_translation_uses_its_own_upstream_endpoint() {
+        for base in ["https://example.com/v1", "https://example.com/v1/realtime/"] {
+            let url = super::realtime_url(base, "gpt-realtime-translate").unwrap();
+            assert_eq!(
+                url.as_str(),
+                "wss://example.com/v1/realtime/translations?model=gpt-realtime-translate"
+            );
+            assert_eq!(
+                super::realtime_url(base, "gpt-realtime-2.1")
+                    .unwrap()
+                    .path(),
+                "/v1/realtime"
+            );
+        }
+    }
+
     use super::*;
     use serde_json::json;
     #[test]

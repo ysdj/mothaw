@@ -391,7 +391,11 @@ async fn backend(
     name: &str,
     body: &Value,
 ) -> Option<Value> {
-    let mut routes: Vec<_> = cfg.routes.iter().filter(|r| r.name == name).collect();
+    let mut routes: Vec<_> = cfg
+        .routes
+        .iter()
+        .filter(|r| r.name == name && !r.realtime())
+        .collect();
     let selected = is_gemini(name)
         || is_gemini(field(body, "model"))
         || routes.iter().all(|r| is_gemini(r.probe_model()));
@@ -530,7 +534,9 @@ async fn read_result_pages_inner(
     let deepseek = cfg
         .routes
         .iter()
-        .filter(|route| route.name == name && route.base.contains("api.deepseek.com"))
+        .filter(|route| {
+            !route.realtime() && route.name == name && route.base.contains("api.deepseek.com")
+        })
         .find_map(|route| Some(route));
     let mut base = String::new();
     let mut key = String::new();

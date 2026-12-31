@@ -59,6 +59,10 @@ pub struct Route {
 }
 
 impl Route {
+    pub(crate) fn realtime(&self) -> bool {
+        self.model_mode == Some(ModelMode::Realtime)
+    }
+
     pub fn image(&self) -> bool {
         self.media.load(Ordering::Relaxed) & 1 != 0
     }
@@ -240,6 +244,7 @@ pub(crate) enum ModelMode {
     Image,
     Video,
     Audio,
+    Realtime,
 }
 
 impl ModelMode {
@@ -267,6 +272,7 @@ impl ModelMode {
             "image_generation" | "image_edit" => Some(Self::Image),
             "video_generation" => Some(Self::Video),
             "audio_generation" | "audio_speech" | "audio_transcription" => Some(Self::Audio),
+            "realtime" => Some(Self::Realtime),
             _ => None,
         }
     }
@@ -278,6 +284,7 @@ impl ModelMode {
             Self::Image => "image_generation",
             Self::Video => "video_generation",
             Self::Audio => "audio_generation",
+            Self::Realtime => "realtime",
         }
     }
 
@@ -286,7 +293,7 @@ impl ModelMode {
             Self::Image => (true, false, false),
             Self::Video => (true, true, false),
             Self::Audio => (false, false, true),
-            Self::Chat | Self::Embedding => (false, false, false),
+            Self::Chat | Self::Embedding | Self::Realtime => (false, false, false),
         }
     }
 }

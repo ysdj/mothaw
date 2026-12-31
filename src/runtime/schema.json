@@ -912,6 +912,18 @@
     "unit_zh": ""
   },
   {
+    "key": "YOUNG_ROUTER_REALTIME_VOICE_GUIDANCE_ENABLED",
+    "category": "Tools",
+    "label": "Offer realtime voice",
+    "kind": "bool",
+    "default": "1",
+    "help": "Offer WebSocket session instructions when a realtime voice model is configured and the client has no realtime_voice tool.",
+    "category_zh": "工具调用",
+    "label_zh": "提供实时语音工具",
+    "help_zh": "有实时语音模型且客户端未提供同名工具时，通过 realtime_voice 提供 WebSocket 会话指南。",
+    "unit_zh": ""
+  },
+  {
     "key": "YOUNG_ROUTER_MCP_AUTO_APPROVE",
     "category": "Tools",
     "label": "Auto-approve MCP tools",

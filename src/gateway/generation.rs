@@ -11,6 +11,7 @@ use serde_json::Value;
 const IMAGE: &str = "YOUNG_ROUTER_IMAGE_GENERATION_GUIDANCE_ENABLED";
 const VIDEO: &str = "YOUNG_ROUTER_VIDEO_GENERATION_GUIDANCE_ENABLED";
 const AUDIO: &str = "YOUNG_ROUTER_AUDIO_GENERATION_GUIDANCE_ENABLED";
+const REALTIME: &str = "YOUNG_ROUTER_REALTIME_VOICE_GUIDANCE_ENABLED";
 
 pub(super) fn enabled(app: &Shared, key: &str) -> bool {
     let value = std::env::var(key)
@@ -25,9 +26,7 @@ pub(super) fn enabled(app: &Shared, key: &str) -> bool {
     })
 }
 
-/// The original three `_*_generation_models` helpers, resolved in the same
-/// image/video/audio order. Rust currently accepts only the configured master
-/// key, so every configured route is authorized for this caller.
+/// Preserve the media tool order, then offer explicitly configured voice sessions.
 pub(super) fn available_routes(
     app: &Shared,
     cfg: &Config,
@@ -43,7 +42,17 @@ pub(super) fn available_routes(
     if enabled(app, AUDIO) {
         routes.audio = metadata.audio_generation_models();
     }
+    let voice = enabled(app, REALTIME);
     for route in &cfg.routes {
+        if route.realtime() {
+            if voice
+                && super::realtime::eligible(cfg, route)
+                && !routes.realtime.contains(&route.name)
+            {
+                routes.realtime.push(route.name.clone());
+            }
+            continue;
+        }
         match route.info.get("mode").and_then(Value::as_str) {
             Some("image_generation")
                 if enabled(app, IMAGE) && !routes.image.contains(&route.name) =>

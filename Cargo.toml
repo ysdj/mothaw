@@ -25,12 +25,13 @@ reqwest = { version = "0.12", features = ["json", "stream", "multipart", "blocki
 rhai = { version = "1", features = ["sync"] }
 rig-agent = { version = "=0.47.2", default-features = false }
 rig-core = { version = "=0.47.2", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 serde_yaml = "0.9"
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
-tokio-tungstenite = { version = "0.28", features = ["rustls-tls-webpki-roots"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 uuid = { version = "1", features = ["v4"] }
 subtle = "2"
 sha2 = "0.10"

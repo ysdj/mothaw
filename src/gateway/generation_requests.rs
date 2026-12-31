@@ -15,6 +15,7 @@ use uuid::Uuid;
 pub(crate) const IMAGE_GENERATION: &str = "image_generation";
 pub(crate) const VIDEO_GENERATION: &str = "video_generation";
 pub(crate) const AUDIO_GENERATION: &str = "audio_generation";
+pub(crate) const REALTIME_VOICE: &str = "realtime_voice";
 pub(crate) const MEDIA_GUIDE_MARKER: &str = "Media tool API guide";
 
 const NEXT_STEP: &str = "Use the requested model on the configured endpoint. Correct only fields the API rejects. Report access or transport failures and stop.";
@@ -67,6 +68,7 @@ pub(crate) struct MediaRoutes {
     pub image: Vec<String>,
     pub video: Vec<String>,
     pub audio: Vec<String>,
+    pub realtime: Vec<String>,
 }
 
 impl MediaRoutes {
@@ -75,6 +77,7 @@ impl MediaRoutes {
             IMAGE_GENERATION => Some(&self.image),
             VIDEO_GENERATION => Some(&self.video),
             AUDIO_GENERATION => Some(&self.audio),
+            REALTIME_VOICE => Some(&self.realtime),
             _ => None,
         }
     }
@@ -94,6 +97,7 @@ impl MediaRoutes {
             IMAGE_GENERATION => self.image = models,
             VIDEO_GENERATION => self.video = models,
             AUDIO_GENERATION => self.audio = models,
+            REALTIME_VOICE => self.realtime = models,
             _ => {}
         }
     }
@@ -107,6 +111,7 @@ impl MediaRoutes {
             (IMAGE_GENERATION, self.image.as_slice()),
             (VIDEO_GENERATION, self.video.as_slice()),
             (AUDIO_GENERATION, self.audio.as_slice()),
+            (REALTIME_VOICE, self.realtime.as_slice()),
         ]
         .into_iter()
         .filter(|(_, models)| !models.is_empty())
@@ -542,6 +547,19 @@ pub(crate) fn media_instructions(request: &Value) -> String {
 
 pub(crate) fn guide(name: &str, models: &[String]) -> String {
     let instructions = match name {
+        REALTIME_VOICE => concat!(
+            "For live two-way speech use the configured gateway, not a file generation job. ",
+            "Use a native or server WebSocket client. Preserve the base path, switch HTTPS to WSS (HTTP to WS for local testing), ",
+            "and include /v1 once: GET /v1/realtime?model=<URL-encoded public ID>. Send Authorization: Bearer <gateway key> only in the header; ",
+            "never log it or put it in the URL, browser code or subprotocol. Omit Origin and subprotocols. ",
+            "For gpt-realtime-translate use this same gateway URL with translation session events instead: set audio.output.language, stream session.input_audio_buffer.append and read session.output_audio.delta and session.output_transcript.delta. Do not send response.create for translation. ",
+            "For conversation, read and write JSON text events concurrently. Wait for session.created, send session.update with session.type=realtime, ",
+            "instructions and supported audio settings, then verify session.updated. With microphone permission, send short Base64 chunks in ",
+            "input_audio_buffer.append (audio) matching the negotiated format. With manual turn detection send input_audio_buffer.commit then response.create; ",
+            "do not duplicate automatic VAD responses. Decode response.output_audio.delta (delta) in order. On interruption stop playback, ",
+            "send response.cancel for an active response and truncate unplayed assistant audio with conversation.item.truncate. ",
+            "Inspect error events and response.done status; a turn ending does not close the session. Close when finished. Never replay audio on disconnect."
+        ).to_owned(),
         IMAGE_GENERATION => "POST /v1/images/generations with model and prompt. For edits, POST /v1/images/edits with model, prompt and the source image as multipart form data. Save and verify the returned image (data[].b64_json or data[].url).".to_string(),
         VIDEO_GENERATION => format!(
             "POST /v1/videos with model, prompt and requested seconds/duration. Use a gateway model ID from above and check the model's supported inputs; for example, Kling 4.5 uses first_frame/last_frame rather than image_list, with JSON requests using Content-Type: application/json. Keep first-frame images, identity reference images and reference videos distinct; some upstreams reject mixing frames with references, and then the first frame carries the identity. Some take first_frame/last_frame as public HTTPS URLs and turn down embedded data, while a JSON request can be accepted and complete with the first frame ignored. When base64 or file uploads aren't accepted and public HTTPS asset URLs are needed. {PUBLIC_URL_GUIDANCE} A compressed JPEG of a few hundred KB tends to load faster; a request to use a real person's photo as a first frame can be treated as consent to upload it to a temporary host, with the host stated in the report; short expiry or a later delete is still worth checking. Kling Omni may use image_list/video_list if supported. A reference clip can also serve as the thing to edit: with the clip in `videos` and one person image in `images`, a prompt such as 把 @视频1 中的人物修改为 @图片1 中的人物 can keep the motion, framing and scene while restyling the person. Wording sets the scope — naming the face tends to keep the hairstyle, naming the person tends to carry hair and clothing as well. Identity work has two shapes: an identity image plus a clip in `videos` can edit the clip (tends to work on Seedance 2.6 routes); an identity image alone can generate a new video on more models (happywan, kling-4.5 via first_frame, muse-video-2, minimax-h3). Photos need a public HTTPS URL, about 300 px per side, aspect ratio 0.4–2.5; one clear face is safest (a same-person photo board may work; many faces can fail). A `videos` limit of 0 means no clip support; some models accept a clip but still return a new scene, so compare output frames with both inputs before delivering. Identity can carry over only partly. The returned size may snap to a supported aspect ratio. Probe an unfamiliar model with the cheapest setting before a final run. Submit and content download can take many minutes, so use a long client timeout. Poll GET /v1/videos/{{id}} until completed or failed. On success download GET /v1/videos/{{id}}/content; if the status route fails while the job runs, poll the content route instead and back off on 429, where 400 or 404 can mean not ready yet. A completed job doesn't show whether the first frame was used, so compare the first output frame with the requested first frame before delivering, then inspect frames against the scene and references."
@@ -555,6 +573,7 @@ pub(crate) fn guide(name: &str, models: &[String]) -> String {
         IMAGE_GENERATION => "Image",
         VIDEO_GENERATION => "Video",
         AUDIO_GENERATION => "Audio",
+        REALTIME_VOICE => "Realtime voice",
         _ => "",
     };
     format!("{kind} model IDs: {}. {instructions}", models.join(", "))
@@ -562,12 +581,13 @@ pub(crate) fn guide(name: &str, models: &[String]) -> String {
 
 fn append_tool(tools: &mut Vec<Value>, protocol: Protocol, name: &str) {
     let kind = match name {
-        IMAGE_GENERATION => "image",
-        VIDEO_GENERATION => "video",
-        AUDIO_GENERATION => "audio",
+        IMAGE_GENERATION => "image generation",
+        VIDEO_GENERATION => "video generation",
+        AUDIO_GENERATION => "audio generation",
+        REALTIME_VOICE => "live two-way voice over WebSocket (not file synthesis or transcription)",
         _ => return,
     };
-    let description = format!("For {kind} generation, call once for API instructions. {NEXT_STEP}");
+    let description = format!("For {kind}, call once for API instructions. {NEXT_STEP}");
     match protocol {
         Protocol::Responses => tools.push(json!({
             "type": "function",
@@ -684,7 +704,14 @@ pub(crate) fn expose(data: &Value, options: ExposeOptions<'_>) -> Exposure {
             .join("\n");
         let note = format!(
             "{MEDIA_GUIDE_MARKER}\n{}\n{manuals}",
-            media_instructions_with(data, codex_client)
+            if routes.contains(REALTIME_VOICE) {
+                format!(
+                    "{} Use WebSocket for live voice and HTTP for file generation. {NEXT_STEP}",
+                    connection_hint(data, codex_client)
+                )
+            } else {
+                media_instructions_with(data, codex_client)
+            }
         );
         return match apply_codex_guide(data, &note) {
             Some(body) => Exposure {
@@ -825,7 +852,15 @@ pub(crate) fn build_followup(
             let models = routes
                 .get(&call.name)
                 .ok_or_else(|| FollowupBuildError::UnknownRoute(call.name.clone()))?;
-            let manual = format!("{instructions} {}", guide(&call.name, models));
+            let manual = if call.name == REALTIME_VOICE {
+                format!(
+                    "{} {}",
+                    connection_hint(request, false),
+                    guide(&call.name, models)
+                )
+            } else {
+                format!("{instructions} {}", guide(&call.name, models))
+            };
             manual_order.push(call.name.clone());
             manuals.insert(call.name.clone(), manual);
         }
@@ -1025,6 +1060,7 @@ mod tests {
             image: vec!["image-model".into()],
             video: vec!["video-model".into()],
             audio: vec!["audio-model".into()],
+            ..Default::default()
         }
     }
 

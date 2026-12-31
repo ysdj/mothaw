@@ -440,6 +440,10 @@ fn build_router(app: Shared, local: bool) -> Router {
         .route("/v1/image-context/mcp", post(image_context::handle))
         .route("/image-context/mcp", post(image_context::handle))
         .route(
+            "/v1/realtime",
+            on(MethodFilter::GET, gateway::realtime::upgrade),
+        )
+        .route(
             "/v1/responses",
             get(gateway::websocket::upgrade_or_serve).post(gateway::serve),
         )

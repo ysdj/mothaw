@@ -104,6 +104,8 @@ mod provider_workspace;
 mod providers_secret_parity;
 #[path = "runtime/public_name_case.rs"]
 mod public_name_case;
+#[path = "runtime/realtime.rs"]
+mod realtime;
 #[path = "runtime/reasoning_capability.rs"]
 mod reasoning_capability;
 #[path = "runtime/reasoning_cleanup.rs"]

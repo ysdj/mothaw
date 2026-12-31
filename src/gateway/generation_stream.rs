@@ -677,6 +677,7 @@ mod tests {
             image: vec!["image-model".into()],
             video: vec!["video-model".into()],
             audio: vec!["audio-model".into()],
+            ..Default::default()
         }
     }
 

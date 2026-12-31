@@ -2811,6 +2811,16 @@ fn safe_route_trace_record(
     }
     let event = string_value(raw.get("event"));
     let extra_keys: &[&str] = match event.as_str() {
+        "realtime_handshake_failed" | "realtime_session_end" => &[
+            "attempts",
+            "handshake_ms",
+            "first_event_ms",
+            "first_audio_ms",
+            "duration_ms",
+            "error_events",
+            "reason",
+            "usage",
+        ],
         "codex_context_window_elided" => &[
             "window",
             "before",

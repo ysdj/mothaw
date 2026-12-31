@@ -52,6 +52,7 @@ mod local_listing_key;
 mod mcp;
 mod output_token_cap;
 mod poll;
+pub(crate) mod realtime;
 #[allow(dead_code)]
 pub(crate) mod reasoning_capability;
 mod reasoning_mapping;
@@ -250,6 +251,22 @@ async fn read_response_bytes(
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes.into())
+}
+
+fn rotate_peers(cfg: &crate::config::Config, name: &str, candidates: &mut [&Route]) {
+    if candidates.len() < 2 {
+        return;
+    }
+    let turn = {
+        let mut cursors = cfg.cursors.lock().unwrap();
+        let slot = cursors.entry(name.to_owned()).or_default();
+        let n = *slot;
+        *slot = slot.wrapping_add(1);
+        n
+    };
+    for group in candidates.chunk_by_mut(|a, b| a.order == b.order) {
+        group.rotate_left(turn % group.len());
+    }
 }
 
 async fn upstream_key(app: &Shared, route: &Route) -> Option<(String, Option<String>)> {
@@ -1688,6 +1705,7 @@ async fn serve_inner(
         && operation == "chat/completions"
         && cfg.routes.iter().any(|route| {
             route.name == name
+                && !route.realtime()
                 && pinned.as_deref().is_none_or(|pin| pin == route.id)
                 && route
                     .managed_provider
@@ -1823,6 +1841,7 @@ async fn serve_inner(
             .iter()
             .filter(|route| {
                 route.name == name
+                    && !route.realtime()
                     && !route.video()
                     && !route.audio
                     && (!route.image() || image_generation_tool_request)
@@ -1905,7 +1924,7 @@ async fn serve_inner(
                 let audio_group_routes = cfg
                     .routes
                     .iter()
-                    .filter(|route| route.name == name)
+                    .filter(|route| route.name == name && !route.realtime())
                     .map(|route| route.id.clone())
                     .collect::<Vec<_>>();
                 let mut historical_audio = if client_has_audio && client_wire == Wire::Responses {
@@ -1959,7 +1978,7 @@ async fn serve_inner(
                     let healthy: Vec<&Route> = cfg
                         .routes
                         .iter()
-                        .filter(|route| route.name == name && pinned.as_deref().is_none_or(|pin| pin == route.id))
+                        .filter(|route| route.name == name && !route.realtime() && pinned.as_deref().is_none_or(|pin| pin == route.id))
                         .collect();
                     let audio_refused_now = audio_refused.lock().unwrap().clone();
                     let balance_gate = crate::relay::balance::Gate::load(&app);
@@ -2175,16 +2194,7 @@ async fn serve_inner(
                     let mut session_affinity_deployment_id: Option<String> = None;
                     let mut session_affinity_applied = false;
                     if candidates.len() > 1 {
-                        let turn = {
-                            let mut cursors = cfg.cursors.lock().unwrap();
-                            let slot = cursors.entry(name.to_owned()).or_default();
-                            let n = *slot;
-                            *slot = slot.wrapping_add(1);
-                            n
-                        };
-                        for group in candidates.chunk_by_mut(|a, b| a.order == b.order) {
-                            group.rotate_left(turn % group.len());
-                        }
+                        rotate_peers(&cfg, name, &mut candidates);
                         session_affinity_deployment_id =
                             app.affinity
                                 .lookup(&app.settings, affinity_session.as_deref(), name);
@@ -7727,6 +7737,7 @@ async fn serve_inner(
                 .iter()
                 .filter(|route| {
                     route.name == name
+                        && !route.realtime()
                         && !balance_gate.blocks(&cfg, route)
                         && file_owner.as_ref().is_none_or(|owner| owner.matches(route))
                         && if audio_generation {
@@ -7991,6 +8002,7 @@ async fn serve_inner(
                         .iter()
                         .filter(|route| {
                             route.name == name
+                                && !route.realtime()
                                 && !balance_gate.blocks(&cfg, route)
                                 && file_owner.as_ref().is_none_or(|owner| owner.matches(route))
                                 && if audio_generation {
@@ -10083,6 +10095,7 @@ async fn passthrough_resource(
         batch_route.is_none_or(|chosen| chosen.id == r.id)
             && binding.as_ref().is_none_or(|entry| entry.matches(r))
             && selected.is_none_or(|name| r.name == name)
+            && !r.realtime()
             && !r.image()
             && !r.audio
             && r.wire != Wire::Messages
@@ -10117,7 +10130,8 @@ async fn passthrough_resource(
     let managed = binding.is_some()
         || app.resources.manages(route)
         || cfg.routes.iter().any(|r| {
-            !r.image()
+            !r.realtime()
+                && !r.image()
                 && !r.audio
                 && r.wire != Wire::Messages
                 && (r.key != route.key || wire::endpoint_for(&r.base, operation) != endpoint)
