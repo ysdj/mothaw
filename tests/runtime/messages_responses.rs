@@ -207,3 +207,59 @@ async fn gpt_63_messages_bridge_puts_reusable_system_prompt_in_input() {
     assert_eq!(body["input"][1]["role"], "user", "{body}");
     task.abort();
 }
+
+#[tokio::test]
+async fn gpt_63_messages_bridge_observes_historical_system_item_order() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured = Arc::new(Mutex::new(None));
+    let capture = captured.clone();
+    let router = Router::new().fallback(move |Json(body): Json<Value>| {
+        let capture = capture.clone();
+        async move {
+            *capture.lock().unwrap() = Some(body);
+            Json(json!({
+                "id":"resp_order","object":"response","status":"completed",
+                "model":"gpt-6.3-astra","output":[{
+                    "id":"msg_order","type":"message","role":"assistant","status":"completed",
+                    "content":[{"type":"output_text","text":"ok","annotations":[]}]
+                }],
+                "usage":{"input_tokens":4,"output_tokens":1,"total_tokens":5}
+            }))
+        }
+    });
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let server = Server::start(&format!(
+        "general_settings: {{master_key: client}}\nmodel_list:\n - model_name: GPT\n   litellm_params: {{model: openai/gpt-6.3-astra, api_base: http://{addr}/v1}}\n   model_info: {{upstream_protocol_mode: fixed, upstream_url_surface: openai/responses}}\n"
+    ));
+    let response = server
+        .http
+        .post(format!("{}/v1/messages", server.base))
+        .bearer_auth("client")
+        .json(&json!({
+            "model":"GPT","max_tokens":32,"stream":false,
+            "system":"initial reusable instructions",
+            "messages":[
+                {"role":"user","content":"first"},
+                {"role":"system","content":"historical system item"},
+                {"role":"assistant","content":"answer"},
+                {"role":"user","content":"next"}
+            ]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let _ = response.bytes().await.unwrap();
+    let body = captured.lock().unwrap().take().unwrap();
+    let input = body["input"].as_array().unwrap();
+    assert_eq!(input.len(), 5);
+    assert_eq!(input[0]["role"], "developer");
+    assert_eq!(input[0]["content"], "initial reusable instructions");
+    assert_eq!(input[1]["role"], "user");
+    assert_eq!(input[2]["role"], "developer");
+    assert_eq!(input[2]["content"], "historical system item");
+    assert_eq!(input[3]["role"], "assistant");
+    assert_eq!(input[4]["role"], "user");
+    task.abort();
+}

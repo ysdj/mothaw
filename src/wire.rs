@@ -655,10 +655,17 @@ pub fn translate(body: &Value, src: Wire, dst: Wire, model: &str) -> Value {
                 let role = m["role"].as_str().unwrap_or("user");
                 let content = m["content"].clone();
                 if role == "system" || role == "developer" {
-                    if !instructions.is_empty() {
-                        instructions.push('\n');
+                    if responses_instruction_uses_input(model) {
+                        input.push(json!({
+                            "role":"developer",
+                            "content":parts(content, dst, "system")
+                        }));
+                    } else {
+                        if !instructions.is_empty() {
+                            instructions.push('\n');
+                        }
+                        instructions.push_str(&instruction_text(&content));
                     }
-                    instructions.push_str(&instruction_text(&content));
                 } else {
                     if role == "tool" {
                         input.push(json!({"type":"function_call_output","call_id":m["tool_call_id"],"output":parts(content,dst,"tool")}));
@@ -674,16 +681,7 @@ pub fn translate(body: &Value, src: Wire, dst: Wire, model: &str) -> Value {
             }
             o.insert("input".into(), input.into());
             if !instructions.trim().is_empty() {
-                if responses_instruction_uses_input(model) {
-                    // GPT-6.2+ appends top-level instructions after input, outside
-                    // the reusable cache prefix. Keep role-based instructions first.
-                    let Value::Array(input) = o.get_mut("input").unwrap() else {
-                        unreachable!("Chat to Responses always creates an input array")
-                    };
-                    input.insert(0, json!({"role":"developer","content":instructions.trim()}));
-                } else {
-                    o.insert("instructions".into(), instructions.trim().into());
-                }
+                o.insert("instructions".into(), instructions.trim().into());
             }
             if let Some(v) = o
                 .remove("max_tokens")
