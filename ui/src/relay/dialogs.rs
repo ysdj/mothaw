@@ -13,6 +13,31 @@ pub(super) enum Dialog {
     },
 }
 
+fn should_close(viewport_closed: bool, cancel: bool, busy: bool, escape: bool) -> bool {
+    !busy && (viewport_closed || cancel || escape)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_close;
+
+    #[test]
+    fn login_dialog_closes_only_for_an_unblocked_close_action() {
+        for (closed, cancel, busy, escape, expected) in [
+            (false, false, false, false, false),
+            (false, false, false, true, true),
+            (false, true, false, false, true),
+            (true, false, false, false, true),
+            (false, false, true, false, false),
+            (false, true, true, false, false),
+            (false, false, true, true, false),
+            (true, false, true, false, false),
+        ] {
+            assert_eq!(should_close(closed, cancel, busy, escape), expected);
+        }
+    }
+}
+
 impl Dialog {
     pub(super) fn login_pending(payload: Value) -> Self {
         let username = text(&payload["username"]).to_owned();
@@ -43,6 +68,7 @@ impl Dialog {
         request: &mut Request,
     ) -> bool {
         let mut cancel = false;
+        let mut escape = false;
         let title = self.title(english);
         let width = 400.;
         let height = 420.;
@@ -55,7 +81,17 @@ impl Dialog {
             true,
         );
         viewport.margin = [16, 14];
-        let ((), viewport_closed) = viewport.show(ctx, |ui, _| {
+        let ((), viewport_closed) = viewport.show(ctx, |ui, native| {
+            if native && busy && ui.ctx().input(|input| input.viewport().close_requested()) {
+                ui.ctx()
+                    .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            }
+            if !busy
+                && !egui::Popup::is_any_open(ui.ctx())
+                && ui.input(|input| input.key_pressed(egui::Key::Escape))
+            {
+                escape = true;
+            }
             crate::scroll::PersistentVertical::new()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
@@ -99,7 +135,7 @@ impl Dialog {
                     }
                 });
         });
-        !viewport_closed && !cancel && !(!busy && ctx.input(|i| i.key_pressed(egui::Key::Escape)))
+        should_close(viewport_closed, cancel, busy, escape)
     }
 
     fn fields(&mut self, ui: &mut Ui, english: bool) -> bool {

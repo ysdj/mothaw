@@ -30,6 +30,7 @@ pub(crate) struct Relay {
     #[cfg(target_os = "macos")]
     dashboard: Option<NativeBrowser>,
     completed_login: Option<(String, String)>,
+    login_issue: Option<(String, String)>,
 }
 
 struct Pending {
@@ -121,6 +122,9 @@ impl Relay {
         if self.pending.is_some() {
             return;
         }
+        if let Some(account_id) = payload["account_id"].as_str() {
+            self.clear_login_issue(account_id);
+        }
         self.error = None;
         self.dialog = None;
         let (id, action) = Self::start_login_request(api, payload.clone());
@@ -177,6 +181,31 @@ impl Relay {
 
     pub(crate) fn take_completed_login(&mut self) -> Option<(String, String)> {
         self.completed_login.take()
+    }
+
+    pub(crate) fn login_issue_for(&self, account_id: &str) -> bool {
+        self.login_issue
+            .as_ref()
+            .is_some_and(|(current, _)| current == account_id)
+    }
+
+    pub(crate) fn login_issue_message(&self, account_id: &str) -> Option<&str> {
+        self.login_issue
+            .as_ref()
+            .filter(|(current, _)| current == account_id)
+            .map(|(_, message)| message.as_str())
+    }
+
+    pub(crate) fn clear_login_issue(&mut self, account_id: &str) {
+        if self.login_issue_for(account_id) {
+            self.login_issue = None;
+        }
+    }
+
+    pub(crate) fn mark_login_unconfirmed(&mut self, account_id: &str, error: &str) {
+        if !account_id.is_empty() {
+            self.login_issue = Some((account_id.to_owned(), error.to_owned()));
+        }
     }
 
     pub(crate) fn login_in_flight(&self) -> bool {
@@ -662,6 +691,13 @@ impl Relay {
             .as_ref()
             .filter(|task| task.cancel_requested)
             .and_then(|task| task.cancel_notice.clone());
+        let pending_account_id = self
+            .pending
+            .as_ref()
+            .and_then(|task| task.payload.as_ref())
+            .and_then(|payload| payload["account_id"].as_str())
+            .unwrap_or_default()
+            .to_owned();
         match reply {
             Ok(result) if action == "browser_start" => {
                 if result["status"] != "waiting" {
@@ -750,6 +786,14 @@ impl Relay {
                         self.native_browser = None;
                     }
                     self.pending = None;
+                    if cancel_notice.as_deref().is_some_and(|notice| {
+                        notice.contains("超时") || notice.contains("timed out")
+                    }) {
+                        self.mark_login_unconfirmed(
+                            &pending_account_id,
+                            cancel_notice.as_deref().unwrap_or_default(),
+                        );
+                    }
                     self.error = cancel_notice;
                     return;
                 }
@@ -769,6 +813,14 @@ impl Relay {
                     }
                     self.pending = None;
                     self.dialog = None;
+                    if cancel_notice.as_deref().is_some_and(|notice| {
+                        notice.contains("超时") || notice.contains("timed out")
+                    }) {
+                        self.mark_login_unconfirmed(
+                            &pending_account_id,
+                            cancel_notice.as_deref().unwrap_or_default(),
+                        );
+                    }
                     self.error = cancel_notice;
                     return;
                 }
@@ -802,6 +854,7 @@ impl Relay {
                 } else {
                     "登录成功。基础 URL 匹配的供应商会自动显示这些 API 密钥。"
                 });
+                self.clear_login_issue(&account_id);
                 self.completed_login = Some((account_id, completed_username));
                 api.refresh();
             }
@@ -849,6 +902,8 @@ impl Relay {
                         }
                     )
                 });
+                let message = self.error.clone().unwrap_or_default();
+                self.mark_login_unconfirmed(&pending_account_id, &message);
             }
             Ok(_) if action == "browser_cancel" => {
                 self.pending = None;
@@ -860,7 +915,10 @@ impl Relay {
                 self.dialog = None;
                 let english = api.english();
                 match action {
-                    "login" => {
+                    "login"
+                        if result["login_status"] == "signed_in"
+                            && !result["account_id"].as_str().unwrap_or_default().is_empty() =>
+                    {
                         if cancelled {
                             self.pending = None;
                             self.error = cancel_notice;
@@ -888,6 +946,21 @@ impl Relay {
                             self.completed_login = Some((completed_id, completed_username));
                         }
                         api.refresh();
+                    }
+                    "login" if cancelled => {
+                        self.pending = None;
+                        self.error = cancel_notice;
+                    }
+                    "login" => {
+                        self.pending = None;
+                        let message = if english {
+                            "The station did not confirm this sign-in. The account remains unverified."
+                        } else {
+                            "站点未确认本次登录，账号仍标记为未确认。"
+                        };
+                        self.mark_login_unconfirmed(&pending_account_id, message);
+                        self.error = Some(message.into());
+                        api.error(message);
                     }
                     "resources" => {
                         api.notice(if english {
@@ -931,8 +1004,19 @@ impl Relay {
                     return;
                 }
                 if cancelled {
+                    if cancel_notice.as_deref().is_some_and(|notice| {
+                        notice.contains("超时") || notice.contains("timed out")
+                    }) {
+                        self.mark_login_unconfirmed(
+                            &pending_account_id,
+                            cancel_notice.as_deref().unwrap_or_default(),
+                        );
+                    }
                     self.error = cancel_notice;
                     return;
+                }
+                if matches!(action, "browser_poll" | "native_poll" | "login") {
+                    self.mark_login_unconfirmed(&pending_account_id, &error);
                 }
                 self.error = Some(error.clone());
                 api.error(error);
@@ -1141,6 +1225,94 @@ mod tests {
                 "remember",
                 json!({"account_id": "account-a", "remember": true})
             ))
+        );
+    }
+
+    #[test]
+    fn fallback_login_dialog_remains_open_until_user_closes_it() {
+        let ctx = egui::Context::default();
+        crate::install_style(&ctx);
+        ctx.set_embed_viewports(true);
+        let mut api = Api::new(ctx.clone(), "http://ui-fixture.invalid".into(), None, None);
+        let mut relay = Relay::default();
+        let payload = json!({
+            "label":"Fixture station",
+            "origin":"https://relay.example",
+            "type":"newapi"
+        });
+        let id = api.host("/host/relay/browser/start", payload.clone());
+        relay.pending = Some(Pending {
+            id,
+            action: "browser_start",
+            payload: Some(payload),
+            login_id: None,
+            next_poll: web_time::Instant::now(),
+            started_at: web_time::Instant::now(),
+            cancel_requested: false,
+            cancel_notice: None,
+        });
+        api.insert_test_reply(
+            id,
+            Ok(json!({"status":"unavailable","reason":"no_browser"})),
+        );
+        relay.poll(&mut api);
+
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(900., 600.));
+        let frame_input = || RawInput {
+            screen_rect: Some(screen),
+            ..Default::default()
+        };
+        assert!(relay.dialog.is_some());
+        for _ in 0..3 {
+            let _ = ctx.run_ui(frame_input(), |ui| {
+                relay.show_overlays(ui.ctx(), &mut api);
+            });
+            assert!(
+                relay.dialog.is_some(),
+                "an idle frame must not close the fallback dialog"
+            );
+        }
+
+        api.committing = true;
+        let _ = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(screen),
+                events: vec![key_event(Key::Escape)],
+                ..Default::default()
+            },
+            |ui| relay.show_overlays(ui.ctx(), &mut api),
+        );
+        assert!(
+            relay.dialog.is_some(),
+            "Escape must not close the dialog while a request is busy"
+        );
+
+        api.committing = false;
+        let _ = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(screen),
+                events: vec![Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| relay.show_overlays(ui.ctx(), &mut api),
+        );
+        let _ = ctx.run_ui(
+            RawInput {
+                screen_rect: Some(screen),
+                events: vec![key_event(Key::Escape)],
+                ..Default::default()
+            },
+            |ui| relay.show_overlays(ui.ctx(), &mut api),
+        );
+        assert!(
+            relay.dialog.is_none(),
+            "Escape must close the idle fallback dialog"
         );
     }
 

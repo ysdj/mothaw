@@ -11,6 +11,7 @@ use std::{
 };
 
 type Reply = Result<Value, String>;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Purpose {
     Call,
@@ -45,15 +46,7 @@ struct LiveEdit {
 
 struct LiveFlight {
     edit: LiveEdit,
-    revision: u64,
     transport: u64,
-}
-
-struct LiveReadback {
-    id: u64,
-    revision: u64,
-    after_request: u64,
-    result: Value,
 }
 
 struct LiveBatch {
@@ -61,7 +54,7 @@ struct LiveBatch {
     revision: u64,
     edits: VecDeque<LiveEdit>,
     flight: Option<LiveFlight>,
-    readback: Option<LiveReadback>,
+    needs_refresh: bool,
 }
 
 #[cfg(test)]
@@ -100,10 +93,7 @@ pub(crate) struct Api {
     event_retry_delay: Duration,
     auto_apply_requests: HashMap<u64, String>,
     live_batch: Option<LiveBatch>,
-    // The acknowledged write head is not a materialized snapshot. Keep it
-    // separate so delayed reads cannot regress state or claim a false projection.
     live_head: Option<(String, u64)>,
-    live_recovery_after: Option<u64>,
     live_ids: HashSet<u64>,
     #[cfg(test)]
     test_requests: Option<Vec<TestRequest>>,
@@ -184,7 +174,6 @@ impl Api {
             auto_apply_requests: HashMap::new(),
             live_batch: None,
             live_head: None,
-            live_recovery_after: None,
             live_ids: HashSet::new(),
             #[cfg(test)]
             test_requests,
@@ -218,6 +207,11 @@ impl Api {
     pub fn clear_message(&mut self) {
         self.message = None;
     }
+    pub fn clear_notice(&mut self) {
+        if matches!(self.message, Some((false, _))) {
+            self.clear_message();
+        }
+    }
     pub fn take(&mut self, id: u64) -> Option<Reply> {
         let reply = self.replies.remove(&id);
         if reply.is_some() {
@@ -225,6 +219,7 @@ impl Api {
         }
         reply
     }
+
     pub(crate) fn discard_read(&mut self, id: u64) {
         // A logical save ID is not a read ID, even when newer transports finish first.
         if self.live_ids.contains(&id) {
@@ -237,6 +232,14 @@ impl Api {
     #[cfg(test)]
     pub(crate) fn insert_test_reply(&mut self, id: u64, result: Result<Value, String>) {
         self.replies.insert(id, result);
+    }
+    #[cfg(test)]
+    pub(crate) fn recorded_test_request(&self, id: u64) -> Option<(&str, &Value)> {
+        self.test_requests
+            .as_ref()?
+            .iter()
+            .find(|request| request.id == id)
+            .map(|request| (request.path.as_str(), &request.body))
     }
     pub fn refresh(&mut self) {
         if self.loading && self.snapshot_id != 0 {
@@ -356,15 +359,11 @@ impl Api {
 
     /// Fully formed edits from the main provider/route interface only. Wizards,
     /// imports, secret staging and explicit editors keep their existing lifecycle.
-    /// Never apply a domain draft implicitly, rebase a queued edit, or retry a write.
+    /// Each action is independent. A rejected edit does not cancel later edits.
     pub fn dispatch_live(&mut self, kind: &str, payload: Value) -> u64 {
         let id = self.reserve_live_id();
         let error = if self.login || self.busy || self.snapshot.is_null() {
             Some(self.live_error(LiveError::SignedOut))
-        } else if self.snapshot["drafts"]["providers_models"]["dirty"] == true {
-            Some(self.live_error(LiveError::Draft))
-        } else if self.live_recovery_after.is_some() {
-            Some(self.live_error(LiveError::Review))
         } else {
             None
         };
@@ -391,18 +390,6 @@ impl Api {
             self.refresh();
             return id;
         };
-        if self.live_batch.is_none()
-            && (projection_revision(&self.snapshot) != Some(revision)
-                || self.live_head.as_ref().is_some_and(|(core, head)| {
-                    core == &instance && Some(*head) > projection_revision(&self.snapshot)
-                }))
-        {
-            let error = self.live_error(LiveError::Review);
-            self.finish_live(id, Err(error.clone()));
-            self.error(error);
-            self.refresh();
-            return id;
-        }
         let edit = LiveEdit {
             id,
             kind: kind.to_owned(),
@@ -423,10 +410,12 @@ impl Api {
                 revision,
                 edits: VecDeque::from([edit]),
                 flight: None,
-                readback: None,
+                needs_refresh: false,
             });
         }
-        self.notice(self.live_error(LiveError::Saving));
+        if !self.message.as_ref().is_some_and(|(error, _)| *error) {
+            self.notice(self.live_error(LiveError::Saving));
+        }
         self.pump_live();
         id
     }
@@ -449,10 +438,6 @@ impl Api {
         if let Some(flight) = batch.flight {
             self.finish_live(flight.edit.id, Err(error.to_owned()));
         }
-        if let Some(readback) = batch.readback {
-            self.finish_live(readback.id, Err(error.to_owned()));
-        }
-        self.live_recovery_after = Some(self.seq.saturating_add(1));
         self.error(error);
     }
 
@@ -460,7 +445,7 @@ impl Api {
         let Some(batch) = self.live_batch.as_ref() else {
             return;
         };
-        if batch.flight.is_some() || batch.readback.is_some() || batch.edits.is_empty() {
+        if batch.flight.is_some() || batch.needs_refresh || batch.edits.is_empty() {
             return;
         }
         if self.login || self.busy {
@@ -474,17 +459,11 @@ impl Api {
             self.refresh();
             return;
         }
-        if self.snapshot["drafts"]["providers_models"]["dirty"] == true {
-            let error = self.live_error(LiveError::Draft);
-            self.cancel_live(&error);
-            return;
-        }
-        // Do not adopt a newer snapshot revision into the edit chain. The queued
-        // action carries the last accepted Core write revision so Core's
-        // revision_covers(settings_revision) remains the final stale-write guard.
         let batch = self.live_batch.as_mut().expect("checked live batch");
         let edit = batch.edits.pop_front().expect("checked live queue");
-        let revision = batch.revision;
+        let revision = batch
+            .revision
+            .max(self.snapshot["revision"].as_u64().unwrap_or_default());
         let transport = self.rpc(
             "dispatch",
             json!({
@@ -494,11 +473,8 @@ impl Api {
             }),
             Purpose::LiveWrite(edit.id),
         );
-        self.live_batch.as_mut().expect("live batch remains").flight = Some(LiveFlight {
-            edit,
-            revision,
-            transport,
-        });
+        self.live_batch.as_mut().expect("live batch remains").flight =
+            Some(LiveFlight { edit, transport });
     }
 
     fn complete_live(&mut self, transport: u64, id: u64, result: Reply) {
@@ -512,76 +488,38 @@ impl Api {
         {
             return;
         }
-        let sent_revision = batch.flight.as_ref().expect("checked live flight").revision;
-        match result {
+        let result = match result {
             Ok(value)
-                if value["action_summary"]["applied"] == true
-                    && value["revision"]
-                        .as_u64()
-                        .is_some_and(|revision| revision >= sent_revision) =>
+                if value["action_summary"]["applied"] == true && value["revision"].is_u64() =>
             {
                 let revision = value["revision"].as_u64().expect("checked revision");
                 let batch = self.live_batch.as_mut().expect("checked live batch");
-                batch.flight = None;
-                batch.revision = revision;
-                self.live_head = Some((batch.instance.clone(), revision));
-                batch.readback = Some(LiveReadback {
-                    id,
-                    revision,
-                    after_request: self.seq.saturating_add(1),
-                    result: value,
-                });
-                self.notice(self.live_error(LiveError::Confirming));
-                self.refresh();
+                batch.revision = batch.revision.max(revision);
+                self.live_head = Some((batch.instance.clone(), batch.revision));
+                Ok(value)
             }
-            Ok(_) => {
-                let error = self.live_error(LiveError::Unconfirmed);
-                self.cancel_live(&error);
-                self.refresh();
-            }
-            Err(error) => {
-                self.cancel_live(&error);
-                self.refresh();
-            }
-        }
-    }
-
-    fn live_snapshot(&mut self, id: u64) {
-        let Some(batch) = self.live_batch.as_ref() else {
-            return;
+            Ok(_) => Err(self.live_error(LiveError::Unconfirmed)),
+            Err(error) => Err(error),
         };
-        if self.snapshot["core_instance_id"].as_str() != Some(batch.instance.as_str()) {
-            let error = self.live_error(LiveError::Changed);
-            self.cancel_live(&error);
-            return;
-        }
-        if self.snapshot["drafts"]["providers_models"]["dirty"] == true {
-            let error = self.live_error(LiveError::Draft);
-            self.cancel_live(&error);
-            return;
-        }
-        let Some(readback) = batch.readback.as_ref() else {
-            return;
-        };
-        if id < readback.after_request
-            || projection_revision(&self.snapshot)
-                .is_none_or(|revision| revision < readback.revision)
-        {
-            return;
-        }
-        // A newer projection can contain unrelated background activity. It is
-        // valid readback, but never a new mutation base: batch.revision remains
-        // the last accepted own response and Core rejects any intervening edit.
+        let failure = result.as_ref().err().cloned();
         let batch = self.live_batch.as_mut().expect("checked live batch");
-        let readback = batch.readback.take().expect("checked live readback");
-        let done = batch.edits.is_empty();
-        self.finish_live(readback.id, Ok(readback.result));
-        if done {
-            self.live_batch = None;
-            self.notice(self.live_error(LiveError::Saved));
-        } else {
-            self.notice(self.live_error(LiveError::Saving));
+        batch.flight = None;
+        batch.needs_refresh = failure.is_some();
+        self.finish_live(id, result);
+        if let Some(error) = failure {
+            self.error(error);
         }
+        if self
+            .live_batch
+            .as_ref()
+            .is_some_and(|batch| batch.edits.is_empty())
+        {
+            self.live_batch = None;
+            if !self.message.as_ref().is_some_and(|(error, _)| *error) {
+                self.notice(self.live_error(LiveError::Saved));
+            }
+        }
+        self.refresh();
     }
 
     pub fn language_choice(&self) -> Option<&str> {
@@ -675,6 +613,7 @@ impl Api {
             });
             return id;
         }
+        let host = path.starts_with("/host/chat/");
         let ipc = path.is_empty();
         let url = format!("{}/ipc{path}", self.origin);
         let tx = self.tx.clone();
@@ -685,9 +624,16 @@ impl Api {
             let req = ehttp::Request::json(url, &body).expect("JSON value");
             ehttp::fetch(req, move |response| {
                 let unauthorized = response.as_ref().is_ok_and(|r| r.status == 401);
-                let result = response
-                    .map_err(|e| format!("无法连接服务：{e}"))
-                    .and_then(|r| decode(r.status, &r.bytes, ipc, english));
+                let result = response.map_or_else(
+                    |error| Err(format!("无法连接服务：{error}")),
+                    |response| {
+                        if host {
+                            decode_host(response.status, &response.bytes)
+                        } else {
+                            decode(response.status, &response.bytes, ipc, english)
+                        }
+                    },
+                );
                 let _ = tx.send(Completion {
                     id,
                     purpose,
@@ -726,8 +672,11 @@ impl Api {
                     Ok::<_, String>((status, bytes))
                 })();
                 let unauthorized = result.as_ref().is_ok_and(|(status, _)| *status == 401);
-                let result =
-                    result.and_then(|(status, bytes)| decode(status, &bytes, ipc, english));
+                let result = match result {
+                    Ok((status, bytes)) if host => decode_host(status, &bytes),
+                    Ok((status, bytes)) => decode(status, &bytes, ipc, english),
+                    Err(error) => Err(error),
+                };
                 let _ = tx.send(Completion {
                     id,
                     purpose,
@@ -766,7 +715,6 @@ impl Api {
         self.event_retry_delay = Duration::from_secs(1);
         self.auto_apply_requests.clear();
         self.live_head = None;
-        self.live_recovery_after = None;
         self.language_pending = None;
         #[cfg(target_arch = "wasm32")]
         if let Some(window) = web_sys::window() {
@@ -915,36 +863,24 @@ impl Api {
                                 self.refresh_pending = true;
                             } else {
                                 self.snapshot = Arc::new(next);
-                                if self.live_recovery_after.is_some_and(|after| id >= after)
-                                    && projection_revision(&self.snapshot)
-                                        == self.snapshot["revision"].as_u64()
+                                if let Some(batch) = self.live_batch.as_mut()
+                                    && batch.needs_refresh
+                                    && self.snapshot["core_instance_id"].as_str()
+                                        == Some(batch.instance.as_str())
                                 {
-                                    self.live_recovery_after = None;
+                                    batch.revision = batch.revision.max(
+                                        self.snapshot["revision"].as_u64().unwrap_or_default(),
+                                    );
+                                    batch.needs_refresh = false;
                                 }
-                                self.live_snapshot(id);
                             }
                             self.login = false;
                         }
                         Ok(_) => {
-                            if self.live_batch.is_some() {
-                                let error = self.live_error(LiveError::Readback);
-                                self.cancel_live(&error);
-                            } else {
-                                self.error("服务没有返回有效的配置快照。");
-                            }
+                            self.error("服务没有返回有效的配置快照。");
                         }
                         Err(error) => {
-                            if self.live_batch.as_ref().is_some_and(|batch| {
-                                batch
-                                    .readback
-                                    .as_ref()
-                                    .is_some_and(|readback| id >= readback.after_request)
-                            }) {
-                                let message = self.live_error(LiveError::Readback);
-                                self.cancel_live(&message);
-                            } else {
-                                self.error(error);
-                            }
+                            self.error(error);
                         }
                     }
                     if std::mem::take(&mut self.refresh_pending) {
@@ -1226,34 +1162,26 @@ fn projection_revision(snapshot: &Value) -> Option<u64> {
 #[derive(Clone, Copy)]
 enum LiveError {
     Saving,
-    Confirming,
     Saved,
     Draft,
     Review,
     Changed,
     SignedOut,
     Unconfirmed,
-    Readback,
 }
 
 fn live_message(state: LiveError, english: bool) -> &'static str {
     match (state, english) {
         (LiveError::Saving, true) => "Saving changes…",
         (LiveError::Saving, false) => "正在保存更改…",
-        (LiveError::Confirming, true) => "Confirming saved changes…",
-        (LiveError::Confirming, false) => "正在回读已保存的更改…",
         (LiveError::Saved, true) => "Changes saved.",
         (LiveError::Saved, false) => "更改已实时保存。",
         (LiveError::Draft, true) => {
-            "A provider draft is pending. Finish or explicitly discard it before making live edits; it was not applied automatically."
+            "This operation could not be applied while its related changes are pending. The operation was skipped."
         }
-        (LiveError::Draft, false) => {
-            "供应商仍有暂存更改。请先完成或明确丢弃草稿，再实时编辑；本次未自动应用草稿。"
-        }
-        (LiveError::Review, true) => {
-            "Refresh and review the latest configuration before saving again. Unsent changes were not applied."
-        }
-        (LiveError::Review, false) => "请刷新并核对最新配置后再保存。尚未发送的更改未应用。",
+        (LiveError::Draft, false) => "本次操作与暂存更改冲突，已忽略本次操作。其他编辑可继续。",
+        (LiveError::Review, true) => "The configuration is unavailable. This edit was skipped.",
+        (LiveError::Review, false) => "当前配置不可用，已忽略本次修改。",
         (LiveError::Changed, true) => {
             "Configuration changed while saving. Remaining changes were not sent; refresh and review before retrying."
         }
@@ -1265,15 +1193,9 @@ fn live_message(state: LiveError, english: bool) -> &'static str {
             "登录状态已变化，未发送的保存操作已取消；已发送的写入可能已完成，登录后请重新核对配置。"
         }
         (LiveError::Unconfirmed, true) => {
-            "The service did not confirm that the edit took effect. Remaining changes were not sent; refresh and review it."
+            "The service did not confirm this edit. It was skipped; other edits can continue."
         }
-        (LiveError::Unconfirmed, false) => "服务未确认本次更改已生效。剩余更改未发送，请刷新核对。",
-        (LiveError::Readback, true) => {
-            "The write may have completed, but its readback failed. Remaining changes were not sent; refresh before editing again."
-        }
-        (LiveError::Readback, false) => {
-            "写入可能已完成，但回读失败。剩余更改未发送，请刷新核对后再编辑。"
-        }
+        (LiveError::Unconfirmed, false) => "服务未确认本次更改，已忽略本次操作。其他编辑可继续。",
     }
 }
 
@@ -1739,7 +1661,7 @@ mod live_tests {
     }
 
     #[test]
-    fn live_saves_serialize_transport_and_readback_without_global_busy() {
+    fn live_saves_finish_on_write_ack_and_continue_the_queue_without_readback() {
         let mut api = fixture();
         let first = api.dispatch_live(
             "model.patch",
@@ -1760,75 +1682,43 @@ mod live_tests {
         assert_eq!(write.body["params"]["action"]["domain"], "providers_models");
         assert!(write.path.is_empty());
         accept_write(&mut api, &write, 8);
-        assert!(
-            api.take(first).is_none(),
-            "write acknowledgement is not readback"
-        );
-        assert_eq!(api.snapshot["revision"], 7);
-        assert_eq!(api.snapshot["projected_revision"], 7);
-        assert!(
-            requests(&mut api)
-                .iter()
-                .all(|r| r.body["method"] == "snapshot")
-        );
-        // Edits made while the own write awaits readback still queue on its chain.
+        assert!(api.take(first).unwrap().is_ok());
+        let second_write = live_request(&mut api);
+        assert_eq!(second_write.body["params"]["revision"], 8);
+        assert_eq!(second_write.purpose, Purpose::LiveWrite(second));
         let third = api.dispatch_live(
             "model.patch",
             json!({"model_id":"three","changes":{"enabled":false}}),
         );
         assert!(api.take(third).is_none());
-        assert!(requests(&mut api).is_empty());
-        readback(&mut api, view("test", 8, 8, false));
-        assert!(api.take(first).unwrap().is_ok());
-        let next = live_request(&mut api);
-        assert_eq!(next.body["params"]["revision"], 8);
-        assert_eq!(next.body["params"]["action"]["payload"]["model_id"], "two");
-        assert_ne!(write.body["request_id"], next.body["request_id"]);
-        accept_write(&mut api, &next, 9);
-        requests(&mut api);
-        readback(&mut api, view("test", 9, 9, false));
+        assert_ne!(write.body["request_id"], second_write.body["request_id"]);
+        accept_write(&mut api, &second_write, 9);
         assert!(api.take(second).unwrap().is_ok());
-        let next = live_request(&mut api);
-        assert_eq!(next.body["params"]["revision"], 9);
-        accept_write(&mut api, &next, 10);
-        requests(&mut api);
-        readback(&mut api, view("test", 10, 10, false));
+        let third_write = live_request(&mut api);
+        assert_eq!(third_write.body["params"]["revision"], 9);
+        accept_write(&mut api, &third_write, 10);
         assert!(api.take(third).unwrap().is_ok());
         assert!(!api.live_saving() && !api.busy && !api.committing);
         assert_eq!(api.message, Some((false, "Changes saved.".into())));
     }
 
     #[test]
-    fn live_write_head_rejects_stale_materialized_snapshots() {
+    fn live_write_uses_the_newer_known_revision_without_waiting_for_readback() {
         let mut api = fixture();
         api.refresh();
         let old_read = api.snapshot_id;
         requests(&mut api);
         let id = api.dispatch_live("model.patch", json!({}));
         let write = live_request(&mut api);
+        assert_eq!(write.body["params"]["revision"], 7);
         accept_write(&mut api, &write, 8);
-        complete(
-            &api,
-            old_read,
-            Purpose::Snapshot,
-            Ok(json!({"snapshot":view("test",8,7,false)})),
-        );
-        api.poll();
-        assert_eq!(api.snapshot["revision"], 7);
-        assert_eq!(api.snapshot["projected_revision"], 7);
-        assert!(api.take(id).is_none());
-        assert!(api.snapshot_id > old_read);
-        readback(&mut api, view("test", 8, 8, false));
         assert!(api.take(id).unwrap().is_ok());
-        // Later reads cannot regress materialization even if their head is newer.
-        api.refresh();
-        readback(&mut api, view("test", 9, 7, false));
-        assert_eq!(api.snapshot["revision"], 8);
-        assert_eq!(api.snapshot["projected_revision"], 8);
+        assert_eq!(api.snapshot_id, old_read);
+        assert!(api.refresh_pending);
     }
 
     #[test]
-    fn live_failures_cancel_dependents_and_never_retry() {
+    fn live_failures_skip_one_edit_and_continue_after_refresh() {
         let mut api = fixture();
         let first = api.dispatch_live("model.patch", json!({"model_id":"one"}));
         let write = live_request(&mut api);
@@ -1841,20 +1731,19 @@ mod live_tests {
         );
         api.poll();
         assert!(api.take(first).unwrap().is_err());
-        assert!(api.take(second).unwrap().is_err());
-        assert!(!api.live_saving());
+        assert!(api.take(second).is_none());
         assert!(
-            requests(&mut api)
+            !requests(&mut api)
                 .iter()
-                .all(|request| request.body["method"] == "snapshot")
+                .any(|request| matches!(request.purpose, Purpose::LiveWrite(_)))
         );
-        let blocked = api.dispatch_live("model.patch", json!({}));
-        assert!(api.take(blocked).unwrap().is_err());
-        assert!(requests(&mut api).is_empty());
-        // Recovery reads do not replay either failed or unsent edit.
         readback(&mut api, view("test", 9, 9, false));
+        let next = live_request(&mut api);
+        assert_eq!(next.body["params"]["revision"], 9);
+        assert_eq!(next.purpose, Purpose::LiveWrite(second));
+        accept_write(&mut api, &next, 10);
+        assert!(api.take(second).unwrap().is_ok());
         assert!(!api.live_saving());
-        assert!(requests(&mut api).is_empty());
     }
 
     #[test]
@@ -1862,7 +1751,6 @@ mod live_tests {
         for response in [
             json!({"revision":8}),
             json!({"revision":8,"action_summary":{"applied":false}}),
-            json!({"revision":6,"action_summary":{"applied":true}}),
         ] {
             let mut api = fixture();
             let id = api.dispatch_live("model.patch", json!({}));
@@ -1881,23 +1769,17 @@ mod live_tests {
     }
 
     #[test]
-    fn live_external_settings_conflict_does_not_rebase_or_retry_queued_edits() {
+    fn live_external_conflict_skips_one_edit_then_uses_refreshed_revision() {
         let mut api = fixture();
         let first = api.dispatch_live("model.patch", json!({"model_id":"one"}));
         let write = live_request(&mut api);
         let second = api.dispatch_live("model.patch", json!({"model_id":"two"}));
         let third = api.dispatch_live("model.patch", json!({"model_id":"three"}));
         accept_write(&mut api, &write, 8);
-        requests(&mut api);
-        readback(&mut api, view("test", 9, 9, false));
         assert!(api.take(first).unwrap().is_ok());
         let next = live_request(&mut api);
-        assert_eq!(
-            next.body["params"]["revision"], 8,
-            "never adopt external snapshot revision 9"
-        );
+        assert_eq!(next.body["params"]["revision"], 8);
         assert_eq!(next.purpose, Purpose::LiveWrite(second));
-        // Core revision_covers rejects a true intervening settings change.
         complete(
             &api,
             next.id,
@@ -1906,31 +1788,25 @@ mod live_tests {
         );
         api.poll();
         assert!(api.take(second).unwrap().is_err());
-        assert!(api.take(third).unwrap().is_err());
-        assert!(!api.live_saving());
-        assert!(
-            requests(&mut api)
-                .iter()
-                .all(|r| r.body["method"] == "snapshot")
-        );
+        assert!(api.take(third).is_none());
+        readback(&mut api, view("test", 9, 9, false));
+        let last = live_request(&mut api);
+        assert_eq!(last.body["params"]["revision"], 9);
+        assert_eq!(last.purpose, Purpose::LiveWrite(third));
     }
 
     #[test]
-    fn live_projection_only_advances_do_not_change_the_own_write_chain() {
+    fn live_projection_advances_do_not_hold_the_save_queue() {
         let mut api = fixture();
         let first = api.dispatch_live("model.patch", json!({"model_id":"one"}));
         let write = live_request(&mut api);
         let second = api.dispatch_live("model.patch", json!({"model_id":"two"}));
         accept_write(&mut api, &write, 8);
-        requests(&mut api);
-        readback(&mut api, view("test", 9, 9, false));
         let next = live_request(&mut api);
         assert_eq!(next.body["params"]["revision"], 8);
         assert!(api.take(first).unwrap().is_ok());
         // A background projection bump is tolerated by Core revision_covers.
         accept_write(&mut api, &next, 10);
-        requests(&mut api);
-        readback(&mut api, view("test", 10, 10, false));
         assert!(api.take(second).unwrap().is_ok());
         assert!(!api.live_saving());
     }
@@ -1958,7 +1834,7 @@ mod live_tests {
     }
 
     #[test]
-    fn live_preserves_own_chain_when_newer_snapshot_arrives_before_write_reply() {
+    fn live_continues_from_write_revision_when_a_snapshot_arrives_first() {
         let mut api = fixture();
         let first = api.dispatch_live("model.patch", json!({"model_id":"one"}));
         let write = live_request(&mut api);
@@ -1967,8 +1843,6 @@ mod live_tests {
         readback(&mut api, view("test", 8, 8, false));
         requests(&mut api);
         accept_write(&mut api, &write, 8);
-        requests(&mut api);
-        readback(&mut api, view("test", 8, 8, false));
         assert!(api.take(first).unwrap().is_ok());
         let next = live_request(&mut api);
         assert_eq!(next.body["params"]["revision"], 8);
@@ -1980,48 +1854,38 @@ mod live_tests {
         let mut api = fixture();
         api.snapshot = view("test", 8, 7, false).into();
         let id = api.dispatch_live("model.patch", json!({}));
-        assert!(api.take(id).unwrap().is_err());
-        assert!(!api.live_saving());
-        assert!(
-            requests(&mut api)
-                .iter()
-                .all(|r| r.body["method"] == "snapshot")
-        );
+        let request = live_request(&mut api);
+        assert_eq!(request.body["params"]["revision"], 8);
+        accept_write(&mut api, &request, 9);
+        assert!(api.take(id).unwrap().is_ok());
     }
 
     #[test]
-    fn live_existing_draft_is_not_implicitly_applied() {
+    fn live_edit_is_attempted_while_a_separate_draft_is_pending() {
         let mut api = fixture();
         api.snapshot = view("test", 7, 7, true).into();
         let id = api.dispatch_live("model.patch", json!({}));
-        assert_eq!(
-            api.take(id).unwrap().unwrap_err(),
-            live_message(LiveError::Draft, true)
-        );
-        assert!(requests(&mut api).is_empty());
+        let request = live_request(&mut api);
+        assert_eq!(request.body["params"]["apply"], true);
+        assert_eq!(request.body["params"]["revision"], 7);
         assert_eq!(api.snapshot["drafts"]["providers_models"]["dirty"], true);
+        accept_write(&mut api, &request, 8);
+        assert!(api.take(id).unwrap().is_ok());
     }
 
     #[test]
-    fn live_readback_failure_stops_unsent_writes_and_keeps_error() {
+    fn snapshot_failure_does_not_relabel_a_confirmed_write() {
         let mut api = fixture();
         let first = api.dispatch_live("model.patch", json!({}));
         let write = live_request(&mut api);
         let second = api.dispatch_live("model.patch", json!({}));
         accept_write(&mut api, &write, 8);
-        requests(&mut api);
-        complete(
-            &api,
-            api.snapshot_id,
-            Purpose::Snapshot,
-            Err("unavailable".into()),
-        );
+        let read = api.snapshot_id;
+        complete(&api, read, Purpose::Snapshot, Err("unavailable".into()));
         api.poll();
-        assert!(api.take(first).unwrap().unwrap_err().contains("readback"));
-        assert!(api.take(second).unwrap().is_err());
-        assert!(!api.live_saving());
+        assert!(api.take(first).unwrap().is_ok());
+        assert_eq!(live_request(&mut api).purpose, Purpose::LiveWrite(second));
         assert!(api.message.as_ref().is_some_and(|(error, _)| *error));
-        assert!(requests(&mut api).is_empty());
     }
 
     #[test]
@@ -2265,4 +2129,17 @@ fn decode(status: u16, bytes: &[u8], ipc: bool, english: bool) -> Reply {
             .unwrap_or("服务未能完成操作。"),
     };
     Err(message.to_owned())
+}
+
+fn decode_host(status: u16, bytes: &[u8]) -> Reply {
+    let value: Value = serde_json::from_slice(bytes)
+        .map_err(|_| format!("无法读取服务响应（HTTP {status}）"))?;
+    // Chat owns structured rejections and transport uncertainty together.
+    if (200..300).contains(&status) && value["ok"] == true
+        || value["ok"] == false && value["error"]["code"].is_string()
+    {
+        Ok(value)
+    } else {
+        Err(format!("无法读取服务响应（HTTP {status}）"))
+    }
 }

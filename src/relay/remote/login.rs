@@ -853,7 +853,7 @@ pub async fn handle(
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> Response {
-    if !matches!(op.as_str(), "login" | "restore" | "remember") {
+    if !matches!(op.as_str(), "login" | "restore" | "remember" | "auto-login") {
         return crate::admin::ipc_route_not_found();
     }
     if app.admin.auth(&headers).is_none() {
@@ -871,6 +871,41 @@ pub async fn handle(
             );
         }
     };
+    if op == "auto-login" {
+        let Some(account_id) = body
+            .get("account_id")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty() && value.len() <= 128)
+        else {
+            return crate::admin::ipc_error(
+                StatusCode::BAD_REQUEST,
+                "invalid",
+                "invalid_request",
+                "Relay account id is required",
+                false,
+            );
+        };
+        if body.as_object().is_none_or(|object| object.len() != 1) {
+            return crate::admin::ipc_error(
+                StatusCode::BAD_REQUEST,
+                "invalid",
+                "invalid_request",
+                "Relay automatic sign-in parameters are invalid",
+                false,
+            );
+        }
+        return if relogin_saved_password(&app, account_id).await {
+            Json(json!({"account_id":account_id,"login_status":"signed_in"})).into_response()
+        } else {
+            crate::admin::ipc_error(
+                StatusCode::BAD_REQUEST,
+                "invalid",
+                "relay_login_unconfirmed",
+                "The saved password did not restore a confirmed station session",
+                false,
+            )
+        };
+    }
     match update(&app, &headers, &op, &body).await {
         Ok(v) => Json(v).into_response(),
         Err((code, message)) => {

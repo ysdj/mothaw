@@ -325,12 +325,29 @@ pub(super) async fn run(app: &App, route: &Route, measured: Option<&Value>) -> V
             wires.push(wire);
         }
     }
-    let surfaces=join_all(wires.iter().map(|wire| async move {
-        if let Some(result)=measured.filter(|v|v["surface"]==surface(*wire)) {
-            let status=result["status"].as_str().unwrap_or("unavailable");
-            json!({"surface":surface(*wire),"available":status=="ok","status":status,"original_request":result["original_request"]})
-        } else {ask(app,route,*wire).await}
-    })).await;
+    let surfaces = join_all(wires.iter().map(|wire| async move {
+        if let Some(result) = measured.filter(|v| v["surface"] == surface(*wire)) {
+            measured_surface(result)
+        } else {
+            ask(app, route, *wire).await
+        }
+    }))
+    .await;
+    summarize(route, surfaces)
+}
+
+fn measured_surface(result: &Value) -> Value {
+    let status = &result["status"];
+    json!({"surface":result["surface"],"available":status=="ok","status":status,"original_request":result["original_request"]})
+}
+
+pub(super) fn speed_only(route: &Route, speed: &Value) -> Value {
+    let mut reply = summarize(route, vec![measured_surface(speed)]);
+    reply["detail"] = "".into();
+    reply
+}
+
+fn summarize(route: &Route, surfaces: Vec<Value>) -> Value {
     let available = surfaces
         .iter()
         .filter(|s| s["available"] == true)

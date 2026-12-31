@@ -5,7 +5,7 @@ use super::filter::MediaFilter;
 use super::model_text::{ModelTextEdit, ModelTextKind};
 use super::probe;
 use super::{
-    Api, Confirm, Providers, Value, describe_table_row, display, json, native_field_label,
+    Api, Confirm, Providers, Value, describe_table_row, json, model_rate, native_field_label,
     projection, table, table_frame, table_selected_ink, text,
 };
 use crate::SemiboldText;
@@ -56,6 +56,7 @@ struct RouteData {
     groups: Vec<(String, Vec<usize>)>,
     keys: Vec<String>,
     rows: Vec<RouteRow>,
+    hidden_media: super::filter::HiddenMediaCounts,
     error: Option<String>,
 }
 
@@ -79,8 +80,14 @@ impl RouteIndex {
         }
         let query = super::filter::ModelFilter::new(query);
         let mut order = Vec::new();
+        let mut hidden_media = super::filter::HiddenMediaCounts::default();
         for (provider, entry) in providers.iter().enumerate() {
             if let Some(models) = entry["models"].as_array() {
+                for model in models {
+                    if !media.includes(model) {
+                        hidden_media.add(model);
+                    }
+                }
                 order.extend(
                     models
                         .iter()
@@ -154,6 +161,7 @@ impl RouteIndex {
             groups,
             keys,
             rows,
+            hidden_media,
             error,
         });
         self.data.clone()
@@ -226,6 +234,13 @@ mod route_row_style_tests {
         );
         media.include_images = false;
         assert_eq!(index.get(&snapshot, providers, "", media).order.len(), 5);
+        assert_eq!(
+            index
+                .get(&snapshot, providers, "", media)
+                .hidden_media
+                .images,
+            1
+        );
         assert!(
             index
                 .get(&snapshot, providers, "image", media)
@@ -233,7 +248,11 @@ mod route_row_style_tests {
                 .is_empty()
         );
         media.include_audio_video = false;
-        assert_eq!(index.get(&snapshot, providers, "", media).order.len(), 2);
+        let hidden = index.get(&snapshot, providers, "", media);
+        assert_eq!(hidden.order.len(), 2);
+        assert_eq!(hidden.hidden_media.images, 1);
+        assert_eq!(hidden.hidden_media.audio, 2);
+        assert_eq!(hidden.hidden_media.video, 1);
         media.include_images = true;
         assert_eq!(index.get(&snapshot, providers, "", media).order.len(), 3);
         assert_eq!(
@@ -873,7 +892,36 @@ impl Providers {
                             );
                             ui.add_space(6.);
                             let count = data.rows.len() - groups.len();
-                            let summary = if english { format!("{count} in {} groups", groups.len()) } else { format!("{count} 条 · {} 组", groups.len()) };
+                            let mut summary = if english { format!("{count} in {} groups", groups.len()) } else { format!("{count} 条 · {} 组", groups.len()) };
+                            let hidden = &data.hidden_media;
+                            let hidden_total = hidden.images + hidden.audio + hidden.video;
+                            if hidden_total > 0 {
+                                let types = if english {
+                                    [
+                                        (hidden.images, "images"),
+                                        (hidden.audio, "audio"),
+                                        (hidden.video, "video"),
+                                    ]
+                                    .into_iter()
+                                    .filter(|(count, _)| *count > 0)
+                                    .map(|(count, kind)| format!("{count} {kind}"))
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                                } else {
+                                    [
+                                        (hidden.images, "生图"),
+                                        (hidden.audio, "音频"),
+                                        (hidden.video, "视频"),
+                                    ]
+                                    .into_iter()
+                                    .filter(|(count, _)| *count > 0)
+                                    .map(|(count, kind)| format!("{count} 个{kind}"))
+                                    .collect::<Vec<_>>()
+                                    .join("、")
+                                };
+                                summary.push_str(if english { " · hidden " } else { " · 隐藏 " });
+                                summary.push_str(&types);
+                            }
                             let tools_width = 5. * kit::TOOL_SIZE + 4. * 4.;
                             let room = (ui.available_width() - tools_width - 8.).max(0.);
                             if room > 32. {
@@ -1040,7 +1088,8 @@ impl Providers {
                         ui.set_max_width((table_width - 2.).max(240.));
                         ui.set_min_height((table_height - 2.).max(120.));
                         let available_columns = ui.available_width().max(1.);
-                        let minimums = [150., 96., 176., if english { 58. } else { 48. }];
+                        // Leave room for signed decimal orders, cell padding and the floating scrollbar.
+                        let minimums = [150., 96., 176., 80.];
                         let minimum_total: f32 = minimums.iter().sum();
                         let columns = if available_columns > minimum_total {
                             let slack = available_columns - minimum_total;
@@ -1121,7 +1170,7 @@ impl Providers {
                                         let credential = projection::model_key_label(
                                             model, slots, rows, accounts, english,
                                         );
-                                            let order = display(&model["order"]);
+                                            let order = route_order_text(model, slots, rows);
                                             describe_table_row(&response, selected, format!("{upstream}, {provider_name}, {credential}, {order}"));
                                             let color = table::ink(ui, selected, provider["enabled"] == false || model["enabled"] == false, false);
                                             for (x, end, value) in [
@@ -1943,6 +1992,19 @@ fn effective_order_text(model: &Value) -> String {
     display_number(order)
 }
 
+fn route_order_text(
+    model: &Value,
+    slots: &[projection::KeySlot],
+    provided_rows: &[projection::ProvidedRow],
+) -> String {
+    if model["order_mode"] == "relay_multiplier"
+        && let Some(rate) = model_rate(model, slots, provided_rows, None)
+    {
+        return display_number(rate);
+    }
+    effective_order_text(model)
+}
+
 fn public_speed_text(
     model: &Value,
     english: bool,
@@ -2568,6 +2630,78 @@ mod tests {
             })),
             None
         );
+    }
+
+    #[test]
+    fn route_table_shows_distinct_negative_orders_without_truncation() {
+        let ctx = egui::Context::default();
+        crate::install_style(&ctx);
+        let providers = [json!({"id":"p","display_name":"Station","models":[
+            {"id":"one","model_name":"Flash","upstream_model":"A","order":-5555},
+            {"id":"two","model_name":"Flash","upstream_model":"B","order":-5556},
+            {"id":"three","model_name":"Flash","upstream_model":"C","order":-1234.56}
+        ]})];
+        let mut api = Api::new(ctx.clone(), "http://127.0.0.1:9".into(), None, None);
+        for language in ["zh-Hans", "en"] {
+            api.snapshot = json!({
+                "language":language,"domains":{"providers_models":{"providers":providers}}
+            })
+            .into();
+            let mut panel = Providers::default();
+            for width in [780., 1500.] {
+                let input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        Vec2::new(width, 600.),
+                    )),
+                    ..Default::default()
+                };
+                let output =
+                    ctx.run_ui(input, |ui| panel.routes_workspace(ui, &mut api, &providers));
+                let orders = output
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text().starts_with('-') => {
+                            Some((text.galley.text(), text.galley.elided))
+                        }
+                        _ => None,
+                    })
+                    .take(3)
+                    .collect::<Vec<_>>();
+                assert_eq!(
+                    orders,
+                    [("-5556", false), ("-5555", false), ("-1234.56", false)],
+                    "{language} {width}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn route_table_order_uses_the_bound_multiplier_when_following_it() {
+        let slots = [projection::KeySlot {
+            id: "slot-image".into(),
+            source_kind: "relay".into(),
+            account_id: "account".into(),
+            resource_id: "resource".into(),
+            ..Default::default()
+        }];
+        let rows = [projection::ProvidedRow {
+            account_id: "account".into(),
+            resource_id: "resource".into(),
+            multiplier: Some(0.05),
+            ..Default::default()
+        }];
+        let following = json!({
+            "order": 0,
+            "effective_order": 0,
+            "order_mode": "relay_multiplier",
+            "provider_key_id": "slot-image"
+        });
+        assert_eq!(route_order_text(&following, &slots, &rows), "0.05");
+        let manual = json!({"order": 0.2, "order_mode": "manual"});
+        assert_eq!(route_order_text(&manual, &slots, &rows), "0.2");
     }
 
     #[test]

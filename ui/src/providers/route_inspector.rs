@@ -496,13 +496,8 @@ impl Providers {
                     let current = if !text(&model["account_ref"]).is_empty() {
                         format!("account:{}", text(&model["account_ref"]))
                     } else {
-                        choices
-                            .iter()
-                            .find(|choice| {
-                                !choice.2.is_empty()
-                                    && (choice.2 == text(&model["provider_key_id"])
-                                        || choice.3 == text(&model["api_key_name"]))
-                            })
+                        projection::model_slot(model, &slots)
+                            .and_then(|slot| choices.iter().find(|choice| choice.2 == slot.id))
                             .map(|choice| choice.0.clone())
                             .unwrap_or_default()
                     };
@@ -725,7 +720,7 @@ impl Providers {
                         }
                     }
                 }
-                if rate.is_some() {
+                if let Some(rate) = rate {
                     let mut follow = follows_multiplier;
                     let was_follow = follow;
                     native_checkbox(
@@ -744,6 +739,7 @@ impl Providers {
                             json!({
                                 "order_mode":"relay_multiplier",
                                 "manual_order":manual,
+                                "order":rate,
                             })
                         } else {
                             json!({

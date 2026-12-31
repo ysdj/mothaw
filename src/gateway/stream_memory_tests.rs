@@ -28,7 +28,7 @@ const MODEL: &str = "memory-fixture";
 const ORIGINAL: &str = "memory-original";
 const RETRY: &str = "memory-retry";
 
-fn isolated_app() -> (tempfile::TempDir, Shared) {
+pub(crate) fn isolated_app() -> (tempfile::TempDir, Shared) {
     // Do not let launcher overrides redirect these fixtures to real user files.
     // No process-global environment or runtime-path configuration is mutated.
     for name in [

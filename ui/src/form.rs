@@ -5,6 +5,7 @@ use egui::text::{CCursor, CCursorRange};
 use shadcn_egui::style::{Prop, TextSize};
 
 pub(crate) const INPUT_HEIGHT: f32 = 26.;
+const INPUT_PADDING: f32 = 8.;
 
 pub(crate) fn install_theme(theme: &mut shadcn_egui::Theme) {
     let style = std::sync::Arc::make_mut(&mut theme.style);
@@ -12,8 +13,8 @@ pub(crate) fn install_theme(theme: &mut shadcn_egui::Theme) {
     // back to the 16pt browser input size below the MD breakpoint.
     style.input.text_size = Prop::fixed(TextSize::Px(crate::UI_FONT_SIZE));
     style.input.height = Prop::fixed(INPUT_HEIGHT);
-    style.input.pad_left = Prop::fixed(8.);
-    style.input.pad_right = Prop::fixed(8.);
+    style.input.pad_left = Prop::fixed(INPUT_PADDING);
+    style.input.pad_right = Prop::fixed(INPUT_PADDING);
     style.input.pad_top = Prop::fixed(2.);
     style.input.pad_bottom = Prop::fixed(2.);
     style.textarea.text_size = Prop::fixed(TextSize::Px(crate::UI_FONT_SIZE));
@@ -66,13 +67,13 @@ fn history_step(
 fn apply_action(
     ctx: &egui::Context,
     id: egui::Id,
-    value: &mut String,
+    value: &mut dyn TextBuffer,
     action: EditAction,
     secret: bool,
 ) -> bool {
     let mut state = TextEdit::load_state(ctx, id).unwrap_or_default();
     let range = state.cursor.char_range().unwrap_or_default();
-    let current = (range, value.clone());
+    let current = (range, value.as_str().to_owned());
     let mut undoer = state.undoer();
     let mut changed = false;
     match action {
@@ -80,14 +81,14 @@ fn apply_action(
             let restored = history_step(&mut undoer, current, matches!(action, EditAction::Redo));
             if let Some((cursor, text)) = restored {
                 changed = true;
-                *value = text;
+                value.replace_with(&text);
                 state.cursor.set_char_range(Some(cursor));
             }
         }
         EditAction::Cut | EditAction::Copy => {
             if !range.is_empty() {
                 if !secret {
-                    ctx.copy_text(range.slice_str(value).to_owned());
+                    ctx.copy_text(range.slice_str(value.as_str()).to_owned());
                 }
                 if matches!(action, EditAction::Cut) {
                     undoer.add_undo(&current);
@@ -100,7 +101,7 @@ fn apply_action(
         EditAction::Paste => request_paste(ctx, id),
         EditAction::SelectAll => state.cursor.set_char_range(Some(CCursorRange::two(
             CCursor::new(0),
-            CCursor::new(value.chars().count()),
+            CCursor::new(value.as_str().chars().count()),
         ))),
     }
     state.set_undoer(undoer);
@@ -140,7 +141,7 @@ fn request_paste(ctx: &egui::Context, id: egui::Id) {
 pub(crate) fn edit_menu(
     ui: &mut Ui,
     response: &mut Response,
-    value: &mut String,
+    value: &mut dyn TextBuffer,
     secret: bool,
     multiline: bool,
 ) {
@@ -148,12 +149,14 @@ pub(crate) fn edit_menu(
         return;
     }
     let id = response.id;
-    if let Some(result) = ui
-        .ctx()
-        .data_mut(|data| {
-            data.remove_temp::<Option<Result<String, String>>>(id.with("paste-result"))
-        })
-        .flatten()
+    let editable = value.is_mutable();
+    if editable
+        && let Some(result) = ui
+            .ctx()
+            .data_mut(|data| {
+                data.remove_temp::<Option<Result<String, String>>>(id.with("paste-result"))
+            })
+            .flatten()
     {
         match result {
             Ok(text) => {
@@ -166,7 +169,7 @@ pub(crate) fn edit_menu(
                     let mut state = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
                     let range = state.cursor.char_range().unwrap_or_default();
                     let mut undoer = state.undoer();
-                    undoer.add_undo(&(range, value.clone()));
+                    undoer.add_undo(&(range, value.as_str().to_owned()));
                     let mut cursor = value.delete_selected(&range);
                     value.insert_text_at(&mut cursor, &text, usize::MAX);
                     state.cursor.set_char_range(Some(CCursorRange::one(cursor)));
@@ -194,6 +197,23 @@ pub(crate) fn edit_menu(
     // Preserve an existing selection while opening and using its edit menu.
     let selection_id = id.with("context-selection");
     let mut state = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+    if !editable {
+        // TextEdit records cursor moves too; don't cache borrowed values in undo history.
+        state.clear_undoer();
+    }
+    // TextEdit updates its horizontal offset from the caret on the next pass.
+    // A stationary pointer beyond the edge no longer generates motion events.
+    if !multiline
+        && response.has_focus()
+        && response.dragged_by(egui::PointerButton::Primary)
+        && let Some(pos) = response.interact_pointer_pos()
+        && let Some(range) = state.cursor.char_range()
+        && ((pos.x <= response.rect.left() + INPUT_PADDING && range.primary.index > 0)
+            || (pos.x >= response.rect.right() - INPUT_PADDING
+                && range.primary.index < value.as_str().chars().count()))
+    {
+        ui.ctx().request_repaint();
+    }
     let opening = response.hovered() && ui.input(|input| input.pointer.secondary_down());
     if opening {
         if let Some(range) = ui
@@ -227,7 +247,7 @@ pub(crate) fn edit_menu(
     let mut selected = None;
     let menu_was_open = response.context_menu_opened();
     response.context_menu(|menu| {
-        let current = (range, value.clone());
+        let current = (range, value.as_str().to_owned());
         let undoer = state.undoer();
         let enabled = [
             history_step(&mut undoer.clone(), current.clone(), false).is_some(),
@@ -235,11 +255,14 @@ pub(crate) fn edit_menu(
             !range.is_empty(),
             !range.is_empty() && !secret,
             true,
-            !value.is_empty(),
+            !value.as_str().is_empty(),
         ];
         menu.set_min_width(132.);
         for index in 0..labels.len() {
-            if matches!(index, 2 | 5) {
+            if !editable && !matches!(actions[index], EditAction::Copy | EditAction::SelectAll) {
+                continue;
+            }
+            if editable && matches!(index, 2 | 5) {
                 menu.separator();
             }
             if menu

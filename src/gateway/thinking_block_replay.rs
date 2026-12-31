@@ -207,6 +207,9 @@ pub(super) fn body_shape_summary(body: &Value) -> Value {
 /// Optional offline capture requested with YOUNG_ROUTER_CAPTURE_ANTHROPIC_BODY.
 /// Only the same allow-listed fields as the original are written, once.
 pub(super) fn capture_body(body: &Value, refusal: &str) {
+    if crate::activity::PRIVATE_CHAT.try_with(|_| ()).is_ok() {
+        return;
+    }
     let Ok(path) = std::env::var(CAPTURE_PATH_ENV) else {
         return;
     };

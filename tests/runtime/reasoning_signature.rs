@@ -229,6 +229,152 @@ fn retry_state_assert_shape(body: &Value, responses: bool, model: &str) {
 }
 
 #[tokio::test]
+async fn retry_state_cached_reasoning_repair_survives_peer_handoff() {
+    fn has_replay(body: &Value) -> bool {
+        if let Some(items) = body["input"].as_array() {
+            items.iter().any(|item| {
+                item["type"] == "reasoning"
+                    && item["content"][0]["type"] == "reasoning_text"
+                    && item["content"][0]["text"]
+                        .as_str()
+                        .is_some_and(|text| !text.is_empty())
+            })
+        } else {
+            body["messages"].as_array().is_some_and(|messages| {
+                messages.iter().any(|message| {
+                    message["tool_calls"].is_array() && message["reasoning_content"].is_string()
+                })
+            })
+        }
+    }
+
+    let seen = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+    let capture = seen.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upstream = Router::new().fallback(move |uri: axum::http::Uri, Json(body): Json<Value>| {
+        let capture = capture.clone();
+        async move {
+            let path = uri.path().to_owned();
+            let primary = path.starts_with("/a/");
+            let repaired = has_replay(&body);
+            let stream = body["stream"] == true;
+            let send = {
+                let mut calls = capture.lock().unwrap();
+                calls.push((path, body));
+                calls.len()
+            };
+            if !repaired {
+                return retry_state_error(
+                    if primary {
+                        StatusCode::BAD_REQUEST
+                    } else {
+                        StatusCode::UNPROCESSABLE_ENTITY
+                    },
+                    "The reasoning_text in the thinking mode must be passed back to the API.",
+                );
+            }
+            if primary && send > 2 {
+                return retry_state_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "synthetic upstream unavailable",
+                );
+            }
+            retry_state_reply(
+                primary,
+                stream,
+                if primary {
+                    "primary warm-up"
+                } else {
+                    "peer winner"
+                },
+            )
+        }
+    });
+    let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let server = retry_state_server(
+        json!({"general_settings":{"master_key":"client"},"model_list":[
+            {"model_name":"RetryState","litellm_params":{"model":"openai/actual-a","api_key":"synthetic-a",
+                "api_base":format!("http://{addr}/a/v1"),"order":0},
+                "model_info":{"id":"a1111111","upstream_url_surface":"openai/responses","upstream_protocol_mode":"fixed"}},
+            {"model_name":"RetryState","litellm_params":{"model":"openai/actual-b","api_key":"synthetic-b",
+                "api_base":format!("http://{addr}/b/v1"),"order":1},
+                "model_info":{"id":"b2222222","upstream_url_surface":"openai/chat","upstream_protocol_mode":"fixed"}}
+        ]}),
+        &[],
+    );
+    // Learn A's repair through its actual retry; no seeded state or opaque history.
+    let mut body = retry_state_history();
+    body["input"].as_array_mut().unwrap().remove(1);
+    body["input"][4]["content"] = json!("synthetic continue");
+    let post = |body: &Value| {
+        server
+            .http
+            .post(format!("{}/v1/responses", server.base))
+            .bearer_auth("client")
+            .json(body)
+            .send()
+    };
+    retry_state_assert_reply(post(&body).await.unwrap(), false, "primary warm-up").await;
+    let state_path = server
+        .dir
+        .path()
+        .join(".litellm-runtime/deployment-cooldowns.json");
+    let cache = runtime_document(&state_path)["reasoning_text_replay"].clone();
+    assert_eq!(cache["id:a1111111:responses"]["status"], "required");
+
+    body["request_id"] = json!("retry-state-cached-handoff");
+    body["stream"] = json!(true);
+    let response = post(&body).await.unwrap();
+    let calls = seen.lock().unwrap().clone();
+    assert_eq!(
+        calls
+            .iter()
+            .map(|(path, _)| path.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "/a/v1/responses",
+            "/a/v1/responses",
+            "/a/v1/responses",
+            "/b/v1/chat/completions"
+        ]
+    );
+    for (_, sent) in &calls[..3] {
+        retry_state_assert_shape(sent, true, "actual-a");
+    }
+    retry_state_assert_shape(&calls[3].1, false, "actual-b");
+    assert!(!has_replay(&calls[0].1));
+    assert!(has_replay(&calls[1].1), "the warm-up retry must repair A");
+    assert!(
+        has_replay(&calls[2].1),
+        "the next request must hit A's cache"
+    );
+    assert!(
+        has_replay(&calls[3].1),
+        "B's first Chat request must inherit the repair"
+    );
+    retry_state_assert_reply(response, true, "peer winner").await;
+    retry_state_assert_attempts(
+        &server,
+        &[
+            ("a1111111", "success"),
+            ("a1111111", "failure"),
+            ("b2222222", "success"),
+        ],
+        4,
+        "b2222222",
+        "chat",
+    )
+    .await;
+    assert_eq!(
+        runtime_document(&state_path)["reasoning_text_replay"],
+        cache,
+        "a portable repair must not teach B or refresh A's requirement"
+    );
+    task.abort();
+}
+
+#[tokio::test]
 async fn retry_state_encrypted_503_handoff_keeps_portable_history() {
     retry_state_encrypted_handoff(true, false).await;
 }

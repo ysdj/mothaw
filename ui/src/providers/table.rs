@@ -23,6 +23,7 @@ pub(super) enum ModelRow {
 pub(super) struct ModelList {
     pub rows: Vec<ModelRow>,
     pub ids: Vec<String>,
+    pub hidden_media: super::filter::HiddenMediaCounts,
     pub error: Option<String>,
 }
 
@@ -54,6 +55,7 @@ impl ModelIndex {
         data.error = query.error().map(str::to_owned);
         for (index, model) in models.iter().enumerate() {
             if !media.includes(model) {
+                data.hidden_media.add(model);
                 continue;
             }
             match query.matches(provider, model) {

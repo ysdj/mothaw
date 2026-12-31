@@ -1,6 +1,6 @@
 use eframe::egui::{self, Color32, RichText, Vec2};
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::Api;
 use crate::BoldText;
@@ -55,6 +55,7 @@ pub(crate) struct Providers {
     relay_resource_retry_at: BTreeMap<String, web_time::Instant>,
     relay_resource_requests: Vec<(u64, String, String)>,
     relay_restore: Option<(u64, String)>,
+    auto_login_attempted: BTreeSet<String>,
     relay_probe_scope: String,
     cleanup_after_delete: Option<String>,
     delete_confirm_account: Option<String>,
@@ -81,6 +82,7 @@ pub(crate) struct Providers {
     route_rows: table::Selection,
     selected_public: String,
     selected_key: String,
+    selected_key_model: String,
     selected_account: String,
     integration_status: Option<Value>,
     integration_status_provider: String,
@@ -106,6 +108,7 @@ pub(crate) struct Providers {
     speed_done: usize,
     speed_total: usize,
     key_secrets: BTreeMap<String, SecretField>,
+    revealed_key: Option<String>,
     key_name_drafts: BTreeMap<String, (String, String)>,
     key_rows: table::Selection,
     pending_key_name: Option<(String, String)>,
@@ -227,7 +230,8 @@ struct AuthAccountCell {
 }
 
 impl Providers {
-    pub(crate) fn conceal_group_key(&mut self, api: &mut Api) {
+    pub(crate) fn conceal_keys(&mut self, api: &mut Api) {
+        self.sync_selected_key_secret(api, None);
         if let Some(sheet) = self.group.as_mut() {
             sheet.conceal(api);
         }
@@ -253,6 +257,11 @@ impl Providers {
 
     pub(crate) fn show(&mut self, ui: &mut egui::Ui, api: &mut Api, page: &str) {
         let english = api.english();
+        if page != "providers" {
+            self.sync_selected_key_secret(api, None);
+        } else if !ui.input(|i| i.viewport().focused.unwrap_or(i.focused)) {
+            self.revealed_key = None;
+        }
         self.relay.poll(api);
         self.poll_relay_actions(api, english, page);
         self.probe.poll(api);
@@ -585,8 +594,19 @@ impl Providers {
         }
         if let Some((id, account_id)) = self.relay_restore.take() {
             match api.take(id) {
-                Some(Ok(_)) => api.refresh(),
-                Some(Err(error)) => api.error(error),
+                Some(Ok(_)) => {
+                    self.relay.clear_login_issue(&account_id);
+                    api.notice(if english {
+                        "The saved password restored the station session."
+                    } else {
+                        "已使用本机保存的密码恢复站点登录态。"
+                    });
+                    api.refresh();
+                }
+                Some(Err(error)) => {
+                    self.relay.mark_login_unconfirmed(&account_id, &error);
+                    api.error(error);
+                }
                 None => self.relay_restore = Some((id, account_id)),
             }
         }
@@ -735,7 +755,17 @@ impl Providers {
             }
             if let Some(payload) = restore_payload {
                 let account_id = text(&payload["account_id"]).to_owned();
-                let request = api.host("/host/relay/restore", payload);
+                let password_saved = raw_accounts
+                    .iter()
+                    .find(|account| text(&account["id"]) == account_id)
+                    .is_some_and(|account| {
+                        account["remember_password"] == true && account["password_saved"] == true
+                    });
+                let request = if password_saved {
+                    api.host("/host/relay/auto-login", json!({"account_id":account_id}))
+                } else {
+                    api.host("/host/relay/restore", payload)
+                };
                 self.relay_restore = Some((request, account_id));
                 api.context().request_repaint();
                 return;
@@ -818,10 +848,25 @@ impl Providers {
         }
     }
 
+    fn sync_selected_key_secret(&mut self, api: &mut Api, selected: Option<&str>) {
+        if self.revealed_key.as_deref() != selected {
+            self.revealed_key = None;
+        }
+        self.key_secrets.retain(|target, field| {
+            if Some(target.as_str()) == selected || field.has_pending_edit() {
+                true
+            } else {
+                field.discard_prefilled(api);
+                false
+            }
+        });
+    }
+
     fn provider_row_changed(&mut self, id: String) {
         if !id.is_empty() {
             self.selected_provider = id;
             self.selected_model.clear();
+            self.selected_key_model.clear();
             self.selected_models.clear();
             self.model_rows.clear();
             self.selected_public.clear();
@@ -830,9 +875,24 @@ impl Providers {
         }
     }
 
-    fn model_row_changed(&mut self, id: String) {
+    fn model_row_changed(
+        &mut self,
+        id: String,
+        models: &[Value],
+        key_choices: &[projection::CredentialChoice],
+    ) {
         self.selected_model = id;
         self.selected_models.clone_from(&self.model_rows.selected);
+        self.selected_key_model.clear();
+        if let Some(model) = models
+            .iter()
+            .find(|model| text(&model["id"]) == self.selected_model)
+        {
+            self.selected_key_model = model_selection_signature(model);
+            if let Some(choice) = model_key_choice(model, key_choices) {
+                self.selected_key.clone_from(&choice.id);
+            }
+        }
         self.provider_source_model.clear();
         self.provider_source_routes = false;
     }
@@ -843,12 +903,14 @@ impl Providers {
             .iter()
             .find(|provider| text(&provider["id"]) == self.selected_provider)
         else {
+            self.sync_selected_key_secret(api, None);
             self.provider_list(ui, api);
             return;
         };
         let (all_accounts, stations) = self.relay_projection.refresh(&api.snapshot);
         let station = projection::provider_station(provider, &stations);
         if self.inspected_provider != self.selected_provider {
+            self.revealed_key = None;
             self.inspected_provider.clone_from(&self.selected_provider);
             self.selected_auth_account.clear();
             self.inspector_name = station
@@ -948,6 +1010,25 @@ impl Providers {
             self.model_rows.clear();
             self.selected_models.clear();
         }
+        let selected_model = models
+            .iter()
+            .find(|model| text(&model["id"]) == self.selected_model);
+        let selection_signature =
+            selected_model.map_or_else(String::new, model_selection_signature);
+        if self.selected_key_model != selection_signature {
+            self.selected_key_model = selection_signature;
+            if let Some(model) = selected_model
+                && let Some(choice) = model_key_choice(model, &key_choices)
+            {
+                self.selected_key.clone_from(&choice.id);
+            }
+        }
+        // Slot ids are local to a provider. Use the same target as the read/write lease.
+        let target = key_choices
+            .iter()
+            .find(|choice| choice.id == self.selected_key)
+            .map(|choice| choice.secret_target.as_str());
+        self.sync_selected_key_secret(api, target);
         self.model_rows.sync(&self.selected_model);
         self.provider_rows.sync(&self.selected_provider);
         let busy = api.busy || api.committing;
@@ -1024,13 +1105,32 @@ impl Providers {
                     ui.label(RichText::new(if en { "Models" } else { "模型" }).semibold());
                     if model_width >= 220. {
                         let visible = model_list.ids.len();
-                        let count = if visible < models.len() {
-                            format!("{visible} / {}", models.len())
+                        let total = models.len();
+                        let hidden = &model_list.hidden_media;
+                        let mut details = Vec::new();
+                        if hidden.images > 0 {
+                            details.push(if en { format!("{} image", hidden.images) } else { format!("{} 个生图", hidden.images) });
+                        }
+                        if hidden.audio > 0 {
+                            details.push(if en { format!("{} audio", hidden.audio) } else { format!("{} 个音频", hidden.audio) });
+                        }
+                        if hidden.video > 0 {
+                            details.push(if en { format!("{} video", hidden.video) } else { format!("{} 个视频", hidden.video) });
+                        }
+                        let summary = if visible < total {
+                            if en { format!("({visible}/{total})") } else { format!("{visible}/{total} 个") }
+                        } else if en { format!("({total})") } else { format!("{total} 个") };
+                        let count = if details.is_empty() {
+                            summary.clone()
+                        } else if en {
+                            format!("{summary} · hidden {}", details.join(", "))
                         } else {
-                            visible.to_string()
+                            format!("{summary} · 隐藏 {}", details.join("、"))
                         };
-                        let count = if en { format!("({count})") } else { format!("{count} 个") };
-                        ui.add(egui::Label::new(RichText::new(count).size(kit::CAPTION_SIZE).color(ui.tokens().muted_foreground)).truncate());
+                        let response = ui.add(egui::Label::new(RichText::new(count).size(kit::CAPTION_SIZE).color(ui.tokens().muted_foreground)).truncate());
+                        if !details.is_empty() {
+                            kit::tooltip(ui, &response, &if en { format!("Hidden by type filter: {}", details.join(", ")) } else { format!("类型筛选隐藏：{}", details.join("、")) });
+                        }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if !self.selected_model.is_empty()
@@ -1163,7 +1263,7 @@ impl Providers {
                     }
                     crate::scroll::PersistentVertical::new().id_salt(("provider-workbench-models", text(&provider["id"]))).auto_shrink([false, false]).min_scrolled_height(body_height).max_height(body_height).show_rows(ui, row_height, model_list.rows.len(), |ui, visible| {
                         if let Some(id) = self.model_rows.keyboard(ui, visible_model_ids, "model-table") {
-                            self.model_row_changed(id);
+                            self.model_row_changed(id, models, &key_choices);
                         }
                         self.model_rows.reveal_mapped(ui, visible.start, row_height, |active| {
                             model_list.rows.iter().position(|row| matches!(row, table::ModelRow::Item(index) if text(&models[*index]["id"]) == active))
@@ -1187,7 +1287,7 @@ impl Providers {
                                     columns.cells(ui, &response, upstream, public, &rate, row_ink);
                                     if self.model_rows.row(ui, &response, id, "model-table") {
                                         let next = self.model_rows.click(visible_model_ids, id, table::click_modifiers(ui));
-                                        self.model_row_changed(next);
+                                        self.model_row_changed(next, models, &key_choices);
                                     }
                                 }
                             }
@@ -1795,13 +1895,13 @@ impl Providers {
                             if is_independent || (choice.kind == "relay" && !is_orphan && !account_auto) {
                                 let (original, draft) = self
                                     .key_name_drafts
-                                    .entry(choice.id.clone())
+                                    .entry(choice.secret_target.clone())
                                     .or_insert_with(|| (choice.name.clone(), choice.name.clone()));
                                 if *original != choice.name {
                                     *original = choice.name.clone();
                                     *draft = choice.name.clone();
                                 }
-                                let input_id = format!("provider-key-name:{}", choice.id);
+                                let input_id = format!("provider-key-name:{}", choice.secret_target);
                                 let response = native_input(ui, draft, detail_width, Some(&input_id), true);
                                 if response.lost_focus()
                                     && draft.trim() != choice.name
@@ -1833,8 +1933,10 @@ impl Providers {
                                 let mut readonly = choice.label.clone();
                                 native_input(ui, &mut readonly, detail_width, None, false);
                             }
-                            let secret_key = choice.id.clone();
-                            let secret = self.key_secrets.entry(secret_key).or_default();
+                            ui.allocate_ui_with_layout(Vec2::new(detail_width, 22.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.label(if en { "Key value" } else { "密钥值" });
+                            });
+                            let secret = self.key_secrets.entry(choice.secret_target.clone()).or_default();
                             if is_independent && !choice.configured {
                                 secret.adopt(String::new());
                             } else {
@@ -1845,57 +1947,43 @@ impl Providers {
                                     &choice.secret_target,
                                 );
                             }
-                            let editable = is_independent;
-                            let loaded = secret.loaded();
-                            let busy = secret.busy();
-                            let copy_in_header = !editable;
-                            let copy_enabled = loaded && !busy && !secret.value.is_empty();
-                            ui.allocate_ui_with_layout(Vec2::new(detail_width, 22.), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                                ui.add(egui::Label::new(if en { "Key value" } else { "密钥值" }));
-                                if copy_in_header {
-                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                        if kit::tool_button(ui, &lucide::COPY, if en { "Copy key" } else { "复制密钥" }, copy_enabled).clicked() {
-                                            ui.ctx().copy_text(secret.value.clone());
-                                        }
-                                    });
+                            let ready = secret.loaded() && !secret.busy();
+                            let state = provider_key_value_state(secret, is_independent);
+                            let revealed = self.revealed_key.as_deref() == Some(&choice.secret_target);
+                            let can_copy = !secret.value.is_empty();
+                            let mut readonly;
+                            let value: &mut dyn egui::TextBuffer = if is_independent {
+                                &mut secret.value
+                            } else {
+                                readonly = secret.value.as_str();
+                                &mut readonly
+                            };
+                            let (response, action) = kit::secret_value_row(
+                                ui, ("provider-key-value", &choice.secret_target), value,
+                                detail_width, ready, revealed, can_copy, en, state,
+                            );
+                            match action {
+                                Some(kit::KeyAction::ToggleVisibility) => {
+                                    self.revealed_key = (!revealed).then(|| choice.secret_target.clone());
                                 }
-                            });
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.;
-                                let response = {
-                                    let input_id = format!("provider-key-value:{}", choice.id);
-                                    crate::settings::secret_text_field(
-                                        ui,
-                                        &input_id,
-                                        &mut secret.value,
-                                        if editable { detail_width - 30. } else { detail_width },
-                                        loaded && editable && !busy,
-                                        "",
-                                    )
-                                };
-                                if editable
-                                    && secret.changed()
-                                    && (response.lost_focus()
-                                        || response.has_focus()
-                                            && ui.input(|input| {
-                                                input.key_pressed(egui::Key::Enter)
-                                            }))
-                                {
-                                    let clear = secret.value.trim().is_empty();
-                                    secret.stage(
-                                        api,
-                                        &choice.secret_domain,
-                                        "api_key",
-                                        &choice.secret_target,
-                                        clear,
-                                    );
-                                }
-                                if editable {
-                                    if kit::tool_button(ui, &lucide::COPY, if en { "Copy key" } else { "复制密钥" }, copy_enabled).clicked() {
-                                        ui.ctx().copy_text(secret.value.clone());
-                                    }
-                                }
-                            });
+                                Some(kit::KeyAction::Copy) => ui.ctx().copy_text(secret.value.clone()),
+                                None => {}
+                            }
+                            if is_independent
+                                && secret.changed()
+                                && (response.lost_focus()
+                                    || response.has_focus()
+                                        && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+                            {
+                                let clear = secret.value.trim().is_empty();
+                                secret.stage(
+                                    api,
+                                    &choice.secret_domain,
+                                    "api_key",
+                                    &choice.secret_target,
+                                    clear,
+                                );
+                            }
                             if let Some(error) = &secret.error {
                                 ui.colored_label(ui.tokens().destructive, error);
                             }
@@ -1966,12 +2054,24 @@ impl Providers {
                                 .is_some_and(|(_, account_id)| account_id == &account.id);
                             let signing = self.relay.login_account_id() == Some(account.id.as_str());
                             let raw = raw_relay_account(&api.snapshot, &account.id);
-                            let alert = account.login_status == "expired"
-                                || raw.is_some_and(|raw| !text(&raw["login_failure"]).is_empty());
+                            let status = relay_account_status_label(
+                                account,
+                                raw,
+                                self.relay.login_issue_for(&account.id),
+                                checking,
+                                signing,
+                                en,
+                            );
+                            let alert = relay_account_has_alert(
+                                account,
+                                raw,
+                                self.relay.login_issue_for(&account.id),
+                                checking || signing,
+                            );
                             RelayAccountCell {
                                 id: account.id.clone(),
                                 name: projection::account_display_name(account),
-                                status: relay_status_label(account, raw, checking, signing, en),
+                                status,
                                 balance: account
                                     .balance
                                     .map(|value| format!("${value:.2}"))
@@ -2032,7 +2132,7 @@ impl Providers {
                         let signed = matches!(
                             account.login_status.as_str(),
                             "signed_in" | "logged_in" | "ready"
-                        );
+                        ) && !self.relay.login_issue_for(&account.id);
                         let checking = self
                             .relay_restore
                             .as_ref()
@@ -2122,49 +2222,95 @@ impl Providers {
                         });
                         if let Some(raw) = raw.as_ref() {
                             let failure = text(&raw["login_failure"]);
-                            if !signed && !failure.is_empty() {
-                                let message = login_failure_message(failure, en);
-                                if !message.is_empty() {
-                                    ui.add(egui::Label::new(RichText::new(message).size(12.).color(ui.tokens().muted_foreground)).wrap());
+                            if !checking && !signing {
+                                if let Some(issue) = self.relay.login_issue_message(&account.id) {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(issue)
+                                                .size(12.)
+                                                .color(ui.tokens().destructive),
+                                        )
+                                        .wrap(),
+                                    );
+                                } else if !signed && !failure.is_empty() {
+                                    let message = login_failure_message(failure, en);
+                                    if !message.is_empty() {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(message)
+                                                    .size(12.)
+                                                    .color(ui.tokens().muted_foreground),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                } else if !signed && raw["password_saved"] != true {
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(if en {
+                                                "Save a password to use automatic sign-in."
+                                            } else {
+                                                "未保存密码，无法自动登录。"
+                                            })
+                                            .size(12.)
+                                            .color(ui.tokens().muted_foreground),
+                                        )
+                                        .wrap(),
+                                    );
                                 }
-                            } else if !signed && raw["password_saved"] != true {
-                                ui.add(egui::Label::new(
-                                    RichText::new(if en { "Save a password to use automatic sign-in." } else { "未保存密码，无法自动登录。" })
-                                        .size(12.)
-                                        .color(ui.tokens().muted_foreground),
-                                ).wrap());
                             }
                             if signed && raw["resource_status"] != "ready" {
                                 let message = if raw["resource_status"] == "idle" {
-                                    if en { "Loading API resources automatically…" } else { "正在自动加载 API 资源…" }
-                                } else if en { "API resources could not be loaded. Retrying automatically." } else { "无法加载 API 资源，稍后自动重试。" };
-                                ui.add(egui::Label::new(RichText::new(message).size(12.).color(ui.tokens().muted_foreground)).wrap());
+                                    if en {
+                                        "Loading API resources automatically…"
+                                    } else {
+                                        "正在自动加载 API 资源…"
+                                    }
+                                } else if en {
+                                    "API resources could not be loaded. Retrying automatically."
+                                } else {
+                                    "无法加载 API 资源，稍后自动重试。"
+                                };
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(message)
+                                            .size(12.)
+                                            .color(ui.tokens().muted_foreground),
+                                    )
+                                    .wrap(),
+                                );
                             }
                             if account.auto_grouping
                                 && raw["request_retry_after_seconds"].as_u64().unwrap_or(0) > 0
                             {
-                                ui.add(egui::Label::new(
-                                    RichText::new(if en {
-                                        "The station rate limited the last request. Requests are paused and will resume later."
-                                    } else {
-                                        "上次请求受到上游限流，已暂停请求，稍后自动继续。"
-                                    })
-                                    .size(12.)
-                                    .color(ui.tokens().muted_foreground),
-                                ).wrap());
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(if en {
+                                            "The station rate limited the last request. Requests are paused and will resume later."
+                                        } else {
+                                            "上次请求受到上游限流，已暂停请求，稍后自动继续。"
+                                        })
+                                        .size(12.)
+                                        .color(ui.tokens().muted_foreground),
+                                    )
+                                    .wrap(),
+                                );
                             } else if account.auto_grouping
                                 && raw["pending_operation_count"].as_u64().unwrap_or(0) > 0
                             {
                                 let count = raw["pending_operation_count"].as_u64().unwrap_or(0);
-                                ui.add(egui::Label::new(
-                                    RichText::new(if en {
-                                        format!("Arranging keys in the background, {count} changes remaining. Ready keys remain available.")
-                                    } else {
-                                        format!("后台正在逐个整理密钥，还剩 {count} 项。可继续使用已就绪的密钥。")
-                                    })
-                                    .size(12.)
-                                    .color(ui.tokens().muted_foreground),
-                                ).wrap());
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(if en {
+                                            format!("Arranging keys in the background, {count} changes remaining. Ready keys remain available.")
+                                        } else {
+                                            format!("后台正在逐个整理密钥，还剩 {count} 项。可继续使用已就绪的密钥。")
+                                        })
+                                        .size(12.)
+                                        .color(ui.tokens().muted_foreground),
+                                    )
+                                    .wrap(),
+                                );
                             }
                         }
                     }
@@ -2507,6 +2653,22 @@ impl Providers {
             });
             return;
         }
+        if let Some(raw) = raw.as_ref()
+            && raw["remember_password"] == true
+            && raw["password_saved"] == true
+            && self.auto_login_attempted.insert(account.id.clone())
+        {
+            self.relay.clear_login_issue(&account.id);
+            let message = if api.english() {
+                "Trying the saved password automatically before opening the sign-in page."
+            } else {
+                "先尝试使用本机保存的密码自动登录，再打开登录页面。"
+            };
+            let request = api.host("/host/relay/auto-login", json!({"account_id":account.id}));
+            self.relay_restore = Some((request, account.id.clone()));
+            api.notice(message);
+            return;
+        }
         let label = raw
             .as_ref()
             .map(|row| text(&row["label"]).trim().to_owned())
@@ -2667,7 +2829,7 @@ impl Providers {
                 english,
             );
             sheet.set_loading(true);
-            self.conceal_group_key(api);
+            self.conceal_keys(api);
             self.group = Some(sheet);
         }
         let id = api.operation(
@@ -3886,15 +4048,18 @@ fn model_rate(
     if let Some(rate) = projection::model_multiplier(model, slots, provided_rows) {
         return Some(rate);
     }
-    if text(&model["order_mode"]) == "relay_multiplier"
-        && let Some(rate) = model["effective_order"]
+    if text(&model["order_mode"]) == "relay_multiplier" {
+        if let Some(rate) = rate_value(model) {
+            return Some(rate);
+        }
+        if let Some(rate) = model["effective_order"]
             .as_f64()
             .or_else(|| model["order"].as_f64())
             .filter(|rate| rate.is_finite() && *rate >= 0.)
-    {
-        return Some(rate);
-    }
-    if let Some(rate) = rate_value(model) {
+        {
+            return Some(rate);
+        }
+    } else if let Some(rate) = rate_value(model) {
         return Some(rate);
     }
     let rows = integration?.get("models")?.as_array()?;
@@ -4560,6 +4725,38 @@ fn login_failure_message(failure: &str, english: bool) -> &'static str {
     }
 }
 
+fn relay_account_has_alert(
+    account: &projection::RelayAccount,
+    raw: Option<&Value>,
+    login_issue: bool,
+    in_progress: bool,
+) -> bool {
+    !in_progress
+        && (account.login_status == "expired"
+            || login_issue
+            || raw.is_some_and(|raw| !text(&raw["login_failure"]).is_empty()))
+}
+
+fn relay_account_status_label(
+    account: &projection::RelayAccount,
+    raw: Option<&Value>,
+    login_issue: bool,
+    checking: bool,
+    signing: bool,
+    english: bool,
+) -> String {
+    if signing {
+        return if english { "Signing in" } else { "登录中" }.into();
+    }
+    if checking {
+        return if english { "Checking" } else { "检测中" }.into();
+    }
+    if login_issue {
+        return if english { "Unverified" } else { "未确认" }.into();
+    }
+    relay_status_label(account, raw, false, false, english)
+}
+
 fn relay_status_label(
     account: &projection::RelayAccount,
     raw: Option<&Value>,
@@ -4768,16 +4965,176 @@ fn official_logout_copy(name: &str, en: bool) -> (String, String) {
     }
 }
 
-fn display(v: &Value) -> String {
-    match v {
-        Value::Null => "默认".into(),
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
+fn provider_key_value_state(secret: &SecretField, editable: bool) -> kit::SecretValueState {
+    use kit::SecretValueState;
+    if secret.busy() && !secret.loaded() {
+        SecretValueState::Loading
+    } else if secret.error.is_some() || !secret.loaded() {
+        SecretValueState::Unavailable
+    } else if !editable && secret.value.is_empty() {
+        SecretValueState::Empty
+    } else {
+        SecretValueState::Ready
     }
 }
+
+fn model_selection_signature(model: &Value) -> String {
+    format!(
+        "{}\x1f{}\x1f{}",
+        text(&model["id"]),
+        text(&model["provider_key_id"]),
+        text(&model["api_key_name"])
+    )
+}
+
+fn model_key_choice<'a>(
+    model: &Value,
+    choices: &'a [projection::CredentialChoice],
+) -> Option<&'a projection::CredentialChoice> {
+    let slot_id = text(&model["provider_key_id"]).trim();
+    if !slot_id.is_empty()
+        && let Some(choice) = choices.iter().find(|choice| choice.slot_id == slot_id)
+    {
+        return Some(choice);
+    }
+    let name = text(&model["api_key_name"]).trim();
+    if name.is_empty() {
+        return None;
+    }
+    let mut matches = choices.iter().filter(|choice| choice.name == name);
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
 #[cfg(test)]
 mod relay_key_panel_tests {
     use super::*;
+
+    #[test]
+    fn saved_password_login_stays_in_checking_state_until_the_reply_arrives() {
+        let ctx = egui::Context::default();
+        let mut api = Api::new(ctx, "http://ui-fixture.invalid".into(), None, None);
+        api.snapshot = json!({
+            "domains": {
+                "relay_accounts": {"accounts": [{
+                    "id": "account-a",
+                    "type": "newapi",
+                    "origin": "https://relay.example",
+                    "login_status": "expired",
+                    "login_failure": "rejected",
+                    "remember_password": true,
+                    "password_saved": true
+                }]}
+            }
+        })
+        .into();
+        let account = projection::RelayAccount {
+            id: "account-a".into(),
+            kind: "newapi".into(),
+            origin: "https://relay.example".into(),
+            login_status: "expired".into(),
+            ..Default::default()
+        };
+        let station = projection::RelayStation {
+            id: "station-a".into(),
+            kind: "newapi".into(),
+            origin: "https://relay.example".into(),
+            ..Default::default()
+        };
+        let mut providers = Providers::default();
+
+        providers.start_account_login(&mut api, &account, &station);
+
+        let (request, account_id) = providers
+            .relay_restore
+            .as_ref()
+            .expect("saved-password login should be tracked")
+            .to_owned();
+        assert_eq!(account_id, "account-a");
+        let recorded = api
+            .recorded_test_request(request)
+            .expect("auto-login request should be recorded");
+        assert_eq!(recorded.0, "/host/relay/auto-login");
+        assert_eq!(recorded.1, &json!({"account_id":"account-a"}));
+        assert!(!providers.relay.login_issue_for("account-a"));
+        assert_eq!(providers.relay.error(), None);
+        assert_eq!(
+            relay_account_status_label(&account, None, true, true, false, true),
+            "Checking"
+        );
+        assert_eq!(
+            relay_account_status_label(&account, None, true, false, true, true),
+            "Signing in"
+        );
+        assert_eq!(
+            relay_account_status_label(&account, None, true, false, false, true),
+            "Unverified"
+        );
+        assert!(!relay_account_has_alert(
+            &account,
+            Some(&api.snapshot["domains"]["relay_accounts"]["accounts"][0]),
+            false,
+            true,
+        ));
+
+        providers.poll_relay_actions(&mut api, true, "providers");
+        assert!(
+            providers.relay_restore.is_some(),
+            "an unresolved reply stays in checking"
+        );
+
+        api.insert_test_reply(request, Ok(json!({"restored":true})));
+        providers.poll_relay_actions(&mut api, true, "providers");
+        assert!(providers.relay_restore.is_none());
+        assert!(!providers.relay.login_issue_for("account-a"));
+
+        providers.auto_login_attempted.remove("account-a");
+        providers.start_account_login(&mut api, &account, &station);
+        let failure_request = providers.relay_restore.as_ref().unwrap().0;
+        api.insert_test_reply(failure_request, Err("saved password rejected".into()));
+        providers.poll_relay_actions(&mut api, true, "providers");
+        assert!(providers.relay_restore.is_none());
+        assert!(providers.relay.login_issue_for("account-a"));
+    }
+
+    #[test]
+    fn provider_key_value_state_covers_loading_empty_ready_and_unavailable() {
+        use kit::SecretValueState;
+
+        let ctx = egui::Context::default();
+        let mut api = Api::new(ctx, "http://ui-fixture.invalid".into(), None, None);
+        let mut loading = SecretField::default();
+        loading.load(&mut api, "providers_models", "api_key", "target");
+        assert_eq!(
+            provider_key_value_state(&loading, false),
+            SecretValueState::Loading
+        );
+
+        let mut empty = SecretField::default();
+        empty.replace_clean(String::new());
+        assert_eq!(
+            provider_key_value_state(&empty, false),
+            SecretValueState::Empty
+        );
+        assert_eq!(
+            provider_key_value_state(&empty, true),
+            SecretValueState::Ready
+        );
+
+        let mut ready = SecretField::default();
+        ready.replace_clean("configured-secret".into());
+        assert_eq!(
+            provider_key_value_state(&ready, false),
+            SecretValueState::Ready
+        );
+
+        let mut failed = SecretField::default();
+        failed.error = Some("synthetic read failure".into());
+        assert_eq!(
+            provider_key_value_state(&failed, false),
+            SecretValueState::Unavailable
+        );
+    }
 
     #[test]
     fn relay_model_rate_is_independent_of_route_order() {
@@ -4798,6 +5155,46 @@ mod relay_key_panel_tests {
         assert_eq!(model_rate(&model, &slots, &[], None), None);
         model["order_mode"] = json!("relay_multiplier");
         assert_eq!(model_rate(&model, &slots, &rows, None), Some(0.02));
+    }
+
+    #[test]
+    fn relay_model_rate_does_not_let_a_zero_order_hide_a_declared_rate() {
+        let model = json!({
+            "order_mode":"relay_multiplier",
+            "order":0,
+            "effective_order":0,
+            "credit_multiplier":0.05
+        });
+        assert_eq!(model_rate(&model, &[], &[], None), Some(0.05));
+    }
+
+    #[test]
+    fn selecting_a_model_syncs_the_key_picker_to_its_bound_slot() {
+        let choices = vec![
+            projection::CredentialChoice {
+                id: "custom:slot-text".into(),
+                slot_id: "slot-text".into(),
+                name: "text-models".into(),
+                ..Default::default()
+            },
+            projection::CredentialChoice {
+                id: "custom:slot-image".into(),
+                slot_id: "slot-image".into(),
+                name: "image-models".into(),
+                ..Default::default()
+            },
+        ];
+        let image =
+            json!({"id":"image-1","provider_key_id":"slot-image","api_key_name":"image-models"});
+        assert_eq!(
+            model_key_choice(&image, &choices).unwrap().id,
+            "custom:slot-image"
+        );
+        let name_only = json!({"id":"image-1","api_key_name":"image-models"});
+        assert_eq!(
+            model_key_choice(&name_only, &choices).unwrap().id,
+            "custom:slot-image"
+        );
     }
 
     #[test]
@@ -5303,6 +5700,52 @@ mod native_plain_link_tests {
             visible_text.ends_with('…'),
             "visible text was {visible_text:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod secret_selection_tests {
+    use super::*;
+
+    #[test]
+    fn switching_selected_secret_discards_unselected_read_values_and_reveals() {
+        let ctx = egui::Context::default();
+        let mut api = Api::new(ctx, "http://ui-fixture.invalid".into(), None, None);
+        let mut providers = Providers::default();
+        let mut first = SecretField::default();
+        first.adopt("synthetic-secret-one".into());
+        let mut second = SecretField::default();
+        second.adopt("synthetic-secret-two".into());
+        providers.key_secrets.insert("first".into(), first);
+        providers.key_secrets.insert("second".into(), second);
+        providers.revealed_key = Some("first".into());
+
+        providers.sync_selected_key_secret(&mut api, Some("second"));
+
+        assert!(!providers.key_secrets.contains_key("first"));
+        assert_eq!(
+            providers.key_secrets["second"].value,
+            "synthetic-secret-two"
+        );
+        assert!(providers.revealed_key.is_none());
+    }
+
+    #[test]
+    fn switching_keys_conceals_but_keeps_an_unsaved_edit() {
+        let mut api = Api::new(
+            egui::Context::default(),
+            "http://127.0.0.1:9".into(),
+            None,
+            None,
+        );
+        let mut providers = Providers::default();
+        let field = providers.key_secrets.entry("one".into()).or_default();
+        field.adopt("baseline".into());
+        field.value = "draft".into();
+        providers.revealed_key = Some("one".into());
+        providers.sync_selected_key_secret(&mut api, Some("two"));
+        assert!(providers.revealed_key.is_none());
+        assert_eq!(providers.key_secrets["one"].value, "draft");
     }
 }
 

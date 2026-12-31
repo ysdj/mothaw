@@ -332,7 +332,7 @@ fn merge_mapping(base: Option<&Value>, ours: &Value, theirs: &Value) -> Result<V
 }
 
 // Missing keys are deletions. An explicit YAML null is still a value.
-fn merge_value(
+pub(crate) fn merge_value(
     base: Option<&Value>,
     local: Option<&Value>,
     remote: Option<&Value>,

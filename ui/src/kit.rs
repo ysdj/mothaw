@@ -242,7 +242,7 @@ pub(crate) fn navigation_item(
 pub(crate) fn text_field(
     ui: &mut Ui,
     id: impl Hash,
-    value: &mut String,
+    value: &mut dyn egui::TextBuffer,
     width: f32,
     enabled: bool,
     hint: &str,
@@ -258,8 +258,89 @@ pub(crate) fn text_field(
             .password(secret)
             .hint(hint.to_owned()),
     );
-    crate::form::edit_menu(ui, &mut response, value, secret, false);
+    if enabled {
+        crate::form::edit_menu(ui, &mut response, value, secret, false);
+    }
     response
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KeyAction {
+    ToggleVisibility,
+    Copy,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SecretValueState {
+    Loading,
+    Unavailable,
+    Empty,
+    Ready,
+}
+
+/// The owner supplies a String for editing or a borrowed str for inspection.
+/// Only the owner knows whether a tool needs to acquire a read lease first.
+pub(crate) fn secret_value_row(
+    ui: &mut Ui,
+    id: impl Hash,
+    value: &mut dyn egui::TextBuffer,
+    width: f32,
+    enabled: bool,
+    revealed: bool,
+    can_copy: bool,
+    english: bool,
+    state: SecretValueState,
+) -> (Response, Option<KeyAction>) {
+    let gap = 4.;
+    let shown = enabled && revealed;
+    let editable = value.is_mutable();
+    let input_width = width - 2. * (TOOL_SIZE + gap);
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        let hint = match (state, english) {
+            (SecretValueState::Loading, true) => "Loading…",
+            (SecretValueState::Loading, false) => "读取中…",
+            (SecretValueState::Unavailable, true) => "Unavailable",
+            (SecretValueState::Unavailable, false) => "不可用",
+            (SecretValueState::Empty, true) => "None",
+            (SecretValueState::Empty, false) => "无",
+            (SecretValueState::Ready, _) => "",
+        };
+        let field = text_field(ui, id, value, input_width, enabled, hint, false, !shown);
+        ui.ctx().accesskit_node_builder(field.id, |node| {
+            node.set_label(if english { "Key value" } else { "密钥值" });
+            if !editable {
+                node.set_read_only();
+            }
+            if !hint.is_empty() && value.as_str().is_empty() {
+                node.set_description(hint);
+            }
+        });
+        let (icon, label) = if shown {
+            (
+                &lucide::EYE_OFF,
+                if english { "Hide key" } else { "隐藏密钥" },
+            )
+        } else {
+            (&lucide::EYE, if english { "Show key" } else { "显示密钥" })
+        };
+        let toggle = tool_button(ui, icon, label, enabled);
+        let copy = tool_button(
+            ui,
+            &lucide::COPY,
+            if english { "Copy key" } else { "复制密钥" },
+            enabled && can_copy,
+        );
+        let action = if toggle.clicked() {
+            Some(KeyAction::ToggleVisibility)
+        } else if copy.clicked() {
+            Some(KeyAction::Copy)
+        } else {
+            None
+        };
+        (field, action)
+    })
+    .inner
 }
 
 pub(crate) fn value_label(
@@ -660,6 +741,170 @@ pub(crate) fn row_background(ui: &Ui, response: &Response, selected: bool, group
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secret_value_row_keeps_geometry_and_accessible_controls_in_both_modes() {
+        use egui::accesskit::Role;
+        for editable in [false, true] {
+            for (english, width) in [(true, 320.), (false, 124.)] {
+                let ctx = Context::default();
+                crate::install_style(&ctx);
+                ctx.enable_accesskit();
+                let sample = "synthetic-key-for-layout-test";
+                let mut owned = sample.to_owned();
+                let mut borrowed = sample;
+                let mut field = Rect::NOTHING;
+                let mut frame = |events, enabled, shown| {
+                    let mut action = None;
+                    let out = ctx.run_ui(
+                        egui::RawInput {
+                            events,
+                            ..Default::default()
+                        },
+                        |ui| {
+                            ui.set_width(width);
+                            let value: &mut dyn egui::TextBuffer =
+                                if editable { &mut owned } else { &mut borrowed };
+                            let (response, pressed) = secret_value_row(
+                                ui,
+                                "geometry",
+                                value,
+                                width,
+                                enabled,
+                                shown,
+                                true,
+                                english,
+                                SecretValueState::Ready,
+                            );
+                            action = pressed;
+                            assert_eq!(response.rect.height(), BUTTON_HEIGHT);
+                            assert_eq!(response.rect.width(), width - 2. * (TOOL_SIZE + 4.));
+                            assert!(ui.min_rect().width() <= width + 0.5);
+                            if field == Rect::NOTHING {
+                                field = response.rect;
+                            }
+                            assert_eq!(field, response.rect);
+                        },
+                    );
+                    assert!(
+                        !out.platform_output
+                            .commands
+                            .iter()
+                            .any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(_)))
+                    );
+                    let visible = shown && enabled;
+                    assert_eq!(out.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == sample)), visible);
+                    let tree = out.platform_output.accesskit_update.unwrap();
+                    if !visible {
+                        assert!(
+                            tree.nodes
+                                .iter()
+                                .all(|(_, n)| !n.value().is_some_and(|v| v.contains(sample)))
+                        );
+                    }
+                    let named = |name| {
+                        tree.nodes
+                            .iter()
+                            .find(|(_, n)| n.label() == Some(name))
+                            .map(|(_, n)| n)
+                            .unwrap()
+                    };
+                    let input = named(if english { "Key value" } else { "密钥值" });
+                    assert_eq!(
+                        input.role(),
+                        if visible {
+                            Role::TextInput
+                        } else {
+                            Role::PasswordInput
+                        }
+                    );
+                    assert_eq!(input.is_read_only(), !editable);
+                    let eye = match (visible, english) {
+                        (true, true) => "Hide key",
+                        (true, false) => "隐藏密钥",
+                        (false, true) => "Show key",
+                        (false, false) => "显示密钥",
+                    };
+                    for name in [eye, if english { "Copy key" } else { "复制密钥" }] {
+                        assert_eq!(named(name).role(), Role::Button);
+                        assert_eq!(named(name).is_disabled(), !enabled);
+                    }
+                    (field, action)
+                };
+                let (rect, _) = frame(vec![], true, false);
+                let mut click = |offset, enabled, shown| {
+                    let pos = rect.right_center() + Vec2::new(offset, 0.);
+                    let event = |pressed| {
+                        vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ]
+                    };
+                    frame(event(true), enabled, shown);
+                    frame(event(false), enabled, shown).1
+                };
+                assert_eq!(click(16., true, false), Some(KeyAction::ToggleVisibility));
+                assert_eq!(click(44., true, true), Some(KeyAction::Copy));
+                assert_eq!(click(16., true, true), Some(KeyAction::ToggleVisibility));
+                assert_eq!(click(44., false, true), None);
+                assert_eq!(owned, sample);
+                assert_eq!(borrowed, sample);
+            }
+        }
+    }
+
+    #[test]
+    fn secret_value_row_exposes_localized_read_states_to_accessibility() {
+        for (english, state, expected) in [
+            (true, SecretValueState::Loading, "Loading…"),
+            (false, SecretValueState::Loading, "读取中…"),
+            (true, SecretValueState::Unavailable, "Unavailable"),
+            (false, SecretValueState::Unavailable, "不可用"),
+            (true, SecretValueState::Empty, "None"),
+            (false, SecretValueState::Empty, "无"),
+        ] {
+            let ctx = Context::default();
+            crate::install_style(&ctx);
+            ctx.enable_accesskit();
+            let mut value = "";
+            let output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                secret_value_row(
+                    ui,
+                    ("secret-state", english, expected),
+                    &mut value,
+                    320.,
+                    false,
+                    false,
+                    false,
+                    english,
+                    state,
+                );
+            });
+            assert!(
+                output.shapes.iter().any(|clipped| matches!(
+                    &clipped.shape,
+                    egui::Shape::Text(text) if text.galley.text() == expected
+                )),
+                "missing visible hint {expected}"
+            );
+            let tree = output.platform_output.accesskit_update.unwrap();
+            let field = tree
+                .nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.label() == Some(if english { "Key value" } else { "密钥值" })
+                })
+                .map(|(_, node)| node)
+                .expect("accessible secret field");
+            assert_eq!(field.description(), Some(expected));
+            assert!(field.is_read_only());
+        }
+    }
 
     #[test]
     fn field_background_is_painted_before_text() {

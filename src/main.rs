@@ -503,6 +503,16 @@ fn build_router(app: Shared, local: bool) -> Router {
                 core_methods(on(MethodFilter::GET, admin::events)),
             )
             .route(
+                "/ipc/host/chat/{operation}",
+                core_methods(on(MethodFilter::POST, admin::chat::handle))
+                    .layer(DefaultBodyLimit::max(admin::chat::MAX_BODY_BYTES)),
+            )
+            .route(
+                "/ipc/host/chat/{operation}/",
+                core_methods(on(MethodFilter::POST, admin::chat::handle))
+                    .layer(DefaultBodyLimit::max(admin::chat::MAX_BODY_BYTES)),
+            )
+            .route(
                 "/ipc/host/secret/{operation}",
                 core_methods(on(MethodFilter::POST, admin::secrets::handle)),
             )
@@ -1070,6 +1080,7 @@ async fn main() -> Result<()> {
         background.spawn(relay::remote::maintenance::scheduler(app.clone()));
         background.spawn(image_context::cleanup_scheduler(app.clone()));
         background.spawn(account_credits::scheduler(app.clone()));
+        background.spawn(admin::chat::tasks::scheduler(app.clone()));
     }
     let service_supervisor = manages_service.then(|| {
         tokio::spawn(service::supervisor(

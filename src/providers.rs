@@ -919,7 +919,7 @@ fn deep_probe_plan(model: &Value, wire_name: &str, images: bool, videos: bool) -
     })
 }
 
-fn model_id(row: &Value, index: usize) -> String {
+pub(crate) fn model_id(row: &Value, index: usize) -> String {
     let id = scalar_string(&row["model_info"]["id"]);
     let id = id.trim();
     if id.is_empty() {
@@ -944,7 +944,7 @@ fn model_display_id(row: &Value, index: usize) -> String {
     }
 }
 
-fn model_reference_matches(row: &Value, index: usize, requested: &str) -> bool {
+pub(crate) fn model_reference_matches(row: &Value, index: usize, requested: &str) -> bool {
     requested == model_id(row, index) || requested == model_display_id(row, index)
 }
 fn provider_id(p: &Value) -> &str {
@@ -1766,7 +1766,10 @@ fn update_model(row: &mut Value, p: &Value, provider: &Value) -> Result<()> {
         }
     }
     if let Some(order) = p.get("order") {
-        row["litellm_params"]["order"] = order.clone()
+        row["litellm_params"]["order"] = order.clone();
+        if p.get("order_mode").is_some() || row["model_info"].get("effective_order").is_some() {
+            row["model_info"]["effective_order"] = order.clone();
+        }
     }
     for (key, field) in [
         ("order", "order"),

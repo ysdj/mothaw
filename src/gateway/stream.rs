@@ -3346,6 +3346,8 @@ impl Delivery {
 #[cfg(test)]
 #[path = "stream_memory_tests.rs"]
 mod stream_memory_tests;
+#[cfg(test)]
+pub(crate) use stream_memory_tests::isolated_app;
 
 #[cfg(test)]
 mod tests {

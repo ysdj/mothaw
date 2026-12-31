@@ -22,6 +22,9 @@ clap = { version = "4", features = ["derive", "env"] }
 futures-util = "0.3"
 flate2 = "1"
 reqwest = { version = "0.12", features = ["json", "stream", "multipart", "blocking"] }
+rhai = { version = "1", features = ["sync"] }
+rig-agent = { version = "=0.47.2", default-features = false }
+rig-core = { version = "=0.47.2", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip", "preserve_order"] }
 serde_yaml = "0.9"

@@ -4,6 +4,7 @@ use tokio::time::{Instant, timeout_at};
 const SPEED_MAX_OUTPUT_TOKENS: u64 = 4096;
 const SPEED_INSTRUCTIONS: &str = "You are measuring throughput. Answer at length.";
 const SPEED_MAX_STREAM_RATE: f64 = 2000.0;
+const SPEED_MAX_ATTEMPTS: usize = 2;
 
 #[derive(Default)]
 struct Reading {
@@ -47,7 +48,7 @@ impl Reading {
         };
         let span = last.duration_since(first).as_secs_f64().max(0.0);
         self.seconds += span;
-        if span <= 0.0 || count as f64 / span > SPEED_MAX_STREAM_RATE {
+        if count > 1 && (span <= 0.0 || count as f64 / span > SPEED_MAX_STREAM_RATE) {
             self.burst = true;
         }
     }
@@ -89,7 +90,6 @@ impl Round {
         now: Instant,
         start: Instant,
         reading: &mut Reading,
-        first_round: bool,
     ) -> Result<bool, &'static str> {
         let mut event = "";
         let mut data = Vec::new();
@@ -147,14 +147,15 @@ impl Round {
                 .as_str()
                 .or_else(|| delta["reasoning"].as_str()),
         };
-        if first_round
-            && reading.first_token.is_none()
+        if reading.first_token.is_none()
             && (reasoning_text.is_some_and(|text| !text.trim().is_empty())
                 || text.is_some_and(|text| !text.trim().is_empty()))
         {
             reading.first_token = Some(time);
         }
-        if let Some(s) = text.filter(|s| !s.is_empty()) {
+        if let Some(s) =
+            text.filter(|s| !s.is_empty() && (self.first.is_some() || !s.trim().is_empty()))
+        {
             reading.first_text.get_or_insert(time);
             self.first.get_or_insert(now);
             self.last = Some(now);
@@ -173,7 +174,6 @@ impl Round {
         deadline: &mut Instant,
         window: Duration,
         reading: &mut Reading,
-        first_round: bool,
     ) -> Result<bool, &'static str> {
         let mut response = timeout_at(*deadline, request.send())
             .await
@@ -196,14 +196,11 @@ impl Round {
             let Some(chunk) = chunk else {
                 if !buf.is_empty() || !frame.is_empty() {
                     frame.push_str(std::str::from_utf8(&buf).map_err(|_| "invalid_response")?);
-                    let waiting = reading.first_text.is_none();
-                    let done = self.event(&frame, Instant::now(), start, reading, first_round)?;
-                    if waiting && reading.first_text.is_some() {
-                        *deadline = Instant::now() + window;
+                    if self.event(&frame, Instant::now(), start, reading)? {
+                        return Ok(true);
                     }
-                    return Ok(done);
                 }
-                return Ok(true);
+                return Err("invalid_response");
             };
             let now = Instant::now();
             buf.extend_from_slice(&chunk);
@@ -219,7 +216,7 @@ impl Round {
                     continue;
                 }
                 let waiting = reading.first_text.is_none();
-                let done = self.event(&frame, now, start, reading, first_round)?;
+                let done = self.event(&frame, now, start, reading)?;
                 if waiting && reading.first_text.is_some() {
                     window_open = true;
                     *deadline = now + window;
@@ -327,11 +324,11 @@ pub(super) async fn run(app: &App, route: &Route) -> Value {
         app.settings
             .seconds("YOUNG_ROUTER_MODEL_PROBE_TIMEOUT_SECONDS"),
     );
-    let mut deadline = start + wait_budget;
     let mut reading = Reading::default();
-    while reading.rounds < 32 && Instant::now() < deadline {
+    while reading.rounds < SPEED_MAX_ATTEMPTS {
         reading.rounds += 1;
-        let first_round = reading.rounds == 1;
+        let start = Instant::now();
+        let mut deadline = Instant::now() + wait_budget;
         let mut round = Round::default();
         let mut request = app
             .client
@@ -357,25 +354,25 @@ pub(super) async fn run(app: &App, route: &Route) -> Value {
                 &mut deadline,
                 Duration::from_secs_f64(window),
                 &mut reading,
-                first_round,
             )
             .await;
+        if round.first.is_none()
+            && reading.rounds < SPEED_MAX_ATTEMPTS
+            && !matches!(result, Err("auth_error" | "rate_limited"))
+        {
+            reading = Reading {
+                rounds: reading.rounds,
+                ..Reading::default()
+            };
+            continue;
+        }
         reading.record_round(&round);
         match result {
-            Ok(ended) => reading.ended_by_itself |= ended,
-            Err(error) => {
-                if !(error == "timeout"
-                    && (reading.burst
-                        || reading.first_text.is_some() && Instant::now() >= deadline))
-                {
-                    reading.failure = Some(error);
-                }
-                break;
-            }
+            Ok(ended) => reading.ended_by_itself = ended,
+            Err("timeout") if round.first.is_some() => {}
+            Err(error) => reading.failure = Some(error),
         }
-        if reading.burst || (reading.first_text.is_some() && Instant::now() >= deadline) {
-            break;
-        }
+        break;
     }
     let finished = Instant::now();
     speed["rounds"] = reading.rounds.into();
@@ -412,9 +409,14 @@ pub(super) async fn run(app: &App, route: &Route) -> Value {
     }
     .into();
     speed["seconds"] = ((reading.seconds * 1000.).round() / 1000.).into();
-    let mut detail = if reading.burst || reading.seconds <= 0.0 {
+    let mut detail = if reading.count <= 1 {
         format!(
-            "Measured {} output tokens; they arrived in one burst, so no generation rate can be read from them",
+            "Measured {} output token; there is not enough output to assess streaming cadence",
+            reading.count
+        )
+    } else if reading.burst || reading.seconds <= 0.0 {
+        format!(
+            "Measured {} output tokens; they arrived together during sampling, so no generation rate could be estimated",
             reading.count
         )
     } else {
@@ -485,6 +487,22 @@ mod tests {
         assert!(reading.burst);
         assert_eq!(reading.count, 1000);
         assert_eq!(reading.arrived, 150);
+        assert_eq!(reading.seconds, 0.0);
+    }
+
+    #[test]
+    fn one_token_round_is_insufficient_to_classify_streaming() {
+        let now = Instant::now();
+        let mut reading = Reading::default();
+        reading.record_round(&Round {
+            first: Some(now),
+            last: Some(now),
+            text: "x".into(),
+            stated: 1,
+        });
+
+        assert!(!reading.burst);
+        assert_eq!(reading.count, 1);
         assert_eq!(reading.seconds, 0.0);
     }
 }

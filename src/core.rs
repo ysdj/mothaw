@@ -1978,7 +1978,6 @@ impl Core {
         app: &App,
         action: &Value,
     ) -> Result<Value, Failure> {
-        self.require_clean_provider_edit()?;
         self.validate_provider_commit(app)?;
         let operation = normalize_action_name(action["type"].as_str().ok_or(BAD)?);
         let mut action = action.clone();
@@ -1987,7 +1986,7 @@ impl Core {
         } else {
             operation.clone().into()
         };
-        let before = self.projected()?;
+        let before = Self::project_document(&self.original, self.disabled.as_deref())?;
         let mut doc = before.clone();
         let mut summary = providers::dispatch(&mut doc, &action, None)
             .map_err(|error| provider_action_failure(&error))?;
@@ -2022,6 +2021,7 @@ impl Core {
         }
         providers::rebuild_route_keys(&mut doc);
         let (raw, disabled) = self.render_projected(doc)?;
+        let (draft, staged_disabled) = self.rebase_provider_draft(&raw, &disabled)?;
         app.ensure_managed_workers_for_text(&raw);
         let prepared = (|| {
             let cfg = Config::parse(&raw).map_err(|_| INVALID)?;
@@ -2079,6 +2079,8 @@ impl Core {
         self.invalidate_probes(&cfg);
         self.original = raw;
         self.disabled = disabled;
+        self.draft = draft;
+        self.staged_disabled = staged_disabled;
         self.publish_config(app, cfg);
         if let Some((kind, references)) = deleted_auth {
             app.provider_auth
@@ -2091,6 +2093,49 @@ impl Core {
         self.record_action_summary("providers_models", summary.clone());
         app.activity.publish(self.rev, "dispatch");
         Ok(json!({"revision":self.rev,"action_summary":summary}))
+    }
+
+    fn rebase_provider_draft(
+        &self,
+        committed: &str,
+        committed_disabled: &Option<String>,
+    ) -> Result<(Option<String>, Option<Option<String>>), Failure> {
+        if self.draft.is_none() && self.staged_disabled.is_none() {
+            return Ok((None, None));
+        }
+        let base: Value = serde_yaml::from_str(&self.original).map_err(|_| INVALID)?;
+        let local: Value = serde_yaml::from_str(&self.source()).map_err(|_| INVALID)?;
+        let remote: Value = serde_yaml::from_str(committed).map_err(|_| INVALID)?;
+        let merged = crate::webdav::merge::merge_value(Some(&base), Some(&local), Some(&remote))
+            .map_err(|_| CONFLICT)?
+            .ok_or(INVALID)?;
+        let merged = serde_yaml::to_string(&merged).map_err(|_| INVALID)?;
+        let draft = (merged != committed).then_some(merged);
+
+        let disabled_value = |raw: Option<&String>| -> Result<Option<Value>, Failure> {
+            raw.map(|raw| serde_yaml::from_str(raw).map_err(|_| INVALID))
+                .transpose()
+        };
+        let base_disabled = disabled_value(self.disabled.as_ref())?;
+        let local_disabled = disabled_value(
+            self.staged_disabled
+                .as_ref()
+                .unwrap_or(&self.disabled)
+                .as_ref(),
+        )?;
+        let remote_disabled = disabled_value(committed_disabled.as_ref())?;
+        let merged_disabled = crate::webdav::merge::merge_value(
+            base_disabled.as_ref(),
+            local_disabled.as_ref(),
+            remote_disabled.as_ref(),
+        )
+        .map_err(|_| CONFLICT)?;
+        let merged_disabled = merged_disabled
+            .map(|value| serde_yaml::to_string(&value).map_err(|_| INVALID))
+            .transpose()?;
+        validate_disabled(merged_disabled.as_deref())?;
+        let staged_disabled = (merged_disabled != *committed_disabled).then_some(merged_disabled);
+        Ok((draft, staged_disabled))
     }
 
     pub fn accept_sync(
@@ -4845,9 +4890,20 @@ impl ProviderEditFile {
         }
         ProviderEditJournal::begin(config, files)?;
         let committed = (|| {
-            for file in files.iter_mut() {
+            let (main, companions) = files.split_last_mut().ok_or(IO)?;
+            for (_index, file) in companions.iter_mut().enumerate() {
                 file.commit()?;
+                #[cfg(test)]
+                provider_edit_test_hook("committed", _index, &file.path)?;
             }
+            // The main file is the commit point. Do not advance it if an
+            // external writer has replaced a companion we already staged.
+            for file in companions {
+                if regular_file_bytes(&file.path).map_err(|_| IO)? != file.next {
+                    return Err(CONFLICT);
+                }
+            }
+            main.commit()?;
             ProviderEditJournal::finish(config)
         })();
         if let Err(error) = committed {
@@ -4940,8 +4996,54 @@ pub fn validate_disabled(raw: Option<&str>) -> Result<(), Failure> {
 }
 
 #[cfg(test)]
+thread_local! {
+    static PROVIDER_EDIT_TEST_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(&str, usize, &std::path::Path) -> Result<(), Failure>>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn provider_edit_test_hook(
+    phase: &str,
+    index: usize,
+    path: &std::path::Path,
+) -> Result<(), Failure> {
+    PROVIDER_EDIT_TEST_HOOK.with(|slot| {
+        slot.borrow_mut()
+            .as_mut()
+            .map_or(Ok(()), |hook| hook(phase, index, path))
+    })
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_edit_detects_a_companion_changed_after_its_commit() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("router.yaml");
+        let side = config.with_extension("disabled-models.yaml");
+        fs::write(&config, b"old main").unwrap();
+        fs::write(&side, b"old side").unwrap();
+        let mut files = vec![
+            ProviderEditFile::prepare(side.clone(), Some(b"old side"), Some(b"new side")).unwrap(),
+            ProviderEditFile::prepare(config.clone(), Some(b"old main"), Some(b"new main"))
+                .unwrap(),
+        ];
+        PROVIDER_EDIT_TEST_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(|phase, index, path| {
+                if phase == "committed" && index == 0 {
+                    fs::write(path, b"external side").unwrap();
+                }
+                Ok(())
+            }));
+        });
+        let result = ProviderEditFile::commit_all(&config, &mut files);
+        PROVIDER_EDIT_TEST_HOOK.with(|slot| *slot.borrow_mut() = None);
+        assert_eq!(result, Err(CONFLICT));
+        assert_eq!(fs::read(&side).unwrap(), b"external side");
+        assert_eq!(fs::read(&config).unwrap(), b"old main");
+        assert!(ProviderEditJournal::path(&config).unwrap().exists());
+    }
 
     #[test]
     fn provider_edit_rollback_attempts_all_safe_restorations_after_a_failure() {

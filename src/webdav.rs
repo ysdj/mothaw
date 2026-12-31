@@ -1,5 +1,5 @@
 mod http;
-mod merge;
+pub(crate) mod merge;
 pub(crate) mod recovery;
 use crate::config::{Config, save};
 use anyhow::{Context, Result, ensure};

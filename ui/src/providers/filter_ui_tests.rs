@@ -187,7 +187,9 @@ fn model_index_preserves_regex_case_and_reports_expression_errors() {
         json!({"providers":[{"id":"local","display_name":"local","models":[
             {"id":"a","model_name":"GPT-6","upstream_model":"upstream"},
             {"id":"b","model_name":"gpt-6-mini","upstream_model":"upstream"},
-            {"id":"c","model_name":"image","serves_images":true}
+            {"id":"c","model_name":"image","serves_images":true},
+            {"id":"d","model_name":"audio","serves_audio":true},
+            {"id":"e","model_name":"video","serves_video":true}
         ]}]}),
     );
     let provider = &snapshot["providers"][0];
@@ -199,13 +201,23 @@ fn model_index_preserves_regex_case_and_reports_expression_errors() {
         ("gpt-*", vec!["a", "b"]),
         ("^GPT-6$", vec!["a"]),
         ("re: -type:image -type:audio-video", vec!["a", "b"]),
-        ("-type:image", vec!["a", "b"]),
+        ("-type:image", vec!["a", "b", "d", "e"]),
         ("expr: 1", vec![]),
     ] {
         let filter = filter::ModelFilter::new(query);
         let list = index.get(&snapshot, provider, &filter, &[], filter.media());
         assert_eq!(list.ids, expected, "{query}");
         assert_eq!(list.error.is_some(), query == "expr: 1");
+        if query == "-type:image" {
+            assert_eq!(list.hidden_media.images, 1);
+            assert_eq!(list.hidden_media.audio, 0);
+            assert_eq!(list.hidden_media.video, 0);
+        }
+        if query == "re: -type:image -type:audio-video" {
+            assert_eq!(list.hidden_media.images, 1);
+            assert_eq!(list.hidden_media.audio, 1);
+            assert_eq!(list.hidden_media.video, 1);
+        }
         assert!(std::sync::Arc::ptr_eq(
             &list,
             &index.get(&snapshot, provider, &filter, &[], filter.media())

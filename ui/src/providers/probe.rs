@@ -549,19 +549,30 @@ fn speed_reading(speed: &Value, english: bool) -> SpeedReading {
     let per_second = speed["output_token_count_per_second"]
         .as_f64()
         .map(|rate| format!("{rate:.1}"));
+    let output_count = speed["output_token_count"].as_u64().unwrap_or_default();
     let protocol_line = speed_protocol_line(speed, english);
     let sample_line = speed_sample_line(speed, english);
     if per_second.is_none() {
+        let reason = if output_count <= 1 {
+            if english {
+                format!("only {output_count} output token, too little to assess streaming cadence")
+            } else {
+                format!("只测到 {output_count} 个输出 token，样本不足以判断流式节奏")
+            }
+        } else if english {
+            "multiple output tokens arrived together during sampling, so no rate could be estimated"
+                .to_owned()
+        } else {
+            "多个输出 token 在采样中集中到达，无法估算生成速率".to_owned()
+        };
         return SpeedReading {
             rate: ttft
                 .as_deref()
                 .map(|value| {
                     if english {
-                        format!(
-                            "First output {value} ms (the endpoint released its answer in one burst, so no generation rate can be read)"
-                        )
+                        format!("First output {value} ms ({reason})")
                     } else {
-                        format!("首输出 {value} ms（上游把回答攒成一整批发回，测不出生成速率）")
+                        format!("首输出 {value} ms（{reason}）")
                     }
                 })
                 .unwrap_or_else(|| {
@@ -667,7 +678,7 @@ fn speed_protocol_line(speed: &Value, english: bool) -> String {
 
 fn speed_sample_line(speed: &Value, english: bool) -> String {
     let sample = text(&speed["sample"]);
-    if sample.is_empty() {
+    if sample.trim().is_empty() {
         String::new()
     } else if english {
         format!("Answer sample: {sample}")
@@ -1837,7 +1848,7 @@ mod tests {
             "output_token_count_per_second":null,
             "output_token_count":1000,
             "seconds":0.0,
-            "detail":"Measured 1000 output tokens; they arrived in one burst, so no generation rate can be read from them",
+            "detail":"Measured 1000 output tokens; they arrived together during sampling, so no generation rate could be estimated",
             "protocol":"openai/responses",
             "window_seconds":6,
             "rounds":1,
@@ -1846,19 +1857,44 @@ mod tests {
         let zh = speed_reading(&speed, false);
         assert_eq!(
             zh.rate,
-            "首输出 250 ms（上游把回答攒成一整批发回，测不出生成速率）"
+            "首输出 250 ms（多个输出 token 在采样中集中到达，无法估算生成速率）"
         );
         assert_eq!(zh.protocol_line, "openai/responses · 6 秒窗口 · 1 轮");
         assert_eq!(zh.sample_line, "回答片段: streamed words here ");
         let en = speed_reading(&speed, true);
         assert_eq!(
             en.rate,
-            "First output 250 ms (the endpoint released its answer in one burst, so no generation rate can be read)"
+            "First output 250 ms (multiple output tokens arrived together during sampling, so no rate could be estimated)"
         );
         assert_eq!(en.protocol_line, "openai/responses · 6s window · 1 rounds");
 
         let mut no_wait = speed.clone();
         no_wait["first_token_seconds"] = Value::Null;
         assert_eq!(speed_reading(&no_wait, true).rate, "Speed unavailable");
+    }
+
+    #[test]
+    fn one_token_speed_sample_does_not_claim_the_upstream_buffered_a_burst() {
+        let speed = json!({
+            "status":"ok",
+            "first_token_seconds":13.271,
+            "output_token_count_per_second":null,
+            "output_token_count":1,
+            "seconds":0.0,
+            "detail":"Measured 1 output token; there is not enough output to assess streaming cadence",
+            "protocol":"openai/responses",
+            "window_seconds":6,
+            "rounds":1,
+            "sample":"\n"
+        });
+        assert!(speed_reading(&speed, false).sample_line.is_empty());
+        assert_eq!(
+            speed_reading(&speed, false).rate,
+            "首输出 13271 ms（只测到 1 个输出 token，样本不足以判断流式节奏）"
+        );
+        assert_eq!(
+            speed_reading(&speed, true).rate,
+            "First output 13271 ms (only 1 output token, too little to assess streaming cadence)"
+        );
     }
 }

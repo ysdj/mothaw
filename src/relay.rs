@@ -990,6 +990,91 @@ fn list<'a>(v: &'a mut Value, key: &str) -> &'a mut Vec<Value> {
 
 type RelayBindings = std::collections::HashMap<(String, String, String), usize>;
 
+fn slot_multiplier(relay: &Value, slots: &Value, key: &Value) -> Option<f64> {
+    let id = key.as_str().filter(|id| !id.is_empty())?;
+    let slot = slots.as_array()?.iter().find(|slot| slot["id"] == id)?;
+    let source = &slot["source"];
+    if source["kind"] != "relay" {
+        return None;
+    }
+    let account = relay["accounts"].as_array()?.iter().find(|account| {
+        account["id"] == source["account_id"] && account["station_id"] == source["station_id"]
+    })?;
+    let resource = account["resources"]
+        .as_array()?
+        .iter()
+        .find(|resource| resource["id"] == source["resource_id"])?;
+    let group = account["groups"]
+        .as_array()?
+        .iter()
+        .find(|group| group["id"] == resource["group_id"])?;
+    private_group_multiplier(group.get("multiplier"))
+}
+
+fn project_route_orders(relay: &Value, providers: &mut [Value]) {
+    for provider in providers {
+        let rates = provider["key_states"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|slot| {
+                let id = slot["id"].as_str()?;
+                slot_multiplier(relay, &provider["key_states"], &json!(id))
+                    .map(|rate| (id.to_owned(), rate))
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        let Some(models) = provider["models"].as_array_mut() else {
+            continue;
+        };
+        for model in models {
+            if model["order_mode"] == "relay_multiplier"
+                && let Some(rate) = rates.get(text(&model["provider_key_id"]))
+            {
+                model["order"] = (*rate).into();
+                model["effective_order"] = (*rate).into();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod route_order_projection_tests {
+    use super::*;
+
+    #[test]
+    fn followed_routes_project_the_current_bound_multiplier_into_order() {
+        let relay = json!({
+            "accounts":[{
+                "id":"account-a",
+                "station_id":"station-a",
+                "resources":[{"id":"resource-a","group_id":"group-a"}],
+                "groups":[{"id":"group-a","multiplier":0.05}]
+            }]
+        });
+        let mut providers = vec![json!({
+            "key_states":[{
+                "id":"slot-a",
+                "source":{
+                    "kind":"relay",
+                    "station_id":"station-a",
+                    "account_id":"account-a",
+                    "resource_id":"resource-a"
+                }
+            }],
+            "models":[
+                {"id":"following","provider_key_id":"slot-a","order_mode":"relay_multiplier","order":0,"effective_order":0},
+                {"id":"manual","provider_key_id":"slot-a","order_mode":"manual","order":0,"effective_order":0}
+            ]
+        })];
+
+        project_route_orders(&relay, &mut providers);
+
+        assert_eq!(providers[0]["models"][0]["order"], 0.05);
+        assert_eq!(providers[0]["models"][0]["effective_order"], 0.05);
+        assert_eq!(providers[0]["models"][1]["order"], 0);
+    }
+}
+
 fn relay_binding_counts(config: Option<&Value>) -> RelayBindings {
     let mut bindings = RelayBindings::new();
     let Some(config) = config else {
@@ -3075,6 +3160,12 @@ impl Relay {
                 durable = parse(current.as_deref())?;
                 &durable
             };
+            if let Some(providers) = target
+                .pointer_mut("/domains/providers_models/providers")
+                .and_then(Value::as_array_mut)
+            {
+                project_route_orders(v, providers);
+            }
             let bindings = relay_binding_counts(config);
             let mut stations = vec![];
             let mut accounts = vec![];

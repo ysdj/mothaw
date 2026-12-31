@@ -432,6 +432,17 @@ impl SecretField {
         self.value.trim() != self.baseline.trim()
     }
 
+    pub(crate) fn has_pending_edit(&self) -> bool {
+        self.changed()
+            || matches!(
+                self.pending,
+                Some((
+                    _,
+                    SecretStep::StageCapability { .. } | SecretStep::StageValue
+                ))
+            )
+    }
+
     pub(crate) fn present(&self) -> bool {
         self.present
     }
@@ -6491,17 +6502,20 @@ fn format_log_tokens(raw: &str) -> String {
 
 fn format_log_cache_hit(cached: &str, input: &str, written: &str) -> String {
     let cached_tokens = cached.parse::<f64>().unwrap_or_default();
-    if cached.is_empty() || cached_tokens <= 0.0 {
+    if cached.is_empty() {
         let written_tokens = written.parse::<f64>().unwrap_or_default();
         return if !written.is_empty() && written_tokens > 0.0 {
             "0%".into()
         } else {
-            String::new()
+            "—".into()
         };
+    }
+    if cached_tokens <= 0.0 {
+        return "0%".into();
     }
     let input_tokens = input.parse::<f64>().unwrap_or_default();
     if input.is_empty() || input_tokens <= 0.0 {
-        return String::new();
+        return "—".into();
     }
     let share = (cached_tokens / input_tokens).clamp(0.0, 1.0);
     format!("{}%", (share * 100.0).round() as u64)
@@ -6987,6 +7001,34 @@ fn row_cache_values(row: &Value) -> (String, String, String) {
         prompt = first_log_value(row, &["input_tokens", "prompt_tokens"]);
     }
     (cached, prompt, written)
+}
+
+fn row_cache_usage_reported(row: &Value) -> bool {
+    [&row["usage"], row].into_iter().any(|source| {
+        [
+            "cache_read_tokens",
+            "cached_tokens",
+            "cache_hit_tokens",
+            "cache_write_tokens",
+            "cache_creation_tokens",
+            "cache_creation_input_tokens",
+            "cache_tokens",
+        ]
+        .iter()
+        .any(|key| source.get(*key).is_some())
+    })
+}
+
+fn cache_cell(row: &Value) -> String {
+    let status = first_log_value(row, &["status", "result"]).to_ascii_lowercase();
+    if matches!(status.as_str(), "pending" | "sending" | "stream") {
+        return String::new();
+    }
+    if !row_cache_usage_reported(row) {
+        return "—".into();
+    }
+    let (cached, prompt, written) = row_cache_values(row);
+    format_log_cache_hit(&cached, &prompt, &written)
 }
 
 fn online_usage_reason(reason: &str, en: bool) -> Option<&'static str> {
@@ -7552,10 +7594,7 @@ fn log_cell(row: &Value, field: &str, en: bool) -> String {
         }
         "tokens" => row_tokens(row),
         "online_tokens" => online_row_tokens(row),
-        "cache" => {
-            let (cached, prompt, written) = row_cache_values(row);
-            format_log_cache_hit(&cached, &prompt, &written)
-        }
+        "cache" => cache_cell(row),
         "online_cache" => {
             let cached = first_log_value(row, &["cache_read_tokens", "cache_tokens"]);
             let prompt = compact_log_value(&row["prompt_tokens"]);
@@ -7603,11 +7642,7 @@ fn log_columns(tab: &str, en: bool, rows: &[Value]) -> Vec<(&'static str, f32, &
                 (label("TOKENS/s", "速度(tok/s)"), 96., "speed"),
                 (label("TOKENS (K)", "令牌数(k)"), 108., "tokens"),
             ];
-            if rows
-                .iter()
-                .rev()
-                .any(|row| !log_cell(row, "cache", en).is_empty())
-            {
+            if rows.iter().any(row_cache_usage_reported) {
                 columns.push((label("CACHE HIT", "缓存命中"), 68., "cache"));
             }
             columns.push((label("DETAIL", "详情"), 240., "detail"));
@@ -10050,6 +10085,24 @@ fn requests_cache_column_appears_only_when_a_page_states_cache_usage() {
         .expect("cache share adds its column");
     assert_eq!(columns[cache + 1].2, "detail");
     assert_eq!(log_cell(&measured[0], "cache", true), "25%");
+}
+
+#[cfg(test)]
+#[test]
+fn requests_cache_cell_distinguishes_zero_missing_and_in_progress() {
+    let zero = json!({
+        "status":"success",
+        "usage":{"input_tokens":100,"cache_read_tokens":0,"cache_write_tokens":0}
+    });
+    let missing = json!({"status":"success","usage":{"input_tokens":100}});
+    let pending = json!({"status":"pending","usage":{"input_tokens":100}});
+    assert_eq!(log_cell(&zero, "cache", true), "0%");
+    assert_eq!(log_cell(&missing, "cache", true), "—");
+    assert_eq!(log_cell(&pending, "cache", true), "");
+
+    let columns = log_columns("requests", true, &[zero.clone(), missing.clone()]);
+    assert!(columns.iter().any(|(_, _, field)| *field == "cache"));
+    assert_eq!(log_cell(&missing, "cache", true), "—");
 }
 
 #[cfg(test)]

@@ -432,6 +432,218 @@ async fn codex_deepseek_progress_without_a_call_keeps_the_turn_open() {
 }
 
 #[tokio::test]
+async fn codex_desktop_delivers_indented_progress_as_prose() {
+    let tail = "输入被截断，我会核对 \x60status\x60 的输出。";
+    let prose = format!("远端{tail}");
+    let indented = format!("    {prose}");
+    let message = json!({
+        "id":"msg_progress","type":"message","role":"assistant","phase":"commentary",
+        "status":"completed","content":[{"type":"output_text","text":indented,"annotations":[]}]
+    });
+    let call = json!({
+        "id":"fc_check","type":"function_call","name":"check","call_id":"call_check",
+        "arguments":"{\"value\":\"    keep\"}","status":"completed"
+    });
+    let frames = [
+        json!({"type":"response.created","response":{"id":"resp_desktop"}}),
+        json!({"type":"response.output_item.added","output_index":0,"item":{
+            "id":"msg_unclosed","type":"message","role":"assistant","status":"in_progress","content":[]
+        }}),
+        json!({"type":"response.content_part.added","item_id":"msg_unclosed","output_index":0,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}),
+        json!({"type":"response.output_text.delta","item_id":"msg_unclosed","output_index":0,"content_index":0,"delta":" "}),
+        json!({"type":"response.output_item.added","output_index":0,"item":{
+            "id":"msg_progress","type":"message","role":"assistant","phase":"commentary",
+            "status":"in_progress","content":[]
+        }}),
+        json!({"type":"response.content_part.added","item_id":"msg_progress","output_index":0,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}),
+        json!({"type":"response.output_text.delta","item_id":"msg_progress","output_index":0,"content_index":0,"delta":"  "}),
+        json!({"type":"response.output_text.delta","item_id":"msg_progress","output_index":0,"content_index":0,"delta":"  "}),
+        json!({"type":"response.output_text.delta","item_id":"msg_progress","output_index":0,"content_index":0,"delta":"远"}),
+        json!({"type":"response.output_text.delta","item_id":"msg_progress","output_index":0,"content_index":0,"delta":"端"}),
+        json!({"type":"response.output_text.delta","item_id":"msg_progress","output_index":0,"content_index":0,"delta":tail}),
+        json!({"type":"response.output_text.done","item_id":"msg_progress","output_index":0,"content_index":0,"text":indented}),
+        json!({"type":"response.content_part.done","item_id":"msg_progress","output_index":0,"content_index":0,"part":message["content"][0]}),
+        json!({"type":"response.output_item.done","output_index":0,"item":message}),
+        json!({"type":"response.output_item.added","output_index":1,"item":call}),
+        json!({"type":"response.output_item.done","output_index":1,"item":call}),
+        json!({"type":"response.completed","response":{
+            "id":"resp_desktop","status":"completed","output":[message,call],"output_text":indented
+        }}),
+    ];
+    let body = sse(frames.into_iter().enumerate().map(|(index, mut frame)| {
+        frame["sequence_number"] = index.into();
+        frame
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let upstream = Router::new().fallback(move || {
+        let body = body.clone();
+        async move { ([("content-type", "text/event-stream")], body).into_response() }
+    });
+    let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let server = Server::start(&model_config(address));
+    for (originator, expected) in [
+        ("Codex Desktop", prose.as_str()),
+        ("codex_cli_rs", indented.as_str()),
+    ] {
+        let raw = server
+            .http
+            .post(format!("{}/v1/responses", server.base))
+            .bearer_auth("client")
+            .header("originator", originator)
+            .json(&json!({"model":"Probe","stream":true,"input":"Check the input."}))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let frames = events(&raw);
+        assert!(!frames.iter().any(|frame| {
+            frame["item_id"] == "msg_unclosed" || frame["item"]["id"] == "msg_unclosed"
+        }));
+        let progress: Vec<_> = frames
+            .iter()
+            .filter(|frame| {
+                frame["item_id"] == "msg_progress" || frame["item"]["id"] == "msg_progress"
+            })
+            .collect();
+        assert_eq!(
+            progress
+                .iter()
+                .filter_map(|frame| frame["sequence_number"].as_u64())
+                .collect::<Vec<_>>(),
+            (4..=13).collect::<Vec<_>>()
+        );
+        let deltas: String = frames
+            .iter()
+            .filter(|frame| frame["type"] == "response.output_text.delta")
+            .filter_map(|frame| frame["delta"].as_str())
+            .collect();
+        assert_eq!(deltas, expected);
+        let text_done = frames
+            .iter()
+            .find(|frame| frame["type"] == "response.output_text.done")
+            .unwrap();
+        assert_eq!(text_done["text"], expected);
+        let part_done = frames
+            .iter()
+            .find(|frame| frame["type"] == "response.content_part.done")
+            .unwrap();
+        assert_eq!(part_done["part"]["text"], expected);
+        let done = frames
+            .iter()
+            .find(|frame| {
+                frame["type"] == "response.output_item.done"
+                    && frame["item"]["id"] == "msg_progress"
+            })
+            .unwrap();
+        assert_eq!(done["item"]["phase"], "commentary");
+        assert_eq!(done["item"]["content"][0]["text"], expected);
+        let terminal = frames.last().unwrap();
+        assert_eq!(terminal["type"], "response.completed");
+        assert_eq!(terminal["response"]["output"][0], done["item"]);
+        assert_eq!(terminal["response"]["output"][1], call);
+        assert_eq!(terminal["response"]["output_text"], expected);
+    }
+    task.abort();
+}
+
+#[tokio::test]
+async fn codex_desktop_delivers_browser_completion_without_indentation() {
+    let directive = r#"::browser-complete{title="Checked the local page"}"#;
+    let (prefix, suffix) = directive.split_at(11);
+    let mut frames = vec![json!({"type":"response.created","response":{"id":"resp_browser"}})];
+    let mut items = Vec::new();
+    for (index, spaces) in ["  ", "   "].into_iter().enumerate() {
+        let id = format!("msg_browser_{index}");
+        let text = format!("{spaces}{directive}");
+        let part = json!({"type":"output_text","text":text,"annotations":[]});
+        let item = json!({"id":id,"type":"message","role":"assistant","phase":"commentary",
+            "status":"completed","content":[part]});
+        frames.extend([
+            json!({"type":"response.output_item.added","output_index":index,"item":{
+                "id":id,"type":"message","role":"assistant","phase":"commentary",
+                "status":"in_progress","content":[]
+            }}),
+            json!({"type":"response.content_part.added","item_id":id,"output_index":index,
+                "content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}),
+        ]);
+        frames.extend([spaces, prefix, suffix].map(|delta| {
+            json!({"type":"response.output_text.delta","item_id":id,"output_index":index,
+                "content_index":0,"delta":delta})
+        }));
+        frames.extend([
+            json!({"type":"response.output_text.done","item_id":id,"output_index":index,
+                "content_index":0,"text":text}),
+            json!({"type":"response.content_part.done","item_id":id,"output_index":index,
+                "content_index":0,"part":part}),
+            json!({"type":"response.output_item.done","output_index":index,"item":item}),
+        ]);
+        items.push(item);
+    }
+    let output_text = format!("  {directive}   {directive}");
+    frames.push(json!({"type":"response.completed","response":{
+        "id":"resp_browser","status":"completed","output":items,"output_text":output_text
+    }}));
+    let body = sse(frames.into_iter().enumerate().map(|(index, mut frame)| {
+        frame["sequence_number"] = index.into();
+        frame
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let upstream = Router::new().fallback(move || {
+        let body = body.clone();
+        async move { ([("content-type", "text/event-stream")], body).into_response() }
+    });
+    let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let server = Server::start(&model_config(address));
+    let raw = server
+        .http
+        .post(format!("{}/v1/responses", server.base))
+        .bearer_auth("client")
+        .header("originator", "Codex Desktop")
+        .json(&json!({"model":"Probe","stream":true,"input":"Check the local page."}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let frames = events(&raw);
+    for index in 0..items.len() {
+        let item_frames: Vec<_> = frames
+            .iter()
+            .filter(|f| f["output_index"] == index)
+            .collect();
+        let find = |kind: &str| item_frames.iter().find(|f| f["type"] == kind).unwrap();
+        let deltas: String = item_frames
+            .iter()
+            .filter(|frame| frame["type"] == "response.output_text.delta")
+            .filter_map(|frame| frame["delta"].as_str())
+            .collect();
+        assert_eq!(deltas, directive);
+        assert_eq!(find("response.output_text.done")["text"], directive);
+        assert_eq!(
+            find("response.content_part.done")["part"]["text"],
+            directive
+        );
+        let item = &find("response.output_item.done")["item"];
+        assert_eq!(item["phase"], "commentary");
+        assert_eq!(item["content"][0]["text"], directive);
+        assert_eq!(&frames.last().unwrap()["response"]["output"][index], item);
+    }
+    let terminal = frames.last().unwrap();
+    assert_eq!(terminal["type"], "response.completed");
+    assert_eq!(terminal["response"]["output_text"], directive.repeat(2));
+    task.abort();
+}
+
+#[tokio::test]
 async fn codex_desktop_marks_tool_prefacing_text_as_commentary_until_close() {
     let answer = json!({
         "id":"msg_progress",

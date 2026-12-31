@@ -76,6 +76,11 @@ impl PersistentVertical {
         self
     }
 
+    pub(crate) fn stick_to_bottom(mut self, stick: bool) -> Self {
+        self.area = self.area.stick_to_bottom(stick);
+        self
+    }
+
     pub(crate) fn min_scrolled_height(mut self, min_scrolled_height: f32) -> Self {
         self.area = self.area.min_scrolled_height(min_scrolled_height);
         self

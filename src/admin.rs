@@ -20,6 +20,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use subtle::ConstantTimeEq;
+pub(crate) mod chat;
 pub mod desktop;
 pub(crate) mod message;
 mod protocol;
@@ -65,6 +66,8 @@ struct Sessions {
     web_cookie_sent: HashMap<String, i64>,
     native: HashMap<String, i64>,
     bootstrap: Option<(String, Instant)>,
+    chats: HashMap<String, Vec<chat::Conversation>>,
+    chat_reaping: bool,
 }
 const JOURNAL_TTL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 const JOURNAL_CAPACITY: usize = 128;
@@ -151,6 +154,7 @@ pub struct Admin {
     sessions: Mutex<Sessions>,
     web_write: Mutex<()>,
     journal: Arc<Mutex<Journal>>,
+    chat_journal: Arc<Mutex<Journal>>,
     store: PathBuf,
     core_state: PathBuf,
 }
@@ -204,6 +208,7 @@ impl Admin {
             sessions: Mutex::new(sessions),
             web_write: Mutex::new(()),
             journal: Default::default(),
+            chat_journal: Default::default(),
             store,
             core_state: metadata
                 .map(Path::to_path_buf)
@@ -249,6 +254,7 @@ impl Admin {
             }
             return Some((s, true));
         }
+        t.chats.remove(&k);
         let expired = t.web.remove(&k).is_some();
         let recorded = t.web_recorded.remove(&k).is_some();
         t.web_cookie_sent.remove(&k);
@@ -281,6 +287,7 @@ impl Admin {
             t.web_cookie_sent.insert(digest, current);
         } else {
             let digest = key(s);
+            t.chats.remove(&digest);
             t.web.remove(&digest);
             changed = t.web_recorded.remove(&digest).is_some();
             t.web_cookie_sent.remove(&digest);
@@ -329,6 +336,7 @@ impl Admin {
             }
             return Some((candidate.to_owned(), WEB, true));
         }
+        t.chats.remove(&digest);
         let expired = t.web.remove(&digest).is_some();
         let recorded = t.web_recorded.remove(&digest).is_some();
         t.web_cookie_sent.remove(&digest);
@@ -390,11 +398,18 @@ impl Admin {
         true
     }
     async fn claim_journal(&self, id: &str) -> JournalClaim {
+        Self::claim_in(&self.journal, id)
+    }
+
+    fn claim_chat_journal(&self, id: &str) -> JournalClaim {
+        // Core request IDs are caller-controlled. They must never address a
+        // chat confirmation, even when their spelling is identical.
+        Self::claim_in(&self.chat_journal, id)
+    }
+
+    fn claim_in(store: &Arc<Mutex<Journal>>, id: &str) -> JournalClaim {
         let now = Instant::now();
-        let mut journal = self
-            .journal
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
+        let mut journal = store.lock().unwrap_or_else(|error| error.into_inner());
         journal
             .entries
             .retain(|entry| entry.expires_at.is_none_or(|expires_at| expires_at > now));
@@ -421,7 +436,7 @@ impl Admin {
             expires_at: None,
         });
         JournalClaim::Owner(JournalOwner {
-            journal: self.journal.clone(),
+            journal: store.clone(),
             id: id.to_owned(),
             state,
         })
@@ -994,21 +1009,33 @@ pub async fn logout(State(app): State<Shared>, headers: HeaderMap) -> Response {
     {
         tokens.push(token.to_owned());
     }
-    for s in &tokens {
-        let _ = app.admin.web(&s, false);
-        let owner = key(&s);
+    // Revoke every presented session before waiting on persistence or Core.
+    // Dropping a conversation also aborts its live turn and revokes queued grants.
+    let mut persist = false;
+    {
         let mut sessions = app.admin.sessions.lock().unwrap();
-        sessions.native.remove(&owner);
-        sessions.logs.remove(&owner);
-        sessions.secrets.retain(|_, lease| lease.owner != owner);
-        sessions
-            .secret_reads
-            .retain(|_, lease| lease.owner != owner);
-        drop(sessions);
-        app.activity.remove(&s);
+        for session in &tokens {
+            let owner = key(session);
+            sessions.native.remove(&owner);
+            sessions.web.remove(&owner);
+            persist |= sessions.web_recorded.remove(&owner).is_some();
+            sessions.web_cookie_sent.remove(&owner);
+            sessions.chats.remove(&owner);
+            sessions.logs.remove(&owner);
+            sessions.secrets.retain(|_, lease| lease.owner != owner);
+            sessions
+                .secret_reads
+                .retain(|_, lease| lease.owner != owner);
+        }
+    }
+    if persist {
+        let _ = app.admin.save_web_sessions();
+    }
+    for s in &tokens {
+        app.activity.remove(s);
         let mut core = app.core.lock().unwrap();
-        core.discard_session(&s);
-        core.packages.remove(&s);
+        core.discard_session(s);
+        core.packages.remove(s);
     }
     close_browser_captures(&app, &tokens).await;
     let mut r = (StatusCode::OK, Json(json!({"ok":true}))).into_response();

@@ -320,7 +320,7 @@ async fn immediate_main_page_actions_keep_the_provider_draft_clean() {
 }
 
 #[tokio::test]
-async fn immediate_edit_refuses_to_apply_an_existing_provider_draft() {
+async fn immediate_edit_rebases_nonconflicting_draft_and_skips_conflicts() {
     let server = Server::start(CONFIG);
     let cookie = server.login_cookie().await;
     let mut staged = edit(
@@ -331,43 +331,67 @@ async fn immediate_edit_refuses_to_apply_an_existing_provider_draft() {
     staged.as_object_mut().unwrap().remove("apply");
     let reply = server.ipc(&cookie, "dispatch", staged).await;
     assert_eq!(reply["ok"], true, "{reply}");
-    let before = state(&server, &cookie).await;
-    let raw = fs::read(server.dir.path().join("router.yaml")).unwrap();
-    let rejected = server
+    let applied = server
         .ipc(
             &cookie,
             "dispatch",
             edit(
                 1,
-                "model.patch",
-                json!({
-                    "provider_id":"alpha","model_id":"abcdef01","changes":{"enabled":false}
-                }),
+                "provider.patch",
+                json!({"provider_id":"alpha","changes":{"enabled":false}}),
             ),
         )
         .await;
-    assert_eq!(rejected["error"]["code"], "unapplied_changes", "{rejected}");
-    assert_eq!(rejected["error"]["retryable"], false);
-    assert_eq!(state(&server, &cookie).await, before);
-    assert_eq!(
-        fs::read(server.dir.path().join("router.yaml")).unwrap(),
-        raw
-    );
-    assert!(
-        !server
-            .dir
-            .path()
-            .join("router.disabled-models.yaml")
-            .exists()
-    );
-    assert_eq!(server.catalog().await["data"][0]["id"], "Public");
+    assert_eq!(applied["ok"], true, "{applied}");
+    assert_eq!(applied["result"]["action_summary"]["applied"], true);
+    let durable = stored(&server);
+    assert_eq!(durable["providers"]["alpha"]["enabled"], false);
+    assert_eq!(durable["model_list"][0]["model_name"], "Public");
     let snapshot = server.ipc(&cookie, "snapshot", json!({})).await;
+    let provider = snapshot["result"]["snapshot"]["domains"]["providers_models"]["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|provider| provider["id"] == "alpha")
+        .unwrap();
+    assert_eq!(provider["enabled"], false);
     assert!(
-        snapshot["result"]["snapshot"]["domains"]["providers_models"]["providers"]
+        provider["models"]
             .as_array()
             .unwrap()
             .iter()
-            .flat_map(|provider| provider["models"].as_array().unwrap())
+            .any(|model| model["public_model"] == "Draft")
+    );
+    assert_eq!(
+        snapshot["result"]["snapshot"]["drafts"]["providers_models"]["dirty"],
+        true
+    );
+
+    let conflict = server
+        .ipc(
+            &cookie,
+            "dispatch",
+            edit(
+                applied["result"]["revision"].as_u64().unwrap(),
+                "public.model_patch",
+                json!({"public_model":"Public","changes":{"new_name":"External"}}),
+            ),
+        )
+        .await;
+    assert_eq!(conflict["error"]["code"], "revision_conflict", "{conflict}");
+    assert_eq!(stored(&server)["model_list"][0]["model_name"], "Public");
+    let snapshot = server.ipc(&cookie, "snapshot", json!({})).await;
+    let provider = snapshot["result"]["snapshot"]["domains"]["providers_models"]["providers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|provider| provider["id"] == "alpha")
+        .unwrap();
+    assert!(
+        provider["models"]
+            .as_array()
+            .unwrap()
+            .iter()
             .any(|model| model["public_model"] == "Draft")
     );
 }

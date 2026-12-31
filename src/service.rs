@@ -357,7 +357,17 @@ impl Runtime {
         }
     }
 
+    /// State of the gateway owned by this process. Internal callers must not
+    /// probe, or mistake an unrelated listener for, the configured gateway.
+    pub(crate) fn owned_state(&self, app: &App) -> &'static str {
+        self.gateway_state(app, false)
+    }
+
     pub(crate) fn state(&self, app: &App) -> &'static str {
+        self.gateway_state(app, true)
+    }
+
+    fn gateway_state(&self, app: &App, probe_foreign: bool) -> &'static str {
         let state = self.state.lock().unwrap();
         if state.transitioning {
             return "starting";
@@ -375,6 +385,8 @@ impl Runtime {
             } else {
                 "unhealthy"
             }
+        } else if !probe_foreign {
+            "stopped"
         } else {
             let now = Instant::now();
             let healthy = if let Some((_, healthy)) = state

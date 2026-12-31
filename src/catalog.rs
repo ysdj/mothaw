@@ -33,6 +33,29 @@ pub struct Model {
     registry_reasoning: Option<(Vec<String>, Option<String>)>,
 }
 
+impl Model {
+    fn public_reasoning(&self) -> (&[String], Option<&String>) {
+        self.registry_reasoning.as_ref().map_or(
+            (&self.efforts, self.default_effort.as_ref()),
+            |(levels, default)| (levels, default.as_ref()),
+        )
+    }
+
+    fn conversation(&self, name: &str) -> bool {
+        self.mode.as_deref() == Some("chat")
+            || self.chat && !self.generator && !generation_only(name)
+    }
+}
+
+/// In-process picker data only. Never publish deployment IDs or provider
+/// metadata through a client's public model listing.
+pub(crate) struct ChatChoice<'a> {
+    pub id: &'a str,
+    pub context_window: Option<u64>,
+    pub efforts: Vec<&'static str>,
+    pub deployments: Vec<&'a Route>,
+}
+
 fn declared_modalities(info: &Value, key: &str) -> Option<Vec<String>> {
     let values = info.get(key)?.as_array()?;
     Some(
@@ -434,7 +457,59 @@ impl Config {
             .any(|(_, model)| model.chat)
     }
 
+    /// Use the public catalog's classification, ordering and context metadata
+    /// in the same pass that identifies the active conversational children.
+    pub(crate) fn chat_choices(&self) -> Vec<ChatChoice<'_>> {
+        let native = crate::native_codex_catalog::cached();
+        let mut children = HashMap::<&str, Vec<&Route>>::new();
+        let models = self.collect_models(&native, |route| {
+            children.entry(&route.name).or_default().push(route);
+        });
+        let mut choices: Vec<_> =
+            models
+                .into_iter()
+                .filter(|(name, model)| model.conversation(name))
+                .map(|(id, model)| ChatChoice {
+                    id,
+                    context_window: model.window,
+                    efforts: crate::model_contexts::REASONING_LEVELS
+                        .into_iter()
+                        .filter(|level| {
+                            model.public_reasoning().0.iter().any(|effort| {
+                                effort == level || (*level == "none" && effort == "off")
+                            })
+                        })
+                        .collect(),
+                    deployments: children.remove(id).unwrap_or_default(),
+                })
+                .collect();
+        let order = self.public_order();
+        choices.sort_by_key(|choice| order.get(choice.id).copied().unwrap_or(usize::MAX));
+        choices
+    }
+
+    fn public_order(&self) -> HashMap<&str, usize> {
+        self.doc["model_list"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| entry["model_name"].as_str())
+            .enumerate()
+            .fold(HashMap::new(), |mut order, (index, name)| {
+                order.entry(name).or_insert(index);
+                order
+            })
+    }
+
     fn models_with_native(&self, native: &[Value]) -> Vec<(&str, Model)> {
+        self.collect_models(native, |_| {})
+    }
+
+    fn collect_models<'a>(
+        &'a self,
+        native: &[Value],
+        mut chat_route: impl FnMut(&'a Route),
+    ) -> Vec<(&'a str, Model)> {
         let mut models = Vec::<(&str, Model)>::new();
         let mut positions = HashMap::<&str, usize>::new();
         let mut metadata = self
@@ -624,6 +699,9 @@ impl Config {
                 if let Some(output) = info["max_output_tokens"].as_u64().filter(|n| *n > 0) {
                     entry.output = Some(entry.output.map_or(output, |n| n.min(output)))
                 }
+            }
+            if route_chat {
+                chat_route(r);
             }
             entry.chat |= route_chat;
             entry.image |= image && !video;
@@ -1587,8 +1665,7 @@ impl Config {
             }
             let lower_name = name.to_ascii_lowercase();
             let generation_only_name = generation_only(name);
-            let conversation = m.mode.as_deref() == Some("chat")
-                || m.chat && !m.generator && !generation_only_name;
+            let conversation = m.conversation(name);
             if conversation && !anthropic {
                 row["pi_compat"] =
                     json!({"openai-responses":{"supportsMidConvoSystemMessages":true}});
@@ -1652,12 +1729,9 @@ impl Config {
                     row["input_modalities"] = json!(value);
                 }
                 let (efforts, default_effort) = if registry_reasoning && !codex && !anthropic {
-                    m.registry_reasoning.as_ref().map_or(
-                        (&m.efforts, m.default_effort.as_ref()),
-                        |(levels, default)| (levels, default.as_ref()),
-                    )
+                    m.public_reasoning()
                 } else {
-                    (&m.efforts, m.default_effort.as_ref())
+                    (m.efforts.as_slice(), m.default_effort.as_ref())
                 };
                 let efforts: Vec<_> = efforts
                     .iter()
@@ -1690,16 +1764,7 @@ impl Config {
             rows.push(row);
         }
         if codex && preserve_codex_order {
-            let order = self.doc["model_list"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|entry| entry["model_name"].as_str())
-                .enumerate()
-                .fold(HashMap::new(), |mut order, (index, name)| {
-                    order.entry(name).or_insert(index);
-                    order
-                });
+            let order = self.public_order();
             rows.sort_by_key(|row| {
                 order
                     .get(row["slug"].as_str().unwrap_or(""))
@@ -1722,16 +1787,7 @@ impl Config {
                 row["priority"] = json!(priority + 1);
             }
         } else {
-            let order = self.doc["model_list"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|entry| entry["model_name"].as_str())
-                .enumerate()
-                .fold(HashMap::new(), |mut order, (index, name)| {
-                    order.entry(name).or_insert(index);
-                    order
-                });
+            let order = self.public_order();
             rows.sort_by_key(|row| {
                 order
                     .get(row["id"].as_str().unwrap_or(""))
@@ -1830,6 +1886,56 @@ impl Config {
 mod tests {
     use crate::config::Config;
     use serde_json::json;
+
+    #[test]
+    fn chat_picker_uses_public_identity_order_windows_and_only_conversational_children() {
+        let config = Config::parse(
+            r#"
+model_list:
+  - model_name: 'Demo[1m]'
+    litellm_params: {model: openai/first, api_base: 'http://127.0.0.1:1', order: 4}
+    model_info: {id: 'aaaa1111', mode: chat, max_input_tokens: 1000000}
+  - model_name: 'demo[1m]'
+    litellm_params: {model: openai/second, api_base: 'http://127.0.0.1:1', order: 1}
+    model_info: {id: 'bbbb2222', mode: chat}
+  - model_name: 'Demo[1m]'
+    litellm_params: {model: openai/third, api_base: 'http://127.0.0.1:1', order: 2}
+    model_info: {id: 'cccc3333', mode: embedding}
+  - model_name: 'Demo[1m]'
+    litellm_params: {model: openai/fourth, api_base: 'http://127.0.0.1:1', order: 3}
+    model_info: {id: 'dddd4444', mode: chat, max_input_tokens: 1000000}
+  - model_name: 'Picture'
+    litellm_params: {model: openai/gpt-image-1, api_base: 'http://127.0.0.1:1'}
+    model_info: {id: 'eeee5555', mode: image_generation}
+"#,
+        )
+        .unwrap();
+        let choices = config.chat_choices();
+        let listing = config.listing("/v1/models", false, false);
+        let public = listing["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["conversation"] != false)
+            .collect::<Vec<_>>();
+        assert_eq!(choices.len(), 2);
+        assert_eq!(choices.len(), public.len());
+        for (choice, row) in choices.iter().zip(public) {
+            assert_eq!(choice.id, row["id"]);
+            assert_eq!(choice.context_window, row["context_window"].as_u64());
+            assert!(row.get("deployments").is_none());
+        }
+        assert_eq!(choices[0].id, "Demo[1m]");
+        assert_eq!(
+            choices[0]
+                .deployments
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            ["dddd4444", "aaaa1111"]
+        );
+        assert_eq!(choices[1].deployments[0].id, "bbbb2222");
+    }
 
     #[test]
     fn public_and_claude_ids_resolve_without_folding_public_case() {

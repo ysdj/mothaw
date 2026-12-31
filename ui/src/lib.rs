@@ -1,5 +1,6 @@
 mod api;
 mod assistant;
+mod chatbox;
 #[cfg(target_os = "macos")]
 mod deep_link;
 mod editor;
@@ -133,6 +134,7 @@ enum Page {
     Data,
     Export,
     Logs,
+    Assistant,
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Nav {
@@ -143,6 +145,7 @@ enum Nav {
     External,
     Sync,
     Activity,
+    Assistant,
 }
 impl Nav {
     fn title(self, en: bool) -> &'static str {
@@ -159,6 +162,8 @@ impl Nav {
             (Self::Sync, false) => "备份与同步",
             (Self::Activity, true) => "Tasks and logs",
             (Self::Activity, false) => "任务与日志",
+            (Self::Assistant, true) => "Assistant",
+            (Self::Assistant, false) => "助手",
         }
     }
     /// Touch targets carry short captions as well as their full accessible title.
@@ -176,6 +181,8 @@ impl Nav {
             (Self::Sync, false) => "同步",
             (Self::Activity, true) => "Logs",
             (Self::Activity, false) => "日志",
+            (Self::Assistant, true) => "Chat",
+            (Self::Assistant, false) => "助手",
         }
     }
 
@@ -187,6 +194,7 @@ impl Nav {
             Self::External => Page::Codex,
             Self::Sync => Page::Webdav,
             Self::Activity => Page::Logs,
+            Self::Assistant => Page::Assistant,
         }
     }
 }
@@ -431,8 +439,9 @@ fn sidebar_logo(ctx: &egui::Context) -> egui::TextureHandle {
         egui::TextureOptions::LINEAR,
     )
 }
+type Navigation = [(Nav, &'static shadcn_egui::Icon); 7];
 struct YoungApp {
-    icons: [(Nav, &'static shadcn_egui::Icon); 6],
+    icons: Navigation,
     logo: egui::TextureHandle,
     api: Api,
     nav: Nav,
@@ -442,6 +451,7 @@ struct YoungApp {
 
     editor: Editor,
     assistant: Assistant,
+    chatbox: chatbox::Chatbox,
     password: String,
     login_epoch: u64,
     #[cfg(not(target_arch = "wasm32"))]
@@ -456,7 +466,7 @@ struct YoungApp {
     ))]
     tray: Option<tray::Tray>,
 }
-fn navigation_icons() -> [(Nav, &'static shadcn_egui::Icon); 6] {
+fn navigation_icons() -> Navigation {
     [
         (Nav::General, &shadcn_egui::icons::lucide::SETTINGS),
         (Nav::Providers, &shadcn_egui::icons::lucide::DATABASE),
@@ -464,6 +474,10 @@ fn navigation_icons() -> [(Nav, &'static shadcn_egui::Icon); 6] {
         (Nav::External, &shadcn_egui::icons::lucide::PLUG),
         (Nav::Sync, &shadcn_egui::icons::lucide::CLOUD),
         (Nav::Activity, &shadcn_egui::icons::lucide::SCROLL_TEXT),
+        (
+            Nav::Assistant,
+            &shadcn_egui::icons::lucide::MESSAGE_SQUARE_TEXT,
+        ),
     ]
 }
 impl YoungApp {
@@ -492,6 +506,7 @@ impl YoungApp {
             settings: Settings::default(),
             editor: Editor::default(),
             assistant: Assistant::default(),
+            chatbox: chatbox::Chatbox::default(),
             password: String::new(),
             login_epoch: 0,
             #[cfg(not(target_arch = "wasm32"))]
@@ -672,7 +687,7 @@ impl YoungApp {
             deep_link::Route::FileEditor | deep_link::Route::RouteNote => return,
         }
         if page_change_clears_message(previous_page, self.page) {
-            self.api.clear_message();
+            self.api.clear_notice();
         }
         ctx.request_repaint();
     }
@@ -771,7 +786,7 @@ impl YoungApp {
             _ => {}
         }
         if page_change_clears_message(previous_page, self.page) {
-            self.api.clear_message();
+            self.api.clear_notice();
         }
         ctx.request_repaint();
     }
@@ -779,7 +794,37 @@ impl YoungApp {
         if self.nav != nav {
             self.nav = nav;
             self.page = nav.initial_page();
-            self.api.clear_message();
+            self.api.clear_notice();
+        }
+    }
+
+    fn navigation_item(
+        &mut self,
+        ui: &mut egui::Ui,
+        nav: Nav,
+        icon: &shadcn_egui::Icon,
+        size: Vec2,
+        label: kit::NavLabel<'_>,
+    ) {
+        let en = self.api.english();
+        let waiting = nav == Nav::Assistant && self.chatbox.has_proposal();
+        let icon = if waiting {
+            &shadcn_egui::icons::lucide::MESSAGE_SQUARE_DOT
+        } else {
+            icon
+        };
+        let response = kit::navigation_item(ui, size, icon, nav.title(en), self.nav == nav, label);
+        if waiting {
+            ui.ctx().accesskit_node_builder(response.id, |node| {
+                node.set_description(if en {
+                    "Route change pending"
+                } else {
+                    "有待确认的线路更改"
+                });
+            });
+        }
+        if response.clicked() {
+            self.navigate(nav);
         }
     }
 
@@ -801,6 +846,7 @@ impl YoungApp {
         // position and reserve the same 32 pt inset plus 38 pt header row.
         let titlebar_height = if cfg!(target_os = "macos") { 70. } else { 36. };
         let compact = self.api.is_web() && ctx.content_rect().width() < 760.;
+        let page_title = self.nav.title(english);
         let previous_nav = self.nav;
         if compact {
             egui::Panel::top("mobile-navigation")
@@ -812,32 +858,39 @@ impl YoungApp {
                         .inner_margin(egui::Margin::symmetric(8, 4)),
                 )
                 .show_inside(root, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.add(egui::Image::new((self.logo.id(), Vec2::splat(20.))));
-                        ui.label(RichText::new(self.nav.title(english)).size(15.).semibold());
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(ui.available_width(), 26.),
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
                             if logout_button(ui, english).clicked() {
                                 self.api.logout();
                             }
                             service_status(ui, &self.api, true);
-                        });
-                    });
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(egui::Image::new((self.logo.id(), Vec2::splat(20.))));
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(page_title).size(15.).semibold(),
+                                        )
+                                        .truncate(),
+                                    );
+                                },
+                            );
+                        },
+                    );
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.;
                         let width = ui.available_width() / self.icons.len() as f32;
                         for (nav, icon) in self.icons {
-                            if kit::navigation_item(
+                            self.navigation_item(
                                 ui,
-                                Vec2::new(width, 46.),
+                                nav,
                                 icon,
-                                nav.title(english),
-                                self.nav == nav,
+                                Vec2::new(width, 46.),
                                 kit::NavLabel::Caption(nav.caption(english)),
-                            )
-                            .clicked()
-                            {
-                                self.navigate(nav);
-                            }
+                            );
                         }
                     });
                 });
@@ -893,7 +946,7 @@ impl YoungApp {
                                     - ui.next_widget_position().x)
                                     .max(0.),
                             );
-                            ui.label(RichText::new(self.nav.title(english)).size(19.).semibold());
+                            ui.label(RichText::new(page_title).size(19.).semibold());
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -914,24 +967,36 @@ impl YoungApp {
                         .inner_margin(egui::Margin::same(10)),
                 )
                 .show_inside(root, |ui| {
-                    ui.spacing_mut().item_spacing.y = 4.;
-                    for (nav, icon) in self.icons {
-                        let response = kit::navigation_item(
-                            ui,
-                            Vec2::new(ui.available_width(), 38.),
-                            icon,
-                            nav.title(english),
-                            self.nav == nav,
-                            if sidebar > 52. {
-                                kit::NavLabel::Full
-                            } else {
-                                kit::NavLabel::Icon
-                            },
-                        );
-                        if response.clicked() {
-                            self.navigate(nav);
-                        }
-                    }
+                    let gap = 4.;
+                    ui.spacing_mut().item_spacing.y = gap;
+                    let reserve = if self.api.is_web() {
+                        kit::TOOL_SIZE + gap
+                    } else {
+                        0.
+                    };
+                    let height = (ui.available_height() - reserve).max(0.);
+                    let row = ((height + gap) / self.icons.len() as f32 - gap)
+                        .floor()
+                        .clamp(28., 38.);
+                    scroll::PersistentVertical::new()
+                        .id_salt("navigation-items")
+                        .min_scrolled_height(0.)
+                        .max_height(height)
+                        .show(ui, |ui| {
+                            for (nav, icon) in self.icons {
+                                self.navigation_item(
+                                    ui,
+                                    nav,
+                                    icon,
+                                    Vec2::new(ui.available_width(), row),
+                                    if sidebar > 52. {
+                                        kit::NavLabel::Full
+                                    } else {
+                                        kit::NavLabel::Icon
+                                    },
+                                );
+                            }
+                        });
                     if self.api.is_web() {
                         ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                             if logout_button(ui, english).clicked() {
@@ -941,8 +1006,9 @@ impl YoungApp {
                     }
                 });
         }
+        self.chatbox.poll(&mut self.api, self.nav == Nav::Assistant);
         if self.nav != Nav::Providers {
-            self.providers.conceal_group_key(&mut self.api);
+            self.providers.conceal_keys(&mut self.api);
         }
         if self.nav != previous_nav {
             // The title and earlier navigation items were painted before the click.
@@ -951,6 +1017,28 @@ impl YoungApp {
                 return;
             }
         }
+        self.workspace(root, compact);
+        self.providers.show_auth_challenge(ctx, &mut self.api);
+        if self.providers.take_open_provider() {
+            self.page = Page::Providers;
+        }
+        if self.providers.take_open_routes() {
+            self.page = Page::Routes;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.settings.take_hide_window_request() {
+            Self::hide_main_window(ctx);
+        }
+    }
+
+    fn workspace_footer(&mut self, root: &mut egui::Ui, compact: bool) -> Option<egui::Ui> {
+        if self.nav == Nav::Assistant && !self.api.snapshot.is_null() && self.api.message.is_none() {
+            return None;
+        }
+        let context = root.ctx().clone();
+        let ctx = &context;
+        let tokens = ctx.tokens();
+        let english = self.api.english();
         let mut log_footer = None;
         let gutter = if compact { 12 } else { kit::PAGE_GUTTER };
         let logs = self.page == Page::Logs && !self.api.snapshot.is_null();
@@ -1099,8 +1187,14 @@ impl YoungApp {
                     kit::tooltip(ui, &response, label);
                 }
             });
+        log_footer
+    }
+
+    fn workspace(&mut self, root: &mut egui::Ui, compact: bool) {
+        let log_footer = self.workspace_footer(root, compact);
+        let english = self.api.english();
         egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(tokens.background))
+            .frame(egui::Frame::NONE.fill(root.tokens().background))
             .show_inside(root, |ui| {
                 if self.api.snapshot.is_null() {
                     if self.api.loading {
@@ -1131,7 +1225,7 @@ impl YoungApp {
                                 .show(ui)
                                 .clicked()
                             {
-                                self.api.clear_message();
+                                self.api.clear_notice();
                                 self.api.refresh();
                             }
                         });
@@ -1140,6 +1234,7 @@ impl YoungApp {
                 }
                 let previous = self.page;
                 match self.nav {
+                    Nav::Assistant => self.chatbox.show(ui, &mut self.api),
                     Nav::General => {
                         crate::scroll::PersistentVertical::new()
                             .id_salt("general-settings")
@@ -1228,22 +1323,11 @@ impl YoungApp {
                     }
                 }
                 if page_change_clears_message(previous, self.page) {
-                    self.api.clear_message();
+                    self.api.clear_notice();
                 }
             });
         if let Some(mut footer) = log_footer {
             self.settings.log_status_bar(&mut footer, &mut self.api);
-        }
-        self.providers.show_auth_challenge(ctx, &mut self.api);
-        if self.providers.take_open_provider() {
-            self.page = Page::Providers;
-        }
-        if self.providers.take_open_routes() {
-            self.page = Page::Routes;
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if self.settings.take_hide_window_request() {
-            Self::hide_main_window(ctx);
         }
     }
 }
@@ -1705,6 +1789,7 @@ impl eframe::App for YoungApp {
             }
         }
         if self.api.login {
+            self.chatbox.poll(&mut self.api, false);
             self.login(root_ui)
         } else {
             let previous_child = previous_children.last().copied();
@@ -2541,6 +2626,7 @@ fn titlebar_zoom_toggles_the_native_window_maximized_state() {
 #[test]
 fn navigation_icons_use_the_bundled_lucide_outline_set() {
     let icons = navigation_icons();
+    assert!(icons[5].0 == Nav::Activity && icons[6].0 == Nav::Assistant);
     assert_eq!(
         icons.map(|(_, icon)| icon.name),
         [
@@ -2550,6 +2636,7 @@ fn navigation_icons_use_the_bundled_lucide_outline_set() {
             "plug",
             "cloud",
             "scroll-text",
+            "message-square-text",
         ]
     );
 }

@@ -583,7 +583,7 @@ async fn speed_counts_only_generation_time_and_never_returns_credentials() {
         let reply=tokio::time::timeout(Duration::from_secs(4),server.ipc(&cookie,"probe",json!({"provider_id":"demo","model_id":format!("{id}1234567"),"values":{"probe_kind":"speed"}}))).await.unwrap();
         let speed = &reply["result"]["speed_test"];
         assert_eq!(speed["status"], "ok", "{reply}");
-        assert_eq!(speed["rounds"], 2);
+        assert_eq!(speed["rounds"], 1);
         assert_eq!(speed["output_token_count"], 21);
         assert_eq!(speed["counted_by"], "upstream");
         assert_eq!(speed["sample"], "foobar");
@@ -605,20 +605,18 @@ async fn speed_counts_only_generation_time_and_never_returns_credentials() {
             (measured - expected).abs() <= 21. * 0.0006 / (duration * (duration - 0.0006)),
             "{speed}"
         );
-        for _ in 0..2 {
-            let (path, h, b) = rx.try_recv().unwrap();
-            assert_eq!(path, format!("/v1/{operation}"));
-            assert_eq!(b["stream"], true);
-            assert_eq!(b["model"], "test");
-            assert_eq!(h["accept"], "text/event-stream");
-            if id == "b" {
-                assert_eq!(h["x-api-key"], "sample-secret")
-            } else {
-                assert_eq!(h["authorization"], "Bearer sample-secret")
-            }
-            if id == "a" {
-                assert_eq!(b["stream_options"]["include_usage"], true)
-            }
+        let (path, h, b) = rx.try_recv().unwrap();
+        assert_eq!(path, format!("/v1/{operation}"));
+        assert_eq!(b["stream"], true);
+        assert_eq!(b["model"], "test");
+        assert_eq!(h["accept"], "text/event-stream");
+        if id == "b" {
+            assert_eq!(h["x-api-key"], "sample-secret")
+        } else {
+            assert_eq!(h["authorization"], "Bearer sample-secret")
+        }
+        if id == "a" {
+            assert_eq!(b["stream_options"]["include_usage"], true)
         }
         assert!(rx.try_recv().is_err());
     }
@@ -691,9 +689,84 @@ async fn speed_buffered_flush_reports_a_burst_without_a_rate() {
     );
     assert_eq!(speed["counted_by"], "upstream");
     assert!(speed["first_token_seconds"].is_number(), "{speed}");
-    assert!(speed["detail"].as_str().unwrap().contains("one burst"));
+    assert!(
+        speed["detail"]
+            .as_str()
+            .unwrap()
+            .contains("arrived together during sampling")
+    );
     assert_eq!(speed["sample"].as_str().unwrap().chars().count(), 160);
     task.abort();
+}
+
+#[tokio::test]
+async fn speed_limits_all_requests_and_discards_failed_samples() {
+    use axum::{
+        Json, Router,
+        http::{StatusCode, Uri},
+        response::IntoResponse,
+    };
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    for (case, expected, status) in [
+        ("single", 1, "ok"),
+        ("retry", 2, "ok"),
+        ("failed", 2, "http_error"),
+        ("blank", 2, "invalid_response"),
+        ("partial", 1, "ok"),
+        ("limited", 1, "rate_limited"),
+    ] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let router = Router::new().fallback({
+            let calls = calls.clone();
+            move |uri: Uri, Json(body): Json<Value>| {
+                let attempt = calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    assert_eq!(body["stream"],true);
+                    assert_eq!(uri.path(),"/v1/responses");
+                    let events = match case {
+                        "failed" => return StatusCode::BAD_GATEWAY.into_response(),
+                        "limited" => return StatusCode::TOO_MANY_REQUESTS.into_response(),
+                        "retry" if attempt == 0 => "data: {\"type\":\"response.created\",\"usage\":{\"output_tokens\":52}}\n\ndata: {\"type\":\"response.failed\"}\n\n",
+                        "blank" => "data: {\"type\":\"response.output_text.delta\",\"delta\":\"\\n\"}\n\ndata: {\"type\":\"response.completed\"}\n\n",
+                        "partial" => "data: {\"type\":\"response.output_text.delta\",\"delta\":\"X\"}\n\n",
+                        _ => "data: {\"type\":\"response.output_text.delta\",\"delta\":\"X\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"output_tokens\":1}}}\n\n",
+                    };
+                    ([("content-type","text/event-stream")],events).into_response()
+                }
+            }
+        });
+        let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let server = Server::start(&format!(
+            "general_settings: {{master_key: client}}\nmodel_list:\n - model_name: Foo\n   litellm_params: {{model: openai/test,api_key: fixture,api_base: http://{addr}}}\n   model_info: {{provider: demo,id: a1b2c3d4,upstream_url_surface: openai/responses}}\n"
+        ));
+        let cookie = server.login_cookie().await;
+        let reply = server
+            .ipc(
+                &cookie,
+                "probe",
+                json!({"model_id":"a1b2c3d4","kind":"speed"}),
+            )
+            .await;
+        let speed = &reply["result"]["speed_test"];
+        assert_eq!(calls.load(Ordering::SeqCst), expected, "{case}");
+        assert_eq!(speed["rounds"], expected, "{case}");
+        assert_eq!(speed["status"], status, "{case}");
+        assert!(speed["output_token_count_per_second"].is_null());
+        if status == "ok" {
+            assert_eq!(speed["sample"], "X");
+            assert_eq!(speed["output_token_count"], 1);
+            assert!(speed["first_token_seconds"].is_number());
+            let detail = speed["detail"].as_str().unwrap();
+            assert!(detail.contains("not enough output"));
+            assert_eq!(detail.contains("ended early"), case == "partial");
+        }
+        task.abort();
+    }
 }
 
 #[tokio::test]
@@ -1002,7 +1075,7 @@ async fn full_probe_reuses_speed_surface_and_captures_precision() {
     );
     assert_eq!(counts[0].load(Ordering::SeqCst), 1);
     assert_eq!(counts[1].load(Ordering::SeqCst), 1);
-    assert_eq!(counts[2].load(Ordering::SeqCst), 2);
+    assert_eq!(counts[2].load(Ordering::SeqCst), 1);
     assert_eq!(counts[3].load(Ordering::SeqCst), 59);
     assert!(!result.to_string().contains("fixture"));
     task.abort();

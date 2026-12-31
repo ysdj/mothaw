@@ -523,7 +523,7 @@ pub(super) fn api_key_display_name(name: &str, english: bool) -> String {
     }
 }
 
-fn model_slot<'a>(model: &Value, slots: &'a [KeySlot]) -> Option<&'a KeySlot> {
+pub(super) fn model_slot<'a>(model: &Value, slots: &'a [KeySlot]) -> Option<&'a KeySlot> {
     let id = text(&model["provider_key_id"]).trim();
     if !id.is_empty()
         && let Some(slot) = slots.iter().find(|slot| slot.id == id)

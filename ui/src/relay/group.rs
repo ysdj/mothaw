@@ -131,6 +131,65 @@ fn multiplier(group: Option<&Value>) -> String {
         .unwrap_or_default()
 }
 
+fn group_secret_value_state(
+    loading: bool,
+    reading: bool,
+    failed: bool,
+    value: &str,
+    has_selected: bool,
+    configured: bool,
+) -> kit::SecretValueState {
+    if loading || reading {
+        kit::SecretValueState::Loading
+    } else if failed {
+        kit::SecretValueState::Unavailable
+    } else if !value.is_empty() {
+        kit::SecretValueState::Ready
+    } else if !has_selected || !configured {
+        kit::SecretValueState::Empty
+    } else {
+        kit::SecretValueState::Unavailable
+    }
+}
+
+#[cfg(test)]
+mod secret_value_state_tests {
+    use super::group_secret_value_state;
+    use crate::kit::SecretValueState;
+
+    #[test]
+    fn group_secret_value_state_distinguishes_loading_empty_ready_and_failed() {
+        assert_eq!(
+            group_secret_value_state(true, false, false, "", true, true),
+            SecretValueState::Loading
+        );
+        assert_eq!(
+            group_secret_value_state(false, true, false, "", true, true),
+            SecretValueState::Loading
+        );
+        assert_eq!(
+            group_secret_value_state(false, false, false, "", false, false),
+            SecretValueState::Empty
+        );
+        assert_eq!(
+            group_secret_value_state(false, false, false, "", true, false),
+            SecretValueState::Empty
+        );
+        assert_eq!(
+            group_secret_value_state(false, false, false, "secret", true, true),
+            SecretValueState::Ready
+        );
+        assert_eq!(
+            group_secret_value_state(false, false, true, "", true, true),
+            SecretValueState::Unavailable
+        );
+        assert_eq!(
+            group_secret_value_state(false, false, false, "", true, true),
+            SecretValueState::Unavailable
+        );
+    }
+}
+
 impl GroupSheet {
     pub(crate) fn new(account: &Value, revision: u64, english: bool) -> Self {
         let groups = rows(&account["groups"]).to_vec();
@@ -800,7 +859,7 @@ impl GroupSheet {
         }
     }
 
-    fn access_key(&mut self, api: &mut Api, copy: bool) {
+    fn access_key(&mut self, api: &mut Api, action: kit::KeyAction) {
         let Some(id) = self.readable_id().map(str::to_owned) else {
             return;
         };
@@ -811,10 +870,9 @@ impl GroupSheet {
             id,
             ..Default::default()
         });
-        if copy {
-            key.copy = true;
-        } else {
-            key.reveal = !key.reveal;
+        match action {
+            kit::KeyAction::Copy => key.copy = true,
+            kit::KeyAction::ToggleVisibility => key.reveal = !key.reveal,
         }
         if key.copy || key.reveal {
             let target = format!("{}:{}", self.account_id, key.id);
@@ -861,13 +919,16 @@ impl GroupSheet {
         }
     }
 
-    fn key_text(&self, english: bool) -> &str {
+    fn key_text(&self) -> &str {
+        if self.loading {
+            return "";
+        }
         let Some(id) = self.readable_id() else {
-            return if english { "None" } else { "无" };
+            return "";
         };
         match &self.key {
             Some(key) if key.id == id && key.reveal && key.field.loaded() => &key.field.value,
-            Some(key) if key.id == id && key.reveal => "…",
+            Some(key) if key.id == id && (key.reveal || key.copy) => "",
             _ => "••••••",
         }
     }
@@ -1103,8 +1164,7 @@ impl GroupSheet {
             let group_label_top = name_label_top + 16. + 10.;
             let multiplier_label_top = group_label_top + 16. + 10.;
             let value_label_top = multiplier_label_top + 16. + 10.;
-            let value_field_top = value_label_top + 1.;
-            let models_title_top = value_field_top + 16. + 10.;
+            let models_title_top = value_label_top + 16. + 11.;
             let models_list_top = models_title_top + 16. + 6.;
             let field_left = detail_left + caption_width + 8.;
             let field_width = (detail_right - field_left).max(20.);
@@ -1270,41 +1330,45 @@ impl GroupSheet {
             let selected = (selection_count == 1).then(|| &selected_detail[0]);
             let can_read = window_focused && !self.saving && !self.staged && !self.loading && self.readable_id().is_some();
             let shown = self.key.as_ref().is_some_and(|key| key.reveal);
-            let reveal_label = match (shown, english) {
-                (true, true) => "Hide API key", (true, false) => "隐藏 API 密钥",
-                (false, true) => "Show API key", (false, false) => "显示 API 密钥",
-            };
-            let action_rect = |offset| egui::Rect::from_min_size(
-                egui::pos2(detail_right - offset, value_field_top - 4.), egui::Vec2::splat(kit::TOOL_SIZE));
-            if group_icon_button(ui, action_rect(52.), GroupIcon::Reveal(shown), reveal_label, can_read).clicked() && can_read {
-                self.access_key(api, false);
+            let can_copy = !self.key.as_ref().is_some_and(|key| key.copy);
+            let value_rect = egui::Rect::from_center_size(
+                egui::pos2(field_left + field_width / 2., value_label_top + 8.),
+                egui::vec2(field_width, crate::form::INPUT_HEIGHT));
+            let action = ui.scope_builder(egui::UiBuilder::new().max_rect(value_rect)
+                .layout(egui::Layout::top_down(egui::Align::Min)), |ui| {
+                let mut value = self.key_text();
+                let state = group_secret_value_state(
+                    self.loading,
+                    self.key.as_ref().is_some_and(|key| {
+                        key.field.busy()
+                            || (!key.field.loaded() && key.field.error.is_none())
+                    }),
+                    self.key
+                        .as_ref()
+                        .is_some_and(|key| key.field.error.is_some()),
+                    value,
+                    selected.is_some(),
+                    selected.is_some_and(|row| !row.hint.is_empty()),
+                );
+                kit::secret_value_row(
+                    ui,
+                    ("key-value", &self.account_id, &selected_id),
+                    &mut value,
+                    field_width,
+                    can_read,
+                    shown,
+                    can_copy,
+                    english,
+                    state,
+                )
+                .1
+            }).inner;
+            if can_read && let Some(action) = action {
+                self.access_key(api, action);
                 ctx.request_repaint();
             }
-            let can_copy = can_read && !self.key.as_ref().is_some_and(|key| key.copy);
-            if group_icon_button(ui, action_rect(24.), GroupIcon::Copy,
-                if english { "Copy API key" } else { "复制 API 密钥" }, can_copy).clicked() && can_copy {
-                self.access_key(api, true);
-                ctx.request_repaint();
-            }
-            let empty_label = if english { "None" } else { "无" };
-            let value_rect = egui::Rect::from_min_size(
-                egui::pos2(field_left, value_field_top - 3.),
-                egui::vec2((field_width - 56.).max(1.), 22.));
-            let value = self.key_text(english);
-            ui.scope_builder(egui::UiBuilder::new().max_rect(value_rect)
-                .layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
-                // A revealed long value stays reachable by scrolling. Never put
-                // a secret in the tooltip or metadata of the masked state.
-                if self.key.as_ref().is_some_and(|key| key.reveal) {
-                    egui::ScrollArea::horizontal().id_salt(("key-value", selected_id.as_deref()))
-                        .auto_shrink([false, false]).show(ui, |ui| {
-                            ui.add(egui::Label::new(value).selectable(true).extend());
-                        });
-                } else {
-                    ui.add(egui::Label::new(value).selectable(false).truncate());
-                }
-            });
 
+            let empty_label = if english { "None" } else { "无" };
             paint_group_text(
                 ui,
                 detail_left,
@@ -1716,8 +1780,6 @@ enum GroupIcon {
     Add,
     Remove,
     Restore,
-    Copy,
-    Reveal(bool),
 }
 
 fn paint_group_text(
@@ -1889,15 +1951,10 @@ fn group_icon_button(
         GroupIcon::Add => &lucide::PLUS,
         GroupIcon::Remove => &lucide::MINUS,
         GroupIcon::Restore => &lucide::ROTATE_CCW,
-        GroupIcon::Copy => &lucide::COPY,
-        GroupIcon::Reveal(true) => &lucide::EYE_OFF,
-        GroupIcon::Reveal(false) => &lucide::EYE,
     };
     let salt = match icon {
         GroupIcon::Add => "add",
         GroupIcon::Remove | GroupIcon::Restore => "delete",
-        GroupIcon::Copy => "copy",
-        GroupIcon::Reveal(_) => "reveal",
     };
     kit::tool_at(ui, rect, ("relay-group", salt), glyph, label, enabled)
 }
@@ -2135,7 +2192,7 @@ mod ui_behavior_tests {
         let ctx = egui::Context::default();
         let mut api = Api::new(ctx.clone(), "http://127.0.0.1:9".into(), None, None);
         let mut sheet = group_fixture();
-        assert_eq!(sheet.key_text(true), "••••••");
+        assert_eq!(sheet.key_text(), "••••••");
         let mut field = SecretField::default();
         field.adopt("fixture".into());
         sheet.key = Some(KeyAccess {
@@ -2143,17 +2200,127 @@ mod ui_behavior_tests {
             field,
             ..Default::default()
         });
-        assert_eq!(sheet.key_text(true), "••••••");
-        sheet.access_key(&mut api, false);
-        assert!(sheet.key_text(true) == "fixture");
-        sheet.access_key(&mut api, true);
+        assert_eq!(sheet.key_text(), "••••••");
+        sheet.access_key(&mut api, kit::KeyAction::ToggleVisibility);
+        assert!(sheet.key_text() == "fixture");
+        sheet.access_key(&mut api, kit::KeyAction::Copy);
         sheet.selection.sync("b");
-        assert_eq!(sheet.key_text(true), "••••••");
+        assert_eq!(sheet.key_text(), "••••••");
         let output = ctx.run_ui(Default::default(), |ui| sheet.poll_key(ui.ctx(), &mut api));
         assert!(output.platform_output.commands.is_empty());
         assert!(sheet.key.is_none());
         sheet.selection.sync("a");
-        assert_eq!(sheet.key_text(false), "••••••");
+        assert_eq!(sheet.key_text(), "••••••");
+    }
+
+    #[test]
+    fn revealed_group_key_follows_a_held_selection_in_both_directions() {
+        let ctx = egui::Context::default();
+        crate::install_style(&ctx);
+        let mut api = Api::new(ctx.clone(), "http://127.0.0.1:9".into(), None, None);
+        let mut sheet = group_fixture();
+        let value = "start-0123456789-abcdefghij-0123456789-abcdefghij-0123456789-end";
+        let mut field = SecretField::default();
+        field.adopt(value.into());
+        sheet.key = Some(KeyAccess {
+            id: "a".into(),
+            field,
+            reveal: true,
+            copy: false,
+        });
+        let mut time = 0.;
+        let mut frame = |events| {
+            time += 1. / 60.;
+            let out = ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(960., 720.),
+                    )),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    sheet.show(ui.ctx(), &mut api, false);
+                },
+            );
+            out.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(t) if t.galley.text() == value => {
+                    Some((t.galley.rect.translate(t.pos.to_vec2()), shape.clip_rect))
+                }
+                _ => None,
+            })
+        };
+        // Let the embedded viewport settle, then use the actual painted input.
+        frame(vec![]);
+        frame(vec![]);
+        let (start, clip) = frame(vec![]).expect("revealed value");
+        assert!(start.width() > 3. * clip.width());
+        let press = pos2(clip.left() + 12., start.center().y);
+        let pointer = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![Event::PointerMoved(press), pointer(press, true)]);
+        let right = pos2(clip.right() + 14., press.y);
+        frame(vec![Event::PointerMoved(right)]);
+        let selection = || {
+            let input = ctx
+                .memory(|m| m.focused())
+                .expect("the input owns the drag");
+            egui::TextEdit::load_state(&ctx, input)
+                .unwrap()
+                .cursor
+                .char_range()
+                .unwrap()
+        };
+        // No further mouse movement: the selection must continue, not just jump once.
+        let early = frame(vec![]).unwrap().0;
+        let initial = selection();
+        assert!(!initial.is_empty());
+        for _ in 0..8 {
+            frame(vec![]);
+        }
+        let middle = frame(vec![]).unwrap().0;
+        assert_eq!(selection().secondary.index, initial.secondary.index);
+        assert!(selection().primary.index > initial.primary.index);
+        assert!(
+            middle.left() < early.left() - 10.,
+            "held drag must move text"
+        );
+        for _ in 0..80 {
+            if selection().primary.index == value.chars().count() {
+                break;
+            }
+            frame(vec![]);
+        }
+        let end = frame(vec![]).unwrap().0;
+        assert_eq!(selection().primary.index, value.chars().count());
+        assert!(
+            end.right() <= clip.right() + 1.,
+            "the tail must be reachable"
+        );
+        let left = pos2(clip.left() - 14., press.y);
+        frame(vec![Event::PointerMoved(left)]);
+        for _ in 0..90 {
+            if selection().primary.index == 0 {
+                break;
+            }
+            frame(vec![]);
+        }
+        let back = frame(vec![pointer(left, false)]).unwrap().0;
+        assert_eq!(selection().secondary.index, initial.secondary.index);
+        assert_eq!(selection().primary.index, 0);
+        assert!((back.left() - start.left()).abs() < 1.);
+        frame(vec![
+            Event::Text("ignored".into()),
+            Event::Paste("ignored".into()),
+        ]);
+        assert_eq!(sheet.key_text(), value);
+        assert!(!sheet.dirty());
     }
 
     #[test]

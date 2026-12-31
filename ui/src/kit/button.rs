@@ -131,7 +131,7 @@ impl<'a> Button<'a> {
         self
     }
 
-    /// Reserve a stable leading slot for a request that can become busy.
+    /// Keep the outer width stable without painting a slot for an idle spinner.
     pub(crate) fn busy(mut self, busy: bool) -> Self {
         self.busy = busy;
         self.reserve_busy_slot = true;
@@ -152,12 +152,9 @@ impl<'a> Button<'a> {
         matches!(self.intent, Intent::Menu | Intent::Filter(_) | Intent::Help)
     }
 
-    fn has_leading_slot(&self) -> bool {
-        self.icon.is_some() || self.reserve_busy_slot
-    }
-
     pub(crate) fn measured_width(&self, ui: &Ui) -> f32 {
-        let slots = usize::from(self.has_leading_slot()) + usize::from(self.intent == Intent::Menu);
+        let slots = usize::from(self.icon.is_some() || self.reserve_busy_slot)
+            + usize::from(self.intent == Intent::Menu);
         button_width(ui, self.label) + slots as f32 * (GLYPH + GAP)
     }
 
@@ -201,6 +198,7 @@ impl<'a> Button<'a> {
     fn paint(self, ui: &mut Ui, rect: Rect, id: egui::Id) -> Response {
         let enabled = self.enabled && ui.is_enabled();
         let busy = self.busy;
+        let has_icon = busy || self.icon.is_some();
         // Flow actions have already allocated their space. Fixed actions must never
         // advance the cursor. Register exactly one interactive node in either case.
         let mut response =
@@ -250,7 +248,7 @@ impl<'a> Button<'a> {
             &response,
             State::NONE
                 .with(State::DISABLED, !enabled)
-                .with(State::ICON_START, self.has_leading_slot())
+                .with(State::ICON_START, has_icon)
                 .with(State::ICON_END, self.intent == Intent::Menu)
                 .with(State::HAS_POPUP, is_menu)
                 .with(State::EXPANDED, popup_open),
@@ -307,7 +305,6 @@ impl<'a> Button<'a> {
                 }
             }
             _ => {
-                let has_icon = self.has_leading_slot();
                 let has_menu = self.intent == Intent::Menu;
                 let slots = usize::from(has_icon) + usize::from(has_menu);
                 let extra = slots as f32 * (GLYPH + GAP);
@@ -505,7 +502,7 @@ mod tests {
     }
 
     #[test]
-    fn busy_actions_keep_the_same_text_and_following_control_positions() {
+    fn busy_actions_center_visible_content_without_moving_neighbors() {
         for label in [
             "Save and Close",
             "保存并关闭",
@@ -514,28 +511,32 @@ mod tests {
             let ctx = egui::Context::default();
             crate::install_style(&ctx);
             let mut previous = None;
-            for busy in [false, true, false] {
+            for (busy, enabled) in [(false, false), (false, true), (true, true), (false, true)] {
                 let mut geometry = None;
                 let output = ctx.run_ui(input(vec![]), |ui| {
                     ui.horizontal(|ui| {
-                        let action = Button::primary(label).busy(busy).show(ui);
+                        let action = Button::primary(label).enabled(enabled).busy(busy).show(ui);
                         let next = Button::secondary("Close").show(ui);
                         geometry = Some((action.rect, next.rect));
                     });
                 });
-                let text_position = output
+                let text_center = output
                     .shapes
                     .iter()
                     .find_map(|shape| match &shape.shape {
-                        egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos),
+                        egui::Shape::Text(text) if text.galley.text() == label => {
+                            Some(text.pos.x + text.galley.size().x / 2.)
+                        }
                         _ => None,
                     })
                     .expect("action label is drawn");
-                let value = (geometry.unwrap(), text_position);
+                let value = geometry.unwrap();
+                let lead = if busy { GLYPH + GAP } else { 0. };
+                assert!((text_center - lead / 2. - value.0.center().x).abs() < 0.5);
                 if let Some(previous) = previous {
                     assert_eq!(
                         value, previous,
-                        "busy state must not shift text or neighbors"
+                        "busy state must not resize the button or shift neighbors"
                     );
                 }
                 previous = Some(value);

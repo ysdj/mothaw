@@ -50,6 +50,24 @@ impl MediaFilter {
     }
 }
 
+#[derive(Default)]
+pub(super) struct HiddenMediaCounts {
+    pub images: usize,
+    pub audio: usize,
+    pub video: usize,
+}
+
+impl HiddenMediaCounts {
+    pub fn add(&mut self, model: &Value) {
+        match model_kind(model) {
+            "image" => self.images += 1,
+            "audio" => self.audio += 1,
+            "video" => self.video += 1,
+            _ => {}
+        }
+    }
+}
+
 pub(super) fn model_kind(model: &Value) -> &'static str {
     let mode = text(&model["model_info_extra"]["mode"]);
     if model["serves_video"] == true || mode == "video_generation" {

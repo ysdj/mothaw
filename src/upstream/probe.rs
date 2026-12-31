@@ -242,7 +242,11 @@ async fn model_probe(
         {
             return Ok(json!({"status":"cancelled","detail":"A newer press replaced this check"}));
         }
-        let mut reply = matrix::run(app, route, Some(&speed)).await;
+        let mut reply = if kind == "speed" {
+            matrix::speed_only(route, &speed)
+        } else {
+            matrix::run(app, route, Some(&speed)).await
+        };
         reply["kind"] = kind.into();
         reply["speed_test"] = speed;
         if kind == "full" {

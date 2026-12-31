@@ -18,6 +18,8 @@ mod browser_compat;
 mod cache_routing;
 #[path = "runtime/capability_state.rs"]
 mod capability_state;
+#[path = "runtime/chat_routing.rs"]
+mod chat_routing;
 #[path = "runtime/client_import.rs"]
 mod client_import;
 #[path = "runtime/client_model_sync.rs"]

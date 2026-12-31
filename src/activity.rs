@@ -170,6 +170,11 @@ pub(crate) struct LogSession {
     online: Mutex<OnlineState>,
     revision: AtomicU64,
 }
+tokio::task_local! {
+    // Scoped to each non-streaming in-process inference, not the Tokio worker.
+    pub(crate) static PRIVATE_CHAT: ();
+}
+
 pub struct Activity {
     pub scheduled: scheduled::Scheduled,
     subscriptions: Mutex<HashMap<String, Subscription>>,
@@ -206,7 +211,47 @@ impl Activity {
             trace_tail: Mutex::new(None),
         }
     }
-    pub fn record(&self, tab: &'static str, record: Value) {
+    pub fn record(&self, tab: &'static str, mut record: Value) {
+        // Assistant requests share the gateway but must not persist transcript
+        // previews, tool payloads or arbitrary strings echoed by an upstream.
+        if PRIVATE_CHAT.try_with(|_| ()).is_ok() && matches!(tab, "route-trace" | "requests") {
+            let Some(fields) = record.as_object_mut() else {
+                return;
+            };
+            // selected_deployment is built from the chosen Route. Only lift its
+            // canonical ID; the nested descriptor also contains account and URL data.
+            if tab == "route-trace"
+                && fields.get("event").and_then(Value::as_str) == Some("selected_deployment")
+                && let Some(id) = fields.get("deployment").and_then(|d| d["id"].as_str())
+            {
+                fields.insert("deployment_id".into(), Value::String(id.to_owned()));
+            }
+            fields.retain(|key, value| match key.as_str() {
+                "event" | "request_id" | "model_group" | "public_model" | "deployment_id"
+                | "status" | "call_type" | "client_surface" | "upstream_surface" | "ts"
+                | "attempt_outcome" => value.is_string(),
+                "duration_ms" | "status_code" | "dispatch_ms" | "time_to_first_token_ms" => {
+                    value.is_number()
+                }
+                "stream" => value.is_boolean(),
+                // Keep usage accounting from request_log::usage_summary, but
+                // never an unrecognized or upstream-provided usage object.
+                "usage" if tab == "requests" => value.as_object().is_some_and(|usage| {
+                    usage.iter().all(|(key, value)| {
+                        value.is_number()
+                            && matches!(
+                                key.as_str(),
+                                "input_tokens"
+                                    | "output_tokens"
+                                    | "total_tokens"
+                                    | "cache_read_tokens"
+                                    | "cache_write_tokens"
+                            )
+                    })
+                }),
+                _ => false,
+            });
+        }
         self.record_builtin(tab, record);
     }
     pub fn view(&self, session: &LogSession, p: &Value) -> Result<Value, Failure> {

@@ -1303,6 +1303,9 @@ model_list:
   - model_name: claude-opus-5-5
     litellm_params: {model: openai/claude-opus-5-5, api_key: k, api_base: https://relay.example/v1}
     model_info: {max_input_tokens: 1000000}
+  - model_name: gemini-4-neon
+    litellm_params: {model: openai/gemini-4-neon, api_key: k, api_base: https://relay.example/v1}
+    model_info: {max_input_tokens: 1000000}
   - model_name: picture
     litellm_params: {model: openai/gpt-image-2, api_key: k, api_base: https://relay.example/v1}
 "#;
@@ -1331,6 +1334,7 @@ model_list:
             .starts_with("claude-mythos-")
     );
     assert_eq!(chat["capabilities"]["effort"]["high"]["supported"], true);
+    assert!(chat.get("description").is_none());
     assert_eq!(
         chat["capabilities"]["thinking"]["types"]["disabled"]["supported"],
         false
@@ -1367,8 +1371,8 @@ model_list:
 
     let desktop: Value = server
         .http
-        .get(format!("{}/v1/models", server.base))
-        .header("x-young-router-client", "  claude-desktop  ")
+        .get(format!("{}/v1/models?limit=1000", server.base))
+        .header("user-agent", "Mozilla/5.0 Electron/45.8.2")
         .header("anthropic-version", "2023-06-01")
         .send()
         .await
@@ -1378,16 +1382,27 @@ model_list:
         .unwrap();
     let rows = desktop["data"].as_array().unwrap();
     assert!(!rows.iter().any(|row| row["display_name"] == "picture"));
-    assert!(rows.iter().any(|row| {
-        row["display_name"] == "deepseek-v4.1-flash"
-            && row["id"].as_str().unwrap().starts_with("claude-mythos-")
-            && row["max_input_tokens"] == 500000
-    }));
-    assert!(rows.iter().any(|row| {
-        row["display_name"] == "claude-opus-5-5"
-            && row["id"] == "claude-opus-5-5[1m]"
-            && row["max_input_tokens"] == 1000000
-    }));
+    let custom = rows
+        .iter()
+        .find(|row| row["display_name"] == "deepseek-v4.1-flash")
+        .unwrap();
+    assert_eq!(custom["id"], "claude-mythos-eb1394");
+    assert_eq!(custom["max_input_tokens"], 500000);
+    assert_eq!(custom["description"], "500K context");
+    let custom_1m = rows
+        .iter()
+        .find(|row| row["display_name"] == "gemini-4-neon")
+        .unwrap();
+    assert_eq!(custom_1m["id"], "claude-mythos-4e1940[1m]");
+    assert_eq!(custom_1m["max_input_tokens"], 1_000_000);
+    assert_eq!(custom_1m["description"], "1M context");
+    let native = rows
+        .iter()
+        .find(|row| row["display_name"] == "claude-opus-5-5")
+        .unwrap();
+    assert_eq!(native["id"], "claude-opus-5-5[1m]");
+    assert_eq!(native["max_input_tokens"], 1000000);
+    assert!(native.get("description").is_none());
 
     let code: Value = server
         .http
@@ -1409,6 +1424,7 @@ model_list:
     assert!(chat["id"].as_str().unwrap().starts_with("claude-router-"));
     assert_eq!(chat["display_name"], "deepseek-v4.1-flash");
     assert_eq!(chat["max_input_tokens"], 500000);
+    assert!(chat.get("description").is_none());
     assert!(chat["claude_alias"].is_null());
     assert!(chat["capabilities"].is_null());
 

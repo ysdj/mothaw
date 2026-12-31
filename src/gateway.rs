@@ -3,8 +3,8 @@ use crate::thinking::{self, Requirement};
 use crate::wire::{self, Wire};
 use crate::{Shared, config::Route};
 use axum::{
-    body::Body,
-    extract::{ConnectInfo, Request, State},
+    body::{Body, Bytes},
+    extract::{ConnectInfo, DefaultBodyLimit, FromRequest, Request, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Json, Response},
 };
@@ -27,6 +27,7 @@ mod capability_state;
 mod codex_contract;
 pub(crate) use codex_contract::route_trace_from_context as anthropic_dsml_trace;
 mod antigravity_native;
+mod codex_commentary;
 mod codex_edit_replay;
 mod codex_fast_tier;
 mod codex_handoff;
@@ -65,6 +66,8 @@ mod responses_terminal;
 mod responses_transcript;
 mod restored_reasoning;
 mod stream;
+#[cfg(test)]
+pub(crate) use stream::isolated_app;
 mod stream_continuation;
 mod streaming_error_fallback;
 mod streaming_recovery;
@@ -561,6 +564,15 @@ pub async fn serve(
 #[derive(Clone, Copy)]
 pub(super) struct WebsocketBridgeTurn;
 
+/// Bind an internal assistant request to the same config snapshot that
+/// validated the exact public ID and optional deployment. Never allow a
+/// concurrent reload to turn a missing public name into an alias or fallback.
+#[derive(Clone)]
+pub(crate) struct ChatSelection {
+    pub config: std::sync::Arc<crate::config::Config>,
+    pub deployment_id: Option<String>,
+}
+
 #[derive(Clone)]
 struct OriginalRequestPath(String);
 
@@ -841,6 +853,31 @@ fn replace_gateway_response_body(mut parts: axum::http::response::Parts, body: B
     Response::from_parts(parts, body)
 }
 
+async fn read_gateway_body(operation: &str, body: Body) -> Result<Bytes, Response> {
+    const MIB: usize = 1024 * 1024;
+    // Codex can replay many inline tool images before reaching its token limit.
+    let responses = matches!(operation, "responses" | "responses/compact");
+    let limit = if responses { 128 * MIB } else { 64 * MIB };
+    let mut request = Request::new(body);
+    DefaultBodyLimit::max(limit).apply(&mut request);
+    Bytes::from_request(request, &()).await.map_err(|error| {
+        if responses && error.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(json!({"error":{
+                    "message":format!("Request body exceeds the {} MiB limit.", limit / MIB),
+                    "type":"invalid_request_error",
+                    "param":"request_body",
+                    "code":"request_body_too_large"
+                }})),
+            )
+                .into_response()
+        } else {
+            (StatusCode::BAD_REQUEST, "invalid request body").into_response()
+        }
+    })
+}
+
 async fn serve_inner(
     State(app): State<Shared>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -849,6 +886,8 @@ async fn serve_inner(
 ) -> Response {
     let accepted_at = tokio::time::Instant::now();
     let websocket_bridge_turn = request.extensions().get::<WebsocketBridgeTurn>().is_some();
+    let chat = request.extensions_mut().remove::<ChatSelection>();
+    let exact_chat_model = chat.is_some();
     let method = request.method().clone();
     let route_path = request.uri().path().to_string();
     if route_path.starts_with("/antigravity/") {
@@ -888,7 +927,10 @@ async fn serve_inner(
     {
         return response;
     }
-    let cfg = app.current();
+    let (cfg, pinned) = match chat {
+        Some(selection) => (selection.config, selection.deployment_id),
+        None => (app.current(), None),
+    };
     if route_path == "/api/event_logging/batch" {
         return if method == axum::http::Method::POST {
             Json(json!({"status":"ok"})).into_response()
@@ -1010,6 +1052,7 @@ async fn serve_inner(
     let request_key = gemini_auth.unwrap_or_else(|| auth_value(&headers));
     let is_authorized = authorized(&cfg, &request_key);
     let mut request = request;
+    let mut validated_json = None;
     if method == axum::http::Method::POST
         && !search
         && (supported_wire.is_some() || passthrough.is_some())
@@ -1022,10 +1065,10 @@ async fn serve_inner(
         let json_body = !content_type.starts_with("multipart/form-data")
             && (passthrough.is_none() || content_type.starts_with("application/json"));
         if json_body {
-            let (parts, body) = request.into_parts();
-            let bytes = match axum::body::to_bytes(body, 64 * 1024 * 1024).await {
+            let bytes = match read_gateway_body(operation, std::mem::take(request.body_mut())).await
+            {
                 Ok(bytes) => bytes,
-                Err(_) => return (StatusCode::BAD_REQUEST, "invalid request body").into_response(),
+                Err(response) => return response,
             };
             if !bytes.is_empty() {
                 let parsed = match serde_json::from_slice::<Value>(&bytes) {
@@ -1037,9 +1080,14 @@ async fn serve_inner(
                 if !parsed.is_object() && !optional_media_null {
                     return expected_object_response(operation);
                 }
+                if !search_api && passthrough.is_none() {
+                    validated_json = Some(parsed);
+                }
             }
             *body_parsed = true;
-            request = Request::from_parts(parts, Body::from(bytes));
+            if validated_json.is_none() {
+                *request.body_mut() = Body::from(bytes);
+            }
         }
     }
     if !is_authorized {
@@ -1125,62 +1173,66 @@ async fn serve_inner(
         }
         return response.body(Body::from_stream(up.bytes_stream())).unwrap();
     }
-    let body_bytes = match axum::body::to_bytes(request.into_body(), 64 * 1024 * 1024).await {
-        Ok(b) => b,
-        Err(_) => return (StatusCode::BAD_REQUEST, "invalid request body").into_response(),
-    };
-    if body_bytes.is_empty()
-        && matches!(
-            operation,
-            "moderations" | "images/generations" | "audio/speech"
-        )
-    {
-        return empty_json_body_response();
-    }
-    let content_type = headers
-        .get("content-type")
-        .and_then(|h| h.to_str().ok())
-        .unwrap_or("");
     let strict_json = !search && !search_api;
     let mut upload = None;
-    let client_body: Value = if media && content_type.starts_with("multipart/form-data") {
-        let parsed = if operation == "audio/transcriptions" {
-            crate::media::Upload::parse_optional_model(content_type, body_bytes).await
-        } else {
-            crate::media::Upload::parse(content_type, body_bytes).await
-        };
-        match parsed {
-            Ok((parts, v)) => {
-                let parsed_body = if operation == "videos" {
-                    parts.preview_body()
-                } else {
-                    v
-                };
-                upload = Some(parts);
-                *body_parsed = true;
-                parsed_body
-            }
-            Err(_) => {
-                return (StatusCode::BAD_REQUEST, "Invalid multipart request").into_response();
-            }
-        }
-    } else if body_bytes.is_empty() {
-        *body_parsed = true;
-        json!({})
+    let client_body: Value = if let Some(parsed) = validated_json {
+        parsed
     } else {
-        match serde_json::from_slice(&body_bytes) {
-            Ok(v) => {
-                *body_parsed = true;
-                v
+        let body_bytes = match read_gateway_body(operation, request.into_body()).await {
+            Ok(bytes) => bytes,
+            Err(response) => return response,
+        };
+        if body_bytes.is_empty()
+            && matches!(
+                operation,
+                "moderations" | "images/generations" | "audio/speech"
+            )
+        {
+            return empty_json_body_response();
+        }
+        let content_type = headers
+            .get("content-type")
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or("");
+        if media && content_type.starts_with("multipart/form-data") {
+            let parsed = if operation == "audio/transcriptions" {
+                crate::media::Upload::parse_optional_model(content_type, body_bytes).await
+            } else {
+                crate::media::Upload::parse(content_type, body_bytes).await
+            };
+            match parsed {
+                Ok((parts, v)) => {
+                    let parsed_body = if operation == "videos" {
+                        parts.preview_body()
+                    } else {
+                        v
+                    };
+                    upload = Some(parts);
+                    *body_parsed = true;
+                    parsed_body
+                }
+                Err(_) => {
+                    return (StatusCode::BAD_REQUEST, "Invalid multipart request").into_response();
+                }
             }
-            Err(error) if strict_json => {
-                return invalid_json_response(operation, &body_bytes, error);
-            }
-            Err(_) if search => {
-                return crate::search::error(StatusCode::BAD_REQUEST, "invalid JSON body");
-            }
-            Err(_) => {
-                return (StatusCode::BAD_REQUEST, "invalid JSON request body").into_response();
+        } else if body_bytes.is_empty() {
+            *body_parsed = true;
+            json!({})
+        } else {
+            match serde_json::from_slice(&body_bytes) {
+                Ok(v) => {
+                    *body_parsed = true;
+                    v
+                }
+                Err(error) if strict_json => {
+                    return invalid_json_response(operation, &body_bytes, error);
+                }
+                Err(_) if search => {
+                    return crate::search::error(StatusCode::BAD_REQUEST, "invalid JSON body");
+                }
+                Err(_) => {
+                    return (StatusCode::BAD_REQUEST, "invalid JSON request body").into_response();
+                }
             }
         }
     };
@@ -1265,7 +1317,15 @@ async fn serve_inner(
     let Some(model) = model else {
         return missing_model_response(operation, messages, None);
     };
-    let Some(name) = cfg.resolve(model) else {
+    let resolved = if exact_chat_model {
+        cfg.routes
+            .iter()
+            .find(|route| route.name == model)
+            .map(|route| route.name.as_str())
+    } else {
+        cfg.resolve(model)
+    };
+    let Some(name) = resolved else {
         if count_tokens {
             return local_count_tokens_response(&client_body);
         }
@@ -1612,6 +1672,7 @@ async fn serve_inner(
         && operation == "chat/completions"
         && cfg.routes.iter().any(|route| {
             route.name == name
+                && pinned.as_deref().is_none_or(|pin| pin == route.id)
                 && route
                     .managed_provider
                     .as_deref()
@@ -1646,6 +1707,7 @@ async fn serve_inner(
     let dispatch_app = app.clone();
     let dispatch_path = path.clone();
     let dispatch_cfg = cfg.clone();
+    let dispatch_pin = pinned.clone();
     let dispatch_name = name.clone();
     let dispatch_operation = operation.clone();
     let dispatch_body = client_body.clone();
@@ -1709,8 +1771,10 @@ async fn serve_inner(
             .map(|configured| accepted_at + configured.min(Duration::from_secs(295)))
     })
     .flatten();
-    let hedge_eligible = (streaming
-        || (messages && stream::heavy_replay(&client_body, app.settings.heavy_replay_threshold())))
+    let hedge_eligible = pinned.is_none()
+        && (streaming
+            || (messages
+                && stream::heavy_replay(&client_body, app.settings.heavy_replay_threshold())))
         && (!messages
             || (file_owner.is_none()
                 && client_body["container"].is_null()
@@ -1759,6 +1823,7 @@ async fn serve_inner(
             let app = dispatch_app.clone();
             let request_path = dispatch_path.clone();
             let cfg = dispatch_cfg.clone();
+            let pinned = dispatch_pin.clone();
             let name = dispatch_name.clone();
             let operation = dispatch_operation.clone();
             let wait_for_messages_peer = messages && body_override.is_none();
@@ -1836,9 +1901,15 @@ async fn serve_inner(
                     timers
                 };
                 recovery::sync_all(&app.settings, &cfg.routes);
-                let limit = cfg.doc["router_settings"]["max_fallbacks"]
-                    .as_u64()
-                    .unwrap_or(8) as usize;
+                // A chosen deployment cannot fall through to another group,
+                // including context-window and content-policy fallbacks.
+                let limit = if pinned.is_some() {
+                    0
+                } else {
+                    cfg.doc["router_settings"]["max_fallbacks"]
+                        .as_u64()
+                        .unwrap_or(8) as usize
+                };
                 let mut groups = std::collections::VecDeque::from([name]);
                 let mut visited = std::collections::HashSet::new();
                 let mut last = None;
@@ -1869,16 +1940,15 @@ async fn serve_inner(
                     let healthy: Vec<&Route> = cfg
                         .routes
                         .iter()
-                        .filter(|route| route.name == name)
+                        .filter(|route| route.name == name && pinned.as_deref().is_none_or(|pin| pin == route.id))
                         .collect();
                     let audio_refused_now = audio_refused.lock().unwrap().clone();
                     let balance_gate = crate::relay::balance::Gate::load(&app);
-                    let mut candidates: Vec<_> = cfg
-                        .routes
+                    let mut candidates: Vec<_> = healthy
                         .iter()
+                        .copied()
                         .filter(|r| {
-                            r.name == name
-                                && !claims.contains(&r.id)
+                            !claims.contains(&r.id)
                                 && retry_targets.allows(Some(r.id.as_str()), r.retry_order)
                                 && !balance_gate.blocks(&cfg, r)
                                 && file_owner.as_ref().is_none_or(|owner| owner.matches(r))
@@ -7526,7 +7596,8 @@ async fn serve_inner(
         }
     });
     let _ = generation_followup_slot.set(std::sync::Arc::downgrade(&generation_followup));
-    let recovery_eligible = streaming
+    let recovery_eligible = pinned.is_none()
+        && streaming
         && upload.is_none()
         && !direct
         && !media
@@ -10355,14 +10426,29 @@ fn listing(
                 .map(str::to_owned)
                 .unwrap_or(computed);
             if claude_desktop {
-                shaped.push(json!({
+                let mut model = json!({
                     "type": "model",
                     "id": alias,
                     "display_name": row["display_name"].as_str().unwrap_or(&public),
                     "created_at": row["created_at"],
                     "max_input_tokens": window,
                     "max_tokens": row["max_tokens"]
-                }));
+                });
+                // Desktop otherwise uses the long Mythos subtitle for our generated aliases.
+                // Keep those IDs so existing sessions and Claude Code's modelSettings still match.
+                if row["behaves_as"].is_string() {
+                    if let Some(tokens) = window {
+                        let description = if tokens >= 1_000_000 && tokens % 1_000_000 == 0 {
+                            format!("{}M context", tokens / 1_000_000)
+                        } else if tokens >= 1_000 && tokens % 1_000 == 0 {
+                            format!("{}K context", tokens / 1_000)
+                        } else {
+                            format!("{tokens} tokens")
+                        };
+                        model["description"] = description.into();
+                    }
+                }
+                shaped.push(model);
             } else {
                 let id = claude_code_listed_id(&public, window);
                 shaped.push(json!({

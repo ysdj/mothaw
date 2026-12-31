@@ -5,6 +5,7 @@
 //! phase-less/final-answer messages are streamed as commentary until their
 //! place in the output is known.
 
+use super::codex_commentary::CommentaryIndent;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 
@@ -46,7 +47,7 @@ fn python_truthy(value: &Value) -> bool {
     }
 }
 
-fn message_id(item: &Value) -> Option<&str> {
+pub(super) fn message_id(item: &Value) -> Option<&str> {
     let object = item.as_object()?;
     if object.get("type").and_then(Value::as_str) != Some("message")
         || object.get("role").and_then(Value::as_str) != Some("assistant")
@@ -187,7 +188,7 @@ fn frame_has_visible_text(frame: &Value) -> bool {
     }
 }
 
-fn output_text_mirror(output: &[Value]) -> String {
+pub(super) fn output_text_mirror(output: &[Value]) -> String {
     let mut parts = String::new();
     for item in output {
         if message_id(item).is_none() {
@@ -393,6 +394,15 @@ impl EmptyMessageStream {
             frame_any_item_id(&frame).map(str::to_owned),
             output_index(&frame["output_index"]),
         ) {
+            // An opening at the same index supersedes an unresolved empty item.
+            if kind.as_deref() == Some(ITEM_ADDED)
+                && let Some(replaced) = self.candidates.iter().find_map(|(id, candidate_index)| {
+                    (*candidate_index == Some(index) && id != &owner).then(|| id.clone())
+                })
+            {
+                self.candidates.remove(&replaced);
+                self.remove(&replaced, Some(index));
+            }
             self.index_owners.entry(index).or_default().insert(owner);
         }
 
@@ -507,6 +517,7 @@ impl EmptyMessageStream {
                 self.candidates.remove(&item_id);
             } else if frame_has_visible_text(&frame) {
                 self.candidates.remove(&item_id);
+                self.text_visible_ids.insert(item_id);
             }
         }
         if self.candidates.is_empty() {
@@ -572,6 +583,7 @@ fn closing_phase(close: &Value, last_call_index: i64, following: Option<&Value>)
 }
 
 pub(crate) struct ActivityPhaseStream {
+    commentary_indent: CommentaryIndent,
     provisional_items: HashSet<String>,
     inferred_phases: HashMap<String, Value>,
     last_call_index: i64,
@@ -587,6 +599,7 @@ impl Default for ActivityPhaseStream {
 impl ActivityPhaseStream {
     pub(crate) fn new() -> Self {
         Self {
+            commentary_indent: CommentaryIndent::default(),
             provisional_items: HashSet::new(),
             inferred_phases: HashMap::new(),
             last_call_index: -1,
@@ -609,7 +622,15 @@ impl ActivityPhaseStream {
         frame
     }
 
-    pub(crate) fn feed(&mut self, mut frame: Value) -> Vec<Value> {
+    pub(crate) fn feed(&mut self, frame: Value) -> Vec<Value> {
+        self.commentary_indent
+            .feed(frame)
+            .into_iter()
+            .flat_map(|frame| self.feed_phase(frame))
+            .collect()
+    }
+
+    fn feed_phase(&mut self, mut frame: Value) -> Vec<Value> {
         let kind = frame.get("type").and_then(Value::as_str).map(str::to_owned);
         let item = (matches!(kind.as_deref(), Some(ITEM_ADDED | ITEM_DONE)))
             .then(|| frame.get("item").cloned())
@@ -669,7 +690,14 @@ impl ActivityPhaseStream {
     }
 
     pub(crate) fn finish(&mut self) -> Vec<Value> {
-        self.close.take().into_iter().collect()
+        let mut frames: Vec<_> = self
+            .commentary_indent
+            .finish()
+            .into_iter()
+            .flat_map(|frame| self.feed_phase(frame))
+            .collect();
+        frames.extend(self.close.take());
+        frames
     }
 }
 
@@ -890,6 +918,57 @@ mod tests {
             .filter_map(|frame| frame["delta"].as_str())
             .collect();
         assert_eq!(deltas, answer["content"][0]["text"]);
+    }
+
+    #[test]
+    fn indented_commentary_prose_is_plain_text_in_each_stream_event() {
+        let text = "远端输入被截断，我会检查 `Get-NetAdapter` 的输出。\n\n    example()";
+        let raw = format!("    {text}");
+        let mut progress = message("msg_progress", &raw);
+        progress["phase"] = "commentary".into();
+        let mut events = item_events(
+            0,
+            progress.clone(),
+            &["  ", "  远端", &text["远端".len()..]],
+        );
+        events[0]["item"]["phase"] = "commentary".into();
+        let call = call("fc_check");
+        events.extend(item_events(1, call.clone(), &[]));
+        events.push(json!({"type": COMPLETED, "response": {"output": [progress, call], "output_text": raw}}));
+
+        let mut stream = ActivityPhaseStream::new();
+        let mut frames: Vec<_> = events
+            .into_iter()
+            .flat_map(|event| stream.feed(event))
+            .collect();
+        frames.extend(stream.finish());
+        let progress_deltas: String = frames
+            .iter()
+            .filter(|frame| frame["type"] == "response.output_text.delta")
+            .filter_map(|frame| frame["delta"].as_str())
+            .collect();
+        assert!(
+            progress_deltas == text,
+            "the progress deltas should remove only the opening indent"
+        );
+        assert!(
+            frames
+                .iter()
+                .any(|frame| frame["type"] == "response.output_text.done" && frame["text"] == text)
+        );
+        assert!(
+            frames
+                .iter()
+                .any(|frame| frame["type"] == "response.content_part.done"
+                    && frame["part"]["text"] == text)
+        );
+        assert!(frames.iter().any(|frame| frame["type"] == ITEM_DONE
+            && frame["item"]["id"] == "msg_progress"
+            && frame["item"]["content"][0]["text"] == text));
+        let response = &frames.last().unwrap()["response"];
+        assert!(response["output"][0]["content"][0]["text"] == text);
+        assert!(response["output_text"] == text);
+        assert!(response["output"][1]["arguments"] == "{}");
     }
 
     #[test]

@@ -79,6 +79,127 @@ async fn send(server: &Server, mut body: Value) -> reqwest::Response {
         .unwrap()
 }
 
+fn padded_json(body: Value, size: usize) -> reqwest::Body {
+    use axum::body::Bytes;
+
+    static SPACES: [u8; 64 * 1024] = [b' '; 64 * 1024];
+    let json = Bytes::from(body.to_string());
+    let mut remaining = size - json.len();
+    let padding = std::iter::from_fn(move || {
+        let len = remaining.min(SPACES.len());
+        remaining -= len;
+        (len > 0).then(|| Bytes::from_static(&SPACES[..len]))
+    });
+    let chunks = std::iter::once(json)
+        .chain(padding)
+        .map(Ok::<_, std::io::Error>);
+    reqwest::Body::wrap_stream(futures_util::stream::iter(chunks))
+}
+
+#[tokio::test]
+async fn http_responses_accept_large_replays_and_bound_compaction() {
+    const MIB: usize = 1024 * 1024;
+    const IMAGE: &str = "data:image/png;base64,TkVX";
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let captured = calls.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upstream = Router::new().fallback(move |uri: axum::http::Uri, Json(body): Json<Value>| {
+        let captured = captured.clone();
+        async move {
+            captured.lock().unwrap().push((uri.path().to_owned(), body));
+            if uri.path() == "/v1/responses/compact" {
+                return Json(json!({
+                    "object": "response.compaction",
+                    "output": [{"type": "compaction", "encrypted_content": "test-compaction"}]
+                }))
+                .into_response();
+            }
+            let completed = json!({
+                "type": "response.completed",
+                "response": {
+                    "id": "resp_large",
+                    "status": "completed",
+                    "output": [{"type": "message", "role": "assistant", "content": [
+                        {"type": "output_text", "text": "ok"}
+                    ]}]
+                }
+            });
+            (
+                [("content-type", "text/event-stream")],
+                format!("event: response.completed\ndata: {completed}\n\n"),
+            )
+                .into_response()
+        }
+    });
+    let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let server = Server::start(&format!(
+        "general_settings: {{master_key: client}}\nmodel_list:\n - model_name: LargeReplay\n   litellm_params: {{model: openai/actual, api_key: k, api_base: http://{addr}}}\n   model_info: {{id: a1b2c3d4, upstream_url_surface: openai/responses, upstream_protocol_mode: fixed, supports_responses_compaction: true}}\n"
+    ));
+    let send = |path: &str, body, size| {
+        server
+            .http
+            .post(format!("{}{path}", server.base))
+            .bearer_auth("client")
+            .header("content-type", "application/json")
+            .body(padded_json(body, size))
+            .send()
+    };
+    let replay = json!({
+        "model": "LargeReplay",
+        "stream": true,
+        "input": [
+            {"type": "function_call", "call_id": "c1", "name": "capture", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "c1", "output": [
+                {"type": "input_image", "image_url": IMAGE}
+            ]},
+            {"type": "reasoning", "encrypted_content": "signed-prefix", "summary": []},
+            {"type": "message", "role": "user", "content": "continue"}
+        ]
+    });
+    let response = send("/v1/responses", replay, 65 * MIB).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let stream = response.text().await.unwrap();
+    let terminal = stream
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+        .next_back()
+        .unwrap();
+    assert_eq!(terminal["type"], "response.completed");
+    assert_eq!(terminal["response"]["status"], "completed");
+    assert_eq!(
+        terminal["response"]["output"][0]["content"][0]["text"],
+        "ok"
+    );
+
+    let compact = json!({"model": "LargeReplay", "input": "previous conversation"});
+    let response = send("/v1/responses/compact", compact.clone(), 128 * MIB)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["object"],
+        "response.compaction"
+    );
+
+    let response = send("/v1/responses/compact", compact, 128 * MIB + 1)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"]["code"],
+        "request_body_too_large"
+    );
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].0, "/v1/responses");
+    assert_eq!(calls[0].1["input"][1]["output"][0]["image_url"], IMAGE);
+    assert_eq!(calls[1].0, "/v1/responses/compact");
+    assert_eq!(calls[1].1["input"], "previous conversation");
+    task.abort();
+}
+
 #[tokio::test]
 async fn retry_target_constraints_select_target_order_and_exclusions() {
     let (seen, addr, task) = capture_paths().await;
