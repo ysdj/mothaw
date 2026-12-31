@@ -190,9 +190,9 @@ async fn web_ui_requires_a_live_session_for_product_details_and_assets() {
                 assert_eq!(status, 200);
                 if file.is_empty() {
                     assert!(body.contains("import('./young_router_ui.js')"));
-                    assert!(body.contains("fetch('./NotoSansSC.ttf'"));
-                    assert!(body.contains("cdnAsset('NotoSansSC.ttf.gz'"));
-                    assert!(body.contains("cdnAsset('young_router_ui_bg.wasm.gz'"));
+                    assert!(body.contains("readFont('./NotoSansSC.ttf')"));
+                    assert!(body.contains("/ui/assets/NotoSansSC.ttf'"));
+                    assert!(body.contains("fetch(cdnBase + 'young_router_ui_bg.wasm.gz'"));
                 } else {
                     assert_eq!(body, "private");
                 }

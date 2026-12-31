@@ -2,7 +2,6 @@
 // with a virtual clock, including links slower than a single CDN timeout.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { gzipSync } from 'node:zlib';
 import { setImmediate } from 'node:timers/promises';
 import { test } from 'node:test';
 import { runInNewContext } from 'node:vm';
@@ -44,13 +43,13 @@ test('loading follows the browser unless the user selected a language', async ()
   }
 });
 
-function loader(fetch, commit = revision) {
+function loader(fetch, commit = revision, window = { DecompressionStream }) {
   let now = 0;
   const timers = new Map();
   const progress = {value: 0};
   const percentage = {textContent: '0%'};
   const api = runInNewContext(source.replace('__YR_CDN_COMMIT__', commit) + '\n({loadFont, trackBody})', {
-    window: { DecompressionStream }, DecompressionStream, TransformStream, Response,
+    window, DecompressionStream: window.DecompressionStream, TransformStream, Response,
     AbortController, fetch, console: { warn() {}, error() {} },
     progress, percentage,
     setTimeout(fn, ms) { timers.set(fn, now + ms); return fn; },
@@ -74,14 +73,41 @@ function loader(fetch, commit = revision) {
   };
 }
 
-test('versioned font comes from the same jsDelivr commit without credentials', async () => {
+test('the public font keeps its own CDN URL without a UI release or gzip streams', async () => {
   const requests = [];
-  const app = loader(async (url, options) => {
-    requests.push([url, options.credentials, options.referrerPolicy]);
-    return new Response(gzipSync(font));
+  for (const [commit, window] of [[revision, { DecompressionStream }], ['', {}], [revision, {}]]) {
+    const app = loader(async (url, options) => {
+      requests.push(url);
+      assert.equal(options.credentials, 'omit');
+      assert.equal(options.referrerPolicy, 'no-referrer');
+      return new Response(font);
+    }, commit, window);
+    assert.deepEqual(Array.from(await app.load()), [...font]);
+    assert.equal(app.timers.size, 0);
+  }
+  assert.equal(requests.length, 3);
+  assert.equal(new Set(requests).size, 1);
+  assert.match(requests[0], /^https:\/\/cdn\.jsdelivr\.net\/gh\/ysdj\/young-router@[a-f0-9]{40}\/ui\/assets\/NotoSansSC\.ttf$/);
+});
+
+test('a progressing CDN font download is not restarted at the origin after 30 seconds', async () => {
+  let body;
+  const requests = [];
+  const app = loader(async (url, {signal}) => {
+    requests.push(url);
+    return new Response(new ReadableStream({start(controller) {
+      body = controller;
+      signal.addEventListener('abort', () => controller.error(signal.reason));
+    }}));
   });
-  assert.deepEqual(Array.from(await app.load()), [...font]);
-  assert.deepEqual(requests, [[`https://cdn.jsdelivr.net/gh/ysdj/young-router@${revision}/NotoSansSC.ttf.gz`, 'omit', 'no-referrer']]);
+  const pending = app.load();
+  await app.advance(20000);
+  body.enqueue(font.slice(0, 2));
+  await app.advance(20000);
+  body.enqueue(font.slice(2));
+  body.close();
+  assert.deepEqual(Array.from(await pending), [...font]);
+  assert.equal(requests.length, 1);
   assert.equal(app.timers.size, 0);
 });
 
@@ -105,7 +131,7 @@ test('origin fallback keeps making progress beyond 30 seconds after a CDN failur
   assert.equal(app.timers.size, 0);
 });
 
-test('without a CDN, a stalled origin is cancelled', async () => {
+test('a stalled CDN font falls back to the origin with a separate idle timeout', async () => {
   const requests = [];
   const app = loader((url, { signal }) => {
     requests.push(url);
@@ -113,8 +139,11 @@ test('without a CDN, a stalled origin is cancelled', async () => {
   }, '');
   const pending = app.load();
   await app.advance(30000);
+  await app.advance(30000);
   assert.equal(await pending, null);
-  assert.deepEqual(requests, ['./NotoSansSC.ttf']);
+  assert.equal(requests.length, 2);
+  assert.ok(requests[0].startsWith('https://cdn.jsdelivr.net/'));
+  assert.equal(requests[1], './NotoSansSC.ttf');
   assert.equal(app.timers.size, 0);
 });
 

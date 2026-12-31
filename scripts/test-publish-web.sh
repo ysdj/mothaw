@@ -21,9 +21,7 @@ git commit --allow-empty -qm update
 tag=web-$(git rev-parse HEAD)
 web="$root/web"
 mkdir "$web"
-echo font-license > "$web/OFL.txt"
 echo test > "$web/young_router_ui.js"
-echo font | gzip > "$web/NotoSansSC.ttf.gz"
 echo wasm | gzip > "$web/young_router_ui_bg.wasm.gz"
 
 curl() {
@@ -43,14 +41,14 @@ tags() { git --git-dir="$REMOTE" tag --list; }
 if bash "$script" "$web"; then exit 1; fi
 [[ $(tags) == $'keep\n'"$old" ]]
 git push -q origin main
-if CORRUPT=NotoSansSC.ttf.gz bash "$script" "$web"; then exit 1; fi
+if CORRUPT=young_router_ui_bg.wasm.gz bash "$script" "$web"; then exit 1; fi
 [[ $(tags) == $'keep\n'"$old" ]]
 git --git-dir="$REMOTE" tag "cdn-check-$(git rev-parse HEAD)"
 bash "$script" "$web"
 [[ $(tags) == $'keep\n'"$tag" ]]
 active=$(git --git-dir="$REMOTE" rev-parse "$tag")
 [[ $(git --git-dir="$REMOTE" ls-tree --name-only "$tag") == \
-  $'LICENSE\nNotoSansSC.ttf.gz\nOFL.txt\nyoung_router_ui.js\nyoung_router_ui_bg.wasm.gz' ]]
+  $'LICENSE\nyoung_router_ui.js\nyoung_router_ui_bg.wasm.gz' ]]
 bash "$script" "$web"
 [[ $(git --git-dir="$REMOTE" rev-parse "$tag") == "$active" ]]
 git diff --exit-code --cached

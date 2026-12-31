@@ -1,6 +1,10 @@
 const cdnCommit = '__YR_CDN_COMMIT__';
 const cdnBase = /^[a-f0-9]{40}$/i.test(cdnCommit) && 'DecompressionStream' in window
   ? 'https://cdn.jsdelivr.net/gh/ysdj/young-router@' + cdnCommit + '/' : '';
+// The public TTF lives in the source tree, independent of the Web release.
+// Fetch decodes HTTP compression, so progress uses the original byte count.
+const fontUrl = 'https://cdn.jsdelivr.net/gh/ysdj/young-router@dc1196608140f083a2fb22c5b96a32acb12975a8/ui/assets/NotoSansSC.ttf';
+const fontBytes = 10592260;
 
 const transfers = {wasm: 0, font: 0};
 function setProgress(value) {
@@ -8,13 +12,13 @@ function setProgress(value) {
   percentage.textContent = progress.value + '%';
 }
 
-function trackBody(response, asset, onChunk = () => {}) {
+function trackBody(response, asset, onChunk = () => {}, decodedLength = 0) {
   if (!response.ok || !response.body) throw new Error('Asset HTTP ' + response.status);
   // Fetch decodes HTTP compression before exposing chunks. The server sends
   // X-Uncompressed-Length from the gzip trailer so decoded chunks still have
   // a real total to compare against.
   const encoding = response.headers.get('content-encoding');
-  const decoded = Number(response.headers.get('x-uncompressed-length')) || 0;
+  const decoded = Number(response.headers.get('x-uncompressed-length')) || decodedLength;
   const total = decoded > 0 ? decoded
     : !encoding || encoding === 'identity' ? Number(response.headers.get('content-length')) : 0;
   let loaded = 0;
@@ -35,12 +39,14 @@ function trackBody(response, asset, onChunk = () => {}) {
   }));
 }
 
-async function cdnAsset(name, signal) {
-  const response = await fetch(cdnBase + name, {
-    credentials: 'omit', referrerPolicy: 'no-referrer', signal,
-  });
-  if (!response.ok || !response.body) throw new Error('CDN HTTP ' + response.status);
-  return response;
+function idleTimeout(controller) {
+  let timer;
+  const reset = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => controller.abort(), 30000);
+  };
+  reset();
+  return {reset, clear: () => clearTimeout(timer)};
 }
 
 async function loadUi() {
@@ -49,13 +55,15 @@ async function loadUi() {
     const timeout = new Promise((_, reject) => {
       controller.signal.addEventListener('abort', () => reject(controller.signal.reason));
     });
-    const timer = setTimeout(() => controller.abort(), 30000);
+    const timer = idleTimeout(controller);
     try {
       const [ui, compressed] = await Promise.all([
         Promise.race([import(cdnBase + 'young_router_ui.js'), timeout]),
-        cdnAsset('young_router_ui_bg.wasm.gz', controller.signal),
+        fetch(cdnBase + 'young_router_ui_bg.wasm.gz', {
+          credentials: 'omit', referrerPolicy: 'no-referrer', signal: controller.signal,
+        }),
       ]);
-      const body = trackBody(compressed, 'wasm').pipeThrough(new DecompressionStream('gzip'));
+      const body = trackBody(compressed, 'wasm', timer.reset).pipeThrough(new DecompressionStream('gzip'));
       await Promise.race([ui.default({module_or_path: new Response(body, {
         headers: {'Content-Type': 'application/wasm'},
       })}), timeout]);
@@ -64,7 +72,7 @@ async function loadUi() {
       controller.abort();
       console.warn('Loading Young Router from origin', cause);
     } finally {
-      clearTimeout(timer);
+      timer.clear();
     }
   }
   const [ui, wasm] = await Promise.all([
@@ -77,41 +85,34 @@ async function loadUi() {
   return ui.start;
 }
 
-// The canvas needs actual font bytes, not a CSS system-font fallback. Ship the
-// same typeface with the interface so LAN-only installs can start offline.
-async function loadFont() {
-  if (cdnBase) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 30000);
-    try {
-      const compressed = await cdnAsset('NotoSansSC.ttf.gz', controller.signal);
-      const body = trackBody(compressed, 'font').pipeThrough(new DecompressionStream('gzip'));
-      const bytes = new Uint8Array(await new Response(body).arrayBuffer());
-      if (bytes.length) return bytes;
-    } catch (cause) {
-      console.warn('Loading interface font from origin', cause);
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-  // The last available copy can take minutes over a slow link. Bound idle
-  // time, not total transfer time, while the origin is still sending data.
+async function readFont(url) {
   const controller = new AbortController();
-  let timer;
-  const resetTimer = () => {
-    clearTimeout(timer);
-    timer = setTimeout(() => controller.abort(), 30000);
-  };
+  const timer = idleTimeout(controller);
   try {
-    resetTimer();
-    const response = await fetch('./NotoSansSC.ttf', {signal: controller.signal});
-    const body = trackBody(response, 'font', resetTimer);
-    return new Uint8Array(await new Response(body).arrayBuffer());
+    const response = await fetch(url, {
+      credentials: url === fontUrl ? 'omit' : 'same-origin',
+      referrerPolicy: 'no-referrer', signal: controller.signal,
+    });
+    const body = trackBody(response, 'font', timer.reset, url === fontUrl ? fontBytes : 0);
+    const bytes = new Uint8Array(await new Response(body).arrayBuffer());
+    if (!bytes.length) throw new Error('Empty interface font');
+    return bytes;
+  } finally {
+    timer.clear();
+  }
+}
+
+async function loadFont() {
+  try {
+    return await readFont(fontUrl);
+  } catch (cause) {
+    console.warn('Loading interface font from origin', cause);
+  }
+  try {
+    return await readFont('./NotoSansSC.ttf');
   } catch (cause) {
     console.error(cause);
     return null;
-  } finally {
-    clearTimeout(timer);
   }
 }
 

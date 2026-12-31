@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Publish only the public Web build and its licenses.
+# The public font has its own immutable URL in the source tree.
 set -euo pipefail
 dir=${1:?usage: publish-web.sh WEB_ASSET_DIRECTORY}
 revision=$(git rev-parse HEAD)
 tag=refs/tags/web-$revision
-assets=(young_router_ui.js young_router_ui_bg.wasm.gz NotoSansSC.ttf.gz)
+assets=(young_router_ui.js young_router_ui_bg.wasm.gz)
 work=$(mktemp -d)
 candidate=
 cleanup() {
@@ -29,12 +29,12 @@ while read -r id ref; do
 done <<< "$refs"
 
 if [[ -z $commit ]]; then
-  gzip -t "$dir/young_router_ui_bg.wasm.gz" "$dir/NotoSansSC.ttf.gz"
+  gzip -t "$dir/young_router_ui_bg.wasm.gz"
   # A parentless commit keeps source and earlier bundles out of the CDN tree.
   commit=$(
     export GIT_INDEX_FILE="$work/index"
     git add -- LICENSE
-    git --work-tree="$dir" add -f -- OFL.txt "${assets[@]}"
+    git --work-tree="$dir" add -f -- "${assets[@]}"
     git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
       commit-tree "$(git write-tree)" -m "Young Router Web $revision"
   )
