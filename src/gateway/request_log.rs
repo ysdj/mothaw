@@ -184,6 +184,7 @@ struct State {
     sent: Option<Instant>,
     headers: Option<Instant>,
     first_chunk: Option<Instant>,
+    upstream_output: UpstreamOutputTiming,
     attempt_started_wall: String,
     progress_written: bool,
     terminal_written: bool,
@@ -201,6 +202,144 @@ pub(super) struct Attempt {
     // The attempt lives through dispatch and the last downstream body frame.
     #[cfg(target_os = "macos")]
     _active_message: Option<tokio::sync::watch::Receiver<()>>,
+}
+
+#[derive(Default)]
+struct UpstreamOutputTiming {
+    line: Vec<u8>,
+    data: Vec<u8>,
+    first: Option<Instant>,
+    last: Option<Instant>,
+}
+
+impl UpstreamOutputTiming {
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    fn observe(&mut self, mut bytes: &[u8], now: Instant) {
+        while !bytes.is_empty() {
+            let Some(end) = bytes.iter().position(|byte| *byte == b'\n') else {
+                self.line.extend_from_slice(bytes);
+                break;
+            };
+            self.line.extend_from_slice(&bytes[..end]);
+            self.observe_line(now);
+            bytes = &bytes[end + 1..];
+            if self.line.len() > 16 * 1024 * 1024 {
+                self.line.clear();
+                self.data.clear();
+            }
+        }
+    }
+
+    fn observe_line(&mut self, now: Instant) {
+        let line = self.line.strip_suffix(b"\r").unwrap_or(&self.line);
+        if line.is_empty() {
+            self.observe_event(now);
+            self.data.clear();
+        } else if let Some(data) = line.strip_prefix(b"data:") {
+            if !self.data.is_empty() {
+                self.data.push(b'\n');
+            }
+            self.data
+                .extend_from_slice(data.strip_prefix(b" ").unwrap_or(data));
+        }
+        self.line.clear();
+    }
+
+    fn observe_event(&mut self, now: Instant) {
+        if self.data == b"[DONE]" || self.data.iter().all(u8::is_ascii_whitespace) {
+            return;
+        }
+        let Some(_) = serde_json::from_slice::<Value>(&self.data)
+            .ok()
+            .filter(event_produces_output)
+        else {
+            return;
+        };
+        self.first.get_or_insert(now);
+        self.last = Some(now);
+    }
+
+    fn insert_measurement(&self, record: &mut Map<String, Value>, started: Instant) {
+        if let Some(first) = self.first {
+            record.insert(
+                "token_generation_start_ms".into(),
+                json!(first.duration_since(started).as_millis() as u64),
+            );
+        }
+        if let Some(last) = self.last {
+            record.insert(
+                "token_generation_end_ms".into(),
+                json!(last.duration_since(started).as_millis() as u64),
+            );
+        }
+    }
+}
+
+/// The deltas that account for output tokens. Protocol envelopes, lifecycle
+/// frames, usage-only chunks, and metadata do not advance the generation clock.
+fn event_produces_output(event: &Value) -> bool {
+    let nonempty = |value: &Value| value.as_str().is_some_and(|text| !text.is_empty());
+    let delta = &event["delta"];
+    if let Some(choices) = event["choices"].as_array() {
+        return choices.iter().any(|choice| {
+            let delta = &choice["delta"];
+            [
+                "content",
+                "reasoning_content",
+                "reasoning",
+                "refusal",
+                "partial_json",
+            ]
+            .iter()
+            .any(|key| nonempty(&delta[*key]))
+                || delta["tool_calls"]
+                    .as_array()
+                    .is_some_and(|calls| !calls.is_empty())
+                || delta["function_call"]
+                    .as_object()
+                    .is_some_and(|call| !call.is_empty())
+                || ["thinking_blocks", "reasoning_items"].iter().any(|key| {
+                    delta[*key]
+                        .as_array()
+                        .is_some_and(|items| !items.is_empty())
+                })
+        });
+    }
+    if let Some(parts) = event["candidates"].as_array() {
+        return parts.iter().any(|candidate| {
+            candidate["content"]["parts"]
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(part_has_output))
+        });
+    }
+    if event["type"] == "content_block_delta" {
+        return nonempty(&delta["text"])
+            || nonempty(&delta["thinking"])
+            || nonempty(&delta["partial_json"]);
+    }
+    event["type"]
+        .as_str()
+        .is_some_and(|kind| kind.ends_with(".delta"))
+        && (nonempty(delta) || nonempty(&event["text"]) || nonempty(&event["partial_json"]))
+}
+
+fn part_has_output(part: &Value) -> bool {
+    ["text", "thought"]
+        .iter()
+        .any(|key| part[*key].as_str().is_some_and(|text| !text.is_empty()))
+        || [
+            "functionCall",
+            "function_call",
+            "inlineData",
+            "inline_data",
+            "executableCode",
+            "codeExecutionResult",
+        ]
+        .iter()
+        .any(|key| part.get(*key).is_some_and(|value| !value.is_null()))
 }
 
 #[derive(Clone)]
@@ -233,6 +372,7 @@ impl Attempt {
                 sent: None,
                 headers: None,
                 first_chunk: None,
+                upstream_output: UpstreamOutputTiming::default(),
                 attempt_started_wall: now_iso(),
                 progress_written: false,
                 terminal_written: false,
@@ -313,6 +453,7 @@ impl Attempt {
             state.sent = None;
             state.headers = None;
             state.first_chunk = None;
+            state.upstream_output.reset();
             state.attempt_started_wall = now_iso();
             state.progress_written = false;
             state.terminal_written = false;
@@ -331,6 +472,7 @@ impl Attempt {
             state.sent = Some(Instant::now());
             state.headers = None;
             state.first_chunk = None;
+            state.upstream_output.reset();
             state.upstream_format = None;
             state.first_output = None;
             state.collecting_progress = None;
@@ -365,6 +507,20 @@ impl Attempt {
 
     pub(super) fn received_first_chunk(&self) {
         self.state.lock().unwrap().first_chunk = Some(Instant::now());
+    }
+
+    /// Observe the provider's own SSE bytes before protocol conversion or
+    /// client filtering. The output token count describes this raw stream, so
+    /// its generation window must be measured here too.
+    pub(super) fn observe_upstream_bytes(&self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock().unwrap();
+        if state.selected.is_none() || state.terminal_written {
+            return;
+        }
+        state.upstream_output.observe(bytes, Instant::now());
     }
 
     pub(super) fn response_format(&self, format: &'static str) {
@@ -505,6 +661,9 @@ impl Attempt {
             );
             object.insert("first_stream_output_at".into(), json!(wall));
         }
+        state
+            .upstream_output
+            .insert_measurement(object, state.attempt_started);
         record
     }
 
@@ -1098,7 +1257,7 @@ mod tests {
     use super::{
         Spec, gemini_finish_reason, gemini_frame_is_meaningful, response_usage, usage_summary,
     };
-    use serde_json::json;
+    use serde_json::{Map, json};
 
     #[test]
     fn messages_cache_is_separate_from_uncached_input() {
@@ -1229,5 +1388,66 @@ mod tests {
         assert_eq!(flagged.call_type, "agenerate_content");
         assert!(flagged.stream);
         assert_eq!(flagged.tool_count, 0);
+    }
+
+    #[test]
+    fn upstream_output_timing_uses_only_generated_deltas() {
+        use super::UpstreamOutputTiming;
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let mut timing = UpstreamOutputTiming::default();
+        timing.observe(
+            b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n",
+            start,
+        );
+        assert!(timing.first.is_none());
+
+        timing.observe(
+            b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"think\"}}]}\n\n",
+            start + Duration::from_millis(100),
+        );
+        timing.observe(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"answer\"},\"finish_reason\":null}]}\n\n",
+            start + Duration::from_millis(800),
+        );
+        timing.observe(
+            b"data: {\"choices\":[],\"usage\":{\"completion_tokens\":8}}\n\ndata: [DONE]\n\n",
+            start + Duration::from_millis(900),
+        );
+        let mut record = Map::new();
+        timing.insert_measurement(&mut record, start);
+        assert_eq!(record["token_generation_start_ms"], json!(100));
+        assert_eq!(record["token_generation_end_ms"], json!(800));
+    }
+
+    #[test]
+    fn upstream_output_timing_accepts_split_frames_and_protocol_deltas() {
+        use super::UpstreamOutputTiming;
+        use std::time::{Duration, Instant};
+
+        let start = Instant::now();
+        let mut timing = UpstreamOutputTiming::default();
+        timing.observe(
+            b"event: response.output_text.delta\ndata: {\"type\":\"response.output_",
+            start,
+        );
+        assert!(timing.first.is_none());
+        timing.observe(
+            b"text.delta\",\"delta\":\"hi\"}\n\n",
+            start + Duration::from_millis(200),
+        );
+        timing.observe(
+            b"data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"why\"}}\n\n",
+            start + Duration::from_millis(500),
+        );
+        timing.observe(
+            b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0}]}}]}\n\n",
+            start + Duration::from_millis(700),
+        );
+        let mut record = Map::new();
+        timing.insert_measurement(&mut record, start);
+        assert_eq!(record["token_generation_start_ms"], json!(200));
+        assert_eq!(record["token_generation_end_ms"], json!(700));
     }
 }

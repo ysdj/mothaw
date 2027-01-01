@@ -3,7 +3,7 @@
 use super::{
     codex_contract::codex_workspace::WorkspaceHandoff,
     codex_handoff,
-    codex_message_phase::{ActivityPhaseStream, EmptyMessageStream},
+    codex_message_phase::{ActivityPhaseStream, EmptyMessageStream, empty_assistant_message},
     image_generation, image_inputs,
     reasoning_wrapper::{self, WrapperState},
     replay,
@@ -920,6 +920,8 @@ impl ResponsesDelivery {
                     && item["role"]
                         .as_str()
                         .is_some_and(|role| role.eq_ignore_ascii_case("assistant"))
+                    // Chat may emit an empty refusal alongside the only visible message.
+                    && !empty_assistant_message(item)
             })
             .collect();
         let Some(choice) = self.required_call_choice.as_deref() else {
@@ -1987,6 +1989,8 @@ mod tests {
         commentary_progress["phase"] = "commentary".into();
         let mut final_answer = progress.clone();
         final_answer["phase"] = "final_answer".into();
+        let mut refusal = message("msg-refusal", "", None);
+        refusal["content"] = json!([{"type":"refusal","refusal":"Cannot proceed."}]);
         let call = json!({"id":"fc_read","type":"function_call","name":"read_file","call_id":"read","arguments":"{}","status":"completed"});
         let mut failed = completed(vec![progress.clone()], None);
         failed["type"] = "response.failed".into();
@@ -1997,6 +2001,7 @@ mod tests {
             completed(vec![progress.clone()], Some(false)),
             completed(vec![final_answer], None),
             completed(vec![commentary_progress], None),
+            completed(vec![progress.clone(), refusal], None),
             completed(vec![progress, call], None),
             failed,
         ] {

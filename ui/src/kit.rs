@@ -6,8 +6,8 @@ use eframe::egui::{self, Color32, Context, FontId, Rect, Response, RichText, Sen
 mod button;
 pub(crate) use button::{
     ANSWER_HEIGHT, BUTTON_HEIGHT, Button, DecisionKind, TOOL_SIZE, busy_action_enabled,
-    busy_tool_button, button_width, default_enter, filter_menu, help_at, help_button, login_submit,
-    tool_at, tool_button,
+    busy_tool_button, button_width, composer_action, default_enter, filter_menu, help_at,
+    help_button, inline_menu, login_submit, suggestion, tool_at, tool_button, tool_menu,
 };
 use shadcn_egui::components::input::{Input, InputVariant};
 use shadcn_egui::components::label::description;
@@ -22,6 +22,14 @@ pub(crate) const PAGE_GUTTER: i8 = 20;
 pub(crate) const TABLE_HEADER_HEIGHT: f32 = 30.;
 pub(crate) const TABLE_ROW_HEIGHT: f32 = 28.;
 pub(crate) const PANEL_GAP: f32 = 12.;
+
+/// egui omits the frame of an idle, unselected row. Keep its stroke out of
+/// layout in every state so hovering cannot move or re-truncate the label.
+pub(crate) fn selection_list_style(style: &mut egui::Style) {
+    let padding = style.spacing.button_padding;
+    egui::containers::menu::menu_style(style);
+    style.spacing.button_padding = padding;
+}
 
 pub(crate) fn page_inset(width: f32) -> egui::Margin {
     let side = if width < 560. { 12 } else { PAGE_GUTTER };
@@ -182,8 +190,7 @@ pub(crate) fn navigation_item(
     }
     if selected && matches!(label, NavLabel::Full) {
         selection_marker(ui, rect.shrink(3.));
-    }
-    if response.has_focus() && !response.hovered() {
+    } else if response.has_focus() && !response.hovered() {
         focus_ring(ui, rect, corner);
     }
     let ink = tokens.menu_ink(selected || response.hovered());
@@ -687,7 +694,7 @@ fn selection_marker(ui: &Ui, rect: Rect) {
 pub(crate) fn group_row(ui: &mut Ui, label: &str, height: f32) {
     let (rect, group) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
-    row_background(ui, &group, false, true);
+    row_background(ui, &group, RowSelection::None, true);
     group.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label));
     let mut text = rect.shrink2(Vec2::new(8., 0.));
     text.max.x = rect.right() - crate::scroll::SCROLLER_STRIP_WIDTH;
@@ -702,11 +709,29 @@ pub(crate) fn group_row(ui: &mut Ui, label: &str, height: f32) {
     }
 }
 
-pub(crate) fn row_background(ui: &Ui, response: &Response, selected: bool, group: bool) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RowSelection {
+    None,
+    Selected,
+    Current,
+}
+
+impl RowSelection {
+    pub fn single(selected: bool) -> Self {
+        if selected { Self::Current } else { Self::None }
+    }
+
+    pub fn is_selected(self) -> bool {
+        self != Self::None
+    }
+}
+
+pub(crate) fn row_background(ui: &Ui, response: &Response, selection: RowSelection, group: bool) {
     let rect = response.rect;
     if !ui.is_rect_visible(rect) {
         return;
     }
+    let selected = selection.is_selected();
     let tokens = ui.tokens();
     if selected || response.hovered() || group {
         ui.painter().rect_filled(
@@ -723,9 +748,6 @@ pub(crate) fn row_background(ui: &Ui, response: &Response, selected: bool, group
             },
         );
     }
-    if selected {
-        selection_marker(ui, rect);
-    }
     if !group && !selected {
         ui.painter().hline(
             rect.x_range(),
@@ -733,7 +755,9 @@ pub(crate) fn row_background(ui: &Ui, response: &Response, selected: bool, group
             egui::Stroke::new(hairline(ui.ctx()), tokens.row_rule()),
         );
     }
-    if response.has_focus() && !response.hovered() {
+    if selection == RowSelection::Current {
+        selection_marker(ui, rect);
+    } else if response.has_focus() && !response.hovered() {
         focus_ring(ui, rect, 3.);
     }
 }
@@ -741,6 +765,50 @@ pub(crate) fn row_background(ui: &Ui, response: &Response, selected: bool, group
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focused_rows_and_sidebar_use_one_indicator() {
+        for sidebar in [false, true] {
+            for selected in [false, true] {
+                let ctx = Context::default();
+                crate::install_style(&ctx);
+                let frame = |focus: bool| {
+                    ctx.run_ui(Default::default(), |ui| {
+                        ui.set_width(160.);
+                        let response = if sidebar {
+                            navigation_item(
+                                ui,
+                                Vec2::new(160., 38.),
+                                &shadcn_egui::icons::lucide::SETTINGS,
+                                "Settings",
+                                selected,
+                                NavLabel::Full,
+                            )
+                        } else {
+                            table_row(ui, TABLE_ROW_HEIGHT, RowSelection::single(selected), "A").1
+                        };
+                        if focus {
+                            response.request_focus();
+                        } else {
+                            assert!(response.has_focus());
+                        }
+                    })
+                };
+                frame(true);
+                let output = frame(false);
+                let primary = ctx.tokens().primary;
+                let mut markers = 0;
+                let mut rings = 0;
+                for shape in output.shapes {
+                    if let egui::Shape::Rect(r) = shape.shape {
+                        markers += usize::from(r.fill == primary && r.rect.width() == 3.);
+                        rings += usize::from(r.stroke.color == primary && r.stroke.width > 0.);
+                    }
+                }
+                assert_eq!((markers, rings), if selected { (1, 0) } else { (0, 1) });
+            }
+        }
+    }
 
     #[test]
     fn secret_value_row_keeps_geometry_and_accessible_controls_in_both_modes() {
@@ -998,18 +1066,18 @@ mod tests {
 pub(crate) fn table_row(
     ui: &mut Ui,
     height: f32,
-    selected: bool,
+    selection: RowSelection,
     label: impl Into<String>,
 ) -> (Rect, Response) {
     let (rect, response) =
         ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click());
-    row_background(ui, &response, selected, false);
+    row_background(ui, &response, selection, false);
     let label = label.into();
     response.widget_info(|| {
         egui::WidgetInfo::selected(
             egui::WidgetType::SelectableLabel,
             true,
-            selected,
+            selection.is_selected(),
             label.clone(),
         )
     });

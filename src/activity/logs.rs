@@ -614,6 +614,8 @@ pub(crate) fn is_secret_key(key: &str) -> bool {
             | "remember_password"
             | "password_saved"
             | "cached_tokens"
+            | "token_generation_start_ms"
+            | "token_generation_end_ms"
             | "completion_tokens"
             | "input_tokens"
             | "output_tokens"
@@ -2912,6 +2914,8 @@ fn safe_request_record(
         "upstream_format",
         "call_type",
         "duration_ms",
+        "token_generation_start_ms",
+        "token_generation_end_ms",
         "time_to_first_token_ms",
         "time_to_first_token_source",
         "deployment_order",
@@ -4738,6 +4742,8 @@ mod tests {
         assert!(redacted.contains("ANTHROPIC_AUTH_TOKEN=configured"));
         assert!(redacted.contains("<private-path>"));
         assert!(redacted.contains("ok=1"));
+        assert!(!is_secret_key("token_generation_start_ms"));
+        assert!(!is_secret_key("token_generation_end_ms"));
     }
 
     #[test]
@@ -4963,6 +4969,24 @@ mod tests {
         let sorted = sort_records_by_time(vec![Value::Object(newer), Value::Object(older)]);
         assert_eq!(sorted[0]["request_id"], "older");
         assert_eq!(sorted[1]["request_id"], "newer");
+    }
+
+    #[test]
+    fn request_generation_window_survives_public_log_projection() {
+        let record = safe_request_record(
+            json!({
+                "status": "success",
+                "token_generation_start_ms": 4829,
+                "token_generation_end_ms": 6083
+            })
+            .as_object()
+            .unwrap(),
+            &HashMap::new(),
+            &RouteModels::default(),
+        );
+        let public = safe_public_value(&Value::Object(record));
+        assert_eq!(public["token_generation_start_ms"], 4829);
+        assert_eq!(public["token_generation_end_ms"], 6083);
     }
 
     #[test]

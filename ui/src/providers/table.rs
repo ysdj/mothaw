@@ -1,4 +1,5 @@
 use super::{Value, table_selected_ink, text};
+use crate::kit::RowSelection;
 use crate::theme::ThemeTokens;
 use eframe::egui::{self, Color32, Key, Modifiers, Rect, Response, Ui};
 use std::collections::BTreeSet;
@@ -107,6 +108,16 @@ pub(crate) struct Selection {
 }
 
 impl Selection {
+    pub fn row_selection(&self, id: &str) -> RowSelection {
+        if !self.selected.contains(id) {
+            RowSelection::None
+        } else if self.active == id {
+            RowSelection::Current
+        } else {
+            RowSelection::Selected
+        }
+    }
+
     pub fn reveal_active(&mut self) {
         self.reveal = !self.active.is_empty();
     }
@@ -305,13 +316,9 @@ impl Selection {
             response.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
             self.reveal = false;
         }
-        let focus = ui.make_persistent_id(("table-focus", salt));
         if response.clicked() {
+            let focus = ui.make_persistent_id(("table-focus", salt));
             ui.memory_mut(|mem| mem.request_focus(focus));
-        }
-        // Only the keyboard target gets a ring; all selected rows keep their tint.
-        if self.active == id && ui.memory(|mem| mem.has_focus(focus)) {
-            crate::kit::focus_ring(ui, response.rect, 3.);
         }
         response.clicked()
     }
@@ -428,7 +435,12 @@ impl ModelColumns {
 }
 
 pub(super) fn key_row(ui: &mut Ui, label: &str, selected: bool, indent: bool) -> Response {
-    let (rect, response) = crate::kit::table_row(ui, crate::kit::TABLE_ROW_HEIGHT, selected, label);
+    let (rect, response) = crate::kit::table_row(
+        ui,
+        crate::kit::TABLE_ROW_HEIGHT,
+        RowSelection::single(selected),
+        label,
+    );
     let x = rect.left() + if indent { 16. } else { 8. };
     cell(
         ui,
@@ -522,6 +534,7 @@ pub(super) fn needs_attention(model: &Value, english: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::Selection;
+    use crate::kit::RowSelection;
     use eframe::egui::Modifiers;
 
     fn order() -> Vec<String> {
@@ -589,6 +602,10 @@ mod tests {
             state.selected.iter().cloned().collect::<Vec<_>>(),
             ["a", "b", "c"]
         );
+        assert_eq!(state.row_selection("a"), RowSelection::Selected);
+        assert_eq!(state.row_selection("b"), RowSelection::Selected);
+        assert_eq!(state.row_selection("c"), RowSelection::Current);
+        assert_eq!(state.row_selection("d"), RowSelection::None);
         assert_eq!(
             state.click(
                 &ids,
@@ -604,6 +621,40 @@ mod tests {
             state.selected.iter().cloned().collect::<Vec<_>>(),
             ["a", "c"]
         );
+        assert_eq!(state.row_selection("a"), RowSelection::Current);
+        assert_eq!(state.row_selection("b"), RowSelection::None);
+        assert_eq!(state.row_selection("c"), RowSelection::Selected);
+    }
+
+    #[test]
+    fn table_focus_keeps_a_single_marker_on_the_active_row() {
+        use crate::kit;
+        use crate::theme::ThemeTokens;
+        use eframe::egui;
+
+        let ctx = egui::Context::default();
+        crate::install_style(&ctx);
+        let ids = order();
+        let mut state = Selection::default();
+        state.sync("a");
+        let output = ctx.run_ui(Default::default(), |ui| {
+            let focus = ui.make_persistent_id(("table-focus", "models"));
+            ui.memory_mut(|mem| mem.request_focus(focus));
+            state.keyboard(ui, &ids, "models");
+            let (_, response) =
+                kit::table_row(ui, kit::TABLE_ROW_HEIGHT, state.row_selection("a"), "A");
+            state.row(ui, &response, "a", "models");
+            assert!(ui.memory(|mem| mem.has_focus(focus)));
+        });
+        let primary = ctx.tokens().primary;
+        let mut markers = 0;
+        for shape in output.shapes {
+            if let egui::Shape::Rect(r) = shape.shape {
+                assert!(r.stroke.is_empty() || r.stroke.color != primary);
+                markers += usize::from(r.fill == primary && r.rect.width() == 3.);
+            }
+        }
+        assert_eq!(markers, 1);
     }
 
     #[test]

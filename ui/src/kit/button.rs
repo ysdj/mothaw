@@ -11,7 +11,7 @@ use shadcn_egui::components::shared::{
 };
 use shadcn_egui::components::text::TextLook;
 use shadcn_egui::icons::lucide;
-use shadcn_egui::style::{State, pick};
+use shadcn_egui::style::{Prop, Radius, Rung, State, pick};
 use shadcn_egui::{Icon, Theme};
 
 use super::tooltip;
@@ -40,6 +40,10 @@ enum Intent {
     Secondary,
     Destructive,
     Menu,
+    InlineMenu,
+    ToolMenu,
+    Suggestion,
+    Composer,
     Filter(bool),
     Help,
     Tool,
@@ -49,10 +53,15 @@ enum Intent {
 impl Intent {
     fn role(self) -> Role {
         match self {
-            Self::Primary | Self::Login => Role::Primary,
+            Self::Primary | Self::Login | Self::Composer => Role::Primary,
             Self::Secondary | Self::Menu => Role::Secondary,
             Self::Destructive => Role::Destructive,
-            Self::Tool | Self::Help | Self::Filter(_) => Role::Tool,
+            Self::Tool
+            | Self::Help
+            | Self::Filter(_)
+            | Self::InlineMenu
+            | Self::ToolMenu
+            | Self::Suggestion => Role::Tool,
         }
     }
 }
@@ -149,12 +158,20 @@ impl<'a> Button<'a> {
     }
 
     fn opens_popup(&self) -> bool {
-        matches!(self.intent, Intent::Menu | Intent::Filter(_) | Intent::Help)
+        self.has_chevron()
+            || matches!(
+                self.intent,
+                Intent::ToolMenu | Intent::Filter(_) | Intent::Help
+            )
+    }
+
+    fn has_chevron(&self) -> bool {
+        matches!(self.intent, Intent::Menu | Intent::InlineMenu)
     }
 
     pub(crate) fn measured_width(&self, ui: &Ui) -> f32 {
         let slots = usize::from(self.icon.is_some() || self.reserve_busy_slot)
-            + usize::from(self.intent == Intent::Menu);
+            + usize::from(self.has_chevron());
         button_width(ui, self.label) + slots as f32 * (GLYPH + GAP)
     }
 
@@ -236,37 +253,56 @@ impl<'a> Button<'a> {
             Role::Destructive => &style.button_variant_destructive,
             Role::Tool => &style.button_variant_ghost,
         };
-        let tool = role == Role::Tool;
-        let size_recipe = if tool {
+        let icon_only = matches!(
+            self.intent,
+            Intent::Tool | Intent::ToolMenu | Intent::Help | Intent::Filter(_)
+        );
+        let size_recipe = if icon_only {
             &style.button_size_icon_xs
         } else {
             &style.button_size_sm
         };
-        let layers = [&*style.button, &**variant, &**size_recipe];
+        static ROUND: std::sync::LazyLock<shadcn_egui::style::Recipe> =
+            std::sync::LazyLock::new(|| shadcn_egui::style::Recipe {
+                radius: Prop::fixed(Radius::Rung(Rung::Full)),
+                ..Default::default()
+            });
+        let layers: &[_] = if self.intent == Intent::Composer {
+            &[&*style.button, &**variant, &**size_recipe, &*ROUND]
+        } else {
+            &[&*style.button, &**variant, &**size_recipe]
+        };
         let state = interaction_state(
             &theme,
             &response,
             State::NONE
                 .with(State::DISABLED, !enabled)
                 .with(State::ICON_START, has_icon)
-                .with(State::ICON_END, self.intent == Intent::Menu)
+                .with(State::ICON_END, self.has_chevron())
                 .with(State::HAS_POPUP, is_menu)
                 .with(State::EXPANDED, popup_open),
         );
-        let painter = part_painter(ui, id, &[&layers], state);
-        let ink = pick(&layers, |recipe| &recipe.text, state)
+        let painter = part_painter(ui, id, &[layers], state);
+        let ink = pick(layers, |recipe| &recipe.text, state)
             .map_or(theme.palette().foreground, |paint| theme.paint(paint));
         let painted_rect = shift(
             rect,
-            pick(&layers, |recipe| &recipe.shift_x, state),
-            pick(&layers, |recipe| &recipe.shift_y, state),
+            pick(layers, |recipe| &recipe.shift_x, state),
+            pick(layers, |recipe| &recipe.shift_y, state),
         );
-        RecipeBox::resolve(ui.ctx(), &theme, &layers, state).paint(&painter, painted_rect);
+        RecipeBox::resolve(ui.ctx(), &theme, layers, state).paint(&painter, painted_rect);
         let center = painted_rect.center();
         let glyph = |pos, icon: &Icon| {
             shadcn_egui::components::icon::paint_icon(
                 &painter,
-                Rect::from_center_size(pos, Vec2::splat(GLYPH)),
+                Rect::from_center_size(
+                    pos,
+                    Vec2::splat(if self.intent == Intent::Composer {
+                        16.
+                    } else {
+                        GLYPH
+                    }),
+                ),
                 icon,
                 ink,
                 theme.metrics.icon_stroke,
@@ -280,8 +316,8 @@ impl<'a> Button<'a> {
             }
         };
         match self.intent {
-            Intent::Login => lead(center),
-            Intent::Tool | Intent::Help => {
+            Intent::Login | Intent::Composer => lead(center),
+            Intent::Tool | Intent::ToolMenu | Intent::Help => {
                 lead(center);
                 tooltip(ui, &response, self.label);
             }
@@ -305,10 +341,15 @@ impl<'a> Button<'a> {
                 }
             }
             _ => {
-                let has_menu = self.intent == Intent::Menu;
+                let has_menu = self.has_chevron();
                 let slots = usize::from(has_icon) + usize::from(has_menu);
                 let extra = slots as f32 * (GLYPH + GAP);
-                let text_room = (painted_rect.width() - 12. - extra).max(0.);
+                let inset = if self.intent == Intent::Suggestion {
+                    2. * PAD
+                } else {
+                    12.
+                };
+                let text_room = (painted_rect.width() - inset - extra).max(0.);
                 let mut job = egui::text::LayoutJob::simple_singleline(
                     self.label.into(),
                     button_font(ui),
@@ -318,7 +359,11 @@ impl<'a> Button<'a> {
                 let text = ui.painter().layout_job(job);
                 let elided = text.elided || text.size().x > text_room;
                 let content_width = text.size().x.min(text_room) + extra;
-                let mut x = center.x - content_width / 2.;
+                let mut x = if self.intent == Intent::Suggestion {
+                    painted_rect.left() + PAD
+                } else {
+                    center.x - content_width / 2.
+                };
                 if has_icon && painted_rect.width() >= extra {
                     lead(egui::pos2(x + GLYPH / 2., center.y));
                     x += GLYPH + GAP;
@@ -336,7 +381,7 @@ impl<'a> Button<'a> {
                         ink,
                     );
                 }
-                if elided {
+                if elided && self.intent != Intent::InlineMenu {
                     tooltip(ui, &response, self.label);
                 }
             }
@@ -352,6 +397,34 @@ impl<'a> Button<'a> {
 /// A 24 pt icon-only tool with a localized tooltip and accessible name.
 pub(crate) fn tool_button(ui: &mut Ui, icon: &Icon, name: &str, enabled: bool) -> Response {
     busy_tool_button(ui, icon, name, enabled, false)
+}
+
+pub(crate) fn tool_menu(ui: &mut Ui, icon: &Icon, label: &str) -> Response {
+    Button::new(Intent::ToolMenu, label)
+        .icon(icon)
+        .allocate(ui, Vec2::splat(TOOL_SIZE))
+}
+
+pub(crate) fn inline_menu(ui: &mut Ui, value: &str, max_width: f32, enabled: bool) -> Response {
+    let button = Button::new(Intent::InlineMenu, value).enabled(enabled);
+    let width = button
+        .measured_width(ui)
+        .min(max_width)
+        .min(ui.available_width());
+    button.answer(ui, width)
+}
+
+pub(crate) fn suggestion(ui: &mut Ui, icon: &Icon, label: &str, width: f32) -> Response {
+    Button::new(Intent::Suggestion, label)
+        .icon(icon)
+        .allocate(ui, Vec2::new(width, 34.))
+}
+
+pub(crate) fn composer_action(ui: &mut Ui, icon: &Icon, label: &str, enabled: bool) -> Response {
+    Button::new(Intent::Composer, label)
+        .icon(icon)
+        .enabled(enabled)
+        .allocate(ui, Vec2::splat(ANSWER_HEIGHT))
 }
 
 pub(crate) fn busy_tool_button(
@@ -381,7 +454,7 @@ pub(crate) fn tool_at(
         .paint(ui, rect, ui.id().with(("tool", salt)))
 }
 
-/// The anonymous sign-in page alone may use a primary icon-only submit.
+/// The anonymous sign-in page has its own icon-only submit.
 pub(crate) fn login_submit(ui: &mut Ui, english: bool, enabled: bool, busy: bool) -> Response {
     Button::new(Intent::Login, if english { "Continue" } else { "继续" })
         .icon(&lucide::ARROW_RIGHT)

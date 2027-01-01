@@ -295,6 +295,7 @@ fn delivery(
     let [streaming, system_prompt] = callbacks;
     Delivery {
         app,
+        request_log: None,
         announced_response: None,
         model: MODEL.into(),
         compact: false,

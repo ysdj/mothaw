@@ -4388,6 +4388,7 @@ async fn serve_inner(
                                             if prefix.is_empty() && !chunk.is_empty() {
                                                 request_attempt.received_first_chunk();
                                             }
+                                            request_attempt.observe_upstream_bytes(&chunk);
                                             prefix.extend_from_slice(&chunk);
                                             while let Some((len, separator)) =
                                                 sse_separator(&prefix[frame_start..])
@@ -6655,6 +6656,7 @@ async fn serve_inner(
                                             },
                                         )
                                     });
+                                    let request_log = request_attempt.clone();
                                     let required_call_choice = (client_wire == Wire::Responses)
                                         .then(|| {
                                             codex_contract::required_tool_call_choice(&client_body)
@@ -6753,6 +6755,7 @@ async fn serve_inner(
                                         });
                                     stream::Delivery {
                                         app: app.clone(),
+                                        request_log: Some(request_log),
                                         announced_response: if client_wire == Wire::Responses {
                                             announced_response_slot.clone()
                                         } else {

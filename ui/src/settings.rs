@@ -91,6 +91,10 @@ pub(crate) struct Settings {
     log_detail_text: Option<((u64, u8, bool), std::sync::Arc<str>)>,
     log_detail_open: bool,
     log_detail_mode: u8,
+    /// The log table whose detail column opened this record. Its summary is
+    /// repeated at the top of the record so the reason stays readable without
+    /// finding the corresponding fields at the end of a long JSON object.
+    log_detail_tab: Option<&'static str>,
     log_filter_changed_at: Option<f64>,
     log_filter_queued: bool,
     log_last_poll: Option<f64>,
@@ -3451,7 +3455,12 @@ impl Settings {
                                         ),
                                     )
                                 });
-                                kit::row_background(ui, &response, selected, false);
+                                kit::row_background(
+                                    ui,
+                                    &response,
+                                    kit::RowSelection::single(selected),
+                                    false,
+                                );
                                 let pointer = response.hover_pos();
                                 let mut tip = None;
                                 let mut x = rect.left();
@@ -3519,10 +3528,7 @@ impl Settings {
                                 }
                                 if response.double_clicked() || log_row_activated(&response) {
                                     self.log_selected = Some(row_index);
-                                    self.show_log_detail(
-                                        row.clone(),
-                                        u8::from(current_tab == "online-usage"),
-                                    );
+                                    self.show_log_detail_row(row.clone(), current_tab);
                                 }
                                 response.context_menu(|ui| {
                                     if ui
@@ -3534,10 +3540,7 @@ impl Settings {
                                         .clicked()
                                     {
                                         self.log_selected = Some(row_index);
-                                        self.show_log_detail(
-                                            row.clone(),
-                                            u8::from(current_tab == "online-usage"),
-                                        );
+                                        self.show_log_detail_row(row.clone(), current_tab);
                                         ui.close();
                                     }
                                 });
@@ -4839,13 +4842,20 @@ impl Settings {
         self.log_detail = Some(record);
         self.log_detail_serial = self.log_detail_serial.wrapping_add(1);
         self.log_detail_mode = mode;
+        self.log_detail_tab = None;
         self.log_detail_open = true;
+    }
+
+    fn show_log_detail_row(&mut self, record: Value, tab: &'static str) {
+        self.show_log_detail(record, u8::from(tab == "online-usage"));
+        self.log_detail_tab = Some(tab);
     }
 
     fn clear_log_detail(&mut self) {
         self.log_detail = None;
         self.log_detail_text = None;
         self.log_detail_mode = 0;
+        self.log_detail_tab = None;
     }
 
     fn log_detail_window(&mut self, ctx: &egui::Context, en: bool) {
@@ -4871,16 +4881,7 @@ impl Settings {
                 .log_detail
                 .as_ref()
                 .expect("the record was just checked");
-            let text = if self.log_detail_mode == 1 {
-                online_usage_detail(record, en)
-            } else if let Some(rows) = record.as_array() {
-                rows.iter()
-                    .map(|row| serde_json::to_string_pretty(row).unwrap_or_default())
-                    .collect::<Vec<_>>()
-                    .join("\n\n")
-            } else {
-                serde_json::to_string_pretty(record).unwrap_or_default()
-            };
+            let text = log_detail_text(record, self.log_detail_mode, self.log_detail_tab, en);
             self.log_detail_text = Some((key, std::sync::Arc::from(text)));
         }
         let text = self
@@ -6613,19 +6614,29 @@ fn format_log_cost(raw: &str) -> String {
     format!("${formatted}")
 }
 
-fn format_log_token_speed(first_ms: &str, duration_ms: &str, output_tokens: &str) -> String {
-    let (Ok(wait), Ok(duration), Ok(output)) = (
+/// Report the provider's generation rate from the first through the last
+/// output-bearing event in its own stream. The request's total duration and
+/// downstream visible-text TTFT include queueing and protocol filtering, so
+/// mixing either with the provider's output-token count invents a rate.
+fn format_log_token_speed(first_ms: &str, end_ms: &str, output_tokens: &str) -> String {
+    let (Ok(first), Ok(end), Ok(output)) = (
         first_ms.parse::<f64>(),
-        duration_ms.parse::<f64>(),
+        end_ms.parse::<f64>(),
         output_tokens.parse::<f64>(),
     ) else {
-        return String::new();
+        return "—".into();
     };
-    let generation = duration - wait;
-    if wait < 0.0 || generation <= 0.0 || output <= 0.0 {
-        return String::new();
+    let generation = end - first;
+    if first < 0.0 || !generation.is_finite() || generation <= 0.0 || output <= 0.0 {
+        return "—".into();
     }
     let rate = output * 1000.0 / generation;
+    // A harness that drains a completed upstream stream in one burst cannot
+    // reveal a generation rate. Very small multi-token intervals produce the
+    // same impossible reading as a buffered flush.
+    if !rate.is_finite() || rate > 2000.0 {
+        return "—".into();
+    }
     if rate < 0.1 {
         "<0.1".into()
     } else {
@@ -7199,6 +7210,33 @@ fn online_usage_detail(row: &Value, en: bool) -> String {
     parts.join("\n")
 }
 
+fn log_detail_text(record: &Value, mode: u8, tab: Option<&str>, en: bool) -> String {
+    if mode == 1 {
+        return online_usage_detail(record, en);
+    }
+    let raw = if let Some(rows) = record.as_array() {
+        rows.iter()
+            .map(|row| serde_json::to_string_pretty(row).unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\n\n")
+    } else {
+        serde_json::to_string_pretty(record).unwrap_or_default()
+    };
+    let summary = match tab {
+        Some("requests") => log_cell(record, "detail", en),
+        Some("service") => log_cell(record, "detail_service", en),
+        Some("recovery") => log_cell(record, "detail_recovery", en),
+        _ => String::new(),
+    };
+    if summary.is_empty() {
+        raw
+    } else if en {
+        format!("DETAIL: {summary}\n\nOriginal log record:\n{raw}")
+    } else {
+        format!("详情：{summary}\n\n日志原文：\n{raw}")
+    }
+}
+
 fn row_log_detail(row: &Value, tab: &str, en: bool) -> String {
     if tab == "online-usage" {
         return online_usage_detail(row, en).replace('\n', " | ");
@@ -7427,6 +7465,8 @@ fn row_log_detail(row: &Value, tab: &str, en: bool) -> String {
             "upstream_format",
             "duration_ms",
             "time_to_first_token_ms",
+            "token_generation_start_ms",
+            "token_generation_end_ms",
             "usage",
             "total_tokens",
             "request_id",
@@ -7694,17 +7734,14 @@ fn log_cell(row: &Value, field: &str, en: bool) -> String {
         )),
         "duration" => format_log_duration(&first_log_value(row, &["duration_ms", "duration"])),
         "speed" => {
-            let first = first_log_value(
-                row,
-                &["time_to_first_token_ms", "first_token_ms", "ttft_ms"],
-            );
-            let duration = first_log_value(row, &["duration_ms"]);
+            let first = first_log_value(row, &["token_generation_start_ms"]);
+            let end = first_log_value(row, &["token_generation_end_ms"]);
             let usage = &row["usage"];
             let mut output = first_log_value(row, &["output_tokens", "completion_tokens"]);
             if output.is_empty() {
                 output = first_log_value(usage, &["output_tokens", "completion_tokens"]);
             }
-            format_log_token_speed(&first, &duration, &output)
+            format_log_token_speed(&first, &end, &output)
         }
         "tokens" => row_tokens(row),
         "online_tokens" => online_row_tokens(row),
@@ -9275,6 +9312,10 @@ mod settings_interactions {
                 assert_eq!(settings.log_selected, Some(1));
                 assert!(settings.log_detail_open && settings.log_detail_mode == mode);
                 assert_eq!(settings.log_detail.unwrap()["model"], "target");
+                if tab == "requests" {
+                    let text = settings.log_detail_text.as_ref().unwrap().1.as_ref();
+                    assert!(text.starts_with("DETAIL: private\n\n"), "{text}");
+                }
             }
             let mut settings = Settings::default();
             let trace = |model: &str| RouteTraceRequest {
@@ -10358,6 +10399,62 @@ fn request_selection_follows_the_record_across_new_rows_and_status_updates() {
     let new = json!({"records":[{"request_id":"a","status":"ok"},{"request_id":"b"}]});
     assert_eq!(refreshed_request_selection(&old, &new, 0), Some(1));
     assert_eq!(refreshed_request_selection(&new, &old, 0), None);
+}
+
+#[test]
+fn token_speed_uses_the_upstream_generation_window_and_rejects_buffered_bursts() {
+    let record = json!({
+        "time_to_first_token_ms": 43708,
+        "duration_ms": 43714,
+        "token_generation_start_ms": 200,
+        "token_generation_end_ms": 12000,
+        "usage": {"output_tokens": 1000}
+    });
+    assert_eq!(log_cell(&record, "speed", false), "84.7");
+    let burst = json!({
+        "token_generation_start_ms": 200,
+        "token_generation_end_ms": 206,
+        "usage": {"output_tokens": 256}
+    });
+    assert_eq!(log_cell(&burst, "speed", false), "—");
+    let incomplete = json!({
+        "time_to_first_token_ms": 43708,
+        "duration_ms": 43714,
+        "token_generation_start_ms": 200,
+        "usage": {"output_tokens": 256}
+    });
+    assert_eq!(log_cell(&incomplete, "speed", false), "—");
+    let legacy = json!({
+        "time_to_first_token_ms": 43708,
+        "duration_ms": 43714,
+        "usage": {"output_tokens": 256}
+    });
+    assert_eq!(log_cell(&legacy, "speed", false), "—");
+}
+
+#[test]
+fn log_detail_starts_with_the_same_summary_as_its_table_column() {
+    let record = json!({
+        "status": "failed",
+        "detail": "route refused",
+        "message": "fallback reason"
+    });
+    let text = log_detail_text(&record, 0, Some("requests"), true);
+    assert!(text.starts_with("DETAIL: "), "{text}");
+    let summary = text
+        .strip_prefix("DETAIL: ")
+        .unwrap()
+        .split("\n\nOriginal log record:\n")
+        .next()
+        .unwrap();
+    assert_eq!(summary, log_cell(&record, "detail", true));
+    assert!(text.ends_with(&serde_json::to_string_pretty(&record).unwrap()));
+    let service = json!({"detail": "service stopped"});
+    let text = log_detail_text(&service, 0, Some("service"), false);
+    assert!(text.starts_with(&format!(
+        "详情：{}\n\n日志原文：\n",
+        log_cell(&service, "detail_service", false)
+    )));
 }
 
 #[cfg(test)]

@@ -2853,6 +2853,7 @@ impl Assistant {
                                                         },
                                                     )
                                                     .width((width - 24.).max(96.))
+                                                    .popup_style(kit::selection_list_style.into())
                                                     .icon(crate::providers::native_picker_icon)
                                                     .show_ui(ui, |ui| {
                                                         ui.selectable_value(

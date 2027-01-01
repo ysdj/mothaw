@@ -472,6 +472,225 @@ fn sidebar_logo(ctx: &egui::Context) -> egui::TextureHandle {
     )
 }
 type Navigation = [(Nav, &'static shadcn_egui::Icon); 7];
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct TitlebarClicks {
+    last: Option<(f64, egui::Pos2)>,
+}
+
+#[cfg(target_os = "macos")]
+impl TitlebarClicks {
+    fn record(&mut self, time: f64, pos: egui::Pos2, delay: f64, max_distance: f32) -> bool {
+        let paired = self.last.is_some_and(|(last_time, last_pos)| {
+            time - last_time < delay && last_pos.distance(pos) < max_distance
+        });
+        if paired {
+            self.last = None;
+        } else {
+            self.last = Some((time, pos));
+        }
+        paired
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Clone, Debug, PartialEq)]
+struct NormalWindowGeometry {
+    inner_position_pixels: Option<egui::Pos2>,
+    outer_position_pixels: Option<egui::Pos2>,
+    inner_size_points: egui::Vec2,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct WindowGeometryPersistence {
+    normal: Option<NormalWindowGeometry>,
+    candidate: Option<NormalWindowGeometry>,
+    candidate_since: Option<std::time::Instant>,
+    pending_restore: Option<NormalWindowGeometry>,
+    seen_restricted: bool,
+    fullscreen: bool,
+    maximized: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl WindowGeometryPersistence {
+    fn observe(
+        &mut self,
+        maximized: bool,
+        fullscreen: bool,
+        normal: Option<NormalWindowGeometry>,
+        now: std::time::Instant,
+    ) -> Option<std::time::Duration> {
+        const SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
+        self.maximized = maximized;
+        self.fullscreen = fullscreen;
+        let Some(current) = normal else {
+            self.candidate = None;
+            self.candidate_since = None;
+            if maximized || fullscreen {
+                self.seen_restricted = true;
+            }
+            return None;
+        };
+        if self.normal.is_none() && !self.seen_restricted {
+            self.normal = Some(current);
+            return None;
+        }
+        if self.normal.as_ref() == Some(&current) {
+            self.candidate = None;
+            self.candidate_since = None;
+            return None;
+        }
+        if self.candidate.as_ref() == Some(&current) {
+            let since = self.candidate_since.unwrap_or(now);
+            let elapsed = now.saturating_duration_since(since);
+            if elapsed >= SETTLE {
+                self.normal = Some(current);
+                self.candidate = None;
+                self.candidate_since = None;
+                return None;
+            }
+            return Some(SETTLE - elapsed);
+        }
+        self.candidate = Some(current);
+        self.candidate_since = Some(now);
+        Some(SETTLE)
+    }
+
+    fn serialized(&mut self) -> Option<String> {
+        if self.normal.is_none() {
+            if !self.seen_restricted {
+                return None;
+            }
+            // The old eframe persisted a maximized frame as the normal size.
+            // Use the app's startup size when no normal geometry was observed.
+            self.normal = Some(NormalWindowGeometry {
+                inner_position_pixels: None,
+                outer_position_pixels: None,
+                inner_size_points: egui::vec2(990., 700.),
+            });
+        }
+        let normal = self.normal.as_ref()?;
+        let pos = |point: Option<egui::Pos2>| match point {
+            Some(point) => format!("Some((x:{:?},y:{:?}))", point.x, point.y),
+            None => "None".to_owned(),
+        };
+        Some(format!(
+            "(inner_position_pixels:{},outer_position_pixels:{},fullscreen:{},maximized:{},inner_size_points:Some((x:{:?},y:{:?})))",
+            pos(normal.inner_position_pixels),
+            pos(normal.outer_position_pixels),
+            self.fullscreen,
+            self.maximized,
+            normal.inner_size_points.x,
+            normal.inner_size_points.y,
+        ))
+    }
+
+    fn request_restore(&mut self) {
+        self.pending_restore = self.normal.clone().or_else(|| {
+            self.seen_restricted.then(|| NormalWindowGeometry {
+                inner_position_pixels: None,
+                outer_position_pixels: None,
+                inner_size_points: egui::vec2(990., 700.),
+            })
+        });
+    }
+
+    fn restore(&mut self, encoded: &str) {
+        let Some(value) = serde_json::from_str::<serde_json::Value>(encoded).ok() else {
+            return;
+        };
+        let position = |key: &str| -> Option<Option<egui::Pos2>> {
+            match &value[key] {
+                serde_json::Value::Array(coords) if coords.len() == 2 => Some(Some(egui::pos2(
+                    coords[0].as_f64()? as f32,
+                    coords[1].as_f64()? as f32,
+                ))),
+                serde_json::Value::Null => Some(None),
+                _ => None,
+            }
+        };
+        if let (Some(size), Some(inner_position_pixels), Some(outer_position_pixels)) = (
+            value["size"].as_array(),
+            position("inner"),
+            position("outer"),
+        ) && size.len() == 2
+        {
+            if let (Some(width), Some(height)) = (size[0].as_f64(), size[1].as_f64()) {
+                self.normal = Some(NormalWindowGeometry {
+                    inner_position_pixels,
+                    outer_position_pixels,
+                    inner_size_points: egui::vec2(width as f32, height as f32),
+                });
+            }
+        }
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        let Some(window) = self.serialized() else {
+            return;
+        };
+        let normal = self
+            .normal
+            .as_ref()
+            .expect("serialized geometry has normal size");
+        let point = |point: Option<egui::Pos2>| match point {
+            Some(point) => serde_json::json!([point.x, point.y]),
+            None => serde_json::Value::Null,
+        };
+        let saved = serde_json::json!({
+            "inner": point(normal.inner_position_pixels),
+            "outer": point(normal.outer_position_pixels),
+            "size": [normal.inner_size_points.x, normal.inner_size_points.y],
+        });
+        storage.set_string("window", window);
+        storage.set_string("window_normal", saved.to_string());
+    }
+
+    fn observe_frame(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        let Some(window) = frame.winit_window() else {
+            return;
+        };
+        let maximized = window.is_maximized();
+        let fullscreen = window.fullscreen().is_some();
+        let minimized = window.is_minimized().unwrap_or(false);
+        let normal = (!maximized && !fullscreen && !minimized).then(|| {
+            let scale = ctx.zoom_factor() as f64 * window.scale_factor();
+            let size = window.inner_size().to_logical::<f32>(scale);
+            NormalWindowGeometry {
+                inner_position_pixels: window
+                    .inner_position()
+                    .ok()
+                    .map(|p| egui::pos2(p.x as f32, p.y as f32)),
+                outer_position_pixels: window
+                    .outer_position()
+                    .ok()
+                    .map(|p| egui::pos2(p.x as f32, p.y as f32)),
+                inner_size_points: egui::vec2(size.width, size.height),
+            }
+        });
+        if let Some(wait) = self.observe(maximized, fullscreen, normal, std::time::Instant::now()) {
+            ctx.request_repaint_after(wait);
+        }
+        if let Some(target) = self.pending_restore.clone() {
+            if maximized || fullscreen {
+                ctx.request_repaint_after(std::time::Duration::from_millis(30));
+            } else {
+                if let Some(position) = target.outer_position_pixels {
+                    let pixels_per_point = ctx.pixels_per_point();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+                        position.x / pixels_per_point,
+                        position.y / pixels_per_point,
+                    )));
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(target.inner_size_points));
+                self.pending_restore = None;
+            }
+        }
+    }
+}
+
 struct YoungApp {
     icons: Navigation,
     logo: egui::TextureHandle,
@@ -497,6 +716,10 @@ struct YoungApp {
         any(target_os = "macos", target_os = "windows")
     ))]
     tray: Option<tray::Tray>,
+    #[cfg(target_os = "macos")]
+    titlebar_clicks: TitlebarClicks,
+    #[cfg(target_os = "macos")]
+    window_geometry: WindowGeometryPersistence,
 }
 fn navigation_icons() -> Navigation {
     [
@@ -521,7 +744,14 @@ impl YoungApp {
             deep_link::install();
             deep_link::attach_context(cc.egui_ctx.clone());
         }
-        Self::with_api(Api::new(cc.egui_ctx.clone(), origin, token, launch))
+        let mut app = Self::with_api(Api::new(cc.egui_ctx.clone(), origin, token, launch));
+        #[cfg(target_os = "macos")]
+        if let Some(storage) = cc.storage
+            && let Some(saved) = storage.get_string("window_normal")
+        {
+            app.window_geometry.restore(&saved);
+        }
+        app
     }
 
     fn with_api(api: Api) -> Self {
@@ -551,6 +781,10 @@ impl YoungApp {
                 any(target_os = "macos", target_os = "windows")
             ))]
             tray: None,
+            #[cfg(target_os = "macos")]
+            titlebar_clicks: TitlebarClicks::default(),
+            #[cfg(target_os = "macos")]
+            window_geometry: WindowGeometryPersistence::default(),
         }
     }
     fn login(&mut self, root: &mut egui::Ui) {
@@ -860,6 +1094,10 @@ impl YoungApp {
     }
 
     fn app(&mut self, root: &mut egui::Ui) {
+        #[cfg(target_os = "macos")]
+        let native_maximized = Some(self.window_geometry.maximized);
+        #[cfg(not(target_os = "macos"))]
+        let native_maximized = None;
         let context = root.ctx().clone();
         let ctx = &context;
         let english = self.api.english();
@@ -940,10 +1178,26 @@ impl YoungApp {
                             egui::Sense::click_and_drag(),
                         );
                         if titlebar.drag_started() {
+                            self.titlebar_clicks.last = None;
                             ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
                         }
-                        if titlebar.double_clicked() {
-                            toggle_window_zoom(ctx);
+                        if ctx.input(|input| input.pointer.any_click()) && !titlebar.clicked() {
+                            self.titlebar_clicks.last = None;
+                        }
+                        if titlebar.clicked()
+                            && self.titlebar_clicks.record(
+                                ctx.input(|input| input.time),
+                                titlebar.interact_pointer_pos().unwrap_or(bar.center()),
+                                ctx.options(|options| options.input_options.max_double_click_delay),
+                                ctx.options(|options| options.input_options.max_click_dist),
+                            )
+                        {
+                            let maximized =
+                                native_maximized.unwrap_or(self.window_geometry.maximized);
+                            if maximized {
+                                self.window_geometry.request_restore();
+                            }
+                            toggle_window_zoom(ctx, Some(maximized));
                         }
                     }
                     let rail = egui::Rect::from_min_size(bar.min, Vec2::new(sidebar, bar.height()));
@@ -1679,6 +1933,8 @@ impl eframe::App for YoungApp {
 
     #[cfg(not(target_arch = "wasm32"))]
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(all(target_os = "macos", not(test)))]
+        self.window_geometry.observe_frame(ctx, _frame);
         // eframe skips ui() while hidden. Keep both shutdown and tray wakeups here.
         let requested = self
             .desktop_control
@@ -1704,6 +1960,11 @@ impl eframe::App for YoungApp {
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
+    }
+
+    #[cfg(target_os = "macos")]
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.window_geometry.save(storage);
     }
 
     fn ui(&mut self, root_ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
@@ -2575,13 +2836,143 @@ fn titlebar_zoom_toggles_the_native_window_maximized_state() {
             .get_mut(&egui::ViewportId::ROOT)
             .unwrap()
             .maximized = Some(maximized);
-        let output = ctx.run(input, toggle_window_zoom);
+        let output = ctx.run(input, |ctx| toggle_window_zoom(ctx, None));
         assert!(
             output.viewport_output[&egui::ViewportId::ROOT]
                 .commands
                 .contains(&egui::ViewportCommand::Maximized(!maximized))
         );
     }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn consecutive_titlebar_double_clicks_each_toggle_window_zoom() {
+    let mut clicks = TitlebarClicks::default();
+    let pos = egui::pos2(400., 20.);
+
+    assert!(!clicks.record(1.0, pos, 0.3, 6.));
+    assert!(clicks.record(1.12, pos, 0.3, 6.));
+    assert!(!clicks.record(1.24, pos, 0.3, 6.));
+    assert!(clicks.record(1.36, pos, 0.3, 6.));
+
+    assert!(!clicks.record(2.0, pos, 0.3, 6.));
+    assert!(!clicks.record(2.5, pos, 0.3, 6.));
+    assert!(!clicks.record(2.6, egui::pos2(410., 20.), 0.3, 6.));
+    assert!(clicks.record(2.68, egui::pos2(412., 20.), 0.3, 6.));
+}
+
+#[cfg(all(target_os = "macos", test))]
+fn normal_window_geometry(width: f32, height: f32) -> NormalWindowGeometry {
+    NormalWindowGeometry {
+        inner_position_pixels: Some(egui::pos2(0., 68.)),
+        outer_position_pixels: Some(egui::pos2(0., 68.)),
+        inner_size_points: egui::vec2(width, height),
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn maximized_window_geometry_keeps_the_last_normal_frame() {
+    let mut geometry = WindowGeometryPersistence::default();
+    let normal = normal_window_geometry(1690., 988.);
+    let now = std::time::Instant::now();
+
+    assert_eq!(
+        geometry.observe(false, false, Some(normal.clone()), now),
+        None
+    );
+    assert_eq!(geometry.normal.as_ref(), Some(&normal));
+    assert_eq!(geometry.observe(true, false, None, now), None);
+    assert!(geometry.maximized);
+    assert_eq!(geometry.normal.as_ref(), Some(&normal));
+
+    let text = geometry.serialized().expect("saved window settings");
+    assert_eq!(
+        text,
+        "(inner_position_pixels:Some((x:0.0,y:68.0)),outer_position_pixels:Some((x:0.0,y:68.0)),fullscreen:false,maximized:true,inner_size_points:Some((x:1690.0,y:988.0)))"
+    );
+
+    let resized = normal_window_geometry(1200., 800.);
+    assert!(
+        geometry
+            .observe(false, false, Some(resized.clone()), now)
+            .is_some()
+    );
+    assert_eq!(
+        geometry.observe(
+            false,
+            false,
+            Some(resized.clone()),
+            now + std::time::Duration::from_millis(100)
+        ),
+        Some(std::time::Duration::from_millis(150))
+    );
+    assert_eq!(
+        geometry.observe(
+            false,
+            false,
+            Some(resized.clone()),
+            now + std::time::Duration::from_millis(250)
+        ),
+        None
+    );
+    assert_eq!(geometry.normal.as_ref(), Some(&resized));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn window_geometry_persists_across_restart() {
+    #[derive(Default)]
+    struct Storage(std::collections::HashMap<String, String>);
+    impl eframe::Storage for Storage {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.to_owned(), value);
+        }
+        fn flush(&mut self) {}
+    }
+
+    let normal = normal_window_geometry(1690., 988.);
+    let mut geometry = WindowGeometryPersistence::default();
+    geometry.observe(
+        false,
+        false,
+        Some(normal.clone()),
+        std::time::Instant::now(),
+    );
+    geometry.observe(true, false, None, std::time::Instant::now());
+    let mut storage = Storage::default();
+    geometry.save(&mut storage);
+
+    assert!(storage.0["window"].contains("maximized:true"));
+    assert!(storage.0["window"].contains("inner_size_points:Some((x:1690.0,y:988.0))"));
+    let mut restored = WindowGeometryPersistence::default();
+    restored.restore(&storage.0["window_normal"]);
+    assert_eq!(restored.normal.as_ref(), Some(&normal));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_maximized_window_without_a_normal_frame_falls_back_to_the_startup_size() {
+    let mut geometry = WindowGeometryPersistence::default();
+    geometry.observe(true, false, None, std::time::Instant::now());
+    geometry.request_restore();
+    assert_eq!(
+        geometry
+            .pending_restore
+            .as_ref()
+            .map(|g| g.inner_size_points),
+        Some(egui::vec2(990., 700.))
+    );
+    assert!(
+        geometry
+            .serialized()
+            .unwrap()
+            .contains("inner_size_points:Some((x:990.0,y:700.0))")
+    );
 }
 
 #[test]
@@ -2823,8 +3214,9 @@ pub fn run_native(
     )
 }
 
-fn toggle_window_zoom(ctx: &egui::Context) {
-    let maximized = ctx.input(|input| input.viewport().maximized.unwrap_or(false));
+fn toggle_window_zoom(ctx: &egui::Context, native_maximized: Option<bool>) {
+    let maximized = native_maximized
+        .unwrap_or_else(|| ctx.input(|input| input.viewport().maximized.unwrap_or(false)));
     ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
 }
 

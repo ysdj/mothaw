@@ -7,7 +7,7 @@ mod tasks;
 use crate::{SemiboldText, api::Api, kit, theme::ThemeTokens};
 use eframe::egui::{self, RichText, Vec2};
 use serde_json::{Value, json};
-use shadcn_egui::{Icon, components::icon::paint_icon, icons::lucide, style::Rung};
+use shadcn_egui::{components::icon::paint_icon, icons::lucide, style::Rung};
 use std::{collections::HashSet, sync::Arc, time::Duration};
 use web_time::Instant;
 
@@ -17,12 +17,10 @@ const TURN_TIMEOUT: Duration = Duration::from_secs(180);
 const MAX_MESSAGE_CHARS: usize = 8_000;
 const MAX_DISPLAY_BYTES: usize = 512 * 1024;
 const MAX_DISPLAY_MESSAGES: usize = 80;
-const STARTER_HEIGHT: f32 = 36.;
 const INPUT_HEIGHT: f32 = 48.;
-const TOOLBAR_HEIGHT: f32 = 28.;
-const COMPOSER_PAD: i8 = 10;
+const COMPOSER_PAD: i8 = 12;
 const COMPOSER_STROKE: f32 = 1.;
-const MAX_CHAT_WIDTH: f32 = 920.;
+const MAX_CHAT_WIDTH: f32 = 760.;
 const MAX_CHATS: usize = 32;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -158,19 +156,17 @@ impl DisplayMessage {
         } else {
             egui::Align::LEFT
         };
-        ui.add_space(10.);
+        let name = if self.user {
+            text(en, "You", "你")
+        } else {
+            text(en, "Assistant", "助手")
+        };
+        ui.add_space(16.);
         let message = ui.with_layout(egui::Layout::top_down(align), |ui| {
-            let name = if self.user {
-                text(en, "You", "你")
-            } else {
-                text(en, "Assistant", "助手")
-            };
-            ui.label(
-                RichText::new(name)
-                    .semibold()
-                    .size(kit::CAPTION_SIZE)
-                    .color(tokens.muted_foreground),
-            );
+            ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
+                node.set_role(egui::accesskit::Role::Group);
+                node.set_label(name);
+            });
             let body = egui::Label::new(
                 RichText::new(&self.text)
                     .size(14.)
@@ -180,24 +176,31 @@ impl DisplayMessage {
             .wrap()
             .selectable(true);
             if self.user {
-                ui.set_max_width(ui.available_width() * 0.88);
+                ui.set_max_width(ui.available_width() * 0.82);
                 egui::Frame::NONE
                     .fill(tokens.secondary)
-                    .corner_radius(kit::radius(ui.ctx(), Rung::Md))
-                    .inner_margin(egui::Margin::symmetric(10, 7))
+                    .corner_radius(kit::radius(ui.ctx(), Rung::Xl))
+                    .inner_margin(egui::Margin::symmetric(14, 10))
                     .show(ui, |ui| {
                         files::sent(ui, &self.files);
                         if !self.text.is_empty() {
                             ui.add(body);
                         }
                     });
-            } else {
+            } else if !self.text.is_empty() {
                 files::markdown(ui, &self.text);
+                ui.horizontal(|ui| {
+                    let label = text(en, "Copy reply", "复制回复");
+                    if kit::tool_button(ui, &lucide::COPY, label, true).clicked() {
+                        ui.ctx().copy_text(self.text.clone());
+                    }
+                    kit::hint(ui, &self.time.format("%H:%M").to_string());
+                });
             }
         });
-        message.response.on_hover_ui(|ui| {
-            ui.label(self.time.format("%Y-%m-%d %H:%M:%S").to_string());
-        });
+        message
+            .response
+            .on_hover_text(format!("{name}  {}", self.time.format("%Y-%m-%d %H:%M:%S")));
     }
 }
 
@@ -286,37 +289,6 @@ fn text(en: bool, english: &'static str, chinese: &'static str) -> &'static str 
     if en { english } else { chinese }
 }
 
-fn route_trigger(
-    ui: &mut egui::Ui,
-    value: &str,
-    color: egui::Color32,
-    enabled: bool,
-) -> egui::Response {
-    let font = egui::FontId::proportional(crate::UI_FONT_SIZE);
-    let width = (ui
-        .painter()
-        .layout_no_wrap(value.to_owned(), font.clone(), color)
-        .size()
-        .x
-        .ceil()
-        + 14.)
-        .min(ui.available_width());
-    let (rect, response) = ui.allocate_exact_size(
-        Vec2::new(width, TOOLBAR_HEIGHT),
-        if enabled {
-            egui::Sense::click()
-        } else {
-            egui::Sense::hover()
-        },
-    );
-    if enabled && (response.hovered() || response.has_focus()) {
-        ui.painter().rect_filled(rect, 5., ui.tokens().menu_hover());
-    }
-    kit::truncated_line(ui, rect.shrink2(Vec2::new(7., 0.)), value, font, color);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, value));
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
-}
-
 enum RouteChoice {
     Value(usize),
     Deployment(Option<String>),
@@ -332,7 +304,15 @@ fn route_menu(
 ) -> Option<RouteChoice> {
     let mut chosen = None;
     let screen = ui.ctx().content_rect();
-    let height = (response.rect.top() - screen.top() - 24.).clamp(88., 320.);
+    let above = response.rect.top() - screen.top();
+    let below = screen.bottom() - response.rect.bottom();
+    let opens_up = above >= 344. || above >= below;
+    let height = (if opens_up { above } else { below } - 24.).clamp(48., 320.);
+    let align = if opens_up {
+        egui::RectAlign::TOP_END
+    } else {
+        egui::RectAlign::BOTTOM_END
+    };
     let width = (screen.width() - 32.).clamp(80., 280.);
     ui.ctx().accesskit_node_builder(response.id, |node| {
         node.set_role(egui::accesskit::Role::ComboBox);
@@ -346,7 +326,7 @@ fn route_menu(
         ui.data_mut(|data| data.remove::<bool>(mode));
     }
     egui::Popup::menu(response)
-        .align(egui::RectAlign::TOP_END)
+        .align(align)
         .align_alternatives(&[])
         .gap(6.)
         .width(width)
@@ -359,7 +339,9 @@ fn route_menu(
                 .id_salt(children)
                 .max_height(height);
             if route.is_some() {
-                rows = rows.max_height(height - 42.).auto_shrink([false, false]);
+                rows = rows
+                    .max_height((height - 42.).max(26.))
+                    .auto_shrink([false, false]);
             }
             rows.show(ui, |ui| {
                 let mut item = |name: &str, active: bool| {
@@ -446,58 +428,6 @@ fn effort_label(en: bool, effort: &str) -> &str {
         "ultra" => text(en, "Ultra", "超高"),
         other => other,
     }
-}
-
-fn question_row(ui: &mut egui::Ui, icon: &Icon, question: &str) -> bool {
-    let size = Vec2::new(ui.available_width(), STARTER_HEIGHT);
-    let (rect, mut response) = ui.allocate_exact_size(size, egui::Sense::click());
-    shadcn_egui::components::shared::pressable(
-        &mut response,
-        shadcn_egui::components::shared::ActivationKeys::Button,
-    );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, question));
-    let tokens = ui.tokens();
-    let radius = kit::radius(ui.ctx(), Rung::Sm);
-    let fill = if response.hovered() {
-        tokens.menu_hover()
-    } else {
-        tokens.background
-    };
-    ui.painter().rect(
-        rect,
-        radius,
-        fill,
-        egui::Stroke::new(kit::hairline(ui.ctx()), tokens.border),
-        egui::StrokeKind::Inside,
-    );
-    if response.has_focus() {
-        kit::focus_ring(ui, rect, radius);
-    }
-    let left = rect.left_center() + Vec2::new(17., 0.);
-    let right = rect.right_center() - Vec2::new(16., 0.);
-    for (center, glyph) in [(left, icon), (right, &lucide::CORNER_DOWN_LEFT)] {
-        paint_icon(
-            ui.painter(),
-            egui::Rect::from_center_size(center, Vec2::splat(15.)),
-            glyph,
-            tokens.muted_foreground,
-            1.8,
-        );
-    }
-    let label_rect =
-        egui::Rect::from_min_max(rect.min + Vec2::new(33., 0.), rect.max - Vec2::new(30., 0.));
-    if kit::truncated_line(
-        ui,
-        label_rect,
-        question,
-        egui::FontId::proportional(crate::UI_FONT_SIZE),
-        tokens.foreground,
-    ) {
-        kit::tooltip(ui, &response, question);
-    }
-    response
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .clicked()
 }
 
 fn required_string(value: &Value, key: &str, max: usize) -> Result<String, ()> {
@@ -1396,11 +1326,14 @@ impl Chatbox {
                 self.drawer_open = false;
                 rect.set_width((body.width() * 0.245).clamp(184., 240.));
                 body.min.x = rect.right();
-                ui.painter().vline(
-                    rect.right(),
-                    rect.y_range(),
-                    egui::Stroke::new(kit::hairline(ui.ctx()), ui.tokens().border),
-                );
+                let inset = f32::from(kit::page_inset(body.width()).bottom);
+                if rect.height() > 2. * inset {
+                    ui.painter().vline(
+                        rect.right(),
+                        rect.shrink(inset).y_range(),
+                        egui::Stroke::new(kit::hairline(ui.ctx()), ui.tokens().border),
+                    );
+                }
             }
             let mut side = ui.new_child(
                 egui::UiBuilder::new()
@@ -1423,8 +1356,13 @@ impl Chatbox {
             .inner_margin(kit::page_inset(body.width()))
             .show(&mut pane, |ui| {
                 let mut rect = ui.available_rect_before_wrap();
-                if rect.width() > MAX_CHAT_WIDTH {
-                    rect = rect.shrink2(Vec2::new((rect.width() - MAX_CHAT_WIDTH) / 2., 0.));
+                let width = if self.tasks.open {
+                    920.
+                } else {
+                    MAX_CHAT_WIDTH
+                };
+                if rect.width() > width {
+                    rect = rect.shrink2(Vec2::new((rect.width() - width) / 2., 0.));
                 }
                 let mut content = ui.new_child(egui::UiBuilder::new().max_rect(rect));
                 let ui = &mut content;
@@ -1440,29 +1378,33 @@ impl Chatbox {
                     }
                     return;
                 }
-                ui.horizontal(|ui| {
-                    if !split
-                        && kit::tool_button(
-                            ui,
-                            &lucide::PANEL_LEFT,
-                            text(en, "Conversations", "会话列表"),
-                            true,
-                        )
-                        .clicked()
-                    {
-                        self.current.blur(ui.ctx());
-                        self.drawer_open = true;
-                    }
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(self.current.title(en))
-                                .size(kit::TITLE_SIZE)
-                                .semibold(),
-                        )
-                        .truncate(),
-                    );
-                });
-                ui.add_space(4.);
+                if !split || !self.current.is_new_thread() {
+                    ui.horizontal(|ui| {
+                        if !split
+                            && kit::tool_button(
+                                ui,
+                                &lucide::PANEL_LEFT,
+                                text(en, "Conversations", "会话列表"),
+                                true,
+                            )
+                            .clicked()
+                        {
+                            self.current.blur(ui.ctx());
+                            self.drawer_open = true;
+                        }
+                        if !self.current.is_new_thread() {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(self.current.title(en))
+                                        .size(kit::TITLE_SIZE)
+                                        .semibold(),
+                                )
+                                .truncate(),
+                            );
+                        }
+                    });
+                    ui.add_space(4.);
+                }
                 ui.push_id(("chat", self.current.local_id), |ui| {
                     self.current.contents(
                         ui,
@@ -1494,7 +1436,7 @@ impl Chatbox {
             self.delete_confirming = None;
             self.current.focus_input = true;
         }
-        let size = Vec2::new(ui.available_width(), 32.);
+        let size = Vec2::new(ui.available_width(), 34.);
         let room = self.current.empty() || self.recent.len() + 1 < MAX_CHATS;
         let new = ui
             .add_enabled_ui(room, |ui| {
@@ -1503,7 +1445,7 @@ impl Chatbox {
                     size,
                     &lucide::SQUARE_PEN,
                     text(en, "New chat", "新建会话"),
-                    false,
+                    self.current.empty() && !self.tasks.open,
                     kit::NavLabel::Full,
                 )
             })
@@ -1528,12 +1470,7 @@ impl Chatbox {
             self.current.blur(ui.ctx());
             self.tasks.open_list(api);
         }
-        ui.add_space(10.);
-        ui.label(
-            RichText::new(text(en, "Threads", "会话"))
-                .size(kit::CAPTION_SIZE)
-                .color(ui.tokens().muted_foreground),
-        );
+        ui.add_space(14.);
         let mut switch = None;
         let mut archive = None;
         let mut delete = None;
@@ -1542,6 +1479,7 @@ impl Chatbox {
             .min_scrolled_height(0.)
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                kit::selection_list_style(ui.style_mut());
                 ui.set_max_width(
                     (ui.available_width() - crate::scroll::SCROLLER_STRIP_WIDTH).max(0.),
                 );
@@ -1552,6 +1490,9 @@ impl Chatbox {
                         .filter(|(_, c)| c.archived == archived && !c.empty());
                     if archived {
                         let count = chats.clone().count();
+                        if count == 0 {
+                            break;
+                        }
                         let label = format!("{}  {count}", text(en, "Archived", "已归档"));
                         let icon = if self.archived_open {
                             &lucide::CHEVRON_DOWN
@@ -1575,6 +1516,16 @@ impl Chatbox {
                         if !self.archived_open {
                             break;
                         }
+                    } else {
+                        egui::Frame::NONE
+                            .inner_margin(egui::Margin::symmetric(10, 4))
+                            .show(ui, |ui| {
+                                kit::hint(ui, text(en, "Recent chats", "最近会话"));
+                                if chats.clone().next().is_none() {
+                                    ui.add_space(4.);
+                                    kit::hint(ui, text(en, "No recent chats", "暂无最近会话"));
+                                }
+                            });
                     }
                     for (index, chat) in chats {
                         ui.push_id(chat.local_id, |ui| {
@@ -1617,40 +1568,60 @@ impl Chatbox {
                             }
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 1.;
-                                let width =
-                                    (ui.available_width() - 2. * (kit::TOOL_SIZE + 1.)).max(0.);
+                                let width = (ui.available_width() - kit::TOOL_SIZE - 1.).max(0.);
                                 let selected = index == 0 && !self.tasks.open;
                                 let row = ui.add_sized(
                                     [width, 30.],
-                                    egui::Button::selectable(selected, &title).truncate(),
+                                    egui::Button::selectable(selected, &title)
+                                        .truncate()
+                                        .corner_radius(kit::radius(ui.ctx(), Rung::Md)),
                                 );
                                 kit::tooltip(ui, &row, &title);
                                 if row.clicked() {
                                     switch = Some(index);
                                 }
-                                let (icon, name) = if archived {
-                                    (&lucide::ARCHIVE_RESTORE, text(en, "Unarchive", "取消归档"))
+                                let actions = if index == 0 {
+                                    text(en, "Current conversation actions", "当前会话操作")
                                 } else {
-                                    (&lucide::ARCHIVE, text(en, "Archive", "归档"))
+                                    text(en, "Conversation actions", "会话操作")
                                 };
-                                if kit::tool_button(ui, icon, name, true).clicked() {
-                                    archive = Some(index);
-                                }
-                                let name = if index == 0 {
-                                    text(en, "Delete current conversation", "删除当前会话")
-                                } else {
-                                    text(en, "Delete conversation", "删除会话")
-                                };
-                                if kit::tool_button(
-                                    ui,
-                                    &lucide::TRASH_2,
-                                    name,
-                                    chat.pending.is_none(),
-                                )
-                                .clicked()
-                                {
-                                    self.delete_confirming = Some(chat.local_id);
-                                }
+                                let menu = kit::tool_menu(ui, &lucide::ELLIPSIS, actions);
+                                egui::Popup::menu(&menu).width(218.).show(|ui| {
+                                    let (icon, name) = if archived {
+                                        (
+                                            &lucide::ARCHIVE_RESTORE,
+                                            text(en, "Unarchive", "取消归档"),
+                                        )
+                                    } else {
+                                        (&lucide::ARCHIVE, text(en, "Archive", "归档"))
+                                    };
+                                    if kit::suggestion(ui, icon, name, ui.available_width())
+                                        .clicked()
+                                    {
+                                        archive = Some(index);
+                                        ui.close();
+                                    }
+                                    let name = if index == 0 {
+                                        text(en, "Delete current conversation", "删除当前会话")
+                                    } else {
+                                        text(en, "Delete conversation", "删除会话")
+                                    };
+                                    if ui
+                                        .add_enabled_ui(chat.pending.is_none(), |ui| {
+                                            kit::suggestion(
+                                                ui,
+                                                &lucide::TRASH_2,
+                                                name,
+                                                ui.available_width(),
+                                            )
+                                        })
+                                        .inner
+                                        .clicked()
+                                    {
+                                        self.delete_confirming = Some(chat.local_id);
+                                        ui.close();
+                                    }
+                                });
                             });
                         });
                     }
@@ -1719,6 +1690,14 @@ impl Conversation {
             .collect()
     }
 
+    // Typing or adding an attachment must not move the editor to the bottom.
+    fn is_new_thread(&self) -> bool {
+        self.messages.is_empty()
+            && self.conversation.is_none()
+            && self.pending.is_none()
+            && !self.reset_required
+    }
+
     fn contents(
         &mut self,
         ui: &mut egui::Ui,
@@ -1733,10 +1712,11 @@ impl Conversation {
         self.tray.receive(ui, focused);
         let composer_height = self.tray.height(gap)
             + INPUT_HEIGHT
-            + TOOLBAR_HEIGHT
+            + kit::ANSWER_HEIGHT
             + gap
             + 2. * (COMPOSER_PAD as f32 + COMPOSER_STROKE);
         let body_height = ui.available_height() - composer_height - gap;
+        let home = self.is_new_thread();
         if body_height < 24. {
             crate::scroll::PersistentVertical::new()
                 .id_salt("chatbox-short")
@@ -1746,8 +1726,48 @@ impl Conversation {
                     ui.set_max_width(
                         (ui.available_width() - crate::scroll::SCROLLER_STRIP_WIDTH).max(0.),
                     );
-                    self.transcript_content(ui, api, 0., refreshing, models_error);
-                    self.composer(ui, api);
+                    if home {
+                        self.composer(ui, api);
+                    }
+                    self.transcript_content(ui, api, refreshing, models_error);
+                    if !home {
+                        self.composer(ui, api);
+                    }
+                });
+        } else if home {
+            // The tray grows below this anchor. Only hints and suggestions scroll.
+            let height = ui.available_height();
+            if height >= 250. {
+                ui.add_space(((height - 290.) * 0.44).max(0.));
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new(text(
+                            api.english(),
+                            "What can I help with?",
+                            "今天想做什么？",
+                        ))
+                        .size(25.)
+                        .semibold(),
+                    );
+                });
+                ui.add_space(16.);
+            }
+            self.composer(ui, api);
+            if !self.is_new_thread() {
+                // Let the transcript consume the first turn scroll request.
+                ui.ctx().request_discard("first assistant message");
+                return;
+            }
+            ui.add_space(10.);
+            crate::scroll::PersistentVertical::new()
+                .id_salt("chatbox-suggestions")
+                .min_scrolled_height(0.)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_max_width(
+                        (ui.available_width() - crate::scroll::SCROLLER_STRIP_WIDTH).max(0.),
+                    );
+                    self.transcript_content(ui, api, refreshing, models_error);
                 });
         } else {
             crate::scroll::PersistentVertical::new()
@@ -1757,7 +1777,10 @@ impl Conversation {
                 .min_scrolled_height(body_height)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    self.transcript_content(ui, api, body_height, refreshing, models_error)
+                    ui.set_max_width(
+                        (ui.available_width() - crate::scroll::SCROLLER_STRIP_WIDTH).max(0.),
+                    );
+                    self.transcript_content(ui, api, refreshing, models_error)
                 });
             self.composer(ui, api);
         }
@@ -1766,7 +1789,7 @@ impl Conversation {
     fn model_picker(&mut self, ui: &mut egui::Ui, en: bool) {
         let model = self.selected_model();
         let efforts = model.map_or(&[][..], |m| m.efforts.as_slice());
-        if !efforts.is_empty() {
+        if !efforts.is_empty() && ui.available_width() >= 84. {
             let choices = std::iter::once(text(en, "Default", "默认"))
                 .chain(efforts.iter().map(|v| effort_label(en, v)))
                 .collect::<Vec<_>>();
@@ -1775,8 +1798,9 @@ impl Conversation {
                 .position(|v| Some(v) == self.effort.as_ref())
                 .map_or(0, |i| i + 1);
             let label = text(en, "Reasoning effort", "思考强度");
-            let response = route_trigger(ui, choices[current], ui.tokens().muted_foreground, true);
-            kit::tooltip(ui, &response, label);
+            let width = ui.available_width();
+            let response = kit::inline_menu(ui, choices[current], (width * 0.4).min(132.), true);
+            kit::tooltip(ui, &response, &format!("{label}: {}", choices[current]));
             if let Some(RouteChoice::Value(i)) =
                 route_menu(ui, &response, label, &choices, current, None)
             {
@@ -1798,7 +1822,12 @@ impl Conversation {
             &self.selected
         };
         let label = text(en, "Public model", "公开模型");
-        let response = route_trigger(ui, value, ui.tokens().foreground, !choices.is_empty());
+        let response = kit::inline_menu(
+            ui,
+            value,
+            (ui.available_width() * 0.42).clamp(150., 280.),
+            !choices.is_empty(),
+        );
         if let Some(model) = self.selected_model() {
             let mut detail = format!("{}\n{}", model.name, model.id);
             if let Some(window) = model.context_window {
@@ -1821,7 +1850,7 @@ impl Conversation {
         }
     }
 
-    fn starters(&mut self, ui: &mut egui::Ui, en: bool, height: f32) {
+    fn starters(&mut self, ui: &mut egui::Ui, en: bool) {
         let questions = [
             (
                 &lucide::ACTIVITY,
@@ -1848,20 +1877,21 @@ impl Conversation {
                 ),
             ),
         ];
-        let tokens = ui.tokens();
-        let gap = ui.spacing().item_spacing.y;
-        let list_height = (STARTER_HEIGHT + gap) * questions.len() as f32 + 28.;
-        ui.add_space(((height - list_height) * 0.45).max(6.));
-        ui.label(
-            RichText::new(text(en, "Suggestions", "常用操作"))
-                .size(kit::CAPTION_SIZE)
-                .semibold()
-                .color(tokens.muted_foreground),
-        );
-        for (icon, question) in questions {
-            if question_row(ui, icon, question) {
-                self.insert_suggestion(ui.ctx(), question);
-            }
+        // Align to the composer controls while preserving readable labels on phones.
+        let cols = if ui.available_width() >= 536. { 2 } else { 1 };
+        let width =
+            (ui.available_width() - ui.spacing().item_spacing.x * (cols - 1) as f32) / cols as f32;
+        for row in questions.chunks(cols) {
+            ui.horizontal(|ui| {
+                for &(icon, question) in row {
+                    if kit::suggestion(ui, icon, question, width).clicked() {
+                        ui.input_mut(|input| {
+                            input.consume_key(egui::Modifiers::NONE, egui::Key::Enter);
+                        });
+                        self.insert_suggestion(ui.ctx(), question);
+                    }
+                }
+            });
         }
     }
 
@@ -1872,6 +1902,7 @@ impl Conversation {
         self.input.push_str(question);
         self.focus_input = true;
         if let Some(id) = self.input_id {
+            ctx.memory_mut(|memory| memory.request_focus(id));
             let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
             state
                 .cursor
@@ -1886,13 +1917,11 @@ impl Conversation {
         &mut self,
         ui: &mut egui::Ui,
         api: &mut Api,
-        height: f32,
         refreshing: bool,
         models_error: Option<&str>,
     ) {
         let en = api.english();
         let scroll_bottom = std::mem::take(&mut self.scroll_bottom);
-        ui.set_max_width((ui.available_width() - crate::scroll::SCROLLER_STRIP_WIDTH).max(0.));
         // Keep even a long catalog error inside the scroll viewport. It must
         // never displace the composer or cover the route controls.
         if let Some(error) = models_error {
@@ -1921,12 +1950,6 @@ impl Conversation {
                 )
             };
             kit::hint(ui, reason);
-        } else if self.messages.is_empty()
-            && self.pending.is_none()
-            && !self.reset_required
-            && models_error.is_none()
-        {
-            self.starters(ui, en, height);
         }
         if self.compactions > 0 {
             kit::hint(
@@ -2104,6 +2127,13 @@ impl Conversation {
                 ),
             );
         }
+        if self.is_new_thread()
+            && self.selected_available()
+            && models_error.is_none()
+            && self.input.chars().count() <= MAX_MESSAGE_CHARS
+        {
+            self.starters(ui, en);
+        }
         if scroll_bottom {
             ui.scroll_to_cursor(Some(egui::Align::BOTTOM));
         }
@@ -2115,7 +2145,13 @@ impl Conversation {
         let mut well = egui::Frame::NONE
             .fill(tokens.background)
             .stroke(egui::Stroke::new(COMPOSER_STROKE, tokens.input))
-            .corner_radius(14.)
+            .corner_radius(kit::radius(ui.ctx(), Rung::Xl2))
+            .shadow(egui::Shadow {
+                offset: [0, 2],
+                blur: 12,
+                spread: 0,
+                color: tokens.foreground.gamma_multiply(0.06),
+            })
             .inner_margin(COMPOSER_PAD)
             .begin(ui);
         self.tray.show(&mut well.content_ui, en);
@@ -2140,24 +2176,7 @@ impl Conversation {
                 } else {
                     (text(en, "Send", "发送"), &lucide::ARROW_UP, self.can_send())
                 };
-                let action = ui.add_enabled(
-                    enabled,
-                    egui::Button::new("")
-                        .min_size(Vec2::splat(TOOLBAR_HEIGHT))
-                        .corner_radius(TOOLBAR_HEIGHT / 2.)
-                        .fill(tokens.primary)
-                        .stroke(egui::Stroke::NONE),
-                );
-                action
-                    .ctx
-                    .accesskit_node_builder(action.id, |n| n.set_label(label));
-                paint_icon(
-                    ui.painter(),
-                    egui::Rect::from_center_size(action.rect.center(), Vec2::splat(17.)),
-                    icon,
-                    tokens.primary_foreground,
-                    1.8,
-                );
+                let action = kit::composer_action(ui, icon, label, enabled);
                 kit::tooltip(
                     ui,
                     &action,
@@ -2217,7 +2236,11 @@ impl Conversation {
                         .desired_width(width)
                         .desired_rows(1)
                         .min_size(Vec2::new(width, INPUT_HEIGHT))
-                        .hint_text(text(en, "Message the assistant…", "向助手提问…")),
+                        .hint_text(text(
+                            en,
+                            "Ask about the gateway, models or routes…",
+                            "询问网关、模型或线路…",
+                        )),
                 );
                 self.input_id = Some(response.id);
                 response.ctx.accesskit_node_builder(response.id, |node| {
@@ -2685,12 +2708,14 @@ mod tests {
         assert!(chat.current.input == "first draft" && chat.recent[0].input == "second draft");
         assert!(chat.current.effort.as_deref() == Some("high") && chat.recent[0].effort.is_none());
         assert!(chat.current.deployment_id.is_some() && chat.recent[0].deployment_id.is_none());
+        click_label(&mut chat, &mut api, "Current conversation actions");
         click_label(&mut chat, &mut api, "Delete current conversation");
         assert_eq!(chat.delete_confirming, Some(chat.current.local_id));
         assert!(chat.current.pending.is_none());
         click_label(&mut chat, &mut api, "Cancel");
         assert!(chat.delete_confirming.is_none() && chat.current.pending.is_none());
         assert!(chat.current.proposal.is_some() && chat.current.input == "first draft");
+        click_label(&mut chat, &mut api, "Current conversation actions");
         click_label(&mut chat, &mut api, "Delete current conversation");
         click_label(&mut chat, &mut api, "Confirm deletion");
         let id = chat.current.pending.as_ref().unwrap().request.id;
@@ -2767,14 +2792,43 @@ mod tests {
     }
 
     #[test]
-    fn sidebar_archives_and_restores_drafts_inline() {
+    fn history_hover_keeps_inactive_title_in_place() {
+        let (mut chat, mut api) = fixture();
+        api.context().enable_accesskit();
+        chat.current.input = "A conversation title wider than the history sidebar".into();
+        let title = format!("Draft  {}", chat.current.input);
+        chat.new_chat(api.context());
+        let position = |frame: &egui::FullOutput| {
+            frame
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.text() == title && t.galley.elided => {
+                        Some((t.pos, t.galley.size()))
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let idle = chat_frame(&mut chat, &mut api, vec![]);
+        let center = control_center(&idle, |n| n.label() == Some(title.as_str()));
+        for pos in [center, egui::Pos2::ZERO] {
+            let frame = chat_frame(&mut chat, &mut api, vec![egui::Event::PointerMoved(pos)]);
+            assert_eq!(position(&frame), position(&idle));
+        }
+    }
+
+    #[test]
+    fn sidebar_archives_and_restores_drafts_from_actions_menu() {
         let (mut chat, mut api) = fixture();
         api.context().enable_accesskit();
         chat.current.input = "draft".into();
         chat_frame(&mut chat, &mut api, vec![]);
+        click_label(&mut chat, &mut api, "Current conversation actions");
         click_label(&mut chat, &mut api, "Archive");
         assert!(chat.current.empty() && chat.recent[0].archived && !chat.archived_open);
         click_label(&mut chat, &mut api, "Archived  1");
+        click_label(&mut chat, &mut api, "Conversation actions");
         click_label(&mut chat, &mut api, "Unarchive");
         assert!(!chat.recent[0].archived);
         click_label(&mut chat, &mut api, "Draft  draft");
@@ -2931,6 +2985,84 @@ mod tests {
     }
 
     #[test]
+    fn new_chat_composer_stays_centered_until_the_first_send() {
+        for width in [375., 639., 640., 1280.] {
+            let (mut chat, mut api) = fixture();
+            api.context().enable_accesskit();
+            let canvas = egui::Rect::from_min_size(egui::pos2(0., 80.), Vec2::new(width, 680.));
+            let frame = |chat: &mut Chatbox, api: &mut Api| chat_at(chat, api, canvas, vec![]);
+            let bounds = |out: &egui::FullOutput, label: &str| {
+                control_rect(out, |node| node.label() == Some(label))
+            };
+            let fresh = frame(&mut chat, &mut api);
+            let send = bounds(&fresh, "Send");
+            assert!(send.center().y < canvas.bottom() - 128.);
+            let first = bounds(&fresh, "Is the gateway running?");
+            let second = bounds(&fresh, "Which chat models are available?");
+            assert!(first.top() > send.bottom());
+            if width == 1280. {
+                assert_eq!(first.top(), second.top());
+                assert!(second.left() >= first.right());
+            } else if width == 375. || width == 640. {
+                assert!(second.top() >= first.bottom());
+            }
+            assert!(canvas.contains_rect(second));
+
+            chat.current.input = "Draft".into();
+            let draft = frame(&mut chat, &mut api);
+            assert_eq!(bounds(&draft, "Send"), send);
+            start(&mut chat, &mut api);
+            let running = frame(&mut chat, &mut api);
+            let stop = bounds(&running, "Cancel");
+            assert!(canvas.contains_rect(stop) && canvas.bottom() - stop.bottom() < 48.);
+            assert!(
+                !running
+                    .platform_output
+                    .accesskit_update
+                    .unwrap()
+                    .nodes
+                    .iter()
+                    .any(|(_, n)| { n.label() == Some("Is the gateway running?") })
+            );
+        }
+    }
+
+    #[test]
+    fn model_popup_fits_on_both_sides_of_the_composer() {
+        for (top, height, below) in [(0., 420., true), (80., 420., false), (80., 900., false)] {
+            let (mut chat, mut api) = fixture();
+            api.context().enable_accesskit();
+            let canvas = egui::Rect::from_min_size(egui::pos2(0., top), Vec2::new(1024., height));
+            // Popups use the full window, including the area above the chat pane.
+            let screen = egui::Rect::from_min_max(egui::Pos2::ZERO, canvas.max);
+            let frame =
+                |chat: &mut Chatbox, api: &mut Api, events| chat_at(chat, api, canvas, events);
+            let model =
+                |out: &egui::FullOutput| control_rect(out, |n| n.label() == Some("Public model"));
+            let start = frame(&mut chat, &mut api, vec![]);
+            let trigger = model(&start);
+            frame(&mut chat, &mut api, click_at(trigger.center()));
+            let opened = frame(&mut chat, &mut api, vec![]);
+            let option = control_rect(&opened, |n| n.label() == Some("Exact-Model[1m]"));
+            assert!(
+                screen.contains_rect(option),
+                "{option:?} outside {screen:?}, trigger {trigger:?}"
+            );
+            assert!(
+                if below {
+                    option.top() >= trigger.bottom()
+                } else {
+                    option.bottom() <= trigger.top()
+                },
+                "{option:?} vs {trigger:?} when height is {height}"
+            );
+            frame(&mut chat, &mut api, click_at(option.center()));
+            assert!(!egui::Popup::is_any_open(api.context()));
+            assert!(chat.current.pending.is_none());
+        }
+    }
+
+    #[test]
     fn starter_adds_to_the_draft_and_focuses_without_submitting() {
         for (language, question) in [
             ("en", "Is the gateway running?"),
@@ -2958,6 +3090,44 @@ mod tests {
                     && chat.current.can_send()
             );
         }
+    }
+
+    #[test]
+    fn keyboard_suggestion_fills_short_canvas_without_starting_a_turn() {
+        use egui::accesskit::{Action, ActionRequest, TreeId};
+
+        let (mut chat, mut api) = fixture();
+        api.context().enable_accesskit();
+        let canvas = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(320., 210.));
+        let frame = chat_at(&mut chat, &mut api, canvas, vec![]);
+        let question = "Is the gateway running?";
+        let target_node = frame
+            .platform_output
+            .accesskit_update
+            .unwrap()
+            .nodes
+            .into_iter()
+            .find(|(_, node)| node.label() == Some(question))
+            .unwrap()
+            .0;
+        chat_at(
+            &mut chat,
+            &mut api,
+            canvas,
+            vec![egui::Event::AccessKitActionRequest(ActionRequest {
+                target_node,
+                action: Action::Focus,
+                target_tree: TreeId::ROOT,
+                data: None,
+            })],
+        );
+        chat_at(&mut chat, &mut api, canvas, vec![key(false, false)]);
+        assert_eq!(chat.current.input, question);
+        assert!(chat.current.pending.is_none() && chat.current.messages.is_empty());
+        assert!(
+            api.context()
+                .memory(|m| m.has_focus(chat.current.input_id.unwrap()))
+        );
     }
 
     #[test]

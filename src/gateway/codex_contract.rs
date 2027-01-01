@@ -537,7 +537,7 @@ pub(super) fn declared_tool_names(body: &Value) -> HashSet<String> {
         .collect()
 }
 
-/// Match a standalone work commitment, including a second sentence listing steps.
+/// Match a standalone work commitment or an observation ending in ongoing work.
 /// An introductory promise followed by the actual answer must still end the turn.
 pub(super) fn message_promises_tool_work(item: &Value) -> bool {
     use regex::Regex;
@@ -545,9 +545,10 @@ pub(super) fn message_promises_tool_work(item: &Value) -> bool {
 
     static CHINESE: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
-            r"^(?:好的?[，,] *)?(?:我(?:会|将|先|来)|接下来(?:我会|我将|先))",
+            r"(?:^(?:好的?[，,] *)?(?:我(?:会|将|先|来)|接下来(?:我会|我将|先))",
             r"(?:先|再|继续|现在|把[^，。！？\n]+)?",
-            r"(?:检查|查看|读取|搜索|运行|执行|测试|验证|核对|调查|修复|修改|更新|构建|复现|打开|确认|同步|收尾)",
+            r"|(?:^|[。！？\n])\s*我正在(?:用[^，。！？：；\n]+)?)",
+            r"(?:检查|查看|读取|搜索|运行|执行|测试|验证|核对|调查|修复|修改|更新|构建|复现|打开|确认|同步|收尾|区分|排查|对比)",
             r"(?:[^了过。！？\n][^。！？\n]*)?(?:。(?:先|再|然后|接下来|最后)[^。！？\n]+)*。?$",
         ))
         .unwrap()
@@ -3906,6 +3907,8 @@ mod tests {
             "我会把这次修复收尾。先确认测试环境，再检查日志并同步到本地。",
             "我将查看真实的运行情况。",
             "我来读取这个文件。",
+            "复现时发现窗口已铺满屏幕。我正在用隔离实例区分两种可能：没有触发，还是触发后没有执行还原；这决定修复位置。",
+            "已定位到异常。\n我正在核对路由记录。",
             "I'll check the logs and run the test.",
             "I will inspect the running process.",
             "I'm going to fix the routing and verify the result.",
@@ -3919,6 +3922,10 @@ mod tests {
             "我先检查了日志，错误来自上游。",
             "我会先检查日志。结果是配置缺失。",
             "我将说明如何运行测试。",
+            "已经复现。我正在用隔离实例验证。结果是事件未触发。",
+            "示例文案是“我正在检查日志。”",
+            "我正在使用修复后的版本。",
+            "我正在等待你的确认。",
             "I'll check the logs. The service is healthy.",
             "I will run the tests.\nAll checks passed.",
             "I'll checkmate next move.",

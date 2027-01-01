@@ -377,6 +377,20 @@ async fn codex_deepseek_progress_without_a_call_keeps_the_turn_open() {
             "id":"resp_1","status":"completed","output":[reasoning,message],"usage":{"input_tokens":200,"output_tokens":40,"total_tokens":240}
         }}),
     ]);
+    assert_deepseek_progress("openai/responses", body).await;
+}
+
+#[tokio::test]
+async fn codex_deepseek_progress_from_chat_keeps_the_turn_open() {
+    let body = sse([
+        json!({"id":"chat-1","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"Checking."}}]}),
+        json!({"id":"chat-1","choices":[{"index":0,"delta":{"content":"复现时发现窗口已铺满屏幕。我正在用隔离实例区分两种可能：事件未触发，还是还原失败。","refusal":""}}]}),
+        json!({"id":"chat-1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":200,"completion_tokens":40,"total_tokens":240}}),
+    ]) + "data: [DONE]\n\n";
+    assert_deepseek_progress("openai/chat", body).await;
+}
+
+async fn assert_deepseek_progress(surface: &str, body: String) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let upstream = Router::new().fallback(move || {
@@ -385,7 +399,11 @@ async fn codex_deepseek_progress_without_a_call_keeps_the_turn_open() {
     });
     let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
     let model = "deepseek-v4.1-flash";
-    let server = Server::start(&model_config(address).replace("Probe", model));
+    let server = Server::start(
+        &model_config(address)
+            .replace("Probe", model)
+            .replace("openai/responses", surface),
+    );
     let raw = server
         .http
         .post(format!("{}/v1/responses", server.base))
@@ -417,7 +435,7 @@ async fn codex_deepseek_progress_without_a_call_keeps_the_turn_open() {
     let done = frames
         .iter()
         .find(|frame| {
-            frame["type"] == "response.output_item.done" && frame["item"]["id"] == "msg_1"
+            frame["type"] == "response.output_item.done" && frame["item"]["id"] == output[1]["id"]
         })
         .unwrap();
     assert_eq!(done["item"], output[1]);

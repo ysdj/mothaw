@@ -1168,9 +1168,10 @@ impl Providers {
                                 let mut credentials = std::collections::HashMap::new();
                                 for row in visible {
                                     let key = &route_row_keys[row];
-                                    let selected = self.route_rows.selected.contains(key);
+                                    let selection = self.route_rows.row_selection(key);
+                                    let selected = selection.is_selected();
                                     let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), TABLE_ROW_HEIGHT), egui::Sense::click());
-                                    kit::row_background(ui, &response, selected, matches!(data.rows[row], RouteRow::Group(_)));
+                                    kit::row_background(ui, &response, selection, matches!(data.rows[row], RouteRow::Group(_)));
                                     match data.rows[row] {
                                         RouteRow::Group(group) => {
                                             let name = &groups[group].0;

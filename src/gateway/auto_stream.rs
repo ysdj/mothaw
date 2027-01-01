@@ -248,6 +248,7 @@ pub(super) async fn read(
                 }
             })?
             .ok_or_else(|| bad(invalid()))?;
+        attempt.observe_upstream_bytes(&chunk);
         pending.extend_from_slice(&chunk);
         let mut start = 0;
         while let Some((size, separator)) = sse_separator(&pending[start..]) {

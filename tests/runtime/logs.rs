@@ -553,6 +553,72 @@ async fn streaming_request_logs_progress_ttft_and_terminal_usage() {
 }
 
 #[tokio::test]
+async fn chat_bridge_logs_the_raw_upstream_generation_window() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let chunks = vec![
+        (0, Bytes::from_static(b"data: {\"id\":\"chat-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"hidden\"},\"finish_reason\":null}]}\n\n")),
+        (60, Bytes::from_static(b"data: {\"id\":\"chat-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"},\"finish_reason\":null}]}\n\n")),
+        (60, Bytes::from_static(b"data: {\"id\":\"chat-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\" more\"},\"finish_reason\":null}]}\n\n")),
+        (10, Bytes::from_static(b"data: {\"id\":\"chat-1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")),
+        (0, Bytes::from_static(b"data: {\"id\":\"chat-1\",\"object\":\"chat.completion.chunk\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":24,\"total_tokens\":34}}\n\n")),
+        (0, Bytes::from_static(b"data: [DONE]\n\n")),
+    ];
+    let upstream = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let stream =
+                futures_util::stream::iter(chunks.clone()).then(|(delay, chunk)| async move {
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+                    Ok::<Bytes, axum::Error>(chunk)
+                });
+            async move {
+                Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from_stream(stream))
+                    .unwrap()
+            }
+        }),
+    );
+    let task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let raw = format!(
+        "general_settings: {{master_key: client}}\nmodel_list:\n - model_name: Bridge\n   litellm_params: {{model: openai/actual, api_key: k, api_base: http://{addr}}}\n   model_info: {{id: a1111111, provider: provider-a, upstream_url_surface: openai/chat, upstream_protocol_mode: fixed}}\n"
+    );
+    let server = Server::start(&raw);
+    let response = server
+        .http
+        .post(format!("{}/v1/responses", server.base))
+        .bearer_auth("client")
+        .json(&json!({
+            "model": "Bridge",
+            "stream": true,
+            "input": [{"role":"user","content":"hello"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let _ = response.text().await.unwrap();
+
+    let records = request_records(&server);
+    let terminal = records.last().expect("terminal request row");
+    assert_eq!(terminal["status"], "success", "{terminal}");
+    assert_eq!(terminal["client_surface"], "responses");
+    assert_eq!(terminal["upstream_surface"], "chat");
+    assert_eq!(terminal["usage"]["output_tokens"], 24);
+    let start = terminal["token_generation_start_ms"].as_u64().unwrap();
+    let end = terminal["token_generation_end_ms"].as_u64().unwrap();
+    assert!(start < end, "{terminal}");
+    // Hidden reasoning begins upstream generation well before the Responses
+    // client can see the bridge's first visible text.
+    assert!(
+        terminal["time_to_first_token_ms"].as_u64().unwrap() > start,
+        "{terminal}"
+    );
+    task.abort();
+}
+
+#[tokio::test]
 async fn client_dropped_stream_is_closed_as_aborted() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

@@ -1093,6 +1093,7 @@ async fn preflight_system_prompt_stream(
     trace_context: &Value,
     app: &Shared,
     permit: &std::sync::Arc<std::sync::Mutex<Option<crate::concurrency::Permit>>>,
+    request_log: Option<&super::request_log::Attempt>,
 ) -> SystemPromptPreflight {
     use super::system_prompt_guard::{MarkerStatus, marker_status};
 
@@ -1121,7 +1122,12 @@ async fn preflight_system_prompt_stream(
             break;
         }
         match up.chunk().await {
-            Ok(Some(bytes)) => raw.extend_from_slice(&bytes),
+            Ok(Some(bytes)) => {
+                if let Some(attempt) = request_log {
+                    attempt.observe_upstream_bytes(&bytes);
+                }
+                raw.extend_from_slice(&bytes);
+            }
             Ok(None) | Err(_) => {
                 eof = true;
                 break;
@@ -1241,7 +1247,12 @@ async fn preflight_system_prompt_stream(
                 break;
             }
             match up.chunk().await {
-                Ok(Some(bytes)) => raw.extend_from_slice(&bytes),
+                Ok(Some(bytes)) => {
+                    if let Some(attempt) = request_log {
+                        attempt.observe_upstream_bytes(&bytes);
+                    }
+                    raw.extend_from_slice(&bytes);
+                }
                 Ok(None) | Err(_) => break,
             }
         }
@@ -1253,6 +1264,7 @@ async fn preflight_system_prompt_stream(
 
 pub(super) struct Delivery {
     pub app: Shared,
+    pub request_log: Option<std::sync::Arc<super::request_log::Attempt>>,
     pub announced_response: Option<std::sync::Arc<std::sync::Mutex<AnnouncedResponse>>>,
     pub model: String,
     pub compact: bool,
@@ -1301,6 +1313,7 @@ impl Delivery {
     pub fn body(self, mut up: reqwest::Response, mut pending: Vec<u8>) -> Body {
         let Self {
             app,
+            request_log,
             announced_response,
             model,
             compact,
@@ -1348,6 +1361,7 @@ impl Delivery {
         if native_gemini {
             let held = std::sync::Arc::new(std::sync::Mutex::new(Some(permit)));
             let stream_hold = held.clone();
+            let timing = request_log.clone();
             let chunks = up.bytes_stream();
             let mut body = Body::from_stream(async_stream::stream! {
                 let _stream_hold = stream_hold;
@@ -1356,6 +1370,11 @@ impl Delivery {
                 }
                 futures_util::pin_mut!(chunks);
                 while let Some(chunk) = chunks.next().await {
+                    if let Ok(bytes) = &chunk {
+                        if let Some(attempt) = timing.as_deref() {
+                            attempt.observe_upstream_bytes(bytes);
+                        }
+                    }
                     yield chunk.map_err(axum::Error::new);
                 }
             });
@@ -1428,6 +1447,7 @@ impl Delivery {
                     &trace_context,
                     &app,
                     &held_inner,
+                    request_log.as_deref(),
                 )
                 .await
                 {
@@ -1437,7 +1457,12 @@ impl Delivery {
                             let mut body = response.into_body().into_data_stream();
                             while let Some(chunk) = body.next().await {
                                 match chunk {
-                                    Ok(bytes) => yield Ok::<Bytes, io::Error>(bytes),
+                                    Ok(bytes) => {
+                                        if let Some(attempt) = request_log.as_deref() {
+                                            attempt.observe_upstream_bytes(&bytes);
+                                        }
+                                        yield Ok::<Bytes, io::Error>(bytes)
+                                    }
                                     Err(error) => {
                                         yield Err(io::Error::other(error));
                                         return;
@@ -2573,6 +2598,9 @@ impl Delivery {
                 }
                 let (code,message)=match outcome {
                     Ok(Ok(Some(bytes))) => {
+                        if let Some(attempt) = request_log.as_deref() {
+                            attempt.observe_upstream_bytes(&bytes);
+                        }
                         pending.extend_from_slice(&bytes);
                         transport_chunk_id += 1;
                         continue;

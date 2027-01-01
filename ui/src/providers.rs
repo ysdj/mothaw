@@ -1093,10 +1093,10 @@ impl Providers {
                         for i in visible {
                             let row = &providers[i];
                             let id = &ids[i];
-                            let selected = self.provider_rows.selected.contains(id);
-                            let (rect,response) = kit::table_row(ui, TABLE_ROW_HEIGHT, selected, text(&row["display_name"]));
+                            let selection = self.provider_rows.row_selection(id);
+                            let (rect,response) = kit::table_row(ui, TABLE_ROW_HEIGHT, selection, text(&row["display_name"]));
                             let alert = row["models"].as_array().is_some_and(|models| models.iter().any(|model| table::needs_attention(model, en)));
-                            let ink = table::ink(ui, selected, row["enabled"] == false, alert);
+                            let ink = table::ink(ui, selection.is_selected(), row["enabled"] == false, alert);
                             table::cell(ui, &response, rect.left()+8., rect.right(), text(&row["display_name"]), ink);
                             if self.provider_rows.row(ui, &response, id, "provider-table") {
                                 let next = self.provider_rows.click(&ids, id, table::click_modifiers(ui));
@@ -1287,11 +1287,11 @@ impl Providers {
                                     let id = text(&model["id"]);
                                     let upstream = text(&model["upstream_model"]);
                                     let public = text(&model["model_name"]);
-                                    let checked = self.model_rows.selected.contains(id);
+                                    let selection = self.model_rows.row_selection(id);
                                     let rate = model_rate(model, &slots, &provided_rows, integration).map(rate_text).unwrap_or_default();
-                                    let (_, response) = kit::table_row(ui, row_height, checked, format!("{upstream}, {public}, {rate}"));
+                                    let (_, response) = kit::table_row(ui, row_height, selection, format!("{upstream}, {public}, {rate}"));
                                     let secondary = provider["enabled"] == false || !table::model_enabled(model);
-                                    let row_ink = table::ink(ui, checked, secondary, table::needs_attention(model, en));
+                                    let row_ink = table::ink(ui, selection.is_selected(), secondary, table::needs_attention(model, en));
                                     columns.cells(ui, &response, upstream, public, &rate, row_ink);
                                     if self.model_rows.row(ui, &response, id, "model-table") {
                                         let next = self.model_rows.click(visible_model_ids, id, table::click_modifiers(ui));
@@ -2106,7 +2106,7 @@ impl Providers {
                             .show_rows(ui, TABLE_ROW_HEIGHT, relay_cells.len(), |ui, visible| {
                                 for cell in &relay_cells[visible] {
                                     let selected = cell.id == self.selected_account;
-                                    let (rect, response) = kit::table_row(ui, TABLE_ROW_HEIGHT, selected, format!("{}, {}, {}", cell.name, cell.status, cell.balance));
+                                    let (rect, response) = kit::table_row(ui, TABLE_ROW_HEIGHT, kit::RowSelection::single(selected), format!("{}, {}, {}", cell.name, cell.status, cell.balance));
                                     let ink = table::ink(ui, selected, false, cell.alert);
                                     let first = rect.left() + account_width;
                                     let second = first + status_width;
@@ -2541,7 +2541,7 @@ impl Providers {
                             let (rect, response) = kit::table_row(
                                 ui,
                                 TABLE_ROW_HEIGHT,
-                                selected,
+                                kit::RowSelection::single(selected),
                                 format!("{}, {}", cell.name, cell.status),
                             );
                             let response = response.on_hover_text(&cell.name);
@@ -3323,6 +3323,73 @@ mod empty_provider_tests {
 #[cfg(test)]
 mod control_layout_tests {
     use super::*;
+
+    #[test]
+    fn picker_hover_keeps_all_option_positions_and_bounds() {
+        use egui::{Event, Pos2, Rect};
+        let ctx = egui::Context::default();
+        crate::install_style(&ctx);
+        let frame = |events| {
+            let mut rows = Vec::new();
+            let mut trigger = Rect::NOTHING;
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    rows.clear();
+                    trigger = ui
+                        .scope(|ui| {
+                            native_picker(ui, "picker", "Current", 160., |ui| {
+                                for label in ["Default", "备用线路", "Last"] {
+                                    let row = ui.selectable_label(label == "Default", label);
+                                    rows.push((row.rect, row.hovered()));
+                                }
+                            });
+                        })
+                        .response
+                        .rect;
+                },
+            );
+            let text = output
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>();
+            (trigger, rows, text)
+        };
+        let pos = frame(vec![]).0.center();
+        let mut click = vec![Event::PointerMoved(pos)];
+        click.extend([true, false].map(|pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        }));
+        frame(click);
+        frame(vec![]);
+        let (_, rows, text) = frame(vec![]);
+        assert_eq!(rows.len(), 3);
+        assert_eq!(text.len(), 4);
+        let bounds = rows.iter().map(|r| r.0).collect::<Vec<_>>();
+        for pos in [
+            bounds[1].center(),
+            bounds[2].center(),
+            bounds[0].center(),
+            Pos2::ZERO,
+        ] {
+            let (_, hovered, painted) = frame(vec![Event::PointerMoved(pos)]);
+            assert_eq!(painted, text);
+            for ((rect, over), expected) in hovered.iter().zip(&bounds) {
+                assert_eq!(rect, expected);
+                assert_eq!(*over, expected.contains(pos));
+            }
+        }
+    }
 
     #[test]
     fn long_picker_values_stay_in_their_column_and_match_input_height() {
@@ -4534,6 +4601,7 @@ fn native_picker_sized<R>(
             crate::style_picker(ui);
             ui.spacing_mut().combo_width = width;
             egui::ComboBox::from_id_salt(id_salt)
+                .popup_style(kit::selection_list_style.into())
                 .selected_text(selected)
                 .width(width)
                 .truncate()

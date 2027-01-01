@@ -230,9 +230,12 @@ impl Activity {
                 "event" | "request_id" | "model_group" | "public_model" | "deployment_id"
                 | "status" | "call_type" | "client_surface" | "upstream_surface" | "ts"
                 | "attempt_outcome" => value.is_string(),
-                "duration_ms" | "status_code" | "dispatch_ms" | "time_to_first_token_ms" => {
-                    value.is_number()
-                }
+                "duration_ms"
+                | "status_code"
+                | "dispatch_ms"
+                | "time_to_first_token_ms"
+                | "token_generation_start_ms"
+                | "token_generation_end_ms" => value.is_number(),
                 "stream" => value.is_boolean(),
                 // Keep usage accounting from request_log::usage_summary, but
                 // never an unrecognized or upstream-provided usage object.

@@ -1638,7 +1638,7 @@ impl GroupSheet {
                                 .reveal_virtual(ui, &order, visible.start, ROW_HEIGHT);
                             for index in visible {
                                 let row = &self.rows[index];
-                                let selected = self.selection.selected.contains(&row.id);
+                                let selection = self.selection.row_selection(&row.id);
                                 let group_name = self.group_label(row, english);
                                 let rate_label = self.rate(row, false);
                                 let state = match (row.deleted, row.enabled, english) {
@@ -1651,13 +1651,13 @@ impl GroupSheet {
                                 let label =
                                     format!("{}  {group_name}  {rate_label}  {state}", row.name);
                                 let (rect, response) =
-                                    kit::table_row(ui, ROW_HEIGHT, selected, &label);
+                                    kit::table_row(ui, ROW_HEIGHT, selection, &label);
                                 let ink = if row.deleted {
                                     ui.tokens().destructive
                                 } else if !row.enabled {
                                     ui.tokens().muted_foreground
                                 } else {
-                                    ui.tokens().menu_ink(selected)
+                                    ui.tokens().menu_ink(selection.is_selected())
                                 };
                                 let mut x = rect.left();
                                 let mut elided = false;
