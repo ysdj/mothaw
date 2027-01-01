@@ -324,6 +324,53 @@ fn route_log(server: &Server) -> String {
     fs::read_to_string(server.dir.path().join("server.log")).unwrap()
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn assistant_host_job_controls_and_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("host.json");
+    fs::write(&file, json!({"tasks":[{"id":"demo","title":"Demo","executable":"/usr/bin/true","interval_minutes":60}]}).to_string()).unwrap();
+    let server = Server::start_with_env(
+        "model_list: []\n",
+        &[(
+            "YOUNG_ROUTER_HOST_TASKS_FILE".into(),
+            file.display().to_string(),
+        )],
+    );
+    let cookie = server.login_cookie().await;
+    let call = |body| chat(&server, &cookie, "tasks", body);
+    let wait = || async {
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                let (status, result) = call(json!({"action":"list"})).await;
+                assert_eq!(status, 200);
+                let row = &result["tasks"][0];
+                assert_eq!(row["id"], "host:demo");
+                assert!(row.get("executable").is_none());
+                if row["queued"] == false && row["running"] == false {
+                    assert_eq!(row["last_outcome"], "success");
+                    return row.clone();
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let row = wait().await;
+    assert_eq!(row["next_run_at"].as_u64().unwrap() % 3600, 0);
+    let pause = json!({"action":"set_enabled","id":"host:demo","revision":1,"enabled":false});
+    assert_eq!(call(pause.clone()).await.0, 200);
+    assert_eq!(call(pause).await.0, 409);
+    let (status, queued) = call(json!({"action":"run_now","id":"host:demo","revision":2})).await;
+    assert_eq!(status, 200);
+    assert_eq!(queued["tasks"][0]["queued"], true);
+    assert_eq!(wait().await["enabled"], false);
+    let (_, resumed) =
+        call(json!({"action":"set_enabled","id":"host:demo","revision":2,"enabled":true})).await;
+    assert_eq!(resumed["tasks"][0]["enabled"], true);
+}
+
 #[tokio::test]
 async fn task_draft_is_owned_by_its_chat_and_only_explicit_save_schedules_it() {
     let mut upstream = Upstream::start(First::DraftTask).await;

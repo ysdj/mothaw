@@ -1084,7 +1084,7 @@ async fn main() -> Result<()> {
         background.spawn(relay::remote::maintenance::scheduler(app.clone()));
         background.spawn(image_context::cleanup_scheduler(app.clone()));
         background.spawn(account_credits::scheduler(app.clone()));
-        background.spawn(admin::chat::tasks::scheduler(app.clone()));
+        background.spawn(admin::chat::tasks::scheduler(app.clone(), args.address));
     }
     let service_supervisor = manages_service.then(|| {
         tokio::spawn(service::supervisor(

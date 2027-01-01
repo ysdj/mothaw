@@ -1,4 +1,6 @@
-//! Local recurring agent prompts. Only explicit user actions save tasks.
+//! Local recurring Assistant tasks. Only explicit user actions save prompts or control host jobs.
+
+mod host;
 
 use crate::{Shared, runtime_store};
 use serde::{Deserialize, Serialize};
@@ -18,6 +20,7 @@ pub(super) fn error(message: &'static str) -> super::ChatError {
     use axum::http::StatusCode;
     let (status, code) = match message {
         STORAGE => (StatusCode::SERVICE_UNAVAILABLE, "task_storage_unavailable"),
+        host::STANDBY => (StatusCode::SERVICE_UNAVAILABLE, "host_tasks_standby"),
         CONFLICT => (StatusCode::CONFLICT, "task_revision_conflict"),
         _ => (StatusCode::BAD_REQUEST, "invalid_task"),
     };
@@ -130,6 +133,9 @@ fn update(
 fn index(tasks: &[Task], params: &Value) -> TaskResult<usize> {
     let id = super::text(&params["id"], 64).ok_or(INVALID)?;
     let revision = params["revision"].as_u64().ok_or(INVALID)?;
+    if id.starts_with(host::PREFIX) {
+        return Err(CONFLICT);
+    }
     tasks
         .iter()
         .position(|t| t.id == id && t.revision == revision)
@@ -245,11 +251,32 @@ pub(super) async fn handle(app: &Shared, params: &Value) -> TaskResult<Value> {
         let draft = parse_draft(&params["draft"])?;
         return Ok(json!({"ok":true,"result":run(app,&draft).await?}));
     }
-    let path = app.runtime.join(DOCUMENT);
+    let runtime = app.runtime.clone();
     let params = params.clone();
-    tokio::task::spawn_blocking(move || request(&path, &params, now()))
-        .await
-        .map_err(|_| STORAGE)?
+    tokio::task::spawn_blocking(move || {
+        let at = now();
+        let path = runtime.join(DOCUMENT);
+        let hosts = host::runtime();
+        let (mut result, host_rows) = match params["action"].as_str() {
+            Some("set_enabled" | "run_now") => {
+                let prompts = read(&path)?;
+                (
+                    json!({"ok":true,"tasks":prompts}),
+                    hosts.request(&runtime, &params, at)?,
+                )
+            }
+            _ => {
+                let host_rows = hosts.list(&runtime, at)?;
+                (request(&path, &params, at)?, host_rows)
+            }
+        };
+        if let Some(tasks) = result["tasks"].as_array_mut() {
+            tasks.extend(host_rows);
+        }
+        Ok(result)
+    })
+    .await
+    .map_err(|_| STORAGE)?
 }
 fn publish(path: &Path, now: u64, due: Vec<Task>) -> TaskResult<()> {
     update(path, |tasks| {
@@ -274,7 +301,15 @@ fn publish(path: &Path, now: u64, due: Vec<Task>) -> TaskResult<()> {
     Ok(())
 }
 
-pub(crate) async fn scheduler(app: Shared) {
+pub(crate) async fn scheduler(app: Shared, gateway_ip: std::net::IpAddr) {
+    // Independent lanes: a slow prompt or host process must not hold up the other.
+    tokio::join!(
+        prompt_scheduler(app.clone()),
+        host::scheduler(app, gateway_ip)
+    );
+}
+
+async fn prompt_scheduler(app: Shared) {
     let weak = Arc::downgrade(&app);
     drop(app);
     let mut failed = false;

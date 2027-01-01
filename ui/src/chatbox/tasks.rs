@@ -1,10 +1,19 @@
 //! Local scheduled checks. The assistant contributes only a draft, never a task ID or action.
 use super::{Api, REQUEST_TIMEOUT, Request, SemiboldText, egui, kit, lucide, successful, text};
 use serde_json::{Value, json};
+use shadcn_egui::components::badge::{Badge, BadgeVariant};
 use std::time::Duration;
 use web_time::Instant;
 
 const REFRESH: Duration = Duration::from_secs(15);
+
+fn cadence(n: u64, en: bool) -> String {
+    if en {
+        format!("Every {n} min")
+    } else {
+        format!("每 {n} 分钟")
+    }
+}
 
 #[derive(Clone, PartialEq)]
 pub(super) struct Draft {
@@ -45,15 +54,6 @@ impl Draft {
         self.title.len() + self.prompt.len()
     }
 
-    fn cadence(&self, en: bool) -> String {
-        let n = self.interval;
-        if en {
-            format!("Every {n} min")
-        } else {
-            format!("每 {n} 分钟")
-        }
-    }
-
     pub(super) fn show(&self, ui: &mut egui::Ui, en: bool) -> bool {
         ui.add_space(6.);
         kit::divider(ui);
@@ -63,7 +63,7 @@ impl Draft {
             &format!(
                 "{}  {}",
                 text(en, "Task draft", "任务草稿"),
-                self.cadence(en)
+                cadence(self.interval, en)
             ),
         );
         kit::Button::secondary(text(en, "Review prompt", "查看并编辑提示词"))
@@ -86,9 +86,19 @@ impl Key {
     }
 }
 
+enum TaskKind {
+    Prompt(Draft),
+    Host {
+        title: String,
+        interval: u64,
+        running: bool,
+        queued: bool,
+    },
+}
+
 struct Task {
     key: Key,
-    draft: Draft,
+    kind: TaskKind,
     enabled: bool,
     next: Option<i64>,
     last: Option<i64>,
@@ -102,12 +112,110 @@ impl Task {
                 id: row["id"].as_str()?.into(),
                 revision: row["revision"].as_u64()?,
             },
-            draft: Draft::parse(row)?,
+            kind: if row["kind"] == "host" {
+                TaskKind::Host {
+                    title: row["title"].as_str()?.into(),
+                    interval: row["interval_minutes"].as_u64()?,
+                    running: row["running"] == true,
+                    queued: row["queued"] == true,
+                }
+            } else {
+                TaskKind::Prompt(Draft::parse(row)?)
+            },
             enabled: row["enabled"].as_bool()?,
             next: row["next_run_at"].as_i64(),
             last: row["last_run_at"].as_i64(),
             result: row["last_result"].as_str().map(str::to_owned),
         })
+    }
+
+    fn summary(&self, ui: &mut egui::Ui, en: bool) {
+        let interval = match &self.kind {
+            TaskKind::Prompt(draft) => {
+                ui.add(egui::Label::new(egui::RichText::new(&draft.title).semibold()).wrap());
+                draft.interval
+            }
+            TaskKind::Host {
+                title, interval, ..
+            } => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        Badge::new(text(en, "Managed job", "托管任务"))
+                            .variant(BadgeVariant::Secondary),
+                    );
+                    ui.add(egui::Label::new(egui::RichText::new(title).semibold()).wrap());
+                });
+                *interval
+            }
+        };
+        let status = if self.enabled {
+            text(en, "Enabled", "已启用")
+        } else {
+            text(en, "Paused", "已暂停")
+        };
+        kit::hint(ui, &format!("{status}  {}", cadence(interval, en)));
+        if let Some(next) = self.next {
+            kit::hint(
+                ui,
+                &format!("{}  {}", text(en, "Next run", "下次运行"), timestamp(next)),
+            );
+        }
+        if let Some(last) = self.last {
+            kit::hint(
+                ui,
+                &format!("{}  {}", text(en, "Last run", "上次运行"), timestamp(last)),
+            );
+        }
+        if let Some(result) = &self.result
+            && (self.last.is_some() || matches!(self.kind, TaskKind::Host { .. }))
+        {
+            ui.add(egui::Label::new(result).wrap().selectable(true));
+        }
+    }
+
+    fn host_controls(
+        &self,
+        ui: &mut egui::Ui,
+        en: bool,
+        available: bool,
+        running: bool,
+        queued: bool,
+    ) -> Option<(Operation, Value)> {
+        let mut body = ui
+            .horizontal_wrapped(|ui| {
+                let (label, icon) = if self.enabled {
+                    (text(en, "Pause", "暂停"), &lucide::PAUSE)
+                } else {
+                    (text(en, "Resume", "恢复"), &lucide::PLAY)
+                };
+                let toggle = kit::Button::secondary(label)
+                    .icon(icon)
+                    .enabled(available)
+                    .show(ui)
+                    .clicked();
+                let run = if running {
+                    text(en, "Running", "运行中")
+                } else if queued {
+                    text(en, "Queued", "已排队")
+                } else {
+                    text(en, "Run now", "立即运行")
+                };
+                let run = kit::Button::secondary(run)
+                    .icon(&lucide::PLAY)
+                    .enabled(available && !running && !queued)
+                    .show(ui)
+                    .clicked();
+                if toggle {
+                    Some(json!({"action":"set_enabled","enabled":!self.enabled}))
+                } else if run {
+                    Some(json!({"action":"run_now"}))
+                } else {
+                    None
+                }
+            })
+            .inner?;
+        self.key.attach(&mut body);
+        Some((Operation::HostAction, body))
     }
 }
 
@@ -153,29 +261,32 @@ impl Editor {
         self.from_chat || self.draft != self.original || self.revision != Revision::Current
     }
 
-    fn latest<'a>(&self, rows: &'a [Task]) -> Option<&'a Task> {
+    fn latest<'a>(&self, rows: &'a [Task]) -> Option<(&'a Task, &'a Draft)> {
         let id = &self.key.as_ref()?.id;
-        rows.iter().find(|task| &task.key.id == id)
+        rows.iter().find_map(|task| match &task.kind {
+            TaskKind::Prompt(draft) if &task.key.id == id => Some((task, draft)),
+            _ => None,
+        })
     }
 
     fn review_revision(&mut self, ui: &mut egui::Ui, en: bool, rows: &[Task]) {
         if self.revision != Revision::Review {
             return;
         }
-        let Some(latest) = self.latest(rows) else {
+        let Some((latest, draft)) = self.latest(rows) else {
             return;
         };
         kit::divider(ui);
         ui.label(egui::RichText::new(text(en, "Current saved task", "当前保存的任务")).semibold());
-        ui.add(egui::Label::new(&latest.draft.title).wrap());
+        ui.add(egui::Label::new(&draft.title).wrap());
         let status = if latest.enabled {
             text(en, "Enabled", "已启用")
         } else {
             text(en, "Paused", "已暂停")
         };
-        kit::hint(ui, &format!("{status}  {}", latest.draft.cadence(en)));
+        kit::hint(ui, &format!("{status}  {}", cadence(draft.interval, en)));
         ui.add(
-            egui::Label::new(egui::RichText::new(&latest.draft.prompt).monospace())
+            egui::Label::new(egui::RichText::new(&draft.prompt).monospace())
                 .wrap()
                 .selectable(true),
         );
@@ -192,7 +303,7 @@ impl Editor {
             .clicked()
         {
             self.key = Some(latest.key.clone());
-            self.original = latest.draft.clone();
+            self.original = draft.clone();
             self.revision = Revision::Current;
             self.confirm_discard = false;
         }
@@ -285,6 +396,13 @@ enum Operation {
     Save,
     Pause,
     Delete,
+    HostAction,
+}
+
+impl Operation {
+    fn is_write(self) -> bool {
+        !matches!(self, Self::List | Self::Preview)
+    }
 }
 
 #[derive(Default)]
@@ -339,9 +457,7 @@ impl Tasks {
     }
 
     fn writing(&self) -> bool {
-        self.request.as_ref().is_some_and(|(_, op)| {
-            matches!(op, Operation::Save | Operation::Pause | Operation::Delete)
-        })
+        self.request.as_ref().is_some_and(|(_, op)| op.is_write())
     }
 
     fn send(&mut self, api: &mut Api, op: Operation, body: Value) {
@@ -406,7 +522,7 @@ impl Tasks {
                     .request_repaint_after(Duration::from_millis(100));
                 return;
             };
-            let conflict = matches!(op, Operation::Save | Operation::Pause | Operation::Delete)
+            let conflict = op.is_write()
                 && reply.as_ref().is_ok_and(|value| {
                     value["ok"] == false && value["error"]["code"] == "task_revision_conflict"
                 });
@@ -415,7 +531,7 @@ impl Tasks {
                 self.list_error = outcome.err();
                 self.refresh_at = Some(Instant::now() + REFRESH);
             } else {
-                if outcome.is_ok() && op != Operation::Preview {
+                if outcome.is_ok() && op.is_write() {
                     self.list_error = None;
                     self.refresh_at = Some(Instant::now() + REFRESH);
                 }
@@ -733,19 +849,34 @@ impl Tasks {
         for row in &self.rows {
             ui.push_id(&row.key.id, |ui| {
                 kit::divider(ui);
-                ui.add(egui::Label::new(egui::RichText::new(&row.draft.title).semibold()).wrap());
-                let status = if row.enabled { text(en,"Enabled","已启用") } else { text(en,"Paused","已暂停") };
-                kit::hint(ui, &format!("{status}  {}", row.draft.cadence(en)));
-                if let Some(next) = row.next { kit::hint(ui, &format!("{}  {}", text(en,"Next run","下次运行"), timestamp(next))); }
-                if let Some(last) = row.last {
-                    kit::hint(ui, &format!("{}  {}", text(en,"Last run","上次运行"), timestamp(last)));
-                    if let Some(result) = &row.result { ui.add(egui::Label::new(result).wrap().selectable(true)); }
-                }
+                row.summary(ui, en);
+                let draft = match &row.kind {
+                    TaskKind::Prompt(draft) => draft,
+                    TaskKind::Host {
+                        running, queued, ..
+                    } => {
+                        if let Some(host_action) =
+                            row.host_controls(ui, en, available, *running, *queued)
+                        {
+                            action = Some(host_action);
+                        }
+                        return;
+                    }
+                };
                 if self.confirming.as_ref() == Some(&row.key) {
-                    ui.label(text(en,"Delete this task?", "删除此任务？"));
+                    ui.label(text(en, "Delete this task?", "删除此任务？"));
                     ui.horizontal(|ui| {
-                        if kit::Button::secondary(text(en,"Cancel","取消")).show(ui).clicked() { self.confirming = None; }
-                        if kit::Button::destructive(text(en,"Delete task","删除任务")).enabled(available).show(ui).clicked() {
+                        if kit::Button::secondary(text(en, "Cancel", "取消"))
+                            .show(ui)
+                            .clicked()
+                        {
+                            self.confirming = None;
+                        }
+                        if kit::Button::destructive(text(en, "Delete task", "删除任务"))
+                            .enabled(available)
+                            .show(ui)
+                            .clicked()
+                        {
                             let mut body = json!({"action":"delete"});
                             row.key.attach(&mut body);
                             action = Some((Operation::Delete, body));
@@ -753,25 +884,56 @@ impl Tasks {
                     });
                 } else {
                     ui.horizontal(|ui| {
-                        if kit::tool_button(ui,&lucide::SQUARE_PEN,text(en,"Edit task","编辑任务"),available).clicked() {
-                            self.editor = Some(Editor::new(row.draft.clone(), Some(row.key.clone()), false));
+                        if kit::tool_button(
+                            ui,
+                            &lucide::SQUARE_PEN,
+                            text(en, "Edit task", "编辑任务"),
+                            available,
+                        )
+                        .clicked()
+                        {
+                            self.editor =
+                                Some(Editor::new(draft.clone(), Some(row.key.clone()), false));
                         }
                         if row.enabled {
-                            if kit::tool_button(ui,&lucide::PAUSE,text(en,"Pause task","暂停任务"),available).clicked() {
-                                let mut body = json!({"action":"save","draft":row.draft.body(),"enabled":false});
+                            if kit::tool_button(
+                                ui,
+                                &lucide::PAUSE,
+                                text(en, "Pause task", "暂停任务"),
+                                available,
+                            )
+                            .clicked()
+                            {
+                                let mut body =
+                                    json!({"action":"save","draft":draft.body(),"enabled":false});
                                 row.key.attach(&mut body);
                                 action = Some((Operation::Pause, body));
                             }
-                        } else if kit::tool_button(ui,&lucide::PLAY,text(en,"Review and enable","预览并启用"),available).clicked() {
-                            self.editor = Some(Editor::new(row.draft.clone(), Some(row.key.clone()), false));
+                        } else if kit::tool_button(
+                            ui,
+                            &lucide::PLAY,
+                            text(en, "Review and enable", "预览并启用"),
+                            available,
+                        )
+                        .clicked()
+                        {
+                            self.editor =
+                                Some(Editor::new(draft.clone(), Some(row.key.clone()), false));
                         }
-                        if kit::tool_button(ui,&lucide::TRASH_2,text(en,"Delete task","删除任务"),available).clicked() {
+                        if kit::tool_button(
+                            ui,
+                            &lucide::TRASH_2,
+                            text(en, "Delete task", "删除任务"),
+                            available,
+                        )
+                        .clicked()
+                        {
                             self.confirming = Some(row.key.clone());
                         }
                     });
                 }
-                ui.add_space(6.);
             });
+            ui.add_space(6.);
         }
         if self.editor.is_some() {
             self.confirming = None;
@@ -821,6 +983,109 @@ mod tests {
         api.context().enable_accesskit();
         chat.tasks.open_list(api);
         reply(chat, api, Ok(json!({"ok":true,"tasks":[row(1)]})));
+    }
+
+    fn mixed(revision: u64, enabled: bool) -> Value {
+        json!({"ok":true,"tasks":[row(1), {
+            "kind":"host","id":"host-a","revision":revision,"title":"Local backup",
+            "interval_minutes":30,"enabled":enabled,"next_run_at":enabled.then_some(3600),
+            "last_run_at":1800,"last_result":"Backup succeeded"
+        }]})
+    }
+
+    #[test]
+    fn mixed_tasks_show_managed_schedule_and_keep_prompt_controls() {
+        let (mut chat, mut api) = fixture();
+        api.context().enable_accesskit();
+        chat.tasks.open_list(&mut api);
+        reply(&mut chat, &mut api, Ok(mixed(7, true)));
+        assert_eq!(chat.tasks.rows.len(), 2);
+        let out = chat_frame(&mut chat, &mut api, vec![]);
+        let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+        for label in [
+            "Local check",
+            "Managed job",
+            "Local backup",
+            "Enabled  Every 30 min",
+            &format!("Next run  {}", timestamp(3600)),
+            &format!("Last run  {}", timestamp(1800)),
+            "Backup succeeded",
+        ] {
+            assert!(
+                nodes
+                    .iter()
+                    .any(|(_, n)| n.label() == Some(label) || n.value() == Some(label)),
+                "{label}"
+            );
+        }
+        for (label, count) in [
+            ("Edit task", 1),
+            ("Delete task", 1),
+            ("Run now", 1),
+            ("Run preview", 0),
+        ] {
+            assert_eq!(
+                nodes
+                    .iter()
+                    .filter(|(_, n)| n.role() == egui::accesskit::Role::Button
+                        && n.label() == Some(label))
+                    .count(),
+                count,
+                "{label}"
+            );
+        }
+        click_label(&mut chat, &mut api, "Edit task");
+        assert!(chat.tasks.editor.as_ref().unwrap().draft == draft());
+    }
+
+    #[test]
+    fn host_controls_send_only_revisioned_actions_and_accept_full_replies() {
+        let (mut chat, mut api) = fixture();
+        api.context().enable_accesskit();
+        chat.tasks.open_list(&mut api);
+        reply(&mut chat, &mut api, Ok(mixed(7, true)));
+        let mut queued = mixed(9, true);
+        queued["tasks"][1]["queued"] = json!(true);
+        for (label, body, response) in [
+            (
+                "Pause",
+                json!({"action":"set_enabled","id":"host-a","revision":7,"enabled":false}),
+                mixed(8, false),
+            ),
+            (
+                "Resume",
+                json!({"action":"set_enabled","id":"host-a","revision":8,"enabled":true}),
+                mixed(9, true),
+            ),
+            (
+                "Run now",
+                json!({"action":"run_now","id":"host-a","revision":9}),
+                queued,
+            ),
+        ] {
+            chat.tasks.refresh(&mut api);
+            assert!(chat.tasks.pending(Operation::List));
+            click_label(&mut chat, &mut api, label);
+            let id = chat.tasks.request_id().unwrap();
+            assert_eq!(
+                api.recorded_test_request(id),
+                Some(("/host/chat/tasks", &body))
+            );
+            assert!(chat.tasks.writing());
+            reply(&mut chat, &mut api, Ok(response));
+            assert!(chat.tasks.request_id().is_none() && chat.tasks.editor.is_none());
+            assert!(chat.tasks.error.is_none());
+        }
+        let out = chat_frame(&mut chat, &mut api, vec![]);
+        let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+        for (label, disabled) in [("Queued", true), ("Pause", false), ("Edit task", false)] {
+            assert!(
+                nodes
+                    .iter()
+                    .any(|(_, n)| n.label() == Some(label) && n.is_disabled() == disabled),
+                "{label}"
+            );
+        }
     }
 
     #[test]

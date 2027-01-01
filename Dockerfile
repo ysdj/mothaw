@@ -27,6 +27,7 @@ RUN rustup target add wasm32-unknown-unknown
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/tmp/wasm-bindgen-target CARGO_TARGET_DIR=/tmp/wasm-bindgen-target cargo install --locked --version 0.2.130 wasm-bindgen-cli
 COPY build.rs ./
 COPY ui ./ui
+COPY src/chat_attachment.rs ./src/chat_attachment.rs
 COPY scripts/build-web.sh ./scripts/
 COPY --from=upstream-build /src/src/upstream/versions.json ./src/upstream/versions.json
 ENV YOUNG_ROUTER_UPSTREAMS_CHECKED=1
@@ -47,7 +48,7 @@ ENV YOUNG_ROUTER_UPSTREAMS_CHECKED=1
 RUN --mount=type=cache,target=/src/target --mount=type=cache,target=/usr/local/cargo/registry cargo build --locked --release && cp target/release/young-router /young-router
 
 FROM debian:bookworm-slim AS gateway
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl libssl3 chromium chromium-sandbox fonts-liberation fonts-noto-cjk procps \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl libssl3 chromium chromium-sandbox fonts-liberation fonts-noto-cjk procps python3 \
     && rm -rf /var/lib/apt/lists/* \
     && groupadd --gid 1000 youngrouter && useradd --uid 1000 --gid 1000 --home-dir /data --shell /usr/sbin/nologin youngrouter \
     && install -d -m 0700 -o youngrouter -g youngrouter /data
