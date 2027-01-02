@@ -46,6 +46,7 @@ COPY Cargo.toml Cargo.lock build.rs ./
 COPY ui/Cargo.toml ui/Cargo.toml
 COPY ui/src/lib.rs ui/src/lib.rs
 COPY ui/assets/index.html ui/assets/authenticated.html ui/assets/
+COPY vendor ./vendor
 COPY resources ./resources
 COPY src ./src
 COPY --from=upstream-build /src/src/upstream ./src/upstream
