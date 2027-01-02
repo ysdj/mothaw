@@ -35,7 +35,7 @@ COPY src/chat_attachment.rs ./src/chat_attachment.rs
 COPY src/upstream/generated ./src/upstream/generated
 COPY scripts/build-web.sh ./scripts/
 COPY --from=upstream-build /src/src/upstream/versions.json ./src/upstream/versions.json
-ENV YOUNG_ROUTER_UPSTREAMS_CHECKED=1
+ENV YR_UPSTREAM_STAGE_CHECKED=1
 RUN --mount=type=cache,target=/src/ui/target --mount=type=cache,target=/usr/local/cargo/registry sh scripts/build-web.sh
 
 FROM scratch AS web-assets
@@ -49,7 +49,8 @@ COPY ui/assets/index.html ui/assets/authenticated.html ui/assets/
 COPY resources ./resources
 COPY src ./src
 COPY --from=upstream-build /src/src/upstream ./src/upstream
-RUN --mount=type=cache,target=/src/target --mount=type=cache,target=/usr/local/cargo/registry YR_BUILD_METADATA=/tmp/releases cargo build --locked --release && cp target/release/young-router /young-router
+ENV YR_UPSTREAM_STAGE_CHECKED=1
+RUN --mount=type=cache,target=/src/target --mount=type=cache,target=/usr/local/cargo/registry cargo build --locked --release && cp target/release/young-router /young-router
 
 FROM debian:bookworm-slim AS gateway
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl libssl3 chromium chromium-sandbox fonts-liberation fonts-noto-cjk procps python3 \

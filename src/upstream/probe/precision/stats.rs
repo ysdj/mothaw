@@ -179,4 +179,19 @@ mod tests {
         assert_eq!(compare(&[0.3501; 8], Some(true), None, false)["verdict"], "mismatch");
         assert_eq!(compare(&[0.3501; 8], Some(true), Some(true), true)["verdict"], "uncertain");
     }
+    #[test]
+    fn baseline_without_both_halves_is_not_comparable() {
+        let mut entry = json!({
+            "cellId":"random-number-1-100:en", "complete":true, "selfConsistent":true,
+            "counts":{"42":10}, "validCount":10, "totalCount":10, "splitHalfJsd":0.0
+        });
+        let mut baseline = json!({"protocol":"one-token/v1","samplesPerCell":10,"cells":{}});
+        for cell in &super::super::battery::CELLS {
+            entry["cellId"] = json!(cell.id);
+            baseline["cells"][cell.id] = entry.clone();
+        }
+        assert_eq!(stored_consistency(&baseline), Some(true));
+        baseline["samplesPerCell"] = json!(4);
+        assert_eq!(stored_consistency(&baseline), None);
+    }
 }

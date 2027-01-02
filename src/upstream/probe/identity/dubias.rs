@@ -100,11 +100,10 @@ async fn challenge(
     {
         return Err("cancelled");
     }
-    let mut body = match wire {
+    let body = match wire {
         Wire::Responses => json!({
             "model":route.probe_model(),
             "input":[{"role":"user","content":prompt}],
-            "max_output_tokens":8192,
             "stream":false,
             "store":false,
         }),
@@ -117,12 +116,9 @@ async fn challenge(
         _ => json!({
             "model":route.probe_model(),
             "messages":[{"role":"user","content":prompt}],
-            "max_tokens":8192,
             "stream":false,
         }),
     };
-    // Some relays inspect the model again after rewriting the body.
-    body["model"] = route.probe_model().into();
     let response = timeout(
         Duration::from_secs(120),
         request(app, route, wire, &body).await.send(),
@@ -193,11 +189,6 @@ fn result(route: &Route, analysis: &Analysis, calls: usize) -> Value {
     let predicted = &analysis.prediction;
     // Dubias is a closed-set ranker. Its leading candidate is evidence, and
     // only a scored, reference-calibrated result can resemble the expected id.
-    let verdict = match analysis.decision {
-        Decision::Scored | Decision::Partial if predicted == expected => "passed",
-        Decision::Scored | Decision::Partial => "inconclusive",
-        _ => "inconclusive",
-    };
     let (status, label) = if ranked && predicted == expected && analysis.probability_status == dubias::ProbabilityStatus::ReferenceCalibrated {
         ("matched", Some(predicted.clone()))
     } else {
@@ -233,7 +224,7 @@ fn result(route: &Route, analysis: &Analysis, calls: usize) -> Value {
         "surface":"openai/chat",
         "label":label,
         "label_source":"reference",
-        "verdict":verdict,
+        "verdict":if status == "matched" { "passed" } else { "inconclusive" },
         "score":analysis.probability.map(|p| (p * 1000.).round() / 10.),
         "cause":"",
         "detail":detail,

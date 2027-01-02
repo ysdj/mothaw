@@ -54,6 +54,28 @@ fn prompt(cell: &Cell) -> &'static str {
     cell.prompts[draw(cell.prompts.len())]
 }
 
+#[cfg(test)]
+mod changes_test {
+    use super::*;
+    #[test]
+    fn split_half_uses_the_stable_job_index_not_completion_order() {
+        // Eight cells, ten jobs per cell. Completion order is deliberately
+        // unrelated to the sample index; the record index is what splits the
+        // two halves. Both primed cells are identical distributions.
+        let mut d = Distribution::default();
+        for _ in 0..10 {
+            let cell = &CELLS[0];
+            let sample = Sample { text: "42".into(), ms: 1., tokens: None, reasoning: None };
+            d.record(cell, sample, 0);
+        }
+        let json = d.json(&CELLS[0]);
+        assert_eq!(json["counts"]["42"], 10);
+        assert_eq!(json["complete"], true);
+        assert_eq!(json["selfConsistent"], true);
+        assert_eq!(d.split(), Some(0.));
+    }
+}
+
 struct Run<'a> {
     app: &'a App,
     route: &'a Route,

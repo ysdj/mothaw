@@ -3234,6 +3234,14 @@ mod tests {
             r#"{"path_prefix":"/root"}"#,
             "",
         );
+        assert_eq!(descendant_state(&request), None);
+        append_call(
+            &mut request,
+            "call-spawn",
+            "spawn_agent",
+            "{}",
+            r#"{"task_name":"/root/audit"}"#,
+        );
         request["litellm_params"] = json!({"model":"openai/test"});
         prepare(&mut request, &HeaderMap::new()).unwrap();
         assert_eq!(

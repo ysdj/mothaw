@@ -1,6 +1,6 @@
 //! Challenge prompts (`shared/challenge-browser.js`), from the embedded `templates.json`.
 
-use std::sync::LazyLock;
+pub(super) use std::sync::LazyLock;
 
 use serde::Deserialize;
 

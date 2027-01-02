@@ -9,9 +9,6 @@ impl Error {
         Self(message.into())
     }
 
-    pub fn message(&self) -> &str {
-        &self.0
-    }
 }
 
 impl fmt::Display for Error {

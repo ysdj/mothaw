@@ -923,7 +923,11 @@ fn degradation_line(degradation: &Value, english: bool, detailed: bool) -> Strin
         }
         .to_owned(),
         "unknown" => if english {
-            if label.is_empty() { "No confident match" } else { "Reference features differ" }
+            if label.is_empty() {
+                "No confident match"
+            } else {
+                "Reference features differ"
+            }
         } else if label.is_empty() {
             "暂无足够证据下结论"
         } else {
@@ -975,14 +979,32 @@ fn degradation_details(degradation: &Value, english: bool) -> String {
     let engine_line = if text(&engine["name"]).is_empty() {
         String::new()
     } else {
-        let version = if !revision.is_empty() { revision } else { data_version };
+        let version = if !revision.is_empty() {
+            revision
+        } else {
+            data_version.to_owned()
+        };
         let parts = [
             text(&engine["name"]).to_owned(),
-            if version.is_empty() { "?".into() } else { version },
-            if snapshot.is_empty() { String::new() } else if english { format!("snapshot {snapshot}") } else { format!("参考库 {snapshot}") },
+            if version.is_empty() {
+                "?".into()
+            } else {
+                version
+            },
+            if snapshot.is_empty() {
+                String::new()
+            } else if english {
+                format!("snapshot {snapshot}")
+            } else {
+                format!("参考库 {snapshot}")
+            },
             text(&engine["source"]).to_owned(),
         ];
-        parts.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ")
+        parts
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" · ")
     };
     let detail = text(&degradation["detail"]);
     let detail_line = if detail.is_empty() {

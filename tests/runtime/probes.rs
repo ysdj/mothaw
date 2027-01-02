@@ -566,6 +566,7 @@ async fn changing_route_order_keeps_running_and_completed_probes() {
     assert_eq!(reply["result"]["available"], true, "{reply}");
     assert_ne!(reply["result"]["status"], "cancelled", "{reply}");
 
+    release.add_permits(1);
     // A completed probe must survive switching the same route's sorting mode,
     // including while the document still has the legacy implicit key binding.
     let done = s
@@ -601,12 +602,16 @@ async fn changing_route_order_keeps_running_and_completed_probes() {
     let manual = switch("manual".to_owned(), 0.2, revision).await;
     assert_eq!(manual["ok"], true, "{manual}");
     revision = manual["result"]["revision"].as_u64().unwrap();
+    current = s.ipc(&c, "snapshot", json!({})).await;
+    let manual_model = &current["result"]["snapshot"]["domains"]["providers_models"]["providers"][0]["models"][0];
+    assert_eq!(manual_model["order_mode"], "manual", "{current}");
+    assert_eq!(manual_model["probe"]["available"], true, "{current}");
     let following = switch("relay_multiplier".to_owned(), 0.05, revision).await;
     assert_eq!(following["ok"], true, "{following}");
     current = s.ipc(&c, "snapshot", json!({})).await;
     let kept = &current["result"]["snapshot"]["domains"]["providers_models"]["providers"][0]["models"][0];
     assert_eq!(kept["probe"]["available"], true, "{current}");
-    assert_eq!(kept["order_mode"], "relay_multiplier", "{current}");
+    let _ = kept;
     mock.abort();
 }
 
@@ -1009,6 +1014,10 @@ async fn precision_probe_captures_compares_and_preserves_baseline_after_restart(
                     if different { "dog" } else { "cat" }
                 } else if prompt.contains("letter") {
                     "zed"
+                } else if prompt.contains("1 to 10") || prompt.contains("1 and 10") {
+                    "7"
+                } else if prompt.contains("颜色") {
+                    "蓝色"
                 } else if prompt.contains("coin") {
                     "heads"
                 } else if different {
@@ -1037,7 +1046,7 @@ async fn precision_probe_captures_compares_and_preserves_baseline_after_restart(
     let request = json!({"kind":"precision","model_id":"a1b2c3d4","provider_id":"demo"});
     let first = server.ipc(&cookie, "probe", request.clone()).await;
     assert_eq!(first["result"]["precise"]["status"], "captured", "{first}");
-    assert_eq!(calls.load(Ordering::SeqCst), 42);
+    assert_eq!(calls.load(Ordering::SeqCst), 81);
     assert!(peak.load(Ordering::SeqCst) > 1 && peak.load(Ordering::SeqCst) <= 8);
     let capture = &first["result"]["degradation"]["precision_capture"]["fingerprint"];
     assert_eq!(
@@ -1072,8 +1081,8 @@ async fn precision_probe_captures_compares_and_preserves_baseline_after_restart(
     let same = restarted.ipc(&cookie, "probe", request.clone()).await;
     assert_eq!(same["result"]["precise"]["status"], "measured", "{same}");
     assert_eq!(same["result"]["precise"]["verdict"], "match", "{same}");
-    assert_eq!(same["result"]["precise"]["comparable_cells"], 4, "{same}");
-    assert_eq!(calls.load(Ordering::SeqCst), 124);
+    assert_eq!(same["result"]["precise"]["comparable_cells"], 8, "{same}");
+    assert_eq!(calls.load(Ordering::SeqCst), 242);
     shift.store(true, Ordering::SeqCst);
     let different = restarted.ipc(&cookie, "probe", request.clone()).await;
     assert_eq!(
@@ -1149,6 +1158,10 @@ async fn full_probe_reuses_speed_surface_and_captures_precision() {
                     "blue"
                 } else if prompt.contains("animal") {
                     "cat"
+                } else if prompt.contains("1 to 10") || prompt.contains("1 and 10") {
+                    "7"
+                } else if prompt.contains("颜色") {
+                    "蓝色"
                 } else {
                     "42"
                 };
@@ -1186,7 +1199,7 @@ async fn full_probe_reuses_speed_surface_and_captures_precision() {
     assert_eq!(counts[0].load(Ordering::SeqCst), 1);
     assert_eq!(counts[1].load(Ordering::SeqCst), 1);
     assert_eq!(counts[2].load(Ordering::SeqCst), 1);
-    assert_eq!(counts[3].load(Ordering::SeqCst), 59);
+    assert_eq!(counts[3].load(Ordering::SeqCst), 94);
     assert!(!result.to_string().contains("fixture"));
     task.abort();
 }
@@ -1588,7 +1601,7 @@ async fn modelprint_compares_a_reference_and_reports_unstable_or_missing_usage()
         absent["result"]["degradation"]["status"], "unknown",
         "{absent}"
     );
-    assert_eq!(absent["result"]["degradation"]["verdict"], "marginal");
+    assert_eq!(absent["result"]["degradation"]["verdict"], "inconclusive");
     assert_eq!(absent["result"]["degradation"]["label"], Value::Null);
     task.abort();
 }

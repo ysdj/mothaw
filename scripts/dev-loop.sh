@@ -141,13 +141,15 @@ start_gateway() {
 build() {
   local args=() artifacts check_pid
   if [[ $action != restore ]]; then
+    # Check before preparing the next bundle so a failed upstream lookup does
+    # not alter the installed app. Cargo's build.rs repeats this for direct
+    # builds and cached builds; the checker only writes when upstream changes.
     "$cargo" run --locked --quiet --manifest-path src/upstream/check/Cargo.toml --target-dir target/upstream-check &
     check_pid=$!
     if (( ! isolated )) && [[ $action == desktop ]]; then
       previous=$(installed_pid) || { wait "$check_pid"; return 1; }
     fi
     wait "$check_pid"
-    export YOUNG_ROUTER_UPSTREAMS_CHECKED=1
     if (( web )); then sh scripts/build-web.sh; fi
     args+=(--bin young-router)
     if (( ! isolated || desktop )) || [[ $action == desktop ]]; then args+=(--features desktop); fi

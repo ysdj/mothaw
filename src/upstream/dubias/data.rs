@@ -1,16 +1,16 @@
-//! Loading the published Dubias reference bank bundled by the release sync.
+//! Local loader for the official lmfpd Rust reference bank and detector.
 use std::fs;
 use std::path::Path;
+
 use serde::Deserialize;
 use serde_json::Value;
+
 use super::ranker::Ranker;
 use super::{Calibration, Error, codec};
 
-const DATA_SCHEMA: &str = "lmfpd-data-v1";
 const DETECTOR_SCHEMA: &str = "shared-detector-v2";
-const BANK: &str = "unified_bank.json";
-const DETECTOR: &str = "shared_detector.bin";
-
+pub(super) const BANK: &str = "unified_bank.json";
+pub(super) const DETECTOR: &str = "shared_detector.bin";
 
 pub(crate) struct Model {
     pub id: String,
@@ -20,23 +20,20 @@ pub(crate) struct Model {
 }
 
 /// The decoded bank and detector, ready for scoring.
-pub(crate) struct ReferenceData {
-    pub built_at: String,
+pub(super) struct ReferenceData {
     pub models: Vec<Model>,
     pub base_sha256: String,
     pub ranker: Ranker,
     pub rerank: Option<Vec<Vec<u32>>>,
     pub replay: super::replay::ReplayIndex,
     pub transitions: bool,
-    /// The calibration output and its temperature, present only when its binding matches this detector.
+    /// Bound to this exact detector and bank by the official data loader.
     pub calibration: Option<(Calibration, f64)>,
 }
 
 #[derive(Deserialize)]
 struct Bank {
-    #[serde(default)]
     built_at: Option<String>,
-    #[serde(default)]
     models: Vec<BankModel>,
 }
 
@@ -54,21 +51,38 @@ fn string<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 fn strings(value: Option<&Value>) -> Option<Vec<&str>> {
-    value?.as_array()?.iter().map(Value::as_str).collect()
+    value?
+        .as_array()?
+        .iter()
+        .map(Value::as_str)
+        .collect()
 }
 
-/// The calibration head of `calibrateRanking`, checked once at load instead of on every call.
+/// The calibration head of `calibrateRanking`, checked once at load instead
+/// of on every call (official `sdk/rust/src/data.rs`).
 fn calibration(detector: &Value, model_ids: &[&str]) -> Option<(Calibration, f64)> {
     let head = detector.get("calibration")?;
     let binding = head.get("binding")?;
-    let shortlist_tau = if detector["rerank_version"] == 2 { "transition_tau" } else { "rerank_tau" };
-    let tau = head.get(if detector.get("rerank").is_some() { shortlist_tau } else { "tau" })?.as_f64()?;
+    let shortlist_tau = if detector["rerank_version"] == 2 {
+        "transition_tau"
+    } else {
+        "rerank_tau"
+    };
+    let tau = head
+        .get(if detector.get("rerank").is_some() {
+            shortlist_tau
+        } else {
+            "tau"
+        })?
+        .as_f64()?;
     let valid = string(head, "schema") == Some("shared-confidence-v2")
         && string(head, "method") == Some("ranking-temperature")
         && tau.is_finite()
         && (0.001..=1000.0).contains(&tau)
-        && string(binding, "base_sha256").is_some_and(|s| Some(s) == string(detector, "base_sha256"))
-        && string(binding, "reference_sha256").is_some_and(|s| Some(s) == string(detector, "source_reference_sha256"))
+        && string(binding, "base_sha256")
+            .is_some_and(|s| Some(s) == string(detector, "base_sha256"))
+        && string(binding, "reference_sha256")
+            .is_some_and(|s| Some(s) == string(detector, "source_reference_sha256"))
         && strings(binding.get("model_ids")).is_some_and(|ids| ids == model_ids);
     valid.then(|| {
         let output = Calibration {
@@ -81,34 +95,43 @@ fn calibration(detector: &Value, model_ids: &[&str]) -> Option<(Calibration, f64
     })
 }
 
-/// Decodes and cross-checks the bank and the detector. Scoring reads only `built_at` and the model names and counts,
-/// which `bundle.json` repeats at its top level, so it can stand in for `unified_bank.json`. The names appear in read
-/// errors.
-fn decode_data(bank: &[u8], detector: &[u8], bank_name: &str, detector_name: &str) -> Result<ReferenceData, Error> {
-    let bank: Bank = serde_json::from_slice(bank).map_err(|_| Error::new(format!("Cannot read {bank_name}.")))?;
-    let cannot_read_detector = || Error::new(format!("Cannot read {detector_name}."));
-    let decoded = codec::decode(detector).ok_or_else(cannot_read_detector)?;
+/// Decode the detector and cross-check the bank metadata, as the official
+/// `decode_data` does. File source and schema are fixed by our checker.
+fn decode_data(bank: &[u8], detector: &[u8]) -> Result<ReferenceData, Error> {
+    let bank: Bank = serde_json::from_slice(bank)
+        .map_err(|_| Error::new("Cannot read unified_bank.json."))?;
+    let bad = || Error::new("Cannot read shared_detector.bin.");
+    let decoded = codec::decode(detector).ok_or_else(bad)?;
     let header = &decoded.header;
     let model_ids = strings(header.get("model_ids")).unwrap_or_default();
-    let response_counts = header.get("response_counts").and_then(|v| decoded.vec(v)).unwrap_or_default();
+    let response_counts = header
+        .get("response_counts")
+        .and_then(|v| decoded.vec(v))
+        .unwrap_or_default();
     let matches = string(header, "schema") == Some(DETECTOR_SCHEMA)
         && bank.built_at.is_some()
         && bank.built_at.as_deref() == string(header, "bank_built_at")
         && bank.models.len() == model_ids.len()
         && response_counts.len() == model_ids.len()
-        && bank.models.iter().zip(&model_ids).zip(&response_counts).all(|((model, id), count)| {
-            model.id == *id && model.response_count == *count
-        });
+        && bank
+            .models
+            .iter()
+            .zip(&model_ids)
+            .zip(&response_counts)
+            .all(|((model, id), count)| model.id == *id && model.response_count == *count);
     if !matches {
         return Err(Error::new("The reference bank does not match its detector."));
     }
-    let ranker = decoded.ranker(model_ids.len()).ok_or_else(cannot_read_detector)?;
+    let ranker = decoded.ranker(model_ids.len()).ok_or_else(bad)?;
     let calibration = calibration(header, &model_ids);
     let rerank = if let Some(value) = header.get("rerank") {
-        let rows = value.as_array().filter(|v| v.len() == model_ids.len()).ok_or_else(cannot_read_detector)?;
+        let rows = value
+            .as_array()
+            .filter(|v| v.len() == model_ids.len())
+            .ok_or_else(bad)?;
         let mut groups = Vec::with_capacity(rows.len());
         for row in rows {
-            let numbers = decoded.vec(row).ok_or_else(cannot_read_detector)?;
+            let numbers = decoded.vec(row).ok_or_else(bad)?;
             groups.push(numbers.into_iter().map(|x| x as u32).collect());
         }
         Some(groups)
@@ -117,21 +140,29 @@ fn decode_data(bank: &[u8], detector: &[u8], bank_name: &str, detector_name: &st
     };
     let mut extra = Vec::new();
     if let Some(value) = header.get("replay_extra") {
-        for row in value.as_array().ok_or_else(cannot_read_detector)? {
-            let numbers = decoded.vec(row).ok_or_else(cannot_read_detector)?;
+        for row in value.as_array().ok_or_else(bad)? {
+            let numbers = decoded.vec(row).ok_or_else(bad)?;
             extra.push(numbers.into_iter().map(|x| x as u32).collect());
         }
     }
-    let replay = super::replay::ReplayIndex::new(rerank.as_deref().unwrap_or_default(), extra, model_ids.len())
-        .ok_or_else(cannot_read_detector)?;
+    let replay = super::replay::ReplayIndex::new(
+        rerank.as_deref().unwrap_or_default(),
+        extra,
+        model_ids.len(),
+    )
+    .ok_or_else(bad)?;
     Ok(ReferenceData {
         replay,
-        built_at: bank.built_at.unwrap_or_default(),
-        base_sha256: string(header, "base_sha256").ok_or_else(cannot_read_detector)?.into(),
+        base_sha256: string(header, "base_sha256").ok_or_else(bad)?.into(),
         models: bank
             .models
             .into_iter()
-            .map(|m| Model { id: m.id, display_name: m.display_name, family: m.family, family_name: m.family_name })
+            .map(|m| Model {
+                id: m.id,
+                display_name: m.display_name,
+                family: m.family,
+                family_name: m.family_name,
+            })
             .collect(),
         ranker,
         rerank,
@@ -140,7 +171,10 @@ fn decode_data(bank: &[u8], detector: &[u8], bank_name: &str, detector_name: &st
     })
 }
 
-pub(crate) fn read_dir(dir: &Path) -> Result<ReferenceData, Error> {
-    let read = |name: &str| fs::read(dir.join(name)).map_err(|_| Error::new(format!("Cannot read bundled {name}.")));
-    decode_data(&read(BANK)?, &read(DETECTOR)?, BANK, DETECTOR)
+pub(super) fn read_dir(dir: &Path) -> Result<ReferenceData, Error> {
+    let read = |name: &str| {
+        fs::read(dir.join(name))
+            .map_err(|_| Error::new(format!("Cannot read bundled {name}.")))
+    };
+    decode_data(&read(BANK)?, &read(DETECTOR)?)
 }

@@ -1,19 +1,23 @@
 //! Rust scoring implementation from Dubias (MIT), pinned and refreshed by the release sync.
+//! Upstream: https://github.com/Ikaleio/dubias/tree/main/sdk/rust
+//! Reference data: https://www.npmjs.com/package/lmfpd-data
+mod analysis;
 mod challenge;
 mod codec;
-pub(crate) mod analysis;
-pub(crate) mod data;
+mod data;
 mod error;
 mod features;
-pub(crate) mod numeric;
+mod numeric;
+mod ranker;
 mod replay;
 mod rerank;
-mod ranker;
 
 use serde::{Deserialize, Serialize};
-pub use error::Error;
+
 pub use challenge::generate_challenges;
+pub use error::Error;
 pub use replay::Replay;
+
 /// One model reply and the number count its challenge asked for.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Output {
@@ -26,16 +30,6 @@ pub struct Challenge {
     pub id: String,
     pub expected_count: u64,
     pub prompt: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Api {
-    #[default]
-    Responses,
-    ChatCompletions,
-    Messages,
-    Gemini,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,12 +92,11 @@ pub struct Evidence {
     pub insufficient: bool,
     pub label: String,
     pub reason: String,
-    /// Always `None`; kept for the shared analysis shape.
     pub threshold: Option<f64>,
     pub method: String,
 }
 
-/// The scoring result. Every field is always present, so the shape matches the TS, Go, and Python SDKs.
+/// Closed-set evidence from the three generated number-sequence answers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Analysis {
     pub decision: Decision,
@@ -111,10 +104,9 @@ pub struct Analysis {
     pub prediction_name: String,
     pub family_prediction: String,
     pub family_prediction_name: String,
-    /// Candidates by ranking score, best first. Empty unless the decision is `Scored` or `Partial`.
     pub results: Vec<AnalysisResult>,
     pub ranking_score: Option<f64>,
-    /// Closed-set probability of the top candidate within the reference bank.
+    /// Probability among the reference models; never an absolute identity probability.
     pub probability: Option<f64>,
     pub probability_status: ProbabilityStatus,
     pub probability_scope: Option<String>,
@@ -128,23 +120,18 @@ pub struct Analysis {
     pub evidence: Evidence,
 }
 
-/// A loaded reference bank and detector.
-pub struct Detector { data: data::ReferenceData }
+pub struct Detector {
+    data: data::ReferenceData,
+}
 
 impl Detector {
     pub fn load_dir(path: &std::path::Path) -> Result<Self, Error> {
-        Ok(Self { data: data::read_dir(path)? })
+        Ok(Self {
+            data: data::read_dir(path)?,
+        })
     }
-    pub fn built_at(&self) -> &str { &self.data.built_at }
-    pub fn covers(&self, name: &str) -> bool {
-        let wanted = canonical_model(name);
-        self.data.models.iter().any(|model| canonical_model(&model.id) == wanted)
-    }
+
     pub fn analyze(&self, outputs: &[Output], strict: bool) -> Result<Analysis, Error> {
         analysis::analyze_outputs(outputs, &self.data, strict)
     }
-}
-
-fn canonical_model(name: &str) -> String {
-    name.trim().to_ascii_lowercase().rsplit('/').next().unwrap_or("").to_owned()
 }

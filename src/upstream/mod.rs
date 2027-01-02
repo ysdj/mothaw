@@ -3,7 +3,6 @@
 //! Keep every maintained upstream port in this directory so release review
 //! can compare its version and behavior in one place.
 pub(crate) mod dsh_vision;
-#[path = "dubias/lib.rs"]
 pub(crate) mod dubias;
 
 pub(crate) fn version(name: &str) -> String {

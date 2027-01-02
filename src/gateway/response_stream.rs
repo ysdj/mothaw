@@ -934,16 +934,14 @@ impl ResponsesDelivery {
                             ))
                 });
             if self.codex
+                && !self.compact
                 && value["response"]["status"] == "completed"
                 && value["response"]["end_turn"].is_null()
                 && value["response"]["error"].is_null()
                 && value["error"].is_null()
                 && progress_only
             {
-                // The browser marker closes the browser activity. It is not
-                // the user's answer and must leave the model one more turn to
-                // provide the completion message. Preserve the marker so the
-                // browser host can observe the close event.
+                // Progress, including a browser close event, is not a final answer.
                 for item in value["response"]["output"].as_array_mut().unwrap() {
                     if item["type"] == "message" && item["role"] == "assistant" {
                         item["phase"] = "commentary".into();
