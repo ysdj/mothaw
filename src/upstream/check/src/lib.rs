@@ -169,10 +169,11 @@ pub fn check(regenerate: bool) -> Result<()> {
     // reference snapshots on main. Pinning only the tag freezes old
     // fingerprints until another release happens. Read both before each
     // build and generate from the exact main commit whose snapshots we use.
-    let fingerprints = tracked_ref(
-        MODELPRINT_FINGERPRINTS,
-        &download("https://github.com/unclecode/modelprint.git/info/refs?service=git-upload-pack")?,
-    )?;
+    let fingerprint_data = match std::env::var_os("YR_BUILD_METADATA") {
+        Some(dir) => fs::read(Path::new(&dir).join(MODELPRINT_FINGERPRINTS))?,
+        None => download("https://github.com/unclecode/modelprint.git/info/refs?service=git-upload-pack")?,
+    };
+    let fingerprints = tracked_ref(MODELPRINT_FINGERPRINTS, &fingerprint_data)?;
     for (name, latest) in resolved {
         println!("{name} latest: {latest}");
         if name == "modelprint" {

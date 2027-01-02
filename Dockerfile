@@ -17,6 +17,9 @@ ADD https://registry.npmjs.org/dsh-connect-workbuddy/latest /tmp/releases/dsh-co
 ADD https://github.com/Ebony-Vinyl/dsh-our-free-model.git/info/refs?service=git-upload-pack /tmp/releases/dsh-our-free-model
 ADD https://github.com/chipfighter/context-attachment-manager.git/info/refs?service=git-upload-pack /tmp/releases/context-attachment-manager
 ADD https://github.com/unclecode/modelprint.git/info/refs?service=git-upload-pack /tmp/releases/modelprint
+ADD https://github.com/unclecode/modelprint.git/info/refs?service=git-upload-pack /tmp/releases/modelprint-fingerprints
+ADD https://crates.io/api/v1/crates/lmfpd /tmp/releases/lmfpd
+ADD https://registry.npmjs.org/lmfpd-data/latest /tmp/releases/lmfpd-data
 ADD https://raw.githubusercontent.com/ToseaAI/llm-fingerprint-detector/HEAD/package.json /tmp/releases/llm-fingerprint-detector
 RUN --network=none YR_BUILD_METADATA=/tmp/releases yr-upstream-check
 
