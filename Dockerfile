@@ -30,6 +30,7 @@ RUN rustup target add wasm32-unknown-unknown
 RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,target=/tmp/wasm-bindgen-target CARGO_TARGET_DIR=/tmp/wasm-bindgen-target cargo install --locked --version 0.2.130 wasm-bindgen-cli
 COPY build.rs ./
 COPY ui ./ui
+COPY vendor ./vendor
 COPY src/chat_attachment.rs ./src/chat_attachment.rs
 COPY src/upstream/generated ./src/upstream/generated
 COPY scripts/build-web.sh ./scripts/
