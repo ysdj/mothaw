@@ -75,6 +75,47 @@ fn clean_rates(rates: &Value) -> Option<Map<String, Value>> {
     (!cleaned.is_empty()).then_some(cleaned)
 }
 
+fn clean_paid_fallbacks(value: &Value) -> Option<Map<String, Value>> {
+    let object = value.as_object()?;
+    let mut cleaned = Map::new();
+    for (free, paid) in object {
+        let free = free.trim();
+        let Some(paid) = paid
+            .as_str()
+            .map(str::trim)
+            .filter(|paid| !paid.is_empty() && *paid != free)
+        else {
+            continue;
+        };
+        if !free.is_empty() {
+            cleaned.insert(free.to_owned(), json!(paid));
+        }
+    }
+    Some(cleaned)
+}
+
+fn paid_fallbacks_from_models(models: &Value) -> Option<Map<String, Value>> {
+    let mut fallbacks = Map::new();
+    for entry in models.as_array()? {
+        let Some(free) = entry["id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        let Some(paid) = entry["paidFallbackId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|paid| !paid.is_empty() && *paid != free)
+        else {
+            continue;
+        };
+        fallbacks.insert(free.to_owned(), json!(paid));
+    }
+    Some(fallbacks)
+}
+
 fn strip_credit_suffix(raw: &str) -> &str {
     let trimmed = raw.trim_end();
     for suffix in ["credits", "credit"] {
@@ -168,6 +209,9 @@ pub(crate) fn read_observations(config: &Path) -> Map<String, Value> {
         let mut observation = row.clone();
         if let Some(rates) = observation.get_mut("rates") {
             *rates = Value::Object(clean_rates(rates).unwrap_or_default());
+        }
+        if let Some(fallbacks) = observation.get_mut("paid_fallbacks") {
+            *fallbacks = Value::Object(clean_paid_fallbacks(fallbacks).unwrap_or_default());
         }
         observations.insert(provider.to_owned(), observation);
     }
@@ -308,6 +352,47 @@ pub(crate) fn observe_rates(
     publish(config, provider_id, changes)
 }
 
+fn observe_paid_fallbacks(
+    config: &Path,
+    provider_id: &str,
+    fallbacks: &Map<String, Value>,
+    observed_at: Option<&str>,
+) -> bool {
+    let mut changes = Map::new();
+    changes.insert(
+        "paid_fallbacks".into(),
+        Value::Object(clean_paid_fallbacks(&Value::Object(fallbacks.clone())).unwrap_or_default()),
+    );
+    changes.insert(
+        "paid_fallbacks_observed_at".into(),
+        json!(stamp(observed_at)),
+    );
+    publish(config, provider_id, changes)
+}
+
+/// The latest live catalog's official paid pairing for one model. `None`
+/// means no live catalog snapshot exists (use the saved route metadata);
+/// `Some(None)` is a fresh snapshot that explicitly has no pairing.
+pub(crate) fn paid_fallback_for(
+    config: &Path,
+    provider_id: &str,
+    model_id: &str,
+) -> Option<Option<String>> {
+    let observations = read_observations(config);
+    let fallbacks = observations
+        .get(provider_id)?
+        .get("paid_fallbacks")?
+        .as_object()?;
+    Some(
+        fallbacks
+            .get(model_id.trim())
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|paid| !paid.is_empty())
+            .map(str::to_owned),
+    )
+}
+
 fn managed_auth_kind(provider_id: &str) -> Option<&'static str> {
     match provider_id.trim() {
         "workbuddy" => Some("workbuddy_login"),
@@ -380,6 +465,9 @@ pub(crate) fn record_workbuddy_models(config: &Path, provider_id: &str, document
     if let Some(rates) = document.get("models").and_then(rates_from_models) {
         published |= observe_rates(config, provider_id, &Value::Object(rates), None);
     }
+    if let Some(fallbacks) = document.get("models").and_then(paid_fallbacks_from_models) {
+        published |= observe_paid_fallbacks(config, provider_id, &fallbacks, None);
+    }
     published
 }
 
@@ -404,6 +492,7 @@ struct ObservationFacts {
     state: String,
     credits: Value,
     rates: BTreeMap<String, f64>,
+    paid_fallbacks: BTreeMap<String, String>,
 }
 
 fn credits_fact(credits: &Value) -> Value {
@@ -435,6 +524,17 @@ fn observation_facts(config: &Path) -> BTreeMap<String, ObservationFacts> {
                     .collect()
             })
             .unwrap_or_default();
+        let paid_fallbacks = row["paid_fallbacks"]
+            .as_object()
+            .map(|fallbacks| {
+                fallbacks
+                    .iter()
+                    .filter_map(|(model, paid)| {
+                        Some((model.clone(), paid.as_str()?.trim().to_owned()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         facts.insert(
             provider.clone(),
             ObservationFacts {
@@ -442,6 +542,7 @@ fn observation_facts(config: &Path) -> BTreeMap<String, ObservationFacts> {
                 state: text(&row["state"]).to_owned(),
                 credits: credits_fact(&row["credits"]),
                 rates,
+                paid_fallbacks,
             },
         );
     }
@@ -491,11 +592,11 @@ where
         else {
             continue;
         };
-        let Some(rates) = catalog.get("models").and_then(rates_from_models) else {
+        if catalog.get("models").and_then(rates_from_models).is_none() {
             continue;
-        };
+        }
         known_rates.insert(provider.clone());
-        observe_rates(config_path, &provider, &Value::Object(rates), None);
+        record_workbuddy_models(config_path, &provider, &catalog);
     }
     observation_facts(config_path) != before
 }
@@ -807,6 +908,40 @@ mod tests {
             document(root.path())["accounts"]["workbuddy"]["rates"],
             json!({"free-model": 0.0, "glm-5.4": 0.69})
         );
+    }
+
+    #[test]
+    fn workbuddy_models_publishes_and_clears_paid_fallbacks() {
+        let root = tempfile::tempdir().unwrap();
+        let config = config_path(root.path());
+        record_workbuddy_models(
+            &config,
+            "workbuddy",
+            &json!({
+                "status": {"state": "signed-in"},
+                "models": [
+                    {"id": "free", "creditMultiplier": 0.0, "paidFallbackId": "paid"}
+                ]
+            }),
+        );
+        assert_eq!(
+            document(root.path())["accounts"]["workbuddy"]["paid_fallbacks"],
+            json!({"free": "paid"})
+        );
+        assert_eq!(
+            paid_fallback_for(&config, "workbuddy", "free"),
+            Some(Some("paid".into()))
+        );
+        record_workbuddy_models(
+            &config,
+            "workbuddy",
+            &json!({"models": [{"id": "free", "creditMultiplier": 0.0}]}),
+        );
+        assert_eq!(
+            document(root.path())["accounts"]["workbuddy"]["paid_fallbacks"],
+            json!({})
+        );
+        assert_eq!(paid_fallback_for(&config, "workbuddy", "free"), Some(None));
     }
 
     #[test]

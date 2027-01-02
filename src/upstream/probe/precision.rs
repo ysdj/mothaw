@@ -13,7 +13,6 @@ use tokio::time::{Instant, sleep, timeout};
 
 const CONCURRENCY: usize = 8;
 include!("../generated/precision.rs");
-const BASELINE_CELLS: usize = 4;
 const PROTOCOL: &str = "one-token/v1";
 const BUDGET: f64 = 20.;
 
@@ -101,6 +100,7 @@ impl Run<'_> {
             }
             let start = Instant::now();
             let answer = request(self.app, self.route, Wire::Chat, body)
+                .await
                 .version(reqwest::Version::HTTP_11)
                 .timeout(Duration::from_secs(30))
                 .send()
@@ -163,21 +163,23 @@ impl Run<'_> {
     }
     async fn sample(&self, n: usize) -> Result<(Strategy, Vec<Distribution>), &'static str> {
         let adapter = self.detect().await?;
-        let mut jobs = (0..n * SAMPLES).map(|i| i % n).collect::<Vec<_>>();
+        // Keep the sample number with the cell. Completion order depends on
+        // network scheduling and retries, so using it to split the halves can
+        // change the consistency verdict for the very same answers.
+        let mut jobs = (0..n * SAMPLES).map(|i| (i % n, i / n)).collect::<Vec<_>>();
         for i in (1..jobs.len()).rev() {
             jobs.swap(i, draw(i + 1));
         }
         let mut results = stream::iter(jobs)
-            .map(|index| async move {
+            .map(|(index, sample)| async move {
                 let cell = &CELLS[index];
                 let body = adapter.body(self.route, cell, prompt(cell));
-                (index, self.ask(&body, 2).await)
+                (index, sample, self.ask(&body, 2).await)
             })
-            .buffer_unordered(CONCURRENCY)
-            .enumerate();
+            .buffer_unordered(CONCURRENCY);
         let mut dist = (0..n).map(|_| Distribution::default()).collect::<Vec<_>>();
         let mut network = 0;
-        while let Some((arrival, (cell, result))) = results.next().await {
+        while let Some((cell, sample, result)) = results.next().await {
             if !self.current() {
                 return Err("cancelled");
             }
@@ -190,7 +192,7 @@ impl Run<'_> {
                 return Err("network_error");
             }
             match result {
-                Ok(sample) => dist[cell].record(&CELLS[cell], sample, arrival),
+                Ok(answer) => dist[cell].record(&CELLS[cell], answer, sample),
                 Err(err @ ("auth_error" | "cancelled")) => return Err(err),
                 Err(_) => dist[cell].errors += 1,
             }
@@ -218,18 +220,13 @@ async fn measure(run: &Run<'_>, reference: Option<&Value>) -> Value {
     if route.key.is_empty() || route.image() || route.video() || route.audio {
         return error("invalid_config");
     }
-    let (n, seconds) = if reference.is_some() {
-        (
-            CELLS.len(),
-            run.app
-                .settings
-                .seconds("YOUNG_ROUTER_DEGRADATION_PROBE_TIMEOUT_SECONDS"),
-        )
+    let n = CELLS.len();
+    let seconds = if reference.is_some() {
+        run.app
+            .settings
+            .seconds("YOUNG_ROUTER_DEGRADATION_PROBE_TIMEOUT_SECONDS")
     } else {
-        (
-            BASELINE_CELLS,
-            run.app.settings.seconds("YOUNG_ROUTER_LFD_TIMEOUT_SECONDS"),
-        )
+        run.app.settings.seconds("YOUNG_ROUTER_LFD_TIMEOUT_SECONDS")
     };
     let start = Instant::now();
     let (strategy, mut dist) = match timeout(Duration::from_secs_f64(seconds), run.sample(n)).await
@@ -239,7 +236,7 @@ async fn measure(run: &Run<'_>, reference: Option<&Value>) -> Value {
         Err(_) => return error("over_budget"),
     };
     let elapsed = start.elapsed().as_secs_f64();
-    if reference.is_none() && !dist.iter().all(Distribution::usable) {
+    if !dist.iter().all(Distribution::usable) {
         return error("insufficient");
     }
     let mut errors = 0;
@@ -255,12 +252,14 @@ async fn measure(run: &Run<'_>, reference: Option<&Value>) -> Value {
         cells.insert(cell.id.into(), d.json(cell));
     }
     let split = stats::mean(&splits);
-    let consistent = stats::consistency(split);
+    let complete = dist.iter().all(Distribution::complete);
+    let consistent = stats::consistency(&splits, n, complete);
+    let baseline_consistent = reference.and_then(stats::stored_consistency);
     let post = matches!(strategy, Strategy::PostReasoning);
     let captured = checked_at();
     let fp = json!({"formatVersion":1,"protocol":PROTOCOL,"model":route.probe_model(),"collectedAt":captured,"samplesPerCell":SAMPLES,"postReasoning":post,"cells":cells,"meta":{"tool":"llm-fingerprint-detector"}});
     let Some(baseline) = reference else {
-        return json!({"status":"captured","model":route.probe_model(),"captured_at":captured,"fingerprint":fp,"split_half_jsd":split,"self_consistent":consistent});
+        return json!({"status":"captured","model":route.probe_model(),"captured_at":captured,"fingerprint":fp,"split_half_jsd":split,"self_consistent":consistent,"cells":n});
     };
     let mut warnings = Vec::new();
     if post {
@@ -276,8 +275,14 @@ async fn measure(run: &Run<'_>, reference: Option<&Value>) -> Value {
             n * SAMPLES
         ));
     }
-    let mut result = stats::compare(&scores);
-    let extra = json!({"elapsed_seconds":(elapsed*10.).round()/10.,"budget_seconds":BUDGET,"over_budget":elapsed>BUDGET,"transport":"http/1.1","protocol_mismatch":baseline["protocol"]!=PROTOCOL,"split_half_jsd":split,"self_consistent":consistent,"post_reasoning":post,"cells":n,"samples_per_cell":SAMPLES,"warnings":warnings,"fingerprint":fp,"engine":{"name":"llm-fingerprint-detector","mode":"single-token distributions","available":true,"cells":n,"samples_per_cell":SAMPLES,"concurrency":CONCURRENCY,"budget_seconds":BUDGET,"thresholds":{"JSD_MATCH_THRESHOLD":MATCH,"JSD_MISMATCH_THRESHOLD":MISMATCH}}});
+    let protocol_mismatch = baseline["protocol"] != PROTOCOL;
+    let mut result = stats::compare(
+        &scores,
+        consistent.filter(|_| !protocol_mismatch),
+        baseline_consistent.filter(|_| !protocol_mismatch),
+        protocol_mismatch,
+    );
+    let extra = json!({"elapsed_seconds":(elapsed*10.).round()/10.,"budget_seconds":BUDGET,"over_budget":elapsed>BUDGET,"transport":"http/1.1","protocol_mismatch":protocol_mismatch,"split_half_jsd":split,"self_consistent":consistent,"baseline_consistent":baseline_consistent,"post_reasoning":post,"cells":n,"samples_per_cell":SAMPLES,"warnings":warnings,"fingerprint":fp,"engine":{"name":"llm-fingerprint-detector","mode":"single-token distributions","available":true,"cells":n,"samples_per_cell":SAMPLES,"concurrency":CONCURRENCY,"budget_seconds":BUDGET,"thresholds":{"JSD_MATCH_THRESHOLD":MATCH,"JSD_MISMATCH_THRESHOLD":MISMATCH}}});
     result
         .as_object_mut()
         .unwrap()
@@ -289,7 +294,11 @@ pub(super) async fn apply(app: &App, route: &Route, sequence: u64, reply: &mut V
     let reference = route
         .info
         .pointer("/precision_reference/fingerprint")
-        .filter(|v| v["cells"].as_object().is_some_and(|c| !c.is_empty()));
+        .filter(|v| v["cells"].as_object().is_some_and(|c| !c.is_empty()))
+        // Older captures held only four cells and lacked the per-cell
+        // stability evidence. Recapture those instead of turning an
+        // incomparable baseline into a permanent "uncertain" result.
+        .filter(|v| stats::stored_consistency(v).is_some());
     let mut degradation = reply["degradation"].take();
     if degradation.is_null() {
         degradation = json!({"status":"skipped","target":route.probe_model(),"protocol":"openai","surface":"openai/chat","label":null,"verdict":"","score":null,"cause":"","detail":"This press asked for the precision check only","checked_at":checked_at(),"detectors":[],"brands":[],"candidates":[]});
@@ -336,7 +345,11 @@ pub(super) async fn apply(app: &App, route: &Route, sequence: u64, reply: &mut V
     .await;
     let mut reading = if reference.is_none() {
         let mut brief = if result["status"] == "captured" {
-            json!({"status":"captured","detail":"Baseline recorded from this route; its next precision check compares against it"})
+            json!({
+                "status":"captured",
+                "cause":"baseline_recorded",
+                "detail":"Saved this route's own answer distribution as its baseline. This is not a comparison or a quantisation verdict."
+            })
         } else {
             result.clone()
         };

@@ -7,6 +7,7 @@ const BAD: Failure = ("invalid_request", "Invalid probe parameters");
 const LIST: &str = "openai-models-v1";
 #[path = "probe/catalog.rs"]
 mod catalog;
+pub(crate) use catalog::assistant_models;
 #[path = "probe/context.rs"]
 mod context;
 #[path = "probe/identity.rs"]
@@ -15,14 +16,69 @@ mod identity;
 mod matrix;
 use crate::{config::Route, wire::Wire};
 
-fn request(app: &App, route: &Route, wire: Wire, body: &Value) -> reqwest::RequestBuilder {
-    let request = app.client.post(wire.endpoint(&route.base)).json(body);
+pub(crate) fn endpoint_for_route(base: &str, managed_provider: Option<&str>, wire: Wire) -> String {
+    if wire == Wire::Chat
+        && managed_provider.is_some_and(|provider| crate::workbuddy::PROVIDERS.contains(&provider))
+    {
+        return format!("{}/chat/completions", base.trim_end_matches('/'));
+    }
+    wire.endpoint(base)
+}
+
+async fn route_credential(app: &App, route: &Route) -> Option<String> {
+    if let Some(provider) = route
+        .managed_provider
+        .as_deref()
+        .filter(|provider| crate::workbuddy::PROVIDERS.contains(provider))
+    {
+        return app.workbuddy.get()?.credential(provider, &route.base).await;
+    }
+    if let Some(account) = route.key.strip_prefix(crate::provider_auth::MARKER) {
+        if !crate::provider_auth::trusted_endpoint(&route.base) {
+            return None;
+        }
+        return app
+            .provider_auth
+            .credential(account)
+            .await
+            .ok()
+            .map(|(credential, _)| credential);
+    }
+    Some(route.key.clone())
+}
+
+async fn request(app: &App, route: &Route, wire: Wire, body: &Value) -> reqwest::RequestBuilder {
+    let credential = route_credential(app, route).await.unwrap_or_default();
+    let mut request = app
+        .client
+        .post(endpoint_for_route(
+            &route.base,
+            route.managed_provider.as_deref(),
+            wire,
+        ))
+        .json(body);
+    if wire == Wire::Chat
+        && route
+            .managed_provider
+            .as_deref()
+            .is_some_and(|provider| crate::workbuddy::PROVIDERS.contains(&provider))
+    {
+        let global = route.managed_provider.as_deref() == Some(crate::workbuddy::GLOBAL);
+        for (name, value) in crate::gateway::workbuddy::chat_headers(
+            global,
+            crate::gateway::workbuddy::stable_conversation_id(body),
+        ) {
+            request = request.header(name, value);
+        }
+    }
     if wire == Wire::Messages {
         request
-            .header("x-api-key", &route.key)
+            .header("x-api-key", credential)
             .header("anthropic-version", "2023-06-01")
+    } else if !credential.is_empty() {
+        request.bearer_auth(credential)
     } else {
-        request.bearer_auth(&route.key)
+        request
     }
 }
 
@@ -316,4 +372,45 @@ async fn models(builder: reqwest::RequestBuilder) -> Option<Vec<String>> {
             .filter(|id| seen.insert(id.clone()))
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workbuddy_chat_probe_uses_the_account_chat_endpoint() {
+        assert_eq!(
+            endpoint_for_route(
+                "https://copilot.tencent.com/v2",
+                Some(crate::workbuddy::CN),
+                Wire::Chat,
+            ),
+            "https://copilot.tencent.com/v2/chat/completions"
+        );
+        assert_eq!(
+            endpoint_for_route(
+                "https://www.workbuddy.ai/v2",
+                Some(crate::workbuddy::GLOBAL),
+                Wire::Chat,
+            ),
+            "https://www.workbuddy.ai/v2/chat/completions"
+        );
+    }
+
+    #[test]
+    fn non_workbuddy_probe_endpoints_keep_the_wire_path_rules() {
+        assert_eq!(
+            endpoint_for_route("https://api.example.test/v1", None, Wire::Chat),
+            "https://api.example.test/v1/chat/completions"
+        );
+        assert_eq!(
+            endpoint_for_route(
+                "https://copilot.tencent.com/v2",
+                Some(crate::workbuddy::CN),
+                Wire::Responses,
+            ),
+            "https://copilot.tencent.com/v2/v1/responses"
+        );
+    }
 }

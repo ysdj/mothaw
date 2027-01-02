@@ -44,6 +44,7 @@ async fn step(
     filler.truncate(bytes);
     let body = json!({"model":route.probe_model(),"messages":[{"role":"user","content":filler}],"max_tokens":1});
     let mut response = request(app, route, wire, &body)
+        .await
         .timeout(timeout)
         .send()
         .await

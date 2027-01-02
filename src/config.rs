@@ -519,7 +519,7 @@ fn normalize_provider_document(doc: &mut Value) -> Result<bool> {
     Ok(changed)
 }
 
-fn resolve(s: &str) -> Result<String> {
+pub(crate) fn resolve(s: &str) -> Result<String> {
     match s.strip_prefix("os.environ/") {
         Some(k) => Ok(RUNTIME_ENVIRONMENT
             .get()

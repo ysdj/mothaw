@@ -1,4 +1,4 @@
-//! Normalize accidental indentation in Codex Desktop commentary.
+//! Normalize Codex Desktop commentary and browser completion markers.
 
 use super::codex_message_phase::{message_id, output_text_mirror};
 use regex::Regex;
@@ -14,6 +14,17 @@ const PART_DONE: &str = "response.content_part.done";
 const BROWSER_COMPLETE: &str = "::browser-complete{title=";
 const MAX_PREFIX_BYTES: usize = 256;
 const MAX_PREFIX_FRAMES: usize = 64;
+
+pub(super) fn is_browser_completion_directive(text: &str) -> bool {
+    let Some(title) = text
+        .trim()
+        .strip_prefix(BROWSER_COMPLETE)
+        .and_then(|value| value.strip_suffix('}'))
+    else {
+        return false;
+    };
+    serde_json::from_str::<String>(title).is_ok_and(|value| !value.trim().is_empty())
+}
 
 enum Prefix {
     Pending,
@@ -145,9 +156,20 @@ mod tests {
             let snapshot = format!("{spaces}{directive}");
             let (first, rest) = directive.split_at(11);
             let incoming = frames("commentary", &[spaces, first, rest], &snapshot, false);
+            let output = delivered(incoming);
+            let deltas: String = output
+                .iter()
+                .filter(|frame| frame["type"] == TEXT_DELTA)
+                .filter_map(|frame| frame["delta"].as_str())
+                .collect();
+            assert_eq!(deltas, directive);
+            let terminal = output
+                .iter()
+                .find(|frame| frame["type"] == "response.completed")
+                .unwrap();
             assert_eq!(
-                delivered(incoming),
-                frames("commentary", &["", first, rest], directive, false)
+                terminal["response"]["output"][0]["content"][0]["text"],
+                directive
             );
         }
     }
@@ -186,6 +208,13 @@ mod tests {
     }
 
     #[test]
+    fn preserves_a_standalone_browser_completion_directive() {
+        let directive = r#"::browser-complete{title="Checked the local page"}"#;
+        let incoming = frames("commentary", &[directive], directive, false);
+        assert_eq!(delivered(incoming.clone()), incoming);
+    }
+
+    #[test]
     fn interruption_or_buffer_limit_keeps_stream_and_snapshots_unchanged() {
         let prose = "    远端输入被截断，我会检查设置。";
         let fragmented = frames("commentary", &["    ", &prose[4..]], prose, true);
@@ -213,7 +242,7 @@ fn classify(text: &str) -> Prefix {
     if body.is_empty() {
         return Prefix::Pending;
     }
-    if indent > 0 && (BROWSER_COMPLETE.starts_with(body) || body.starts_with(BROWSER_COMPLETE)) {
+    if BROWSER_COMPLETE.starts_with(body) || body.starts_with(BROWSER_COMPLETE) {
         return Prefix::BrowserCandidate;
     }
     if indent < 4 {
@@ -256,9 +285,6 @@ fn classify(text: &str) -> Prefix {
 fn browser_indent(text: &str) -> Option<usize> {
     let body = text.trim_start_matches(' ');
     let indent = text.len() - body.len();
-    if indent == 0 {
-        return None;
-    }
     let title = body
         .trim_end()
         .strip_prefix(BROWSER_COMPLETE)?
@@ -291,7 +317,7 @@ impl Treatment {
                 let indent = text.len() - text.trim_start_matches(' ').len();
                 if indent >= 4 { indent } else { 0 }
             }
-            Self::Browser(_) => browser_indent(text).unwrap_or(0),
+            Self::Browser(_) => browser_indent(text).unwrap_or_default(),
         }
     }
 

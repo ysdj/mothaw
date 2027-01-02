@@ -11,27 +11,55 @@ const shell = readFileSync(new URL('../ui/assets/index.html', import.meta.url), 
 const revision = 'a'.repeat(40);
 const font = Uint8Array.of(0, 1, 0, 0);
 
-async function openPage(locale, choice, authenticated) {
+async function openPage(locale, choice, authenticated, { view, touch = false } = {}) {
   const script = shell.split('<script type="module">')[1].split('</script>')[0];
-  const element = { addEventListener() {}, setAttribute() {}, focus() {} };
+  let focused = false;
+  const viewportStyle = new Map();
+  const element = { addEventListener() {}, setAttribute() {}, focus() { focused = true; } };
   const form = { ...element, hidden: shell.includes('<form method="post" hidden>'), querySelector: () => element };
   const status = {};
   const document = {
-    documentElement: {}, querySelector: () => form,
+    documentElement: { style: { setProperty: (key, value) => viewportStyle.set(key, value) } },
+    querySelector: () => form,
     getElementById: id => id === 'status' ? status : element,
   };
   const states = [form.hidden];
   await runInNewContext('(async () => {' + script + '})()', {
     document, navigator: { language: locale }, localStorage: { getItem: () => choice },
+    window: { visualViewport: view }, matchMedia: () => ({ matches: touch }),
     location: { hash: '' }, URLSearchParams,
     startApp: authenticated ? () => states.push(form.hidden) : undefined,
   });
-  return { states, hidden: form.hidden, status: status.textContent };
+  return { states, hidden: form.hidden, status: status.textContent, focused, viewportStyle };
 }
 
 test('only anonymous visitors see the password field', async () => {
   assert.equal((await openPage('en-US', null, false)).hidden, false);
   assert.deepEqual((await openPage('zh-CN', null, true)).states, [true, true]);
+});
+
+test('mobile sign-in waits for a tap before focusing the password', async () => {
+  assert.equal((await openPage('en-US', null, false, { touch: true })).focused, false);
+  assert.equal((await openPage('en-US', null, false)).focused, true);
+});
+
+test('the canvas and login follow the keyboard viewport without interfering with zoom', async () => {
+  const listeners = new Map();
+  const view = {
+    height: 740, offsetTop: 0, scale: 1,
+    addEventListener: (event, listener) => listeners.set(event, listener),
+  };
+  const { viewportStyle } = await openPage('en-US', null, true, { view, touch: true });
+  assert.equal(viewportStyle.get('--view-height'), '740px');
+  view.height = 410;
+  view.offsetTop = 20;
+  listeners.get('resize')();
+  assert.equal(viewportStyle.get('--view-height'), '410px');
+  assert.equal(viewportStyle.get('--view-top'), '20px');
+  view.scale = 1.25;
+  view.offsetTop = 75;
+  listeners.get('scroll')();
+  assert.equal(viewportStyle.get('--view-top'), '20px');
 });
 
 test('loading follows the browser unless the user selected a language', async () => {
@@ -87,7 +115,7 @@ test('the public font keeps its own CDN URL without a UI release or gzip streams
   }
   assert.equal(requests.length, 3);
   assert.equal(new Set(requests).size, 1);
-  assert.match(requests[0], /^https:\/\/cdn\.jsdelivr\.net\/gh\/ysdj\/young-router@[a-f0-9]{40}\/ui\/assets\/NotoSansSC\.ttf$/);
+  assert.match(requests[0], /^https:\/\/cdn\.jsdelivr\.net\/gh\/ysdj\/mothaw@[a-f0-9]{40}\/ui\/assets\/NotoSansSC\.ttf$/);
 });
 
 test('a progressing CDN font download is not restarted at the origin after 30 seconds', async () => {

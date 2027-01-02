@@ -186,6 +186,88 @@ async fn confirmed_network_failures_cool_sibling_routes_under_one_base_url() {
 }
 
 #[tokio::test]
+async fn cache_anomaly_guard_prefers_a_known_warm_peer_after_cache_drop() {
+    use std::collections::HashMap;
+
+    let calls = Arc::new(Mutex::new(HashMap::<String, usize>::new()));
+    let seen = calls.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let upstream = Router::new().fallback(
+        move |State(calls): State<Arc<Mutex<HashMap<String, usize>>>>,
+              uri: Uri,
+              Json(_body): Json<Value>| async move {
+            let route = uri.path().split('/').nth(1).unwrap_or_default().to_owned();
+            let mut calls = calls.lock().unwrap();
+            let count = calls.entry(route.clone()).or_default();
+            *count += 1;
+            let cached = if route == "bad" && *count == 3 {
+                0
+            } else {
+                80_000
+            };
+            drop(calls);
+            Json(json!({
+                "id":"resp-cache-guard",
+                "object":"response",
+                "status":"completed",
+                "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"ok"}]}],
+                "usage":{"input_tokens":100_000,"output_tokens":2,"input_tokens_details":{"cached_tokens":cached}}
+            }))
+        },
+    ).with_state(seen);
+    let upstream_task = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let raw = format!(
+        concat!(
+            "general_settings: {{master_key: client}}\n",
+            "model_list:\n",
+            "  - model_name: CacheProbe\n",
+            "    litellm_params: {{model: openai/actual, api_key: k, api_base: http://{addr}/bad/v1, order: 0}}\n",
+            "    model_info: {{id: a1b2c3d4, upstream_url_surface: openai/responses, upstream_protocol_mode: fixed}}\n",
+            "  - model_name: CacheProbe\n",
+            "    litellm_params: {{model: openai/actual, api_key: k, api_base: http://{addr}/warm/v1, order: 0}}\n",
+            "    model_info: {{id: b1b2c3d4, upstream_url_surface: openai/responses, upstream_protocol_mode: fixed}}\n"
+        ),
+        addr = addr,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("router.yaml"), raw).unwrap();
+    fs::write(
+        dir.path().join("runtime-settings.env"),
+        "YOUNG_ROUTER_SESSION_DEPLOYMENT_AFFINITY=0\nYOUNG_ROUTER_STREAM_HEDGE_ENABLED=0\n",
+    )
+    .unwrap();
+    let server = Server::launch(dir);
+    let request = || async {
+        let response = server
+            .http
+            .post(format!("{}/v1/responses", server.base))
+            .bearer_auth("client")
+            .header("x-thread-id", "cache-guard-session")
+            .json(&json!({"model":"CacheProbe","input":"continue"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let raw = response.text().await.unwrap();
+        assert!(raw.contains("ok"), "{raw}");
+    };
+    for _ in 0..5 {
+        request().await;
+    }
+    assert_eq!(calls.lock().unwrap().get("bad"), Some(&3));
+    assert_eq!(calls.lock().unwrap().get("warm"), Some(&2));
+    request().await;
+    assert_eq!(
+        calls.lock().unwrap().get("warm"),
+        Some(&3),
+        "the next request should prefer the peer with known warm cache"
+    );
+    drop(server);
+    upstream_task.abort();
+}
+
+#[tokio::test]
 async fn recovery_and_error_policies_control_cooldown_and_failover() {
     let (error, calls, task) = fixture(
         "YOUNG_ROUTER_DEPLOYMENT_COOLDOWN_FAILURES=1\nYOUNG_ROUTER_RECOVERY_POLICY_SERVER=error\n",

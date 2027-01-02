@@ -1291,6 +1291,7 @@ pub(super) struct Delivery {
     pub fast_tier_service_tier: Option<String>,
     pub web_search_request: Value,
     pub messages_search_blocks: Vec<Value>,
+    pub claude_server_review: bool,
     pub affinity_session: Option<String>,
     pub route_id: String,
     pub replayed_reasoning: Vec<String>,
@@ -1308,6 +1309,7 @@ pub(super) struct Delivery {
     pub native_gemini: bool,
     pub generation: Option<super::generation_runtime::StreamAdapter>,
     pub workbuddy_chat: bool,
+    pub workbuddy_paid_notice: Option<String>,
 }
 impl Delivery {
     pub fn body(self, mut up: reqwest::Response, mut pending: Vec<u8>) -> Body {
@@ -1340,6 +1342,7 @@ impl Delivery {
             fast_tier_service_tier,
             web_search_request,
             messages_search_blocks,
+            claude_server_review,
             affinity_session,
             route_id,
             replayed_reasoning,
@@ -1357,6 +1360,7 @@ impl Delivery {
             native_gemini,
             generation,
             workbuddy_chat,
+            workbuddy_paid_notice,
         } = self;
         if native_gemini {
             let held = std::sync::Arc::new(std::sync::Mutex::new(Some(permit)));
@@ -1499,6 +1503,24 @@ impl Delivery {
                         return;
                     }
                 }
+            }
+            if wire == Wire::Chat
+                && let Some(notice) = workbuddy_paid_notice.as_deref()
+            {
+                let notice_chunk = json!({
+                    "id": "workbuddy-paid-fallback",
+                    "object": "chat.completion.chunk",
+                    "created": 0,
+                    "model": model,
+                    "choices": [{
+                        "index": 0,
+                        "delta": {"content": notice},
+                        "finish_reason": null,
+                    }],
+                });
+                let mut prefixed = format!("data: {notice_chunk}\n\n").into_bytes();
+                prefixed.extend_from_slice(&pending);
+                pending = prefixed;
             }
             let mut client = (client_wire == Wire::Responses).then(|| {
                 super::response_stream::ResponsesDelivery::new(codex, codex_desktop)
@@ -3344,6 +3366,7 @@ impl Delivery {
             Body::from_stream(crate::anthropic_dsml::rewrite_messages_sse(
                 chunks,
                 messages_search_blocks,
+                claude_server_review,
                 dsml_trace_app,
                 dsml_trace_request,
                 dsml_trace_model,

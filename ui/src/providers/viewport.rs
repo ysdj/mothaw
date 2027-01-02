@@ -3,7 +3,13 @@ use crate::{SemiboldText, record_child_viewport};
 use eframe::egui::{self, Context, Margin, Ui, Vec2, ViewportClass, ViewportId};
 
 pub(crate) fn web_dialog_bounds(ctx: &Context) -> Vec2 {
-    (ctx.content_rect().size() - Vec2::new(48., 96.)).max(Vec2::splat(64.))
+    let padding = if crate::mobile::active(ctx) {
+        // Border, inner margin, header and gap, plus clearance from the viewport edge.
+        Vec2::new(22., 72.)
+    } else {
+        Vec2::new(48., 96.)
+    };
+    (ctx.content_rect().size() - padding).max(Vec2::splat(64.))
 }
 
 pub(crate) fn web_dialog<T>(
@@ -15,23 +21,28 @@ pub(crate) fn web_dialog<T>(
 ) -> (T, bool) {
     let tokens = ctx.tokens();
     let bounds = web_dialog_bounds(ctx);
+    let mobile = crate::mobile::active(ctx);
+    let header_height = if mobile { crate::mobile::TARGET } else { 32. };
     let mut close = false;
     let response = egui::Modal::new(id)
         .frame(
             egui::Frame::NONE
                 .fill(tokens.background)
-                .inner_margin(12)
+                .inner_margin(if mobile { 8 } else { 12 })
                 .corner_radius(8)
                 .stroke(egui::Stroke::new(1_f32, tokens.border)),
         )
         .show(ctx, |ui| {
-            ui.set_width(size.x.min(bounds.x));
-            let (header, _) =
-                ui.allocate_exact_size(Vec2::new(ui.available_width(), 32.), egui::Sense::hover());
+            let body_size = size.min(bounds);
+            ui.set_width(body_size.x);
+            let (header, _) = ui.allocate_exact_size(
+                Vec2::new(ui.available_width(), header_height),
+                egui::Sense::hover(),
+            );
             {
                 let rect = egui::Rect::from_center_size(
-                    header.right_center() - Vec2::new(16., 0.),
-                    Vec2::splat(32.),
+                    header.right_center() - Vec2::new(header_height / 2., 0.),
+                    Vec2::splat(header_height),
                 );
                 ui.scope_builder(
                     egui::UiBuilder::new()
@@ -61,16 +72,14 @@ pub(crate) fn web_dialog<T>(
                 )
                 .clicked();
             }
-            let content = egui::Rect::from_min_size(
-                header.left_bottom() + Vec2::new(0., 6.),
-                size.min(bounds),
-            );
+            let content =
+                egui::Rect::from_min_size(header.left_bottom() + Vec2::new(0., 6.), body_size);
             ui.scope_builder(egui::UiBuilder::new().max_rect(content), |ui| {
                 egui::ScrollArea::both()
-                    .max_height(bounds.y)
+                    .max_height(body_size.y)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        ui.set_max_size(size.min(bounds));
+                        ui.set_max_size(body_size);
                         body(ui)
                     })
                     .inner

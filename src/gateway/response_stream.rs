@@ -925,30 +925,32 @@ impl ResponsesDelivery {
             })
             .collect();
         let Some(choice) = self.required_call_choice.as_deref() else {
+            let progress_only = !assistant_items.is_empty()
+                && assistant_items.iter().all(|item| {
+                    item["phase"] == "commentary"
+                        || (item["phase"].is_null()
+                            && super::codex_commentary::is_browser_completion_directive(
+                                &response_assistant_text(item),
+                            ))
+                });
             if self.codex
-                && self.model.starts_with("deepseek-")
-                && self.trailing_progress < 2
-                && !self.progress_loop_checkpoint
                 && value["response"]["status"] == "completed"
                 && value["response"]["end_turn"].is_null()
                 && value["response"]["error"].is_null()
                 && value["error"].is_null()
-                && let [item] = assistant_items.as_slice()
-                && item["phase"].is_null()
-                && super::codex_contract::message_promises_tool_work(item)
-                && self
-                    .web_search_request
-                    .as_deref()
-                    .is_some_and(super::codex_contract::has_automatic_function_tool)
+                && progress_only
             {
-                // Codex treats commentary alone as a completed turn unless
-                // the terminal explicitly asks it to continue.
+                // The browser marker closes the browser activity. It is not
+                // the user's answer and must leave the model one more turn to
+                // provide the completion message. Preserve the marker so the
+                // browser host can observe the close event.
                 for item in value["response"]["output"].as_array_mut().unwrap() {
                     if item["type"] == "message" && item["role"] == "assistant" {
                         item["phase"] = "commentary".into();
                     }
                 }
                 value["response"]["end_turn"] = false.into();
+                return value;
             }
             return value;
         };
@@ -1961,25 +1963,27 @@ mod tests {
     }
 
     #[test]
-    fn deepseek_progress_without_a_call_keeps_the_turn_open_when_tools_are_available() {
-        let response = completed(
-            vec![message("msg-progress", "I'll inspect the logs now.", None)],
-            None,
-        );
-        let mut delivery = ResponsesDelivery::new(true, false)
-            .required_call(None, 0, "deepseek-v4.1-flash")
-            .web_search_request(json!({
-                "tools":[{"type":"namespace","name":"functions","tools":[{"type":"function","name":"read_file"}]}]
-            }));
-        let values = decode(delivery.push(&frame(response)));
-        let terminal = values.last().unwrap();
-        assert_eq!(terminal["type"], "response.completed");
-        assert_eq!(terminal["response"]["end_turn"], false);
-        assert_eq!(terminal["response"]["output"][0]["phase"], "commentary");
-        assert_eq!(
-            terminal["response"]["output"][0]["content"][0]["text"],
-            "I'll inspect the logs now."
-        );
+    fn deepseek_text_answers_are_not_reclassified_by_their_wording() {
+        for text in ["I'll inspect the logs now.", "我会先检查日志，再运行测试。"] {
+            let response = completed(vec![message("msg-answer", text, None)], None);
+            let mut delivery = ResponsesDelivery::new(true, false)
+                .required_call(None, 0, "deepseek-v4.1-flash")
+                .web_search_request(json!({
+                    "tools":[{"type":"namespace","name":"functions","tools":[{"type":"function","name":"read_file"}]}]
+                }));
+            let values = decode(delivery.push(&frame(response)));
+            let terminal = values.last().unwrap();
+            assert_eq!(terminal["type"], "response.completed", "{text}");
+            assert!(terminal["response"]["end_turn"].is_null(), "{text}");
+            assert!(
+                terminal["response"]["output"][0]["phase"].is_null(),
+                "{text}"
+            );
+            assert_eq!(
+                terminal["response"]["output"][0]["content"][0]["text"],
+                text
+            );
+        }
     }
 
     #[test]
@@ -2000,7 +2004,7 @@ mod tests {
             completed(vec![progress.clone()], Some(true)),
             completed(vec![progress.clone()], Some(false)),
             completed(vec![final_answer], None),
-            completed(vec![commentary_progress], None),
+            completed(vec![commentary_progress], Some(true)),
             completed(vec![progress.clone(), refusal], None),
             completed(vec![progress, call], None),
             failed,
@@ -2974,6 +2978,39 @@ mod tests {
             assert_eq!(result["type"], "response.completed");
             assert!(result["response"]["end_turn"].is_null());
         }
+    }
+
+    #[test]
+    fn only_explicit_progress_requires_another_step() {
+        for phase in ["commentary", "final_answer"] {
+            let mut delivery = ResponsesDelivery::new(true, true);
+            let event = completed(vec![message("msg", "same", Some(phase))], None);
+            let values = decode(delivery.push(&frame(event)));
+            let response = &values.last().unwrap()["response"];
+            assert_eq!(response["end_turn"] == false, phase == "commentary");
+        }
+    }
+
+    #[test]
+    fn browser_completion_marker_keeps_codex_turn_open_for_the_final_answer() {
+        let marker = r#"::browser-complete{title="Finished the lookup"}"#;
+        let item = message("msg-browser", marker, Some("commentary"));
+        let mut delivery = ResponsesDelivery::new(true, true).required_call(None, 0, "Probe");
+        let mut output = delivery.push(&frame(json!({
+            "type":"response.completed",
+            "response":{
+                "id":"resp-browser",
+                "status":"completed",
+                "output":[item]
+            }
+        })));
+        output.extend(delivery.finish());
+        let terminal = decode(output).pop().unwrap();
+        assert_eq!(terminal["response"]["end_turn"], false);
+        assert_eq!(
+            terminal["response"]["output"][0]["content"][0]["text"],
+            marker
+        );
     }
 
     #[test]

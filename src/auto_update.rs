@@ -22,7 +22,7 @@ mod platform {
     use tokio::{io::AsyncWriteExt, sync::watch};
     use uuid::Uuid;
 
-    const REPOSITORY: &str = "ysdj/young-router";
+    const REPOSITORY: &str = "ysdj/mothaw";
     const USER_AGENT: &str = "Young-Router-Auto-Updater";
     const UPDATE_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
     const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -968,7 +968,7 @@ mod platform {
             let newest = Release::newest(&releases, (&installed, 99), "arm64").unwrap();
             assert_eq!(
                 newest.url.path(),
-                "/ysdj/young-router/releases/download/v1.10.0/young-router-1.10.0-18-macos-arm64.zip"
+                "/ysdj/mothaw/releases/download/v1.10.0/young-router-1.10.0-18-macos-arm64.zip"
             );
             let same = ReleaseVersion::parse("1.10.0").unwrap();
             assert_eq!(
@@ -1000,8 +1000,7 @@ mod platform {
         #[test]
         fn redirects_leave_github_only_for_signed_release_asset_hosts() {
             let github =
-                Url::parse("https://github.com/ysdj/young-router/releases/download/v1/app.zip")
-                    .unwrap();
+                Url::parse("https://github.com/ysdj/mothaw/releases/download/v1/app.zip").unwrap();
             let assets = Url::parse("https://release-assets.githubusercontent.com/object").unwrap();
             let objects = Url::parse("https://objects.githubusercontent.com/object").unwrap();
             let evil = Url::parse("https://github.com.evil.example/object").unwrap();

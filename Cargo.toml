@@ -61,6 +61,9 @@ objc2 = { version = "0.6.5", optional = true, features = ["exception"] }
 [features]
 desktop = ["dep:young-router-ui", "dep:objc2"]
 
+[patch.crates-io]
+egui = { path = "vendor/egui" }
+
 [dependencies.young-router-ui]
 package = "young-router-ui"
 path = "ui"

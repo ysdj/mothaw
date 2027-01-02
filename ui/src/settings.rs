@@ -118,14 +118,14 @@ pub(crate) struct Settings {
     log_column_widths: HashMap<(&'static str, &'static str), f32>,
     log_layout_signature: Option<(&'static str, bool, u32)>,
     log_layout_columns: Vec<(&'static str, f32, &'static str)>,
-    service_preference_pending: Option<(u64, &'static str)>,
+    service_preferences_pending: Vec<(u64, bool)>,
     hide_window_requested: bool,
     service_action_pending: Option<(u64, &'static str)>,
     service_reclaim_confirm: bool,
     runtime_values: Value,
     runtime_original: Value,
     runtime_category: String,
-    runtime_pending: Option<(u64, String, String, String)>,
+    runtime_pending: Vec<u64>,
     runtime_secrets: HashMap<String, SecretField>,
     runtime_dsh_sync_token: String,
     general_master_key: SecretField,
@@ -704,7 +704,8 @@ impl Settings {
                 self.general_port_dirty = false;
             }
         }
-        let port_item = api.snapshot["domains"]["runtime"]["settings"]
+        let snapshot = api.live_snapshot();
+        let port_item = snapshot["domains"]["runtime"]["settings"]
             .as_array()
             .into_iter()
             .flatten()
@@ -724,17 +725,13 @@ impl Settings {
         let stored_port = port_item
             .as_ref()
             .and_then(|item| item["value"].as_str())
-            .or_else(|| api.snapshot["domains"]["runtime"]["values"]["LITELLM_PORT"].as_str())
+            .or_else(|| snapshot["domains"]["runtime"]["values"]["LITELLM_PORT"].as_str())
             .unwrap_or("12390")
             .to_owned();
         if !self.general_port_dirty {
             self.general_port.clone_from(&stored_port);
             self.general_port_original.clone_from(&stored_port);
-        } else if self.general_port_dirty
-            && !api.loading
-            && !api.committing
-            && stored_port == self.general_port
-        {
+        } else if stored_port == self.general_port {
             self.general_port_original.clone_from(&self.general_port);
             self.general_port_dirty = false;
             self.general_port_error = None;
@@ -935,11 +932,10 @@ impl Settings {
                         match trimmed.parse::<u16>().ok().filter(|port| *port > 0) {
                             Some(port) if trimmed != self.general_port_original => {
                                 self.general_port_error = None;
-                                self.general_port_pending = Some(api.dispatch_apply(
-                                    "runtime",
-                                    "set_setting",
-                                    json!({"key":"LITELLM_PORT","value":port.to_string()}),
-                                ));
+                                self.general_port = port.to_string();
+                                self.general_port_pending = Some(
+                                    api.save_runtime_setting("LITELLM_PORT", &self.general_port),
+                                );
                             }
                             Some(_) => {
                                 self.general_port_dirty = false;
@@ -1138,10 +1134,10 @@ impl Settings {
             };
             let message = if en {
                 format!(
-                    "Young Router serves on port {port}, so it cannot start while another program holds it. This ends the process listening there and starts the service on that same port. Unsaved work in that program is lost."
+                    "Mothaw serves on port {port}, so it cannot start while another program holds it. This ends the process listening there and starts the service on that same port. Unsaved work in that program is lost."
                 )
             } else {
-                "漾路由固定在这个端口上提供服务，其他程序占着它时无法启动。这会结束正在监听该端口的进程，并在同一端口启动服务；那个程序里未保存的内容会丢失。".to_owned()
+                "模畅固定在这个端口上提供服务，其他程序占着它时无法启动。这会结束正在监听该端口的进程，并在同一端口启动服务；那个程序里未保存的内容会丢失。".to_owned()
             };
             let result = show_decision_viewport(
                 ui.ctx(),
@@ -1184,22 +1180,17 @@ impl Settings {
 
     pub fn service_preferences(&mut self, ui: &mut egui::Ui, api: &mut Api) {
         let en = api.english();
-        if let Some((id, operation)) = self.service_preference_pending
-            && let Some(result) = api.take(id)
-        {
-            self.service_preference_pending = None;
-            match result {
-                Ok(_) => {
-                    if operation == "service.launch_background_enable" {
+        let service = api.live_snapshot()["service"].clone();
+        self.service_preferences_pending
+            .retain(|&(id, hide)| match api.take(id) {
+                None => true,
+                Some(result) => {
+                    if result.is_ok() && hide && service["launch_background_state"] == "enabled" {
                         self.hide_window_requested = true;
                     }
-                    api.notice(if en { "Saved." } else { "已保存。" });
-                    api.refresh();
+                    false
                 }
-                Err(error) => api.error(error),
-            }
-        }
-        let service = api.snapshot["service"].clone();
+            });
         let rows = [
             (
                 "autostart",
@@ -1210,9 +1201,9 @@ impl Settings {
                     "开机自启动"
                 },
                 if en {
-                    "Start Young Router when you log in."
+                    "Start Mothaw when you log in."
                 } else {
-                    "登录系统时自动启动漾路由。"
+                    "登录系统时自动启动模畅。"
                 },
             ),
             (
@@ -1230,7 +1221,7 @@ impl Settings {
                 },
             ),
         ];
-        ui.add_enabled_ui(self.service_preference_pending.is_none(), |ui| {
+        {
             let mut first = true;
             for (kind, current, title, help) in rows {
                 if !first {
@@ -1264,8 +1255,18 @@ impl Settings {
                                 ("background", false) => "service.launch_background_disable",
                                 _ => unreachable!(),
                             };
-                            self.service_preference_pending =
-                                Some((api.service(operation, serde_json::json!({})), operation));
+                            let field = if kind == "background" {
+                                "launch_background_state"
+                            } else {
+                                "auto_start_state"
+                            };
+                            let id = api.save_service_preference(
+                                operation,
+                                field,
+                                json!(if next { "enabled" } else { "disabled" }),
+                            );
+                            self.service_preferences_pending
+                                .push((id, kind == "background" && next));
                         }
                     },
                 );
@@ -1301,13 +1302,17 @@ impl Settings {
                             } else {
                                 "service.auto_update_disable"
                             };
-                            self.service_preference_pending =
-                                Some((api.service(operation, serde_json::json!({})), operation));
+                            let id = api.save_service_preference(
+                                operation,
+                                "auto_update_enabled",
+                                json!(updates),
+                            );
+                            self.service_preferences_pending.push((id, false));
                         }
                     },
                 );
             }
-        });
+        }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -1318,29 +1323,14 @@ impl Settings {
     pub fn changed(&self) -> bool {
         self.original != self.draft
     }
-    pub fn runtime_changed(&self) -> bool {
-        self.runtime_values != self.runtime_original
-    }
     pub fn reset(&mut self) {
         self.original = Value::Null;
         self.draft = Value::Null;
     }
-    pub fn reset_runtime(&mut self) {
-        self.runtime_values = self.runtime_original.clone();
-    }
 
     pub fn runtime(&mut self, ui: &mut egui::Ui, api: &mut Api) {
         let en = api.english();
-        if let Some((id, _, _, _)) = self.runtime_pending
-            && let Some(result) = api.take(id)
-        {
-            let (_, key, _, previous) = self.runtime_pending.take().expect("runtime pending id");
-            if let Err(error) = result {
-                self.runtime_original[key.as_str()] = previous.clone().into();
-                self.runtime_values[key.as_str()] = previous.into();
-                api.error(error);
-            }
-        }
+        self.runtime_pending.retain(|id| api.take(*id).is_none());
         let secret_keys: Vec<String> = self.runtime_secrets.keys().cloned().collect();
         for key in secret_keys {
             if let Some(field) = self.runtime_secrets.get_mut(&key) {
@@ -1360,15 +1350,21 @@ impl Settings {
                 }
             }
         }
-        let snapshot = api.snapshot.clone();
+        let snapshot = api.live_snapshot();
         let runtime = &snapshot["domains"]["runtime"];
-        if runtime.is_object()
-            && !self.runtime_changed()
-            && self.runtime_pending.is_none()
-            && self.runtime_original != runtime["values"]
-        {
+        if self.runtime_original != runtime["values"] {
+            let mut values = runtime["values"].clone();
+            if let (Some(current), Some(next)) =
+                (self.runtime_values.as_object(), values.as_object_mut())
+            {
+                for (key, value) in current {
+                    if value != &self.runtime_original[key] && next.contains_key(key) {
+                        next.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+            self.runtime_values = values;
             self.runtime_original = runtime["values"].clone();
-            self.reset_runtime();
         }
         let Some(settings) = runtime["settings"].as_array() else {
             ui.weak(if en {
@@ -1417,7 +1413,7 @@ impl Settings {
                 .map(|(id, _)| id.clone())
                 .unwrap_or_default();
         }
-        let mut edit: Option<(String, String)> = None;
+        let mut edits = Vec::new();
         if categories.is_empty() {
             crate::kit::empty_state(
                 ui,
@@ -1482,14 +1478,14 @@ impl Settings {
                         let key_for_edit = key.clone();
                         ui.push_id(&key, |ui| {
                             if let Some(next) = runtime_control(ui, item, value, en) {
-                                edit = Some((key_for_edit, next));
+                                edits.push((key_for_edit, next));
                             }
                         });
                     }
                 }
             },
         );
-        if let Some((key, next)) = edit {
+        for (key, next) in edits {
             let previous = self.runtime_original[&key]
                 .as_str()
                 .unwrap_or_default()
@@ -1497,9 +1493,8 @@ impl Settings {
             if next != previous {
                 self.runtime_original[key.as_str()] = next.clone().into();
                 self.runtime_values[key.as_str()] = next.clone().into();
-                let id =
-                    api.dispatch_apply("runtime", "set_setting", json!({"key":key,"value":next}));
-                self.runtime_pending = Some((id, key, next, previous));
+                self.runtime_pending
+                    .push(api.save_runtime_setting(&key, &next));
             }
         }
     }
@@ -2574,6 +2569,7 @@ impl Settings {
         ];
         let labels = TABS.map(|(_, english, chinese)| if en { english } else { chinese });
         let previous = self.tab;
+        let mobile = crate::mobile::active(ui.ctx());
         crate::section_tabs(ui, "activity-tabs", &mut self.tab, &labels);
         let current_tab = TABS[self.tab].0;
         if self.tab != previous {
@@ -2780,7 +2776,6 @@ impl Settings {
             self.log_last_poll = Some(now);
             self.request_logs(api, current_tab);
         }
-        let has_older = self.log.as_ref().and_then(|log| log["has_older"].as_bool()) == Some(true);
         let online_sources: Vec<(String, String, bool)> = self
             .log
             .as_ref()
@@ -2808,7 +2803,8 @@ impl Settings {
             // Reserve the height of the online usage selectors on every filtered tab.
             let toolbar = egui::vec2(ui.available_width(), 32.);
             let layout = egui::Layout::left_to_right(egui::Align::Center);
-            let stacked = matches!(current_tab, "online-usage" | "recovery") && toolbar.x < 520.;
+            let stacked =
+                matches!(current_tab, "online-usage" | "recovery") && (mobile || toolbar.x < 520.);
             let filter = |ui: &mut egui::Ui, draft: &mut String| {
                 ui.set_min_height(toolbar.y);
                 ui.spacing_mut().item_spacing.x = 6.;
@@ -3307,7 +3303,25 @@ impl Settings {
             } else {
                 "当前视图没有匹配的日志条目。".to_owned()
             };
-            log_empty_surface(ui, &text, busy);
+            if current_tab == "online-usage" {
+                let area = ui.available_rect_before_wrap();
+                let footer_height = Self::online_usage_pager_height(area.width()) + 10.;
+                let empty_height = (area.height() - footer_height).max(80.);
+                let mut empty_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(egui::Rect::from_min_size(
+                            area.min,
+                            egui::vec2(area.width(), empty_height),
+                        ))
+                        .layout(ui.layout().clone()),
+                );
+                log_empty_surface(&mut empty_ui, &text, busy);
+                ui.allocate_space(egui::vec2(area.width(), empty_height));
+                ui.add_space(6.);
+                self.online_usage_pager(ui, api);
+            } else {
+                log_empty_surface(ui, &text, busy);
+            }
             return;
         }
         let rows = log["records"]
@@ -3333,6 +3347,29 @@ impl Settings {
             return;
         }
         let tab_key = TABS[self.tab].0;
+        if mobile {
+            let pager_height = if current_tab == "online-usage" {
+                Self::online_usage_pager_height(ui.available_width()) + 4.
+            } else {
+                0.
+            };
+            let row_height = ui.available_height() - pager_height;
+            let mut list_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(egui::Rect::from_min_size(
+                        ui.cursor().min,
+                        egui::vec2(ui.available_width(), row_height.max(80.)),
+                    ))
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            let list = self.mobile_log_rows(&mut list_ui, rows, tab_key, labels[self.tab], en);
+            self.maybe_load_older_logs(api, &log, current_tab, now, &list);
+            if current_tab == "online-usage" {
+                ui.add_space(4.);
+                self.online_usage_pager(ui, api);
+            }
+            return;
+        }
         let signature = (tab_key, en, ui.available_width().to_bits());
         let declared = log_columns(tab_key, en, rows);
         // A new snapshot drops the cell cache. Columns the reader dragged out
@@ -3380,7 +3417,12 @@ impl Settings {
             }
         }
         let mut total_width: f32 = columns.iter().map(|column| column.1).sum();
-        let table_height = ui.available_height().max(180.);
+        let pager_height = if current_tab == "online-usage" {
+            Self::online_usage_pager_height(ui.available_width()) + 4.
+        } else {
+            0.
+        };
+        let table_height = (ui.available_height() - pager_height).max(180.);
         let tokens = ui.tokens();
         kit::table_frame(ui, |ui| {
             ui.set_min_width(ui.available_width());
@@ -3421,7 +3463,7 @@ impl Settings {
                         total_width = columns.iter().map(|column| column.1).sum();
                         ui.ctx().request_repaint();
                     }
-                    let table = crate::scroll::PersistentVertical::new()
+                    let table_output = crate::scroll::PersistentVertical::new()
                         .scroll_bar_visibility(
                             egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
                         )
@@ -3546,100 +3588,171 @@ impl Settings {
                                 });
                             }
                         });
-                    // Older requests load by themselves once the end of
-                    // the list is in view. Rows are newest first, so a
-                    // page loaded here is appended below the rows in
-                    // view and the list stays where it is.
-                    if current_tab == "requests"
-                        && has_older
-                        && controls_enabled
-                        && self.logs_id.is_none()
-                        && self.logs_older_retry_at.is_none_or(|at| now >= at)
-                    {
-                        let page_rows = log["page_rows"].as_u64().unwrap_or(0);
-                        let limit = log["limit"].as_u64().unwrap_or(u64::MAX);
-                        let at_end = requests_at_end(
-                            table.state.offset.y,
-                            table.inner_rect.height(),
-                            table.content_size.y,
-                        );
-                        if at_end && page_rows < limit {
-                            self.control_logs(api, current_tab, "logs.load_older", json!({}));
-                        }
-                    }
+                    self.maybe_load_older_logs(api, &log, current_tab, now, &table_output);
                 });
+            if current_tab == "online-usage" {
+                ui.add_space(4.);
+                self.online_usage_pager(ui, api);
+            }
         });
         cells.evict_cache();
         self.log_cells = Some(cells);
     }
 
-    /// Draws the Logs page contribution to the window's single bottom status
-    /// strip. The caller keeps the enclosing strip; this method owns its text
-    /// and the online-usage pager so every log tab reports through one bar.
-    pub fn log_footer_height(&self, width: f32) -> f32 {
-        if self.tab == 5 && width < kit::WorkspaceLayout::SPLIT_WIDTH {
+    fn maybe_load_older_logs(
+        &mut self,
+        api: &mut Api,
+        log: &Value,
+        tab: &str,
+        now: f64,
+        list: &egui::scroll_area::ScrollAreaOutput<()>,
+    ) {
+        // Older pages append below the visible rows without moving the viewport.
+        if tab == "requests"
+            && log["has_older"] == true
+            && self.logs_control_pending.is_none()
+            && self.logs_id.is_none()
+            && self.logs_older_retry_at.is_none_or(|at| now >= at)
+            && log["page_rows"].as_u64().unwrap_or(0) < log["limit"].as_u64().unwrap_or(u64::MAX)
+            && requests_at_end(
+                list.state.offset.y,
+                list.inner_rect.height(),
+                list.content_size.y,
+            )
+        {
+            self.control_logs(api, tab, "logs.load_older", json!({}));
+        }
+    }
+
+    fn mobile_log_rows(
+        &mut self,
+        ui: &mut egui::Ui,
+        rows: &[Value],
+        tab: &'static str,
+        section: &str,
+        en: bool,
+    ) -> egui::scroll_area::ScrollAreaOutput<()> {
+        let row_height = crate::mobile::TARGET + 8.;
+        kit::table_frame(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.;
+            crate::scroll::PersistentVertical::new()
+                .id_salt(("mobile-activity-log", tab))
+                .min_scrolled_height(0.)
+                .auto_shrink([false, false])
+                .show_rows(ui, row_height, rows.len(), |ui, visible| {
+                    for index in visible {
+                        let row = &rows[rows.len() - 1 - index];
+                        let selected = self.log_selected == Some(index);
+                        let selection = kit::RowSelection::single(selected);
+                        let (time, subject, status) = log_summary(row, tab, en);
+                        // On phones a tap opens this record, so there is no hidden
+                        // horizontal detail column or separate selection gesture.
+                        let (rect, response) = kit::table_row(
+                            ui,
+                            row_height,
+                            selection,
+                            log_row_label(section, index, &[&time, &subject, &status]),
+                        );
+                        if !ui.is_rect_visible(rect) {
+                            continue;
+                        }
+                        let tokens = ui.tokens();
+                        let ink = crate::providers::table_selected_ink(ui, selected);
+                        let muted = if selected {
+                            ink
+                        } else {
+                            tokens.muted_foreground
+                        };
+                        let title = if subject.trim().is_empty() {
+                            format!("{section} {}", index + 1)
+                        } else {
+                            subject
+                        };
+                        let mut text = rect.shrink2(egui::vec2(12., 6.));
+                        // Keep the disclosure glyph clear of the floating scroller.
+                        text.max.x -= 23.;
+                        let mut title_rect = text;
+                        title_rect.max.y = text.center().y;
+                        kit::truncated_line(ui, title_rect, &title, crate::medium_font(14.), ink);
+                        let mut meta = text;
+                        meta.min.y = title_rect.bottom();
+                        let status_ink = if !selected && is_error_status(&status) {
+                            tokens.destructive
+                        } else {
+                            muted
+                        };
+                        if !status.is_empty() && !time.is_empty() {
+                            let split = meta.left() + meta.width() * 0.48;
+                            let mut time_rect = meta;
+                            time_rect.max.x = split;
+                            kit::truncated_line(
+                                ui,
+                                time_rect,
+                                &time,
+                                egui::FontId::proportional(12.),
+                                muted,
+                            );
+                            meta.min.x = split + 6.;
+                            kit::aligned_line(
+                                ui,
+                                meta,
+                                &status,
+                                egui::FontId::proportional(12.),
+                                status_ink,
+                                egui::Align::RIGHT,
+                            );
+                        } else if !status.is_empty() {
+                            kit::truncated_line(
+                                ui,
+                                meta,
+                                &status,
+                                egui::FontId::proportional(12.),
+                                status_ink,
+                            );
+                        } else {
+                            kit::truncated_line(
+                                ui,
+                                meta,
+                                &time,
+                                egui::FontId::proportional(12.),
+                                muted,
+                            );
+                        }
+                        shadcn_egui::components::icon::paint_icon(
+                            ui.painter(),
+                            egui::Rect::from_center_size(
+                                rect.right_center() - egui::vec2(19., 0.),
+                                egui::Vec2::splat(16.),
+                            ),
+                            &shadcn_egui::icons::lucide::CHEVRON_RIGHT,
+                            muted,
+                            1.8,
+                        );
+                        if response.clicked() {
+                            self.log_selected = Some(index);
+                            self.show_log_detail_row(row.clone(), tab);
+                        }
+                    }
+                })
+        })
+    }
+
+    fn online_usage_pager_height(width: f32) -> f32 {
+        if width < kit::WorkspaceLayout::SPLIT_WIDTH {
             60.
         } else {
             30.
         }
     }
 
-    pub fn log_status_bar(&mut self, ui: &mut egui::Ui, api: &mut Api) {
-        let en = api.english();
-        let tab = match self.tab {
-            1 => "route-trace",
-            2 => "service",
-            3 => "actions",
-            4 => "recovery",
-            5 => "online-usage",
-            6 => "scheduled-tasks",
-            _ => "requests",
-        };
-        let Some(log) = self.log.as_deref().filter(|log| !log.is_null()) else {
-            crate::idle_status(ui, en);
+    fn online_usage_pager(&mut self, ui: &mut egui::Ui, api: &mut Api) {
+        let Some(log) = self.log.clone().filter(|log| !log.is_null()) else {
             return;
         };
-        let line_count = log["line_count"]
-            .as_u64()
-            .or_else(|| log["records"].as_array().map(|rows| rows.len() as u64))
-            .unwrap_or(0);
-        let limit = log["limit"].as_u64().unwrap_or(10_000);
-        let status = if tab == "scheduled-tasks" {
-            let count = log["records"].as_array().map_or(0, Vec::len);
-            if en {
-                format!("Tasks: {count}")
-            } else {
-                format!("{count} 类任务")
-            }
-        } else if tab == "route-trace" {
-            let trace = &self.route_trace_scroll;
-            if trace.grouped.is_some() || !trace.visible.is_empty() {
-                route_trace_totals(log, en, trace.visible.len())
-            } else {
-                return crate::idle_status(ui, en);
-            }
-        } else if line_count >= limit {
-            if en {
-                format!("Latest {line_count} lines (view limit)")
-            } else {
-                format!("最近 {line_count} 行 (视图上限)")
-            }
-        } else if en {
-            format!("{line_count} lines")
-        } else {
-            format!("{line_count} 行")
-        };
-
+        let en = api.english();
         let ink = ui.tokens().muted_foreground;
         let row = egui::Layout::left_to_right(egui::Align::Center);
         let width = ui.available_width();
-        let status_label = |ui: &mut egui::Ui, width: f32| {
-            kit::value_label(ui, RichText::new(&status).size(12.).color(ink), width, 26.);
-        };
-        if tab != "online-usage" {
-            ui.horizontal_centered(|ui| status_label(ui, width));
-            return;
-        }
         let page = log["page"].as_u64().unwrap_or(1).max(1);
         let page_count = log["page_count"].as_u64().unwrap_or(1).max(page);
         let page_rows = log["page_rows"].as_u64().unwrap_or(300).max(1);
@@ -3649,7 +3762,7 @@ impl Settings {
         let enabled = self.online_usage_pending_source.is_none()
             && pending.is_none()
             && self.logs_control_pending.is_none();
-        let stacked = self.log_footer_height(width) > 30.;
+        let stacked = Self::online_usage_pager_height(width) > 30.;
         let sizes = [50_u64, 100, 200, 300, 500, 1000];
         let labels = sizes.map(|n| {
             if en {
@@ -3664,7 +3777,6 @@ impl Settings {
             .unwrap_or(3);
         let summary = |ui: &mut egui::Ui| {
             ui.spacing_mut().item_spacing.x = 6.;
-            status_label(ui, (ui.available_width() - 128.).max(0.));
             if kit::select(
                 ui,
                 "online-usage-page-rows",
@@ -3672,7 +3784,7 @@ impl Settings {
                 &labels.each_ref().map(String::as_str),
                 122.,
                 enabled,
-                crate::STATUS_SELECT_SIZE,
+                crate::PAGER_SELECT_SIZE,
             ) {
                 Some((
                     "logs.set_page_rows",
@@ -4026,12 +4138,15 @@ impl Settings {
                                     } else {
                                         "日志原文"
                                     };
-                                    let small = ui.available_width() < 430.;
+                                    let mobile = crate::mobile::active(ui.ctx());
+                                    let small = mobile || ui.available_width() < 430.;
                                     ui.horizontal(|ui| {
                                         let icon = &shadcn_egui::icons::lucide::FILE_TEXT;
                                         let original_button =
                                             kit::Button::secondary(original_label).icon(icon);
-                                        let button_space = if small {
+                                        let button_space = if mobile {
+                                            crate::mobile::TARGET
+                                        } else if small {
                                             kit::TOOL_SIZE
                                         } else {
                                             original_button.measured_width(ui)
@@ -4049,7 +4164,9 @@ impl Settings {
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                let original = if small {
+                                                let original = if mobile {
+                                                    kit::touch_tool(ui, icon, original_label, true)
+                                                } else if small {
                                                     kit::tool_button(ui, icon, original_label, true)
                                                 } else {
                                                     original_button.width(button_space).show(ui)
@@ -4275,6 +4392,7 @@ impl Settings {
             .map(|time| time.as_millis() as i64)
             .unwrap_or_default();
         let tokens = ui.tokens();
+        let mobile = crate::mobile::active(ui.ctx());
         log_workspace(ui, "scheduled-tasks", |ui, panes| {
             ui.allocate_ui_with_layout(
                 panes.list,
@@ -4552,8 +4670,9 @@ impl Settings {
                             } else {
                                 130.
                             };
-                            let compact = inner_width
-                                < 2. * time_width + result_width + 3. * gap + counts_width;
+                            let compact = mobile
+                                || inner_width
+                                    < 2. * time_width + result_width + 3. * gap + counts_width;
                             let first_x = if compact { 14. } else { 24. };
                             let second_x = first_x + time_width + gap;
                             let result_x = second_x + time_width + gap;
@@ -4722,12 +4841,11 @@ impl Settings {
                                                 outcome_ink,
                                             );
                                         }
-                                        let mut hint = if en {
-                                            "Double-click or press Enter or Space to view the original record"
-                                        } else {
-                                            "双击或按回车键、空格键查看原始记录"
-                                        }
-                                        .to_owned();
+                                        let mut hint = match (mobile, en) {
+                                            (true, _) => String::new(),
+                                            (false, true) => "Double-click or press Enter or Space to view the original record".to_owned(),
+                                            (false, false) => "双击或按回车键、空格键查看原始记录".to_owned(),
+                                        };
                                         if show_counts {
                                             let counts = ["succeeded", "failed", "skipped"]
                                                 .into_iter()
@@ -4789,7 +4907,10 @@ impl Settings {
                                         if response.clicked() {
                                             self.log_run_selected = Some(run_index);
                                         }
-                                        if response.double_clicked() || log_row_activated(&response) {
+                                        if (mobile && response.clicked())
+                                            || response.double_clicked()
+                                            || log_row_activated(&response)
+                                        {
                                             self.log_run_selected = Some(run_index);
                                             let failure_not_recorded = run["detail"].is_null()
                                                 && run["issues"]
@@ -7553,7 +7674,7 @@ fn log_row_label(section: &str, index: usize, metadata: &[&str]) -> String {
     label
 }
 
-fn log_table_label(row: &Value, tab: &str, section: &str, index: usize, en: bool) -> String {
+fn log_summary(row: &Value, tab: &str, en: bool) -> (String, String, String) {
     let time = log_cell(row, "time", en);
     let (subject, status) = match tab {
         "requests" => ("client_model", "request_status"),
@@ -7562,17 +7683,14 @@ fn log_table_label(row: &Value, tab: &str, section: &str, index: usize, en: bool
         "actions" if row.is_object() => ("action", "status"),
         "service" => ("source", "status"),
         // On a plain-text action row the action cell is the entire message.
-        _ => return log_row_label(section, index, &[&time]),
+        _ => return (time, String::new(), String::new()),
     };
-    log_row_label(
-        section,
-        index,
-        &[
-            &time,
-            &log_cell(row, subject, en),
-            &log_cell(row, status, en),
-        ],
-    )
+    (time, log_cell(row, subject, en), log_cell(row, status, en))
+}
+
+fn log_table_label(row: &Value, tab: &str, section: &str, index: usize, en: bool) -> String {
+    let (time, subject, status) = log_summary(row, tab, en);
+    log_row_label(section, index, &[&time, &subject, &status])
 }
 
 // egui reports Enter/Space on a focused click target and AccessKit activation
@@ -9288,6 +9406,67 @@ mod settings_interactions {
     }
 
     #[test]
+    fn mobile_log_tap_opens_the_visible_record_without_horizontal_scroll() {
+        let ctx = context();
+        crate::mobile::set_web(&ctx, true);
+        let mut api = Api::new(ctx.clone(), "http://127.0.0.1:9".into(), None, None);
+        api.snapshot = json!({"language":"en"}).into();
+        let mut settings = Settings {
+            logs_id: Some(42),
+            log: Some(
+                json!({"tab":"requests", "records":[
+                    {"model":"older"}, {"model":"latest", "status":"success"}
+                ]})
+                .into(),
+            ),
+            ..Settings::default()
+        };
+        let mut draw = |events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(320., 560.),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ui| settings.log_body(ui, &mut api),
+            )
+            .platform_output
+            .accesskit_update
+            .unwrap()
+        };
+        let tree = draw(vec![]);
+        let target = id(&tree, Role::Button, "Requests 1 · latest · Success");
+        let row = tree
+            .nodes
+            .iter()
+            .find(|(node_id, _)| *node_id == target)
+            .unwrap()
+            .1
+            .bounds()
+            .unwrap();
+        assert!(
+            row.x0 >= 0. && row.x1 <= 320. && row.y1 - row.y0 >= f64::from(crate::mobile::TARGET)
+        );
+        let pos = egui::pos2(
+            ((row.x0 + row.x1) * 0.5) as f32,
+            ((row.y0 + row.y1) * 0.5) as f32,
+        );
+        let pointer = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        draw(vec![Event::PointerMoved(pos), pointer(true)]);
+        draw(vec![pointer(false)]);
+        assert!(settings.log_detail_open);
+        assert_eq!(settings.log_detail.as_ref().unwrap()["model"], "latest");
+    }
+
+    #[test]
     fn focused_log_rows_open_the_matching_record_or_inspector() {
         for activation in [Key::Enter, Key::Space] {
             let ctx = context();
@@ -10280,25 +10459,8 @@ fn online_usage_pager_fits_its_reserved_height_and_keeps_total_pages() {
     for language in ["zh-Hans", "en"] {
         api.snapshot = json!({"language":language}).into();
         for width in [256., 296., 351., 659., 660., 920.] {
-            let height = settings.log_footer_height(width);
-            let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
-            let output = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(rect),
-                    ..Default::default()
-                },
-                |ui| {
-                    settings.log_status_bar(ui, &mut api);
-                    assert!(
-                        rect.expand(1.).contains_rect(ui.min_rect()),
-                        "{language} {rect:?}: {:?}",
-                        ui.min_rect()
-                    );
-                },
-            );
-            assert!(output.shapes.iter().any(|s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "/ 132" && !t.galley.elided && rect.contains(t.pos))));
             let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 620.));
-            let _ = ctx.run_ui(
+            let output = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(screen),
                     ..Default::default()
@@ -10312,6 +10474,7 @@ fn online_usage_pager_fits_its_reserved_height_and_keeps_total_pages() {
                     );
                 },
             );
+            assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "/ 132")));
         }
     }
 }

@@ -171,7 +171,7 @@ pub(crate) struct LogSession {
     revision: AtomicU64,
 }
 tokio::task_local! {
-    // Scoped to each non-streaming in-process inference, not the Tokio worker.
+    // Scoped to the assistant run including stream consumption and cancellation.
     pub(crate) static PRIVATE_CHAT: ();
 }
 
@@ -229,14 +229,17 @@ impl Activity {
             fields.retain(|key, value| match key.as_str() {
                 "event" | "request_id" | "model_group" | "public_model" | "deployment_id"
                 | "status" | "call_type" | "client_surface" | "upstream_surface" | "ts"
-                | "attempt_outcome" => value.is_string(),
+                | "attempt_outcome" | "freeId" | "paidId" | "free_id" | "paid_id"
+                | "account_ref" | "api_key_name" => value.is_string(),
                 "duration_ms"
                 | "status_code"
+                | "attempts"
                 | "dispatch_ms"
                 | "time_to_first_token_ms"
                 | "token_generation_start_ms"
                 | "token_generation_end_ms" => value.is_number(),
-                "stream" => value.is_boolean(),
+                "stream" | "upstream_stream" => value.is_boolean(),
+                "upstream_format" => matches!(value.as_str(), Some("sse" | "json")),
                 // Keep usage accounting from request_log::usage_summary, but
                 // never an unrecognized or upstream-provided usage object.
                 "usage" if tab == "requests" => value.as_object().is_some_and(|usage| {

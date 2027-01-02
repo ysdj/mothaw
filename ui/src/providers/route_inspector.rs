@@ -130,19 +130,13 @@ impl Providers {
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
                 ui.spacing_mut().item_spacing.x = 6.;
-                let enabled_key = format!("route:{provider_id}:{id}");
-                let mut enabled = self
-                    .enabled_edits
-                    .get(&enabled_key)
-                    .map_or(model["enabled"] != false, |edit| edit.value);
+                let mut enabled = model["enabled"] != false;
                 let was_enabled = enabled;
                 native_checkbox(
                     ui,
                     &mut enabled,
                     if english { "Enabled" } else { "启用" },
-                    provider_enabled
-                        && !controls_busy
-                        && !self.enabled_edits.contains_key(&enabled_key),
+                    provider_enabled && !controls_busy,
                 );
                 if enabled != was_enabled {
                     let request = api.dispatch_live(
@@ -153,14 +147,7 @@ impl Providers {
                             "changes":{"model_enabled":enabled}
                         }),
                     );
-                    self.enabled_edits.insert(
-                        enabled_key,
-                        super::EnabledEdit {
-                            request,
-                            value: enabled,
-                            revision: None,
-                        },
-                    );
+                    self.pending.push(request);
                 }
                 let can_probe = model_mode != "realtime" && (!controls_busy || probe_view.probing);
                 if serves_generation {
@@ -412,11 +399,16 @@ impl Providers {
                     label_width,
                     24.,
                 );
-                let mut destination = provider_id.to_owned();
+                let shown = providers
+                    .iter()
+                    .find(|candidate| candidate["id"] == model["pending_provider_id"])
+                    .unwrap_or(provider);
+                let mut destination = text(&shown["id"]).to_owned();
+                let previous = destination.clone();
                 native_picker(
                     ui,
                     format!("route-provider:{id}"),
-                    text(&provider["display_name"]),
+                    text(&shown["display_name"]),
                     ui.available_width(),
                     |ui| {
                         for candidate in providers {
@@ -428,7 +420,7 @@ impl Providers {
                         }
                     },
                 );
-                if destination != provider_id {
+                if destination != previous {
                     self.pending.push(api.dispatch_live(
                         "model.move_provider",
                         json!({
@@ -493,7 +485,13 @@ impl Providers {
                         label_width,
                         24.,
                     );
-                    let current = if !text(&model["account_ref"]).is_empty() {
+                    let pending = &model["pending_relay_resource"];
+                    let current = if let Some((id, ..)) = choices.iter().find(|choice| {
+                        pending["account_id"] == choice.5.as_str()
+                            && pending["resource_id"] == choice.6.as_str()
+                    }) {
+                        id.clone()
+                    } else if !text(&model["account_ref"]).is_empty() {
                         format!("account:{}", text(&model["account_ref"]))
                     } else {
                         projection::model_slot(model, &slots)
@@ -530,23 +528,9 @@ impl Providers {
                             }
                         },
                     );
-                    if selected != current
-                        && let Some(choice) = choices.iter().find(|choice| choice.0 == selected)
-                    {
-                        if selected.starts_with("account:") {
-                            self.pending.push(api.dispatch_live(
-                                "model.patch",
-                                json!({
-                                    "provider_id":provider_id,
-                                    "model_id":id,
-                                    "changes":{
-                                        "account_ref":choice.5,
-                                        "provider_key_id":"",
-                                        "api_key_name":"",
-                                    },
-                                }),
-                            ));
-                        } else if selected == "" {
+                    if selected != current {
+                        let choice = choices.iter().find(|choice| choice.0 == selected);
+                        if selected.is_empty() {
                             self.pending.push(api.dispatch_live(
                                 "model.patch",
                                 json!({
@@ -559,7 +543,24 @@ impl Providers {
                                     },
                                 }),
                             ));
-                        } else if choice.2.is_empty() && selected.starts_with("relay:") {
+                        } else if let Some(choice) =
+                            choice.filter(|_| selected.starts_with("account:"))
+                        {
+                            self.pending.push(api.dispatch_live(
+                                "model.patch",
+                                json!({
+                                    "provider_id":provider_id,
+                                    "model_id":id,
+                                    "changes":{
+                                        "account_ref":choice.5,
+                                        "provider_key_id":"",
+                                        "api_key_name":"",
+                                    },
+                                }),
+                            ));
+                        } else if let Some(choice) = choice
+                            .filter(|choice| choice.2.is_empty() && selected.starts_with("relay:"))
+                        {
                             self.pending.push(api.dispatch_live(
                                 "model.select_relay_resource",
                                 json!({
@@ -570,7 +571,7 @@ impl Providers {
                                     "resource_id":choice.6,
                                 }),
                             ));
-                        } else {
+                        } else if let Some(choice) = choice {
                             self.pending.push(api.dispatch_live(
                                 "model.patch",
                                 json!({

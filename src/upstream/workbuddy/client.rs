@@ -197,6 +197,7 @@ impl Region {
                 }
                 rows.push(model);
             }
+            apply_paid_fallbacks(&mut rows, &data);
             let mut status = signed_in();
             if let Some(nickname) = data["nickname"].as_str() {
                 status["nickname"] = nickname.into();
@@ -413,6 +414,55 @@ fn model_row(raw: &Value) -> Option<Value> {
     }
     Some(model)
 }
+
+/// Attach the official free → paid line from the catalog's
+/// `productFeaturesConfig.ModelRateLimitCap.lines`. Both ids must already be
+/// present in the selected catalog; a missing paid model is not a pairing.
+fn apply_paid_fallbacks(models: &mut [Value], data: &Value) {
+    let lines = data
+        .get("productFeaturesConfig")
+        .and_then(|features| features.get("ModelRateLimitCap"))
+        .and_then(|cap| cap.get("lines"))
+        .and_then(Value::as_array);
+    let Some(lines) = lines else { return };
+    let ids: std::collections::HashSet<String> = models
+        .iter()
+        .filter_map(|model| model["id"].as_str())
+        .map(str::to_owned)
+        .collect();
+    let mut paid_by_free = std::collections::HashMap::new();
+    for line in lines {
+        let Some(free_id) = line
+            .get("freeId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        let Some(paid_id) = line
+            .get("paidId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        if free_id == paid_id || !ids.contains(free_id) || !ids.contains(paid_id) {
+            continue;
+        }
+        paid_by_free.insert(free_id.to_owned(), paid_id.to_owned());
+    }
+    if paid_by_free.is_empty() {
+        return;
+    }
+    for model in models {
+        if let Some(paid_id) = model["id"].as_str().and_then(|id| paid_by_free.get(id)) {
+            model["paidFallbackId"] = json!(paid_id);
+        }
+    }
+}
+
 fn models(data: &Value) -> Result<Vec<Value>> {
     let roster = data["agents"]
         .as_array()
@@ -461,6 +511,7 @@ fn models(data: &Value) -> Result<Vec<Value>> {
                 .unwrap_or(order.len())
         });
     }
+    apply_paid_fallbacks(&mut models, data);
     Ok(models)
 }
 #[cfg(test)]
@@ -474,6 +525,64 @@ mod tests {
         assert_eq!(credit_multiplier(&json!("限时免费")), None);
         assert_eq!(credit_multiplier(&json!("")), None);
         assert_eq!(credit_multiplier(&json!(0.5)), None);
+    }
+    #[test]
+    fn catalog_paid_fallbacks_require_an_official_pair_of_present_ids() {
+        let data = json!({
+            "models": [
+                {"id":"free","name":"Free","maxInputTokens":1000,"maxOutputTokens":100},
+                {"id":"paid-a","name":"Paid A","maxInputTokens":1000,"maxOutputTokens":100},
+                {"id":"paid-b","name":"Paid B","maxInputTokens":1000,"maxOutputTokens":100},
+                {"id":"lonely","name":"Lonely","maxInputTokens":1000,"maxOutputTokens":100}
+            ],
+            "productFeaturesConfig": {"ModelRateLimitCap": {"lines": [
+                {"freeId":"free","paidId":"paid-a"},
+                {"freeId":" free ","paidId":" paid-b "},
+                {"freeId":"missing","paidId":"paid-a"},
+                {"freeId":"paid-a","paidId":"paid-a"},
+                {"freeId":"free","paidId":" "},
+                {"freeId":42,"paidId":"paid-a"},
+                null
+            ]}}
+        });
+        let parsed = models(&data).unwrap();
+        let paid = |id: &str| {
+            parsed
+                .iter()
+                .find(|model| model["id"] == id)
+                .and_then(|model| model.get("paidFallbackId"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        };
+        assert_eq!(paid("free").as_deref(), Some("paid-b"));
+        assert_eq!(paid("paid-a"), None);
+        assert_eq!(paid("paid-b"), None);
+        assert_eq!(paid("lonely"), None);
+    }
+
+    #[test]
+    fn catalog_paid_fallbacks_keep_model_ids_case_sensitive() {
+        let data = json!({
+            "models": [
+                {"id":"DeepSeek-V4.1-Flash","name":"Free","maxInputTokens":1000,"maxOutputTokens":100,"credits":"x0.0"},
+                {"id":"deepseek-v4.1-flash","name":"Paid","maxInputTokens":1000,"maxOutputTokens":100,"credits":"x0.03"},
+                {"id":"DEEPSEEK-V4.1-FLASH","name":"Other","maxInputTokens":1000,"maxOutputTokens":100,"credits":"x1.0"}
+            ],
+            "productFeaturesConfig": {"ModelRateLimitCap": {"lines": [
+                {"freeId":"DeepSeek-V4.1-Flash","paidId":"deepseek-v4.1-flash"},
+                {"freeId":"deepseek-v4.1-flash","paidId":"DEEPSEEK-V4.1-FLASH"}
+            ]}}
+        });
+        let parsed = models(&data).unwrap();
+        let fallback = |id: &str| {
+            parsed
+                .iter()
+                .find(|model| model["id"] == id)
+                .and_then(|model| model["paidFallbackId"].as_str())
+        };
+        assert_eq!(fallback("DeepSeek-V4.1-Flash"), Some("deepseek-v4.1-flash"));
+        assert_eq!(fallback("deepseek-v4.1-flash"), Some("DEEPSEEK-V4.1-FLASH"));
+        assert_eq!(fallback("DEEPSEEK-V4.1-FLASH"), None);
     }
     #[test]
     fn catalog_drops_routers_and_follows_the_cli_roster_order() {

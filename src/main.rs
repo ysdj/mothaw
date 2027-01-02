@@ -10,6 +10,7 @@ mod antigravity_bridge;
 mod antigravity_runtime;
 mod auto_update;
 mod catalog;
+mod claude_auto_mode;
 mod client_model_sync;
 mod clients;
 mod codex_toml;
@@ -1068,12 +1069,9 @@ async fn main() -> Result<()> {
     if let Some(path) = &args.endpoint_file {
         app.admin.bootstrap(path, listener.local_addr()?)?;
     }
+    println!("Mothaw listening on http://{}", listener.local_addr()?);
     println!(
-        "Young Router listening on http://{}",
-        listener.local_addr()?
-    );
-    println!(
-        "Young Router gateway on http://{}",
+        "Mothaw gateway on http://{}",
         SocketAddr::new(args.address, app.service.port())
     );
     let mut background = tokio::task::JoinSet::new();

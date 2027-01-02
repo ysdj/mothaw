@@ -347,6 +347,13 @@ impl ModelColumns {
         }
     }
 
+    pub fn stack_names(mut self, stack: bool) -> Self {
+        if stack {
+            self.split = None;
+        }
+        self
+    }
+
     pub fn row_height(&self) -> f32 {
         if self.split.is_some() {
             crate::kit::TABLE_ROW_HEIGHT
@@ -401,15 +408,21 @@ impl ModelColumns {
             let name_rect = Rect::from_x_y_ranges((rect.left() + 10.)..=end - 4., rect.y_range());
             let (top, bottom) = name_rect.split_top_bottom_at_y(rect.center().y);
             let mut elided = false;
-            for (line, value, font) in [
-                (top, upstream, crate::medium_font(crate::UI_FONT_SIZE)),
+            let secondary_ink = if crate::mobile::active(ui.ctx()) {
+                ui.tokens().muted_foreground
+            } else {
+                ink
+            };
+            for (line, value, font, line_ink) in [
+                (top, upstream, crate::medium_font(crate::UI_FONT_SIZE), ink),
                 (
                     bottom,
                     public,
                     egui::FontId::proportional(crate::UI_TIP_FONT_SIZE),
+                    secondary_ink,
                 ),
             ] {
-                elided |= crate::kit::truncated_line(ui, line, value, font, ink);
+                elided |= crate::kit::truncated_line(ui, line, value, font, line_ink);
             }
             if elided && row.hover_pos().is_some_and(|p| name_rect.contains(p)) {
                 row.clone()

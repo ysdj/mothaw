@@ -1,6 +1,7 @@
 //! Local recurring Assistant tasks. Only explicit user actions save prompts or control host jobs.
 
 mod host;
+mod sharing;
 
 use crate::{Shared, runtime_store};
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,7 @@ pub(super) fn error(message: &'static str) -> super::ChatError {
     use axum::http::StatusCode;
     let (status, code) = match message {
         STORAGE => (StatusCode::SERVICE_UNAVAILABLE, "task_storage_unavailable"),
+        sharing::UNAVAILABLE => (StatusCode::SERVICE_UNAVAILABLE, "task_sharing_unavailable"),
         host::STANDBY => (StatusCode::SERVICE_UNAVAILABLE, "host_tasks_standby"),
         CONFLICT => (StatusCode::CONFLICT, "task_revision_conflict"),
         _ => (StatusCode::BAD_REQUEST, "invalid_task"),
@@ -27,7 +29,7 @@ pub(super) fn error(message: &'static str) -> super::ChatError {
     super::ChatError(status, code, message)
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 struct Draft {
     title: String,
@@ -77,11 +79,12 @@ pub(super) fn validate_draft(value: &Value) -> TaskResult<()> {
 }
 
 pub(super) fn listing(app: &Shared) -> TaskResult<Value> {
-    let tasks = read(&app.runtime.join(DOCUMENT))?;
+    let tasks = sharing::all(&app.runtime)?;
     let rows: Vec<Value> = tasks
         .iter()
         .map(|task| {
             json!({
+
                 "id": task.id,
                 "revision": task.revision,
                 "title": task.draft.title,
@@ -91,13 +94,18 @@ pub(super) fn listing(app: &Shared) -> TaskResult<Value> {
                 "next_run_at": task.next_run_at,
                 "last_run_at": task.last_run_at,
                 "last_result": task.last_result.as_deref().map(|text| text.chars().take(400).collect::<String>()),
+
             })
         })
         .collect();
     Ok(json!({"tasks": rows}))
 }
 fn rows(document: &Map<String, Value>) -> TaskResult<Vec<Task>> {
-    match document.get("tasks") {
+    task_rows(document.get("tasks"))
+}
+
+fn task_rows(value: Option<&Value>) -> TaskResult<Vec<Task>> {
+    match value {
         None => Ok(Vec::new()),
         Some(value) if value.as_array().is_some_and(|a| a.len() <= MAX_TASKS) => {
             let tasks = Vec::<Task>::deserialize(value).map_err(|_| STORAGE)?;
@@ -237,7 +245,7 @@ async fn run(app: &Shared, draft: &Draft) -> TaskResult<String> {
         &[],
         tools,
         super::ToolBudget::default(),
-        super::SCHEDULED_PROMPT,
+        None,
     );
     let answer = tokio::time::timeout(super::TURN_TIMEOUT, work)
         .await
@@ -251,61 +259,129 @@ pub(super) async fn handle(app: &Shared, params: &Value) -> TaskResult<Value> {
         let draft = parse_draft(&params["draft"])?;
         return Ok(json!({"ok":true,"result":run(app,&draft).await?}));
     }
-    let runtime = app.runtime.clone();
-    let params = params.clone();
-    tokio::task::spawn_blocking(move || {
-        let at = now();
-        let path = runtime.join(DOCUMENT);
-        let hosts = host::runtime();
-        let (mut result, host_rows) = match params["action"].as_str() {
-            Some("set_enabled" | "run_now") => {
-                let prompts = read(&path)?;
-                (
-                    json!({"ok":true,"tasks":prompts}),
-                    hosts.request(&runtime, &params, at)?,
-                )
-            }
-            _ => {
-                let host_rows = hosts.list(&runtime, at)?;
-                (request(&path, &params, at)?, host_rows)
-            }
-        };
-        if let Some(tasks) = result["tasks"].as_array_mut() {
-            tasks.extend(host_rows);
-        }
-        Ok(result)
-    })
-    .await
-    .map_err(|_| STORAGE)?
+    sharing::handle(&app.runtime, params).await
 }
-fn publish(path: &Path, now: u64, due: Vec<Task>) -> TaskResult<()> {
-    update(path, |tasks| {
-        for result in due {
-            // Discard late results after edits, deletion or a competing tick.
-            if let Some(task) = tasks.iter_mut().find(|t| {
-                t.id == result.id
-                    && t.revision == result.revision
-                    && t.enabled
-                    && t.next_run_at == result.next_run_at
-            }) {
-                task.last_result = result.last_result;
-                task.last_run_at = Some(now);
-                // Coalesce downtime into one check and keep the original cadence.
-                let period = task.draft.interval_minutes * 60;
-                let elapsed = now - result.next_run_at.unwrap();
-                task.next_run_at = Some(now + (period - elapsed % period));
-            }
+
+fn mark_duplicate_enabled_instances(local: &mut [Value], remote: &mut [Value]) {
+    let key = |row: &Value| {
+        row["task_key"]
+            .as_str()
+            .or_else(|| row["id"].as_str())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let mut enabled = std::collections::HashMap::<String, usize>::new();
+    for row in local.iter().chain(remote.iter()) {
+        if row["enabled"] == true && row["stale"] != true {
+            *enabled.entry(key(row)).or_default() += 1;
         }
-        Ok(())
-    })?;
+    }
+    for row in local.iter_mut().chain(remote.iter_mut()) {
+        let count = enabled.get(&key(row)).copied().unwrap_or_default();
+        if let Some(object) = row.as_object_mut() {
+            object.remove("task_key");
+        }
+        row["duplicate_enabled_instances"] = json!(count > 1);
+        row["enabled_instance_count"] = json!(count);
+    }
+}
+
+fn remote_task_rows(remote: &Value, at: u64) -> Vec<Value> {
+    let Some(source) = remote["source"].as_str().filter(|source| {
+        !source.is_empty()
+            && source.len() <= 32
+            && source
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+    }) else {
+        return vec![];
+    };
+    let stale = at.abs_diff(remote["updated_at"].as_u64().unwrap_or_default()) > 15 * 60;
+    remote["tasks"].as_array().into_iter().flatten().filter_map(|row| {
+        let title = row["title"].as_str().filter(|s| !s.is_empty() && s.len() <= 160)?;
+        let interval = row["interval_minutes"].as_u64().filter(|n| (1..=10080).contains(n))?;
+        let revision = row["revision"].as_u64().unwrap_or(1);
+        let enabled = row["enabled"].as_bool().unwrap_or(false);
+        if row["kind"] == "host" {
+            let id = row["id"].as_str().filter(|id| id.strip_prefix("host:").is_some_and(|suffix| !suffix.is_empty() && suffix.len() <= 59
+                && suffix.bytes().all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))))?;
+            return Some(json!({"kind":"remote_host","id":format!("remote:host:{source}:{id}"),"task_key":id,"source":source,
+                "title":title,"revision":revision,"enabled":enabled,"interval_minutes":interval,
+                "queued":row["queued"].as_bool().unwrap_or(false),"running":row["running"].as_bool().unwrap_or(false),
+                "next_run_at":row["next_run_at"].as_u64(),"last_run_at":row["last_run_at"].as_u64(),
+                "last_result":row["last_result"].as_str().map(|s|s.chars().take(300).collect::<String>()),"stale":stale}));
+        }
+        None
+    }).collect()
+}
+
+#[cfg(test)]
+mod remote_host_tests {
+    use super::*;
+
+    #[test]
+    fn remote_rows_are_read_only_identified_and_expire() {
+        let value = json!({"source":"LV","updated_at":1000,"tasks":[{
+            "kind":"host", "id":"host:lv-media-sync","title":"Media sync","revision":4,"enabled":true,
+            "interval_minutes":60,"queued":false,"running":false,"next_run_at":3600,
+            "last_run_at":900,"last_result":"Succeeded (exit 0).","executable":"/private/script"}]});
+        let rows = remote_task_rows(&value, 1001);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["id"], "remote:host:LV:host:lv-media-sync");
+        assert_eq!(rows[0]["kind"], "remote_host");
+        assert_eq!(rows[0]["stale"], false);
+        assert!(rows[0].get("executable").is_none());
+        assert_eq!(remote_task_rows(&value, 2000)[0]["stale"], true);
+        let mut local = vec![json!({"kind":"host","id":"host:lv-media-sync","enabled":true})];
+        let mut other = remote_task_rows(&value, 1001);
+        other[0]["source"] = json!("desktop-2");
+        other[0]["id"] = json!("remote:host:desktop-2:host:lv-media-sync");
+        mark_duplicate_enabled_instances(&mut local, &mut other);
+        assert_eq!(local[0]["enabled_instance_count"], 2);
+        assert_eq!(other[0]["duplicate_enabled_instances"], true);
+        let mut invalid = value;
+        invalid["source"] = "../private".into();
+        assert!(remote_task_rows(&invalid, 1001).is_empty());
+    }
+}
+fn publish(path: &Path, now: u64, due: Vec<Task>, retry: bool) -> TaskResult<()> {
+    sharing::update_results(
+        path,
+        due.first()
+            .is_some_and(|task| task.id.starts_with("shared:")),
+        |tasks| {
+            for result in due {
+                // Discard late results after edits, deletion or a competing tick.
+                if let Some(task) = tasks.iter_mut().find(|t| {
+                    t.id == result.id
+                        && t.revision == result.revision
+                        && t.enabled
+                        && t.next_run_at == result.next_run_at
+                }) {
+                    task.last_result = result.last_result;
+                    task.last_run_at = Some(now);
+                    // Coalesce downtime into one check and keep the original cadence.
+                    let period = task.draft.interval_minutes * 60;
+                    let elapsed = now - result.next_run_at.unwrap();
+                    task.next_run_at = if retry {
+                        Some(now + 300)
+                    } else {
+                        Some(now + (period - elapsed % period))
+                    };
+                }
+            }
+            Ok(())
+        },
+    )?;
     Ok(())
 }
 
 pub(crate) async fn scheduler(app: Shared, gateway_ip: std::net::IpAddr) {
-    // Independent lanes: a slow prompt or host process must not hold up the other.
+    // Independent lanes: a slow WebDAV read or host process must not hold up the other.
     tokio::join!(
         prompt_scheduler(app.clone()),
-        host::scheduler(app, gateway_ip)
+        host::scheduler(app.clone(), gateway_ip),
+        sharing::scheduler(app),
     );
 }
 
@@ -325,8 +401,8 @@ async fn prompt_scheduler(app: Shared) {
 }
 
 async fn tick(app: &Shared) -> TaskResult<()> {
-    let path = app.runtime.join(DOCUMENT);
-    let mut due = tokio::task::spawn_blocking(move || read(&path))
+    let root = app.runtime.clone();
+    let mut due = tokio::task::spawn_blocking(move || sharing::all(&root))
         .await
         .map_err(|_| STORAGE)??;
     let at = now();
@@ -334,13 +410,23 @@ async fn tick(app: &Shared) -> TaskResult<()> {
     use futures_util::StreamExt;
     let mut work = futures_util::stream::iter(due)
         .map(|mut task| async move {
-            task.last_result = Some(run(app, &task.draft).await.unwrap_or_else(str::to_owned));
-            task
+            match run(app, &task.draft).await {
+                Ok(result) => {
+                    task.last_result = Some(result);
+                    (task, false)
+                }
+                Err(error) => {
+                    task.last_result = Some(format!(
+                        "Task failed; retry scheduled in 5 minutes: {error}"
+                    ));
+                    (task, true)
+                }
+            }
         })
         .buffer_unordered(4);
-    while let Some(task) = work.next().await {
+    while let Some((task, retry)) = work.next().await {
         let path = app.runtime.join(DOCUMENT);
-        tokio::task::spawn_blocking(move || publish(&path, now(), vec![task]))
+        tokio::task::spawn_blocking(move || publish(&path, now(), vec![task], retry))
             .await
             .map_err(|_| STORAGE)??;
     }
@@ -360,15 +446,22 @@ mod tests {
         assert!(request(&path, &save, 110).is_err());
         let mut due = read(&path).unwrap();
         due[0].last_result = Some("answer".into());
-        publish(&path, 285, due).unwrap();
+        publish(&path, 285, due, false).unwrap();
         let stale = read(&path).unwrap();
         assert_eq!(stale[0].next_run_at, Some(340));
         let pause =
             json!({"action":"save","id":row["id"],"enabled":false,"revision":1,"draft":draft});
         request(&path, &pause, 300).unwrap();
-        publish(&path, 350, stale).unwrap();
+        publish(&path, 350, stale, false).unwrap();
         assert_eq!(read(&path).unwrap()[0].last_run_at, Some(285));
         assert!(request(&path, &pause, 360).is_err());
+        let retry_root = tempfile::tempdir().unwrap();
+        let retry_path = retry_root.path().join(DOCUMENT);
+        let retry_save = json!({"action":"save","enabled":true,"draft":{"title":"Retry","prompt":"Check","model":"fixture","interval_minutes":1}});
+        request(&retry_path, &retry_save, 0).unwrap();
+        let retry = read(&retry_path).unwrap();
+        publish(&retry_path, 500, retry, true).unwrap();
+        assert_eq!(read(&retry_path).unwrap()[0].next_run_at, Some(800));
         assert!(
             validate_draft(&json!({"title":"x","interval_minutes":1,"script":"true"})).is_err()
         );

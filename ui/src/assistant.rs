@@ -1622,17 +1622,13 @@ impl Assistant {
                     if action == Some("leave_local_api") {
                         self.open_direct_after_refresh = Some(self.client.clone());
                     }
-                    api.notice(if action == Some("antigravity_api_set") {
-                        if api.english() {
-                            "Saved. Restart Antigravity to apply the change."
+                    if action == Some("antigravity_api_set") {
+                        api.attention(if api.english() {
+                            "Restart Antigravity to apply the change."
                         } else {
-                            "已保存，重启 Antigravity 后生效。"
-                        }
-                    } else if api.english() {
-                        "Client settings already match the selected connection."
-                    } else {
-                        "客户端配置已与所选连接一致。"
-                    });
+                            "重启 Antigravity 后生效。"
+                        });
+                    }
                 }
                 Err(message) => {
                     self.pending_feature = None;
@@ -1661,19 +1657,13 @@ impl Assistant {
                     if let Some(client) = open_direct {
                         self.open_direct_after_refresh = Some(client);
                     }
-                    api.notice(if antigravity {
-                        if api.english() {
-                            "Saved. Restart Antigravity to apply the change."
+                    if antigravity {
+                        api.attention(if api.english() {
+                            "Restart Antigravity to apply the change."
                         } else {
-                            "已保存，重启 Antigravity 后生效。"
-                        }
-                    } else if editor {
-                        if api.english() { "Saved" } else { "已保存" }
-                    } else if api.english() {
-                        "Client settings updated."
-                    } else {
-                        "客户端设置已更新。"
-                    });
+                            "重启 Antigravity 后生效。"
+                        });
+                    }
                     api.refresh();
                 }
                 Err(message) => {
@@ -1712,7 +1702,7 @@ impl Assistant {
                             self.plugin.offer = false;
                             self.plugin.offer_requested = false;
                             self.plugin.install_confirm = false;
-                            api.notice(if api.english() {
+                            api.attention(if api.english() {
                                 "Claude Code CLI not found"
                             } else {
                                 "找不到 Claude Code 命令行"
@@ -2014,9 +2004,9 @@ impl Assistant {
             settings_field_row(
                 ui,
                 if en {
-                    "Use Young Router API"
+                    "Use Mothaw API"
                 } else {
-                    "使用漾路由 API"
+                    "使用模畅 API"
                 },
                 |ui| {
                     ui.add_enabled_ui(controls_ready, |ui| {
@@ -2108,9 +2098,9 @@ impl Assistant {
                     let mut parts = vec![configured];
                     if service_missing {
                         parts.push(if en {
-                            "The local proxy is not answering, so Antigravity only shows Google's models. Young Router retries it on the next model sync; restart Antigravity afterwards to load the list.".into()
+                            "The local proxy is not answering, so Antigravity only shows Google's models. Mothaw retries it on the next model sync; restart Antigravity afterwards to load the list.".into()
                         } else {
-                            "本地代理未响应，反重力当前只能列出 Google 的模型。漾路由会在下次模型同步时重试启动；之后重启反重力即可重新加载列表。".into()
+                            "本地代理未响应，反重力当前只能列出 Google 的模型。模畅会在下次模型同步时重试启动；之后重启反重力即可重新加载列表。".into()
                         });
                     }
                     parts.push(if en {
@@ -2331,18 +2321,18 @@ impl Assistant {
         };
         let message = if antigravity {
             if en {
-                "While the native catalog is in use, Young Router may replace its generated entries on the next sync. Rows you add yourself are kept in the file but are not served by this bridge."
+                "While the native catalog is in use, Mothaw may replace its generated entries on the next sync. Rows you add yourself are kept in the file but are not served by this bridge."
             } else {
-                "使用原生目录时，漾路由下次同步可能重写自己生成的条目。你自行添加的行会保留在文件里，但不会被此桥提供。"
+                "使用原生目录时，模畅下次同步可能重写自己生成的条目。你自行添加的行会保留在文件里，但不会被此桥提供。"
             }
         } else if plugin_enabled && en {
             "The model list plugin synchronizes models from the configured gateway and rewrites modelPicker and modelSettings in this file when a Claude Code session starts or a prompt is submitted (at most once a minute by default). Manual edits can be overwritten. Edit it anyway?"
         } else if plugin_enabled {
             "模型列表插件会在 Claude Code 会话启动或提交提示时，从当前配置的网关同步模型，并重写此文件中的 modelPicker 与 modelSettings（默认最多每分钟一次）。手动修改可能被覆盖。仍要编辑吗？"
         } else if en {
-            "Young Router still maintains modelPicker and modelSettings in this file from its public model list, and rewrites them when that list or a context window changes. Manual edits can be overwritten. Edit it anyway?"
+            "Mothaw still maintains modelPicker and modelSettings in this file from its public model list, and rewrites them when that list or a context window changes. Manual edits can be overwritten. Edit it anyway?"
         } else {
-            "漾路由仍在根据公开模型列表维护此文件中的 modelPicker 与 modelSettings，模型列表或上下文窗口变化后会重写。手动修改可能被覆盖。仍要编辑吗？"
+            "模畅仍在根据公开模型列表维护此文件中的 modelPicker 与 modelSettings，模型列表或上下文窗口变化后会重写。手动修改可能被覆盖。仍要编辑吗？"
         };
         let result = show_decision_viewport(
             ui.ctx(),
@@ -2623,9 +2613,9 @@ impl Assistant {
             });
             let help = if !proxy_only {
                 if en {
-                    "Only usable while \"Use Young Router API\" is checked."
+                    "Only usable while \"Use Mothaw API\" is checked."
                 } else {
-                    "仅在勾选「使用漾路由 API」时可用。"
+                    "仅在勾选「使用模畅 API」时可用。"
                 }
             } else if en {
                 &help_en
@@ -3566,7 +3556,7 @@ mod tests {
                 matches!(&item.shape, egui::Shape::Text(text) if text.galley.text() == label)
             })
         };
-        assert!(visible("Use Young Router API"));
+        assert!(visible("Use Mothaw API"));
         assert!(visible("settings.json"));
         assert!(!visible("Loading client files…"));
         assert!(api.loading);

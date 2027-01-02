@@ -21,6 +21,10 @@ pub(crate) fn install_theme(theme: &mut shadcn_egui::Theme) {
     style.button_size_sm.height = Prop::fixed(INPUT_HEIGHT);
     style.button_size_icon_sm.height = Prop::fixed(INPUT_HEIGHT);
     style.button_size_icon_sm.width = Prop::fixed(INPUT_HEIGHT);
+    // The preset's pressed state translates the whole button down one pixel.
+    // In an immediate-mode view that reads as a click-time wobble; keep the
+    // pressed feedback in its colour and leave the geometry still.
+    style.button.shift_y = Prop::default();
 }
 
 pub(crate) fn set_language(ctx: &egui::Context, english: bool) {
@@ -327,6 +331,7 @@ mod tests {
         enabled: bool,
         changed: bool,
         time: f64,
+        multiline: bool,
     }
 
     impl FormTest {
@@ -343,6 +348,7 @@ mod tests {
                 enabled: true,
                 changed: false,
                 time: 0.,
+                multiline: false,
             }
         }
 
@@ -356,16 +362,24 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    let response = crate::kit::text_field(
-                        ui,
-                        "field",
-                        &mut self.value,
-                        width - 32.,
-                        self.enabled,
-                        "Placeholder",
-                        false,
-                        self.secret,
-                    );
+                    let response = if self.multiline {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.value)
+                                .id(egui::Id::new("form-test-multiline"))
+                                .desired_width(width - 32.),
+                        )
+                    } else {
+                        crate::kit::text_field(
+                            ui,
+                            "field",
+                            &mut self.value,
+                            width - 32.,
+                            self.enabled,
+                            "Placeholder",
+                            false,
+                            self.secret,
+                        )
+                    };
                     self.id = response.id;
                     self.rect = response.rect;
                     self.changed = response.changed();
@@ -398,6 +412,60 @@ mod tests {
             self.frame(pointer(pos, PointerButton::Primary, true), 640.);
             self.frame(pointer(pos, PointerButton::Primary, false), 640.)
         }
+
+        fn click(&mut self, pos: Pos2) {
+            self.frame(pointer(pos, PointerButton::Primary, true), 640.);
+            self.frame(pointer(pos, PointerButton::Primary, false), 640.);
+        }
+
+        fn fast_click(&mut self, pos: Pos2) {
+            for pressed in [true, false] {
+                self.fast_button(pos, pressed);
+            }
+        }
+
+        /// Keep consecutive clicks inside egui's click delay while advancing frames.
+        fn fast_button(&mut self, pos: Pos2, pressed: bool) {
+            self.time += 0.05;
+            self.ctx.run_ui(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640., 400.))),
+                    events: pointer(pos, PointerButton::Primary, pressed),
+                    time: Some(self.time),
+                    ..Default::default()
+                },
+                |ui| {
+                    let response = if self.multiline {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.value)
+                                .id(egui::Id::new("form-test-multiline")),
+                        )
+                    } else {
+                        crate::kit::text_field(
+                            ui,
+                            "field",
+                            &mut self.value,
+                            608.,
+                            self.enabled,
+                            "Placeholder",
+                            false,
+                            self.secret,
+                        )
+                    };
+                    self.id = response.id;
+                    self.rect = response.rect;
+                },
+            );
+        }
+
+        fn selected_chars(&self) -> std::ops::Range<usize> {
+            TextEdit::load_state(&self.ctx, self.id)
+                .unwrap()
+                .cursor
+                .char_range()
+                .unwrap()
+                .as_sorted_char_range()
+        }
     }
 
     fn pointer(pos: Pos2, button: PointerButton, pressed: bool) -> Vec<Event> {
@@ -419,6 +487,71 @@ mod tests {
             }
             _ => None,
         })
+    }
+
+    fn text_position(output: &FullOutput, label: &str, cursor: usize) -> Pos2 {
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => Some(
+                    // Put the pointer in the middle of a glyph, since a point
+                    // on a zero-width caret rectangle is ambiguous for hit testing.
+                    text.pos
+                        + text
+                            .galley
+                            .pos_from_cursor(CCursor::new(cursor))
+                            .center()
+                            .to_vec2()
+                        + egui::vec2(-2.0, 0.0),
+                ),
+                _ => None,
+            })
+            .expect("the input paints its text before it is clicked")
+    }
+
+    #[test]
+    fn double_click_selects_a_word_on_press_and_keeps_it_through_release() {
+        let mut form = FormTest::new("alpha beta gamma delta");
+        let output = form.frame(vec![], 640.);
+        let pos = text_position(&output, &form.value, 8);
+        form.click(pos);
+        assert_eq!(form.selected_chars(), 8..8);
+
+        form.fast_button(pos, true);
+        assert_eq!(form.selected_chars(), 6..10);
+        // The pointer often stays down across repaint frames. Do not collapse
+        // the word to a caret while waiting for release.
+        form.fast_button(pos, true);
+        assert_eq!(form.selected_chars(), 6..10);
+        form.fast_button(pos, false);
+        assert_eq!(form.selected_chars(), 6..10);
+    }
+
+    #[test]
+    fn triple_click_selects_a_line_on_press_in_singleline_and_multiline_inputs() {
+        for (multiline, value, cursor, word, line) in [
+            (false, "alpha beta gamma", 8, 6..10, 0..16),
+            (true, "alpha beta\ngamma delta", 14, 11..16, 11..22),
+        ] {
+            let mut form = FormTest::new(value);
+            form.multiline = multiline;
+            let output = form.frame(vec![], 640.);
+            let pos = text_position(&output, &form.value, cursor);
+            form.frame(vec![], 640.);
+            form.fast_click(pos);
+            form.fast_button(pos, true);
+            assert_eq!(form.selected_chars(), word, "double-click press");
+            form.fast_button(pos, false);
+            assert_eq!(form.selected_chars(), word, "double-click release");
+
+            form.fast_click(pos);
+            form.fast_click(pos);
+            form.fast_button(pos, true);
+            assert_eq!(form.selected_chars(), line, "triple-click press");
+            form.fast_button(pos, false);
+            assert_eq!(form.selected_chars(), line, "triple-click release");
+        }
     }
 
     #[test]

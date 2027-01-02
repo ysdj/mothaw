@@ -91,6 +91,12 @@ impl Tokens {
         self.menu_active()
     }
 
+    /// A quiet row tint for narrow workspaces where a full-width selection
+    /// would otherwise dominate the content surface.
+    pub(crate) fn compact_selected(self) -> Color32 {
+        blend(self.background, self.foreground, 0.055)
+    }
+
     pub(crate) fn menu_hover(self) -> Color32 {
         self.accent
     }

@@ -1,5 +1,6 @@
 use super::*;
 use flate2::read::GzDecoder;
+use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 
 fn field<'a>(text: &'a str, pattern: &str) -> Result<&'a str> {
@@ -303,9 +304,9 @@ fn precision(constants: &str, verdict: &str) -> Result<String> {
     Ok(out)
 }
 
-fn modelprint(root: &Path, data: Vec<u8>) -> Result<String> {
-    let mut rows: Vec<Value> =
-        serde_json::from_slice(&fs::read(root.join("probe/identity/baselines.json"))?)?;
+fn modelprint(data: Vec<u8>, commit: &str) -> Result<String> {
+    let mut rows = Vec::new();
+    let mut generated = None;
     let mut count = 0;
     let mut texts = std::collections::BTreeMap::new();
     let mut tar = tar::Archive::new(GzDecoder::new(data.as_slice()));
@@ -340,6 +341,11 @@ fn modelprint(root: &Path, data: Vec<u8>) -> Result<String> {
             }
             texts.insert(stem.to_owned(), value);
         }
+        if parent == Some("fingerprints") && stem == "index" {
+            let index: Value = serde_json::from_reader(entry)?;
+            generated = index["generated"].as_str().map(str::to_owned);
+            continue;
+        }
         if parent != Some("fingerprints")
             || !stem.contains("__")
             || path.extension().is_none_or(|ext| ext != "json")
@@ -347,34 +353,54 @@ fn modelprint(root: &Path, data: Vec<u8>) -> Result<String> {
             continue;
         }
         let item: Value = serde_json::from_reader(entry)?;
-        let values = item["versions"]
+        let versions = item["versions"]
             .as_array()
-            .and_then(|v| v.last())
-            .and_then(|v| v["values"].as_object())
             .context("missing measurements")?;
-        let row = if let Some(row) = rows.iter_mut().find(|r| r["stem"] == stem) {
-            row
-        } else {
-            rows.push(serde_json::json!({"stem":stem,"model":string(&item,"model")?,"values":{},"official":false}));
-            rows.last_mut().unwrap()
-        };
+        ensure!(!versions.is_empty(), "missing measurements");
+        // A handful of aggregate upstream entries have no single host. They
+        // are still useful model references and must not abort the whole
+        // daily snapshot import.
+        let host = item["host"].as_str().unwrap_or_default();
+        let mut row = serde_json::json!({"stem":stem,"model":string(&item,"model")?,"host":host,"values":{}});
         for key in [
             "tok-english",
             "tok-chinese",
             "tok-code",
             "tok-emoji",
             "template-offset",
+            "err-temperature",
+            "err-maxtokens",
+            "err-code-family",
             "finish-vocab",
             "lp-geometry",
         ] {
-            if let Some(value) = values.get(key) {
-                row["values"][key] = value.clone();
+            // The publisher appends a version when any probe changes. A
+            // provider quota error is not a model fingerprint, so retain the
+            // most recent usable reading of this probe. New valid readings
+            // replace old ones, including when another probe caused the
+            // version to be written.
+            if let Some((value, seen)) = versions.iter().rev().find_map(|version| {
+                version["values"].get(key).and_then(|value| {
+                    modelprint_reference_value(key, value.as_str()?)
+                        .then(|| (value.clone(), version["last_seen"].clone()))
+                })
+            }) {
+                row["values"][key] = value;
+                row[key] = seen;
             }
         }
-        count += 1;
+        if row["values"].as_object().is_some_and(|values| !values.is_empty()) {
+            rows.push(row);
+            count += 1;
+        }
     }
+    let generated = generated.context("missing fingerprint snapshot date")?;
     ensure!(count > 0 && texts.len() == 4, "missing quick probes");
-    let mut out = String::from("const TEXTS: [(&str, &str); 4] = [\n");
+    rows.sort_by(|a, b| a["stem"].as_str().cmp(&b["stem"].as_str()));
+    let mut out = format!(
+        "const MODELPRINT_COMMIT:&str={commit:?};\nconst MODELPRINT_GENERATED:&str={generated:?};\n"
+    );
+    out.push_str("const TEXTS: [(&str, &str); 4] = [\n");
     for key in ["tok-english", "tok-chinese", "tok-code", "tok-emoji"] {
         writeln!(out, "    ({key:?}, {:?}),", texts[key])?;
     }
@@ -386,7 +412,169 @@ fn modelprint(root: &Path, data: Vec<u8>) -> Result<String> {
     Ok(out)
 }
 
-pub(super) fn port(root: &Path, name: &str, tag: &str) -> Result<(&'static str, String)> {
+fn modelprint_reference_value(key: &str, value: &str) -> bool {
+    let safe = !value.contains(['\n', '\r', '\t']) && !value.contains("://");
+    if !safe {
+        return false;
+    }
+    let digits = |value: &str| !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit());
+    let number = |value: &str| value.parse::<f64>().is_ok_and(f64::is_finite);
+    fn strip<'a>(value: &'a str, key: &str) -> Option<&'a str> {
+        value.strip_prefix(key).filter(|v| !v.is_empty())
+    }
+    match key {
+        "tok-english" | "tok-chinese" | "tok-code" | "tok-emoji" => {
+            digits(value.trim()) && value.trim().parse::<u64>().is_ok()
+        }
+        "template-offset" => value
+            .strip_prefix('+')
+            .and_then(|value| value.split_once(" (delta "))
+            .is_some_and(|(before, after)| {
+                digits(before)
+                    && after.strip_suffix(')').is_some_and(|delta| {
+                        delta == "0"
+                            || delta
+                                .strip_prefix('-')
+                                .map_or_else(|| digits(delta), digits)
+                    })
+            }),
+        // A temperature rejection can be the model's validation prose, but
+        // account quota, retired routing lanes and unrelated argument checks
+        // also use rejected requests. These are failures of the collector's
+        // account or lane, not characteristics of the model.
+        "err-temperature" => {
+            value == "accepts 2.0 (ceiling >= 2)"
+                || (value.len() <= 300
+                    && !value.contains("max_tokens")
+                    && !value.contains("Key limit")
+                    && !value.contains("Insufficient credits")
+                    && !value.contains("No endpoints")
+                    && !value.contains("ERROR")
+                    && value.to_ascii_lowercase().contains("temperature")
+                    && (value.contains("[0, 2")
+                        || value.contains("[0.0, 2.0")
+                        || value.contains("range 0..1")))
+        }
+        "err-maxtokens" => {
+            value == "router-validated (no upstream signal)"
+                || value == "accepted 10^9 (silently capped)"
+                || value
+                    .strip_prefix("router-reported limit: ")
+                    .and_then(|value| value.strip_suffix(" tokens"))
+                    .is_some_and(digits)
+        }
+        "err-code-family" => {
+            if value == "router-validated (no upstream signal)"
+                || value == "no upstream error (accepts 2.0)"
+                || value == "opaque-text"
+                || value == "opaque (host hides errors)"
+                || value == ""
+            {
+                return true;
+            }
+            value.split(" · ").all(|part| {
+                matches!(
+                    part,
+                    "numeric-code" | "string-code" | "message-only" | "param-field"
+                ) || strip(part, "type:").is_some_and(|kind| {
+                    kind.bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+                })
+            })
+        }
+        "finish-vocab" => {
+            value.split(" · ").all(|part| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+            }) && !value.is_empty()
+        }
+        "lp-geometry" => {
+            value == "logprobs-unsupported"
+                || value
+                    .strip_prefix("δ=")
+                    .and_then(|value| value.split_once(" · span="))
+                    .and_then(|(mean, rest)| {
+                        rest.split_once(" · k=")
+                            .filter(|(_, k)| digits(k))
+                            .map(|(span, _)| (mean, span))
+                    })
+                    .is_some_and(|(mean, span)| [mean, span].iter().all(|v| number(v)))
+        }
+        _ => false,
+    }
+}
+
+/// Fetch the exact npm data release reported as latest and publish the
+/// detector bundle into the crate's generated data directory. The detector is
+/// a zstd stream split across ordered parts; verify both the compressed
+/// chunks and their joined decompression against the package manifest.
+pub(super) fn dubias(version: &str) -> Result<Vec<(&'static str, Vec<u8>)>> {
+    let url = format!("https://registry.npmjs.org/lmfpd-data/-/lmfpd-data-{version}.tgz");
+    let bytes = download(&url)?;
+    let mut archive = tar::Archive::new(GzDecoder::new(bytes.as_slice()));
+    let mut bundle = None;
+    let mut parts = std::collections::BTreeMap::new();
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let path = entry.path()?.into_owned();
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data)?;
+        if path == Path::new("package/bundle.json") {
+            bundle = Some(data);
+        } else if path.parent() == Some(Path::new("package/chunks")) {
+            parts.insert(name.to_owned(), data);
+        }
+    }
+    let bundle = bundle.context("lmfpd-data package has no bundle.json")?;
+    let manifest: Value = serde_json::from_slice(&bundle)?;
+    ensure!(manifest["schema"] == "lmfpd-data-v1", "unsupported Dubias data schema");
+    ensure!(manifest["detector_schema"] == "shared-detector-v2", "unsupported Dubias detector schema");
+    let info = manifest["files"]["shared_detector.bin"]
+        .as_object()
+        .context("Dubias bundle has no detector")?;
+    let expected = info["sha256"].as_str().context("Dubias detector has no SHA-256")?;
+    let size = info["bytes"].as_u64().context("Dubias detector has no size")?;
+    let names = info["parts"]
+        .as_array()
+        .context("Dubias detector has no parts")?;
+    ensure!(!names.is_empty(), "Dubias detector has no parts");
+    let mut compressed = Vec::new();
+    for name in names {
+        let name = name.as_str().context("Dubias detector part is not a filename")?;
+        let part = parts.get(name).with_context(|| format!("missing Dubias detector part {name}"))?;
+        compressed.extend_from_slice(part);
+    }
+    let mut detector = Vec::new();
+    ruzstd::decoding::StreamingDecoder::new(compressed.as_slice())
+        .map_err(|error| anyhow::anyhow!(error.to_string()))?
+        .read_to_end(&mut detector)?;
+    // bundle.json's `bytes` describes the wire detector payload (the size of
+    // the compressed stream), while `sha256` binds the decoded binary.
+    ensure!(compressed.len() as u64 == size, "Dubias detector size does not match bundle.json");
+    let digest = format!("{:x}", Sha256::digest(&detector));
+    ensure!(digest == expected, "Dubias detector SHA-256 does not match bundle.json");
+    ensure!(manifest["built_at"].as_str().is_some(), "Dubias bundle has no built_at");
+    // Validate the binary before publishing a particular model corpus.
+    let zip: Value = serde_json::from_slice(&bundle)?;
+    ensure!(zip["models"].as_array().is_some_and(|rows| rows.iter().any(|m| m["id"] == "gpt-6.3-astra")), "Dubias bundle has no gpt-6.3-astra reference");
+    let mut metadata = format!("const DUBIAS_DATA_VERSION:&str={version:?};\n");
+    let built = manifest["built_at"].as_str().unwrap();
+    let _ = writeln!(metadata, "const DUBIAS_DATA_BUILT_AT:&str={built:?};");
+    let _ = writeln!(metadata, "const DUBIAS_DATA_SHA256:&str={expected:?};");
+    Ok(vec![
+        ("generated/dubias.rs", metadata.into_bytes()),
+        ("generated/dubias/shared_detector.bin", detector),
+        ("generated/dubias/unified_bank.json", bundle),
+    ])
+}
+
+pub(super) fn port(_root: &Path, name: &str, tag: &str) -> Result<(&'static str, String)> {
     match name {
         "context-attachment-manager" => Ok((
             "generated/cam.rs",
@@ -434,10 +622,10 @@ pub(super) fn port(root: &Path, name: &str, tag: &str) -> Result<(&'static str, 
         "modelprint" => Ok((
             "generated/modelprint.rs",
             modelprint(
-                root,
                 download(&format!(
-                    "https://codeload.github.com/unclecode/modelprint/tar.gz/refs/tags/{tag}"
+                    "https://codeload.github.com/unclecode/modelprint/tar.gz/{tag}",
                 ))?,
+                tag,
             )?,
         )),
         _ => bail!("Rust port required for {name} {tag}"),
@@ -447,6 +635,61 @@ pub(super) fn port(root: &Path, name: &str, tag: &str) -> Result<(&'static str, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn modelprint_ignores_account_errors_and_keeps_valid_per_probe() {
+        for invalid in [
+            "Key limit exceeded (total limit). Manage it using https://openrouter.ai",
+            "Insufficient credits · code 402",
+            "No endpoints found for x. Every candidate was removed · code 404",
+            "{\"error\":{\"message\":\"max_tokens must be at least 16\"}}",
+            "{\"error\":{\"code\":1210,\"message\":\"temperature ... [0,1]\"}}",
+            "ERROR",
+        ] {
+            assert!(
+                !modelprint_reference_value("err-temperature", invalid),
+                "{invalid}"
+            );
+        }
+        for valid in [
+            "accepts 2.0 (ceiling >= 2)",
+            "temperature must be in [0, 2.0]",
+        ] {
+            assert!(
+                modelprint_reference_value("err-temperature", valid),
+                "{valid}"
+            );
+        }
+        assert!(!modelprint_reference_value(
+            "err-temperature",
+            "{'temperature' must be Float}"
+        ));
+        assert!(modelprint_reference_value("tok-english", "47"));
+        assert!(!modelprint_reference_value("tok-english", "-30"));
+        assert!(modelprint_reference_value(
+            "template-offset",
+            "+89 (delta -72)"
+        ));
+        assert!(modelprint_reference_value(
+            "err-code-family",
+            "string-code · type:invalid_request_error · param-field"
+        ));
+        assert!(!modelprint_reference_value(
+            "err-code-family",
+            "probe-failed: timeout"
+        ));
+        assert!(modelprint_reference_value(
+            "finish-vocab",
+            "completed · max_output_tokens"
+        ));
+        assert!(modelprint_reference_value(
+            "lp-geometry",
+            "δ=0.45 · span=0.40 · k=10"
+        ));
+        assert!(!modelprint_reference_value(
+            "lp-geometry",
+            "δ=NaN · span=0.40 · k=?"
+        ));
+    }
     #[test]
     fn vision_order_changes_with_release() {
         let first = "function httpProvidersOf(config) { return [\n    ...configured, ...DEFAULT_HTTP_PROVIDERS\n  ]}";

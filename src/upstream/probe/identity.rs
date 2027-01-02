@@ -110,6 +110,8 @@ fn result(route: &Route, surface: &str, status: &str, identity: Value) -> Value 
     let ok = status == "available";
     json!({"ok":ok,"available":ok,"unreachable":status=="unreachable","kind":"identity","model_id":route.id,"provider_id":route.info["provider"],"protocols":if ok{vec![surface]}else{vec![]},"recommended_surface":ok.then_some(surface),"surfaces":[{"surface":surface,"available":ok,"status":status}],"summary":{"statuses":{surface:status},"available_surfaces":if ok{vec![surface]}else{vec![]},"unavailable_surfaces":if ok{vec![]}else{vec![surface]},"unreachable_surfaces":if status=="unreachable"{vec![surface]}else{vec![]}},"identity":identity,"detail":status})
 }
+#[path = "identity/dubias.rs"]
+mod dubias;
 
 #[path = "identity/claude.rs"]
 mod claude;

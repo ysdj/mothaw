@@ -43,10 +43,10 @@ impl ProbeKind {
             (Self::Reachability, true) => "Reachability (does the wire answer?)",
             (Self::Speed, false) => "测速（首输出延迟 / tokens/秒）",
             (Self::Speed, true) => "Speed (first output / tokens per sec)",
-            (Self::Identity, false) => "真伪（指纹核对模型）",
-            (Self::Identity, true) => "Identity (fingerprint the model)",
-            (Self::Precision, false) => "量化（是否掺水/降精度）",
-            (Self::Precision, true) => "Precision (quantized or diluted?)",
+            (Self::Identity, false) => "真伪（回答特征有已知基准才判定）",
+            (Self::Identity, true) => "Identity (needs a known answer baseline)",
+            (Self::Precision, false) => "精度分布（比较本线路的答案分布）",
+            (Self::Precision, true) => "Answer distribution (compare this route)",
             (Self::Context, false) => "上下文上限",
             (Self::Context, true) => "Context ceiling",
             (Self::Full, false) => "全部（较慢）",
@@ -232,9 +232,9 @@ pub(super) fn build_notes(model: &Value, providers: &[Value], english: bool) -> 
                 "按答案核对是否满血（10 道推理 + 4 道常识，约 15 次请求）"
             }
         } else if english {
-            "Collect the fingerprint and compare models directly"
+            "Sends 3 generated number-sequence challenges; compares reply features with bundled official references (billed, can take minutes)"
         } else {
-            "直接采集指纹并比对模型"
+            "发送 3 轮随机数字序列题，对照内置官方参考比较回答特征（会计费，可能需数分钟）"
         }
         .to_owned()
     });
@@ -744,26 +744,27 @@ fn precise_line(precise: &Value, english: bool, detailed: bool) -> String {
     }
     match text(&precise["status"]) {
         "measured" => {
-            let line = match text(&precise["verdict"]) {
+            let verdict = text(&precise["verdict"]);
+            let line = match verdict {
                 "match" => {
                     if english {
-                        "Precision: matches"
+                        "Answer distribution: matches this route's earlier baseline"
                     } else {
-                        "量化: 一致"
+                        "答案分布: 与此前基准一致"
                     }
                 }
                 "mismatch" => {
                     if english {
-                        "Likely quantized or diluted"
+                        "Answer distribution: changed"
                     } else {
-                        "疑似量化/掺水"
+                        "答案分布: 与此前基准不同"
                     }
                 }
                 _ => {
                     if english {
-                        "Precision: uncertain"
+                        "Answer distribution: inconclusive"
                     } else {
-                        "量化: 存疑"
+                        "答案分布: 无法判定"
                     }
                 }
             };
@@ -775,35 +776,35 @@ fn precise_line(precise: &Value, english: bool, detailed: bool) -> String {
                 .map(|value| format!("meanJSD {value:.3}"))
                 .unwrap_or_default();
             let detail = if english {
-                format!("Precision check: {line}")
+                format!("Against this route's earlier baseline: {line}")
             } else {
-                format!("量化核验: {line}")
+                format!("与此前保存的同线路基准比较: {line}")
             };
             join_nonempty(&[detail, reading], " · ")
         }
         "captured" => if english {
-            "Precision: baseline recorded"
+            "Distribution saved on this route; not a quantisation verdict"
         } else {
-            "量化: 已采集基准"
+            "已保存本线路分布，暂无量化结论"
         }
         .to_owned(),
         "insufficient" => if english {
-            "Precision: too few samples"
+            "Answer distribution: too few samples"
         } else {
-            "量化: 样本不足"
+            "答案分布: 样本不足"
         }
         .to_owned(),
         "skipped" | "not_run" => String::new(),
         "over_budget" => if english {
-            "Speed unavailable"
+            "Answer distribution: timed out"
         } else {
-            "测速不可用"
+            "答案分布: 超时"
         }
         .to_owned(),
         _ => if english {
-            "Precision: not measured"
+            "Answer distribution: not measured"
         } else {
-            "量化: 未测"
+            "答案分布: 未测"
         }
         .to_owned(),
     }
@@ -877,34 +878,36 @@ fn degradation_line(degradation: &Value, english: bool, detailed: bool) -> Strin
             if detailed {
                 let target = if !label.is_empty() { label } else { target };
                 if english {
-                    format!("The fingerprint matches {target}")
+                    format!(
+                        "Answer features match the reference for {target} (evidence, not proof)"
+                    )
                 } else {
-                    format!("指纹与 {target} 一致")
+                    format!("回答特征与 {target} 的参考一致（只是证据，不是身份证明）")
                 }
             } else if english {
-                "Fingerprint matches".to_owned()
+                "Features match a reference".to_owned()
             } else {
-                "核验一致".to_owned()
+                "特征与参考一致".to_owned()
             }
         }
         "mismatch" => {
             if detailed {
                 let label = if label.is_empty() { "?" } else { label };
                 if english {
-                    format!("Check failed: the fingerprint of {target} looks like {label}")
+                    format!("Answer features differ from {target}; they resemble {label}")
                 } else {
-                    format!("核验未通过：{target} 的指纹更像 {label}")
+                    format!("回答特征与 {target} 不符，更接近 {label}")
                 }
             } else if !label.is_empty() {
                 if english {
-                    format!("Looks like {label}")
+                    format!("Differs from expected; resembles {label}")
                 } else {
-                    format!("疑似{label}")
+                    format!("特征不符，接近 {label}")
                 }
             } else if english {
-                "Looks diluted (the fingerprint cannot name the model)".to_owned()
+                "Answer features differ from the expected model".to_owned()
             } else {
-                "疑似掺水（指纹不足以指认具体模型）".to_owned()
+                "回答特征与预期模型不符".to_owned()
             }
         }
         "degraded" => if detailed {
@@ -920,9 +923,11 @@ fn degradation_line(degradation: &Value, english: bool, detailed: bool) -> Strin
         }
         .to_owned(),
         "unknown" => if english {
-            "Inconclusive check"
+            if label.is_empty() { "No confident match" } else { "Reference features differ" }
+        } else if label.is_empty() {
+            "暂无足够证据下结论"
         } else {
-            "核验存疑"
+            "回答特征与预期参考不同"
         }
         .to_owned(),
         "unavailable" => if english {
@@ -965,20 +970,19 @@ fn degradation_details(degradation: &Value, english: bool) -> String {
     }
     let engine = &degradation["engine"];
     let revision: String = text(&engine["revision"]).chars().take(12).collect();
+    let snapshot = text(&engine["snapshot"]);
+    let data_version = text(&engine["data_version"]);
     let engine_line = if text(&engine["name"]).is_empty() {
         String::new()
-    } else if english {
-        format!(
-            "Check engine: {} {}",
-            text(&engine["name"]),
-            if revision.is_empty() { "?" } else { &revision }
-        )
     } else {
-        format!(
-            "核验引擎: {} {}",
-            text(&engine["name"]),
-            if revision.is_empty() { "?" } else { &revision }
-        )
+        let version = if !revision.is_empty() { revision } else { data_version };
+        let parts = [
+            text(&engine["name"]).to_owned(),
+            if version.is_empty() { "?".into() } else { version },
+            if snapshot.is_empty() { String::new() } else if english { format!("snapshot {snapshot}") } else { format!("参考库 {snapshot}") },
+            text(&engine["source"]).to_owned(),
+        ];
+        parts.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ")
     };
     let detail = text(&degradation["detail"]);
     let detail_line = if detail.is_empty() {
@@ -1003,9 +1007,9 @@ fn degradation_details(degradation: &Value, english: bool) -> String {
             serde_json::to_string_pretty(&json!({"detectors":detectors,"candidates":candidates}))
                 .unwrap_or_default();
         if english {
-            format!("Fingerprint measurements and candidates\n{evidence}")
+            format!("Answer readings and candidate references\n{evidence}")
         } else {
-            format!("指纹测量与候选比对\n{evidence}")
+            format!("回答读数与候选参考（仅作比对证据）\n{evidence}")
         }
     };
     join_nonempty(&[detail_line, engine_line, evidence], "\n")
@@ -1201,16 +1205,19 @@ fn probe_presentation(model: &Value, source: ProbeSource<'_>, english: bool) -> 
     let precise_compact = precise_line(precise, english, false);
     let precise_sentence = precise_line(precise, english, true);
     let deep_test_included = model["deep_probe"]["includes_degradation"] == true;
-    let degradation_measured =
+    let degradation_present =
         (identity_only || kind == "full" || (kind.is_empty() && deep_test_included))
             && is_nonempty_object(degradation)
-            && text(&degradation["status"]) != "not_run";
-    let degradation_compact = if degradation_measured {
+            && text(&degradation["status"]) != "not_run"
+            && !(kind == "full"
+                && precise["status"] == "measured"
+                && text(&degradation["status"]) == "skipped");
+    let degradation_compact = if degradation_present {
         degradation_line(degradation, english, false)
     } else {
         String::new()
     };
-    let degradation_sentence = if degradation_measured {
+    let degradation_sentence = if degradation_present {
         degradation_line(degradation, english, true)
     } else {
         String::new()
@@ -1225,11 +1232,11 @@ fn probe_presentation(model: &Value, source: ProbeSource<'_>, english: bool) -> 
         let joined = join_nonempty(&compact_finding_raw, "; ");
         if !joined.is_empty() {
             joined
-        } else if identity_only {
+        } else if kind == "identity" {
             if english {
-                "Check unavailable"
+                "No comparison result"
             } else {
-                "核验不可用"
+                "未产生可比对的核验结果"
             }
             .to_owned()
         } else if context_only || (!surfaces.is_empty() && available_count == surfaces.len()) {
@@ -1819,8 +1826,41 @@ mod tests {
         });
         let presentation =
             probe_presentation(&json!({"probe": precise}), ProbeSource::Stored, true);
-        assert_eq!(presentation.compact_sentence, "Result: Precision: matches");
+        assert_eq!(
+            presentation.compact_sentence,
+            "Result: Answer distribution: matches this route's earlier baseline"
+        );
         assert!(presentation.full.contains("meanJSD 0.012"));
+        assert!(
+            presentation
+                .full
+                .contains("Against this route's earlier baseline")
+        );
+    }
+
+    #[test]
+    fn first_distribution_capture_and_unmatched_reference_are_not_verdicts() {
+        let captured = json!({
+            "kind":"precision",
+            "precise": {"status":"captured","detail":"fixture"},
+            "degradation": {"status":"skipped"}
+        });
+        let presentation =
+            probe_presentation(&json!({"probe": captured}), ProbeSource::Stored, false);
+        assert_eq!(
+            presentation.compact_sentence,
+            "已保存本线路分布，暂无量化结论"
+        );
+        assert!(!presentation.full.contains("一致"));
+
+        let unknown = json!({
+            "kind":"identity",
+            "degradation": {"status":"unknown","target":"gpt-6.3-astra"}
+        });
+        let presentation =
+            probe_presentation(&json!({"probe": unknown}), ProbeSource::Stored, false);
+        assert_eq!(presentation.compact_sentence, "结果: 暂无足够证据下结论");
+        assert!(!presentation.full.contains("掺水"));
     }
 
     #[test]

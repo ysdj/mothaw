@@ -242,7 +242,7 @@ async fn cli_push_pull_and_sync_print_the_original_human_summaries() {
         .collect();
     assert_eq!(
         push_lines[0],
-        format!("Pushed Young Router config to {remote_url}")
+        format!("Pushed Mothaw config to {remote_url}")
     );
     let pushed_bytes: usize = push_lines[1]
         .strip_prefix("Bundle bytes: ")
@@ -278,7 +278,7 @@ async fn cli_push_pull_and_sync_print_the_original_human_summaries() {
         .collect();
     assert_eq!(
         pull_lines[0],
-        format!("Pulled Young Router config from {remote_url}")
+        format!("Pulled Mothaw config from {remote_url}")
     );
     assert!(
         pull_lines[1].starts_with(
@@ -308,7 +308,7 @@ async fn cli_push_pull_and_sync_print_the_original_human_summaries() {
         .collect();
     assert_eq!(
         replace_lines[0],
-        format!("Pulled Young Router config from {remote_url}")
+        format!("Pulled Mothaw config from {remote_url}")
     );
     assert!(replace_lines[1].starts_with("Remote snapshot: "));
     assert_eq!(replace_lines[2], format!("Installed: {}", config.display()));

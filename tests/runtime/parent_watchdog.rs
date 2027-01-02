@@ -44,7 +44,7 @@ fn parent_watchdog_parent_change_runs_ordered_shutdown() {
     let log = dir.path().join("out.log");
     let binary = env!("CARGO_BIN_EXE_young-router");
     let script = format!(
-        "'{binary}' --port 0 --address 127.0.0.1 --runtime-root '{dir}' --client-home '{dir}' --endpoint-file '{endpoint}' --config '{config}' --parent-pid $$ > '{log}' 2>&1 & pid=$!; echo $pid; i=0; while [ $i -lt 200 ]; do grep -q 'Young Router listening on' '{log}' 2>/dev/null && break; sleep 0.05; i=$((i+1)); done; exit 0",
+        "'{binary}' --port 0 --address 127.0.0.1 --runtime-root '{dir}' --client-home '{dir}' --endpoint-file '{endpoint}' --config '{config}' --parent-pid $$ > '{log}' 2>&1 & pid=$!; echo $pid; i=0; while [ $i -lt 200 ]; do grep -q 'Mothaw listening on' '{log}' 2>/dev/null && break; sleep 0.05; i=$((i+1)); done; exit 0",
         dir = dir.path().display(),
         endpoint = endpoint.display(),
         config = config.display(),

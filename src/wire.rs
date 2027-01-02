@@ -536,11 +536,29 @@ pub fn translate(body: &Value, src: Wire, dst: Wire, model: &str) -> Value {
     }
     let tool_map = ToolMap::new(&body["tools"]);
     let mut b = body.clone();
+    if src == Wire::Messages
+        && dst != Wire::Messages
+        && let Some(o) = b.as_object_mut()
+    {
+        // Claude Code's auto-mode metadata is Anthropic Messages-specific:
+        // context_management uses Claude's edits object, and safeguards asks
+        // Anthropic for server-side review. Bridged upstreams reject these
+        // fields. Without them Claude Code sees no server verdict and falls
+        // back to its local classifier.
+        o.remove("context_management");
+        o.remove("safeguards");
+    }
     if src == Wire::Responses && dst == Wire::Chat {
         crate::responses_bridge::prepare_chat_bridge(&mut b);
     }
     let Some(o) = b.as_object_mut() else { return b };
     o.insert("model".into(), model.into());
+    if dst == Wire::Responses {
+        // The Responses API has no stop-sequence parameter. Claude Code's
+        // auto-mode classifier sends stop_sequences, which Messages→Chat
+        // first turns into Chat's `stop`.
+        o.remove("stop");
+    }
     // Chat servers opt into the final usage-only frame. Native Chat requests
     // keep the caller's own choice; other protocols carry usage by default.
     if dst == Wire::Chat && body["stream"] == true {
@@ -1420,6 +1438,35 @@ mod tests {
                 body
             );
         }
+    }
+    #[test]
+    fn messages_to_other_protocols_drop_anthropic_auto_mode_fields() {
+        let body = json!({
+            "model": "public",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "check"}],
+            "context_management": {
+                "edits": [{"type": "clear_thinking_20251015", "keep": "all"}]
+            },
+            "safeguards": [{
+                "type": "dangerous_tool_use",
+                "classifier_context": {"permission_mode": "auto"}
+            }],
+            "stop_sequences": ["</answer>"]
+        });
+        let chat = translate(&body, Wire::Messages, Wire::Chat, "upstream");
+        assert!(chat.get("context_management").is_none());
+        assert!(chat.get("safeguards").is_none());
+        assert_eq!(chat["stop"], json!(["</answer>"]));
+        let responses = translate(&body, Wire::Messages, Wire::Responses, "upstream");
+        assert!(responses.get("context_management").is_none());
+        assert!(responses.get("safeguards").is_none());
+        assert!(responses.get("stop").is_none());
+        assert!(responses.get("stop_sequences").is_none());
+        assert_eq!(
+            translate(&body, Wire::Messages, Wire::Messages, "public"),
+            body
+        );
     }
     #[test]
     fn responses_custom_tool_becomes_chat_function_with_raw_input_schema() {

@@ -1,9 +1,9 @@
 const cdnCommit = '__YR_CDN_COMMIT__';
 const cdnBase = /^[a-f0-9]{40}$/i.test(cdnCommit) && 'DecompressionStream' in window
-  ? 'https://cdn.jsdelivr.net/gh/ysdj/young-router@' + cdnCommit + '/' : '';
+  ? 'https://cdn.jsdelivr.net/gh/ysdj/mothaw@' + cdnCommit + '/' : '';
 // The public TTF lives in the source tree, independent of the Web release.
 // Fetch decodes HTTP compression, so progress uses the original byte count.
-const fontUrl = 'https://cdn.jsdelivr.net/gh/ysdj/young-router@dc1196608140f083a2fb22c5b96a32acb12975a8/ui/assets/NotoSansSC.ttf';
+const fontUrl = 'https://cdn.jsdelivr.net/gh/ysdj/mothaw@dc1196608140f083a2fb22c5b96a32acb12975a8/ui/assets/NotoSansSC.ttf';
 const fontBytes = 10592260;
 
 const transfers = {wasm: 0, font: 0};
@@ -70,7 +70,7 @@ async function loadUi() {
       return ui.start;
     } catch (cause) {
       controller.abort();
-      console.warn('Loading Young Router from origin', cause);
+      console.warn('Loading Mothaw from origin', cause);
     } finally {
       timer.clear();
     }
@@ -119,7 +119,7 @@ async function loadFont() {
 async function startApp() {
   progressGroup.hidden = false;
   setProgress(0);
-  document.title = en ? 'Young Router' : '漾路由 · Young Router';
+  document.title = en ? 'Mothaw' : '模畅 · Mothaw';
   try {
     const font = loadFont();
     const start = await loadUi();

@@ -4,13 +4,21 @@ use axum::http::Method;
 use futures_util::StreamExt;
 mod catalog;
 
+fn google_base() -> String {
+    std::env::var("YOUNG_ROUTER_ANTIGRAVITY_GOOGLE_BASE_URL")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "https://daily-cloudcode-pa.googleapis.com".into())
+        .trim_end_matches('/')
+        .to_owned()
+}
 fn google(client: &reqwest::Client, req: &Request, path: &str) -> reqwest::RequestBuilder {
-    let url = format!("https://daily-cloudcode-pa.googleapis.com/{path}");
-    let mut builder = client
-        .request(req.method().clone(), url)
-        .header("content-type", "application/json");
+    let url = format!("{}/{path}", google_base());
+    let mut builder = client.request(req.method().clone(), url);
     for name in [
+        "accept",
         "authorization",
+        "cookie",
         "user-agent",
         "x-goog-api-client",
         "x-goog-api-key",
@@ -21,17 +29,35 @@ fn google(client: &reqwest::Client, req: &Request, path: &str) -> reqwest::Reque
             builder = builder.header(name, value);
         }
     }
+    if let Some(content_type) = req.headers().get("content-type") {
+        builder = builder.header("content-type", content_type);
+    } else {
+        builder = builder.header("content-type", "application/json");
+    }
     builder
 }
-async fn forward(client: &reqwest::Client, req: Request, path: &str) -> Response {
-    let mut target = path.to_string();
-    if let Some(query) = req.uri().query() {
+fn google_path(request: &Request, path: &str) -> String {
+    let mut target = path.to_owned();
+    if let Some(query) = request.uri().query() {
         target.push('?');
         target.push_str(query);
     }
-    let builder = google(client, &req, &target).timeout(std::time::Duration::from_secs(30));
-    let Ok(bytes) = axum::body::to_bytes(req.into_body(), 64 * 1024 * 1024).await else {
-        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    target
+}
+async fn forward(
+    client: &reqwest::Client,
+    req: Request,
+    path: &str,
+    bytes: Option<Bytes>,
+) -> Response {
+    let target = google_path(&req, path);
+    let builder = google(client, &req, &target);
+    let bytes = match bytes {
+        Some(bytes) => bytes,
+        None => match axum::body::to_bytes(req.into_body(), 64 * 1024 * 1024).await {
+            Ok(bytes) => bytes,
+            Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
+        },
     };
     let Ok(upstream) = builder.body(bytes).send().await else {
         return StatusCode::BAD_GATEWAY.into_response();
@@ -39,8 +65,16 @@ async fn forward(client: &reqwest::Client, req: Request, path: &str) -> Response
     let mut response = Response::builder()
         .status(upstream.status())
         .header("cache-control", "no-store");
-    if let Some(ct) = upstream.headers().get("content-type") {
-        response = response.header("content-type", ct);
+    for name in [
+        "content-type",
+        "retry-after",
+        "request-id",
+        "x-goog-request-id",
+        "x-request-id",
+    ] {
+        if let Some(value) = upstream.headers().get(name) {
+            response = response.header(name, value);
+        }
     }
     response
         .body(Body::from_stream(upstream.bytes_stream()))
@@ -50,7 +84,7 @@ async fn forward(client: &reqwest::Client, req: Request, path: &str) -> Response
 pub(super) async fn handle(
     app: Shared,
     peer: SocketAddr,
-    request: Request,
+    mut request: Request,
     parsed: &mut bool,
 ) -> Response {
     if !peer.ip().is_loopback() {
@@ -85,7 +119,7 @@ pub(super) async fn handle(
                 | "v1internal:fetchAvailableModels"
         )
     {
-        return forward(&app.client, request, &path).await;
+        return forward(&app.client, request, &path, None).await;
     }
     let current = app.current();
     let identity = match tokio::fs::read(dir.join("custom_model_identities.json")).await {
@@ -109,24 +143,40 @@ pub(super) async fn handle(
     }
     if request.method() == Method::POST && path == "v1internal:fetchAvailableModels" {
         let mut local = catalog.value;
-        if (request.headers().contains_key("authorization")
-            || request.headers().contains_key("x-goog-api-key"))
-            && let Ok(response) = google(&app.client, &request, &path)
+        if request.headers().contains_key("authorization")
+            || request.headers().contains_key("x-goog-api-key")
+        {
+            let target = google_path(&request, &path);
+            let Ok(bytes) = axum::body::to_bytes(
+                std::mem::replace(request.body_mut(), Body::empty()),
+                64 * 1024 * 1024,
+            )
+            .await
+            else {
+                return StatusCode::PAYLOAD_TOO_LARGE.into_response();
+            };
+            if let Ok(response) = google(&app.client, &request, &target)
                 .timeout(std::time::Duration::from_millis(2500))
-                .body("{}")
+                .body(bytes)
                 .send()
                 .await
-            && response.status().is_success()
-            && let Ok(remote) = response.json::<Value>().await
-        {
-            catalog::merge(&mut local, remote.get("response").unwrap_or(&remote));
+                && response.status().is_success()
+                && let Ok(remote) = response.json::<Value>().await
+            {
+                catalog::merge(&mut local, remote.get("response").unwrap_or(&remote));
+            }
         }
         return Json(local).into_response();
     }
     if request.method() != Method::POST {
         return method_not_allowed("POST");
     }
-    let Ok(bytes) = axum::body::to_bytes(request.into_body(), 64 * 1024 * 1024).await else {
+    let Ok(bytes) = axum::body::to_bytes(
+        std::mem::replace(request.body_mut(), Body::empty()),
+        64 * 1024 * 1024,
+    )
+    .await
+    else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
     let Ok(mut body) = serde_json::from_slice::<Value>(&bytes) else {
@@ -136,12 +186,11 @@ pub(super) async fn handle(
         return expected_object_response("gemini");
     }
     *parsed = true;
+    let native_google = path.starts_with("v1internal:")
+        || (path.starts_with("v1beta/models/") && !path.contains("antigravity"));
     let count = path == "v1internal:countTokens"
         || (path.starts_with("v1beta/models/") && path.ends_with(":countTokens"));
-    let internal = matches!(
-        path.as_str(),
-        "v1internal:streamGenerateContent" | "v1internal:countTokens"
-    );
+    let internal = native_google && (count || path == "v1internal:streamGenerateContent");
     let suffix = if count {
         ":countTokens"
     } else {
@@ -155,12 +204,16 @@ pub(super) async fn handle(
         path.strip_prefix("v1beta/")
             .and_then(|s| s.strip_suffix(suffix))
     };
-    let Some(model) = id.and_then(|id| {
+    let route = id.and_then(|id| {
         catalog
             .routes
             .get(id)
             .or_else(|| catalog.routes.get(id.strip_prefix("models/")?))
-    }) else {
+    });
+    if native_google && route.is_none() {
+        return forward(&app.client, request, &path, Some(bytes)).await;
+    }
+    let Some(model) = route else {
         return (
             StatusCode::NOT_FOUND,
             Json(json!({"error":{"code":404,"message":"Unknown Antigravity model"}})),

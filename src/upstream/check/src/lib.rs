@@ -35,7 +35,17 @@ const RELEASES: &[(&str, &str)] = &[
         "llm-fingerprint-detector",
         "https://raw.githubusercontent.com/ToseaAI/llm-fingerprint-detector/HEAD/package.json",
     ),
+    ("lmfpd", "https://crates.io/api/v1/crates/lmfpd"),
+    (
+        "lmfpd-data",
+        "https://registry.npmjs.org/lmfpd-data/latest",
+    ),
 ];
+
+const MODELPRINT_FINGERPRINTS: &str = "modelprint-fingerprints";
+/// The checked-in Rust port is lmfpd 0.4.0. A newer published release needs a
+/// reviewed port before this checker will let a build continue.
+const LMFPD_RUST_PORT: &str = "0.4.0";
 
 fn download(url: &str) -> Result<Vec<u8>> {
     for attempt in 0..3 {
@@ -64,6 +74,7 @@ fn version(name: &str, data: &[u8]) -> Result<String> {
         let package: Value = serde_json::from_slice(data)?;
         let tag = package["version"]
             .as_str()
+            .or_else(|| package["crate"]["newest_version"].as_str())
             .context("missing package version")?;
         ensure!(semver.is_match(tag), "invalid {name} release");
         return Ok(tag.to_owned());
@@ -82,6 +93,49 @@ fn version(name: &str, data: &[u8]) -> Result<String> {
         .max()
         .map(|(_, tag)| tag.to_owned())
         .with_context(|| format!("no stable releases for {name}"))
+}
+
+fn tracked_ref(name: &str, data: &[u8]) -> Result<String> {
+    // Git smart HTTP uses pkt-line framing. A ref line ends at NUL when it
+    // carries capabilities; 0000 is a flush packet and ends the advertisement.
+    let mut main = None;
+    let mut at = 0;
+    while at < data.len() {
+        let length = std::str::from_utf8(
+            data.get(at..at + 4)
+                .context("truncated git packet header")?,
+        )
+        .ok()
+        .and_then(|value| usize::from_str_radix(value, 16).ok())
+        .context("invalid git packet header")?;
+        at += 4;
+        if length == 0 {
+            continue;
+        }
+        ensure!(length >= 4, "invalid git packet length");
+        let packet = data
+            .get(at..at + length - 4)
+            .context("truncated git packet")?;
+        at += length - 4;
+        let packet = packet.split(|byte| *byte == 0).next().unwrap_or_default();
+        let mut fields = packet.split(|byte| byte.is_ascii_whitespace());
+        let Some(sha) = fields.next() else {
+            continue;
+        };
+        let Some(reference) = fields.next() else {
+            continue;
+        };
+        // git's peel lines are `<sha> refs/heads/main^{}`. Only the exact
+        // branch advertisement is the ref to use for the source archive.
+        if reference != b"refs/heads/main" { continue; }
+        let sha = std::str::from_utf8(sha)?;
+        ensure!(
+            main.is_none() && sha.len() == 40 && sha.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "invalid tracked ref for {name}"
+        );
+        main = Some(sha.to_owned());
+    }
+    main.context("missing tracked ref target")
 }
 
 fn resolve() -> Result<Vec<(&'static str, String)>> {
@@ -111,34 +165,77 @@ pub fn check(regenerate: bool) -> Result<()> {
     let resolved = resolve()?;
     let mut versions: Value = serde_json::from_slice(&fs::read(root.join("versions.json"))?)?;
     let mut outputs = Vec::new();
+    // modelprint publishes a stable release tag separately from its daily
+    // reference snapshots on main. Pinning only the tag freezes old
+    // fingerprints until another release happens. Read both before each
+    // build and generate from the exact main commit whose snapshots we use.
+    let fingerprints = tracked_ref(
+        MODELPRINT_FINGERPRINTS,
+        &download("https://github.com/unclecode/modelprint.git/info/refs?service=git-upload-pack")?,
+    )?;
     for (name, latest) in resolved {
         println!("{name} latest: {latest}");
-        if versions[name] == latest && (!regenerate || name == "dsh-connect-workbuddy") {
+        if name == "modelprint" {
+            println!("{MODELPRINT_FINGERPRINTS} latest: {fingerprints}");
+        }
+        let references_changed =
+            name == "modelprint" && versions[MODELPRINT_FINGERPRINTS] != fingerprints;
+        if name == "lmfpd" {
+            ensure!(
+                latest == LMFPD_RUST_PORT,
+                "lmfpd {latest} needs a reviewed Rust port; bundled source is {LMFPD_RUST_PORT}"
+            );
+            if versions[name] != latest {
+                versions[name] = latest.into();
+                outputs.push(("versions.json", serde_json::to_string_pretty(&versions)?.into()));
+            }
             continue;
         }
-        let generated = translate::port(root, name, &latest)
+        if name == "lmfpd-data" {
+            let generated = root.join("generated/dubias.rs");
+            if versions[name] != latest || regenerate || !generated.is_file() {
+                outputs.extend(translate::dubias(&latest)?);
+                versions[name] = latest.into();
+            }
+            continue;
+        }
+        if versions[name] == latest
+            && !references_changed
+            && (!regenerate || name == "dsh-connect-workbuddy")
+        {
+            continue;
+        }
+        let source = if name == "modelprint" {
+            &fingerprints
+        } else {
+            &latest
+        };
+        let (path, generated) = translate::port(root, name, source)
             .with_context(|| format!("cannot port {name} {latest}"))?;
-        outputs.push(generated);
+        outputs.push((path, generated.into_bytes()));
         versions[name] = latest.into();
+        if name == "modelprint" {
+            versions[MODELPRINT_FINGERPRINTS] = fingerprints.clone().into();
+        }
     }
     if outputs.is_empty() {
         return Ok(());
     }
     outputs.push((
         "versions.json",
-        serde_json::to_string_pretty(&versions)? + "\n",
+        (serde_json::to_string_pretty(&versions)? + "\n").into_bytes(),
     ));
     publish(root, outputs)
 }
 
-fn publish(root: &Path, outputs: Vec<(&str, String)>) -> Result<()> {
+fn publish(root: &Path, outputs: Vec<(&str, Vec<u8>)>) -> Result<()> {
     let mut pending = Vec::new();
     for (path, text) in outputs {
         let file = root.join(path);
         let dir = file.parent().unwrap();
         fs::create_dir_all(dir)?;
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-        tmp.write_all(text.as_bytes())?;
+        tmp.write_all(&text)?;
         pending.push((file, tmp));
     }
     for (file, tmp) in pending {
@@ -156,5 +253,38 @@ mod tests {
         let tags = b"abcd refs/tags/v1.9.3\n1234 refs/tags/v1.10.1\n2345 refs/tags/v2.0.0-beta.1\n";
         assert_eq!(version("fixture", tags).unwrap(), "v1.10.1");
         assert!(version("fixture", b"{}").is_err());
+    }
+
+    #[test]
+    fn tracked_ref_requires_the_exact_main_commit() {
+        let commit = "9a944a961518b177c16b19630b03f9d4f580ce28";
+        let head = format!("{commit} HEAD\0multi_ack symref=HEAD:refs/heads/main\n");
+        let main = format!("{commit} refs/heads/main\n");
+        let advertisement = format!(
+            "001e# service=git-upload-pack\n0000{:04x}{head}0000{:04x}{main}0000",
+            4 + head.len(),
+            4 + main.len()
+        );
+        assert_eq!(
+            tracked_ref("fixture", advertisement.as_bytes()).unwrap(),
+            commit
+        );
+        for invalid in [
+            {
+                let line = format!("{commit} refs/heads/other\n");
+                format!("{:04x}{line}", 4 + line.len())
+            },
+            {
+                let line = format!("{}x refs/heads/main\n", &commit[1..]);
+                format!("{:04x}{line}", 4 + line.len())
+            },
+            {
+                let line = format!("{commit} refs/heads/other\0symref=HEAD:refs/heads/main\n");
+                format!("{:04x}{line}", 4 + line.len())
+            },
+            String::new(),
+        ] {
+            assert!(tracked_ref("fixture", invalid.as_bytes()).is_err());
+        }
     }
 }

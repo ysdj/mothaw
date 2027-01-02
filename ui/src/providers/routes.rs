@@ -658,7 +658,7 @@ fn added_route_id(value: &Value) -> Option<String> {
 impl Providers {
     pub(super) fn open_public_model(
         &mut self,
-        api: &Api,
+        api: &mut Api,
         providers: &[Value],
         public_name: &str,
         route_id: &str,
@@ -667,7 +667,12 @@ impl Providers {
         if !self.route_search.is_empty()
             && !self
                 .route_index
-                .get(&api.snapshot, providers, &self.route_search.text, media)
+                .get(
+                    &api.live_snapshot(),
+                    providers,
+                    &self.route_search.text,
+                    media,
+                )
                 .groups
                 .iter()
                 .any(|(name, _)| name == public_name)
@@ -796,7 +801,7 @@ impl Providers {
     ) {
         let english = api.english();
         let data = self.route_index.get(
-            &api.snapshot,
+            &api.live_snapshot(),
             providers,
             &self.route_search.text,
             self.route_search.media(),
@@ -900,24 +905,65 @@ impl Providers {
             ))
         };
 
-        let panes = kit::WorkspaceLayout::new(ui.available_size());
+        let mobile = crate::mobile::active(ui.ctx());
+        let mut next_detail = self.mobile_route_detail;
+        if mobile {
+            if active_route_row_key.is_empty() {
+                self.mobile_route_detail = false;
+            }
+            let labels = if english {
+                ["Routes", "Details"]
+            } else {
+                ["路由", "详情"]
+            };
+            next_detail = super::mobile_pane_tabs(
+                ui,
+                usize::from(self.mobile_route_detail),
+                labels,
+                [true, !active_route_row_key.is_empty()],
+            ) == 1;
+            ui.add_space(4.);
+        }
+        let row_height = if mobile {
+            crate::mobile::TARGET
+        } else {
+            TABLE_ROW_HEIGHT
+        };
+        let tool_size = if mobile {
+            crate::mobile::TARGET
+        } else {
+            kit::TOOL_SIZE
+        };
+        let panes = if mobile {
+            let size = ui.available_size();
+            kit::WorkspaceLayout {
+                list: size,
+                inspector: size,
+                stacked: true,
+            }
+        } else {
+            kit::WorkspaceLayout::new(ui.available_size())
+        };
         ui.with_layout(panes.layout(), |ui| {
             ui.spacing_mut().item_spacing.x = 0.;
             if panes.stacked { ui.spacing_mut().item_spacing.y = 0.; }
+            if !mobile || !self.mobile_route_detail {
             ui.allocate_ui_with_layout(
                 panes.list,
                 egui::Layout::top_down(egui::Align::LEFT),
                 |ui| {
                     ui.allocate_ui_with_layout(
-                        Vec2::new(ui.available_width(), 24.),
+                        Vec2::new(ui.available_width(), tool_size),
                         egui::Layout::left_to_right(egui::Align::Center),
                         |ui| {
                             ui.spacing_mut().item_spacing.x = 0.;
-                            ui.label(
-                                egui::RichText::new(if english { "Routes" } else { "路由" })
-                                    .semibold(),
-                            );
-                            ui.add_space(6.);
+                            if !mobile {
+                                ui.label(
+                                    egui::RichText::new(if english { "Routes" } else { "路由" })
+                                        .semibold(),
+                                );
+                                ui.add_space(6.);
+                            }
                             let count = data.rows.len() - groups.len();
                             let mut summary = if english { format!("{count} in {} groups", groups.len()) } else { format!("{count} 条 · {} 组", groups.len()) };
                             let hidden = &data.hidden_media;
@@ -949,7 +995,7 @@ impl Providers {
                                 summary.push_str(if english { " · hidden " } else { " · 隐藏 " });
                                 summary.push_str(&types);
                             }
-                            let tools_width = 5. * kit::TOOL_SIZE + 4. * 4.;
+                            let tools_width = 5. * tool_size + 4. * 4.;
                             let room = (ui.available_width() - tools_width - 8.).max(0.);
                             if room > 32. {
                                 let (rect, response) = ui.allocate_exact_size(Vec2::new(room, 22.), egui::Sense::hover());
@@ -961,11 +1007,11 @@ impl Providers {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.spacing_mut().item_spacing.x = 4.;
-                                    if kit::tool_button(ui, &lucide::LOCATE_FIXED,
+                                    if super::workbench_tool(ui, &lucide::LOCATE_FIXED,
                                         if english { "Show selection" } else { "定位选中项" }, !active_route_row_key.is_empty()).clicked() {
                                         self.route_rows.reveal_active();
                                     }
-                                    if kit::tool_button(ui, &lucide::ARROW_DOWN, if english { "Move down" } else { "下移" }, can_move_down).clicked()
+                                    if super::workbench_tool(ui, &lucide::ARROW_DOWN, if english { "Move down" } else { "下移" }, can_move_down).clicked()
                                         && let Some((public_model, route_ids, moved_id)) = move_plan(1)
                                     {
                                         self.pending.push(api.dispatch_live(
@@ -973,7 +1019,7 @@ impl Providers {
                         json!({"public_model":public_model,"route_ids":route_ids,"moved_id":moved_id}),
                     ));
                                     }
-                                    if kit::tool_button(ui, &lucide::ARROW_UP, if english { "Move up" } else { "上移" }, can_move_up).clicked()
+                                    if super::workbench_tool(ui, &lucide::ARROW_UP, if english { "Move up" } else { "上移" }, can_move_up).clicked()
                                         && let Some((public_model, route_ids, moved_id)) = move_plan(-1)
                                     {
                                         self.pending.push(api.dispatch_live(
@@ -984,7 +1030,7 @@ impl Providers {
                                     // Shift and Command can highlight several rows. The inspector and
                                     // delete action both own the active row, not the highlighted range.
                                     if let Some(target) = RouteDelete::active(&self.selected_public, selected_route_index, &routes)
-                                        && kit::tool_button(ui, &lucide::MINUS, target.label(english), true).clicked()
+                                        && super::workbench_tool(ui, &lucide::MINUS, target.label(english), true).clicked()
                                     {
                                         self.confirm = Some(target.confirm(providers, english));
                                     }
@@ -994,7 +1040,7 @@ impl Providers {
                                     });
                                     if !providers.is_empty()
                                         && !route_add_pending
-                                        && kit::tool_button(ui, &lucide::PLUS, if english { "Add route" } else { "添加路由" }, true).clicked()
+                                        && super::workbench_tool(ui, &lucide::PLUS, if english { "Add route" } else { "添加路由" }, true).clicked()
                                     {
                                         let target_provider = selected_route_index
                                             .and_then(|index| {
@@ -1108,17 +1154,29 @@ impl Providers {
                         },
                     );
                     let table_width = ui.available_width();
-                    let table_height = ui.available_height().max(160.);
+                    let table_height = if mobile {
+                        (ui.available_height().max(0.)).min(
+                            TABLE_HEADER_HEIGHT
+                                + (data.rows.len() as f32 * row_height).max(96.)
+                                + 2.,
+                        )
+                    } else {
+                        ui.available_height().max(160.)
+                    };
                     table_frame(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 0.;
-                        ui.set_min_width((table_width - 2.).max(240.));
-                        ui.set_max_width((table_width - 2.).max(240.));
-                        ui.set_min_height((table_height - 2.).max(120.));
+                        let width = (table_width - 2.).max(if mobile { 0. } else { 240. });
+                        ui.set_min_width(width);
+                        ui.set_max_width(width);
+                        ui.set_min_height((table_height - 2.).max(if mobile { 0. } else { 120. }));
                         let available_columns = ui.available_width().max(1.);
                         // Leave room for signed decimal orders, cell padding and the floating scrollbar.
                         let minimums = [150., 96., 176., 80.];
                         let minimum_total: f32 = minimums.iter().sum();
-                        let columns = if available_columns > minimum_total {
+                        let order_width = 80.;
+                        let columns = if mobile {
+                            [available_columns - order_width, 0., 0., order_width]
+                        } else if available_columns > minimum_total {
                             let slack = available_columns - minimum_total;
                             let key_extra = (slack * 0.68).ceil();
                             let upstream = minimums[0] + slack - key_extra;
@@ -1138,11 +1196,15 @@ impl Providers {
                             [first, second, third, minimums[3]]
                         };
                         let labels = if english { ["Upstream model", "Provider", "Key name", "Order"] } else { ["上游模型", "供应商", "密钥名", "顺序"] };
-                        let header = kit::table_header(ui, available_columns, labels.into_iter().zip(columns));
+                        let header = if mobile {
+                            kit::table_header(ui, available_columns, [(if english { "Route" } else { "路由" }, columns[0]), (labels[3], columns[3])])
+                        } else {
+                            kit::table_header(ui, available_columns, labels.into_iter().zip(columns))
+                        };
                         let first_right = header.left() + columns[0];
                         let second_right = first_right + columns[1];
                         let third_right = second_right + columns[2];
-                        let body_height = (table_height - TABLE_HEADER_HEIGHT - 2.).max(100.);
+                        let body_height = (table_height - TABLE_HEADER_HEIGHT - 2.).max(if mobile { 0. } else { 100. });
                         if groups.is_empty() {
                             if let Some(error) = &data.error {
                                 ui.colored_label(ui.tokens().destructive, error);
@@ -1160,17 +1222,17 @@ impl Providers {
                             .auto_shrink([false, false])
                             .min_scrolled_height(body_height)
                             .max_height(body_height)
-                            .show_rows(ui, TABLE_ROW_HEIGHT, data.rows.len(), |ui, visible| {
+                            .show_rows(ui, row_height, data.rows.len(), |ui, visible| {
                                 if let Some(next) = self.route_rows.keyboard(ui, route_row_keys, "route-table") {
                                     self.select_route_table_key(&next, &routes, groups);
                                 }
-                                self.route_rows.reveal_virtual(ui, route_row_keys, visible.start, TABLE_ROW_HEIGHT);
+                                self.route_rows.reveal_virtual(ui, route_row_keys, visible.start, row_height);
                                 let mut credentials = std::collections::HashMap::new();
                                 for row in visible {
                                     let key = &route_row_keys[row];
                                     let selection = self.route_rows.row_selection(key);
                                     let selected = selection.is_selected();
-                                    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), TABLE_ROW_HEIGHT), egui::Sense::click());
+                                    let (rect, response) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_height), egui::Sense::click());
                                     kit::row_background(ui, &response, selection, matches!(data.rows[row], RouteRow::Group(_)));
                                     match data.rows[row] {
                                         RouteRow::Group(group) => {
@@ -1201,22 +1263,46 @@ impl Providers {
                                             let order = route_order_text(model, slots, rows);
                                             describe_table_row(&response, selected, format!("{upstream}, {provider_name}, {credential}, {order}"));
                                             let color = table::ink(ui, selected, provider["enabled"] == false || model["enabled"] == false, false);
-                                            for (x, end, value) in [
-                                                (rect.left()+18., first_right, upstream), (first_right+8., second_right, provider_name),
-                                                (second_right+8.,third_right,credential.as_str()), (third_right+8.,rect.right(),order.as_str()),
-                                            ] { table::cell(ui, &response, x, end, value, color); }
+                                            if mobile {
+                                                let names = egui::Rect::from_x_y_ranges((rect.left() + 10.)..=(first_right - 4.), rect.y_range());
+                                                let (top, bottom) = names.split_top_bottom_at_y(rect.center().y);
+                                                let mut clipped = kit::truncated_line(ui, top, upstream, crate::medium_font(crate::UI_FONT_SIZE), color);
+                                                let provider_and_key = if credential.is_empty() {
+                                                    provider_name.to_owned()
+                                                } else {
+                                                    format!("{provider_name} / {credential}")
+                                                };
+                                                clipped |= kit::truncated_line(ui, bottom, &provider_and_key, egui::FontId::proportional(kit::CAPTION_SIZE), ui.tokens().muted_foreground);
+                                                if clipped && response.hover_pos().is_some_and(|pos| names.contains(pos)) {
+                                                    response.clone().on_hover_text_at_pointer(format!("{upstream}\n{provider_and_key}"));
+                                                }
+                                                table::cell(ui, &response, first_right + 8., rect.right(), &order, color);
+                                            } else {
+                                                for (x, end, value) in [
+                                                    (rect.left()+18., first_right, upstream), (first_right+8., second_right, provider_name),
+                                                    (second_right+8.,third_right,credential.as_str()), (third_right+8.,rect.right(),order.as_str()),
+                                                ] { table::cell(ui, &response, x, end, value, color); }
+                                            }
                                         }
                                     }
                                     if self.route_rows.row(ui, &response, key, "route-table") {
                                         let next = self.route_rows.click(route_row_keys, key, table::click_modifiers(ui));
                                         self.select_route_table_key(&next, &routes, groups);
+                                        if mobile {
+                                            next_detail = true;
+                                            ui.ctx().request_repaint();
+                                        }
                                     }
                                 }
                             });
                     });
                 },
             );
-            ui.add_space(kit::PANEL_GAP);
+            }
+            if !mobile {
+                ui.add_space(kit::PANEL_GAP);
+            }
+            if !mobile || self.mobile_route_detail {
             ui.allocate_ui_with_layout(
                 panes.inspector,
                 egui::Layout::top_down(egui::Align::LEFT),
@@ -1252,7 +1338,11 @@ impl Providers {
                     }
                 },
             );
+            }
         });
+        if mobile {
+            self.mobile_route_detail = next_detail;
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2035,6 +2125,7 @@ fn route_order_text(
 
 fn public_speed_text(
     model: &Value,
+    followed_rate: Option<f64>,
     english: bool,
     probing: bool,
     live: Option<LiveSpeed>,
@@ -2071,11 +2162,9 @@ fn public_speed_text(
     } else {
         "—".to_owned()
     };
-    let following = model["order_mode"] == "relay_multiplier";
-    let mut meta = format!(
-        "{}{}",
-        if following { "×" } else { "#" },
-        effective_order_text(model)
+    let mut meta = followed_rate.map_or_else(
+        || format!("#{}", effective_order_text(model)),
+        |rate| format!("×{}", display_number(rate)),
     );
     if let Some(first) = first {
         let ttft = (first * 1000.).round() as i64;
@@ -2182,7 +2271,12 @@ fn public_route_row(
     let slots = projection::key_slots(provider);
     let credential = projection::model_key_label(model, &slots, &provided, accounts, english);
     let detail = public_route_detail(&upstream_model_label(model), &credential, public_name);
-    let speed = public_speed_text(model, english, probing, live);
+    let followed_rate = if model["order_mode"] == "relay_multiplier" {
+        model_rate(model, &slots, &provided, None)
+    } else {
+        None
+    };
+    let speed = public_speed_text(model, followed_rate, english, probing, live);
     PublicRouteRow {
         provider_name,
         detail,
@@ -2661,6 +2755,77 @@ mod tests {
     }
 
     #[test]
+    fn mobile_route_tap_opens_details_and_returns_to_the_same_route() {
+        let ctx = egui::Context::default();
+        crate::install_style(&ctx);
+        crate::mobile::set_web(&ctx, true);
+        ctx.enable_accesskit();
+        let providers = [
+            json!({"id":"p","display_name":"Fixture station","enabled":true,"models":[
+                {"id":"one","model_name":"Flash","upstream_model":"Upstream A","order":1},
+                {"id":"two","model_name":"Flash","upstream_model":"Upstream B","order":2}
+            ]}),
+        ];
+        let mut api = Api::new(ctx.clone(), "http://127.0.0.1:9".into(), None, None);
+        api.snapshot = json!({"revision":1,"language":"en",
+            "domains":{"providers_models":{"providers":providers}}})
+        .into();
+        let mut panel = Providers::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(320., 340.));
+        let mut frame = |panel: &mut Providers, events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| panel.routes_workspace(ui, &mut api, &providers),
+            )
+        };
+        let bounds = |output: &egui::FullOutput, label: &str| {
+            output
+                .platform_output
+                .accesskit_update
+                .as_ref()
+                .unwrap()
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label().is_some_and(|l| l.starts_with(label)))
+                .and_then(|(_, node)| node.bounds())
+        };
+        let tap = |output: &egui::FullOutput, label: &str| {
+            let rect = bounds(output, label).expect(label);
+            assert!(rect.y1 - rect.y0 >= f64::from(crate::mobile::TARGET) - 1.);
+            assert!(rect.x0 >= 0. && rect.x1 <= 321. && rect.y0 >= 0. && rect.y1 <= 340.);
+            let pos = egui::pos2(
+                ((rect.x0 + rect.x1) / 2.) as f32,
+                ((rect.y0 + rect.y1) / 2.) as f32,
+            );
+            let mut events = vec![egui::Event::PointerMoved(pos)];
+            events.extend([true, false].map(|pressed| egui::Event::PointerButton {
+                pos,
+                pressed,
+                button: egui::PointerButton::Primary,
+                modifiers: egui::Modifiers::NONE,
+            }));
+            events
+        };
+        let _ = frame(&mut panel, vec![]);
+        let list = frame(&mut panel, vec![]);
+        let route = "Upstream B, Fixture station,";
+        let _ = frame(&mut panel, tap(&list, route));
+        assert!(panel.mobile_route_detail);
+        assert_eq!(panel.selected_model, "two");
+        let detail = frame(&mut panel, vec![]);
+        assert!(bounds(&detail, route).is_none());
+        let _ = frame(&mut panel, tap(&detail, "Routes"));
+        assert!(!panel.mobile_route_detail);
+        assert_eq!(panel.selected_model, "two");
+        let list = frame(&mut panel, vec![]);
+        assert!(bounds(&list, route).is_some());
+    }
+
+    #[test]
     fn route_table_shows_distinct_negative_orders_without_truncation() {
         let ctx = egui::Context::default();
         crate::install_style(&ctx);
@@ -2746,12 +2911,16 @@ mod tests {
                 }
             }
         });
-        let zh = public_speed_text(&success, false, false, None);
+        let zh = public_speed_text(&success, Some(2.4), false, false, None);
         assert_eq!(zh.status, "42.3 tok/s");
         assert_eq!(zh.meta, "×2.4 · 首输出 456 ms");
         assert!(!zh.failed);
-        let en = public_speed_text(&success, true, false, None);
+        let en = public_speed_text(&success, Some(2.4), true, false, None);
         assert_eq!(en.meta, "×2.4 · First output 456 ms");
+        assert_eq!(
+            public_speed_text(&success, None, true, true, None).meta,
+            "#2.4"
+        );
 
         let burst = json!({
             "order_mode": "manual",
@@ -2764,18 +2933,19 @@ mod tests {
                 }
             }
         });
-        let unavailable = public_speed_text(&burst, true, false, None);
+        let unavailable = public_speed_text(&burst, None, true, false, None);
         assert_eq!(unavailable.status, "Speed unavailable");
         assert_eq!(unavailable.meta, "#1 · First output 250 ms");
         assert!(unavailable.failed);
 
-        let probing = public_speed_text(&success, false, true, None);
+        let probing = public_speed_text(&success, Some(2.4), false, true, None);
         assert_eq!(probing.status, "…");
         assert_eq!(probing.meta, "×2.4");
         assert!(!probing.failed);
 
         let live_failure = public_speed_text(
             &success,
+            Some(2.4),
             false,
             false,
             Some(LiveSpeed::Failed { first: None }),
@@ -2785,6 +2955,7 @@ mod tests {
         assert!(live_failure.failed);
         let live_partial = public_speed_text(
             &success,
+            Some(2.4),
             false,
             false,
             Some(LiveSpeed::Failed { first: Some(0.75) }),
@@ -2792,6 +2963,7 @@ mod tests {
         assert_eq!(live_partial.meta, "×2.4 · 首输出 750 ms");
         let live_success = public_speed_text(
             &burst,
+            None,
             false,
             false,
             Some(LiveSpeed::Success {

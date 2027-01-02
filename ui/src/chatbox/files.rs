@@ -333,7 +333,12 @@ impl Tray {
         }
     }
     pub fn pick(&mut self, ui: &mut egui::Ui, en: bool) {
-        if kit::tool_button(
+        let button = if crate::mobile::active(ui.ctx()) {
+            kit::touch_tool
+        } else {
+            kit::tool_button
+        };
+        if button(
             ui,
             &lucide::PLUS,
             text(en, "Attach files", "添加附件"),

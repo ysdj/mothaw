@@ -1,5 +1,7 @@
 use eframe::egui;
 use serde_json::{Value, json};
+mod live_view;
+use live_view::LiveView;
 use std::time::Duration;
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -76,6 +78,7 @@ pub(crate) const SERVICE_CONNECTION_ERROR_PREFIX: &str = "无法连接服务："
 pub(crate) struct Api {
     pub snapshot: Arc<Value>,
     pub message: Option<(bool, String)>,
+    pub(crate) notice_requires_attention: bool,
     pub login: bool,
     pub epoch: u64,
     pub busy: bool,
@@ -98,6 +101,7 @@ pub(crate) struct Api {
     live_batch: Option<LiveBatch>,
     live_head: Option<(String, u64)>,
     live_ids: HashSet<u64>,
+    live_view: LiveView,
     #[cfg(test)]
     test_requests: Option<Vec<TestRequest>>,
     language_pending: Option<LanguageChange>,
@@ -156,6 +160,7 @@ impl Api {
         let mut api = Self {
             snapshot: Arc::new(Value::Null),
             message: None,
+            notice_requires_attention: false,
             login: false,
             epoch: 0,
             busy: false,
@@ -178,6 +183,7 @@ impl Api {
             live_batch: None,
             live_head: None,
             live_ids: HashSet::new(),
+            live_view: LiveView::default(),
             #[cfg(test)]
             test_requests,
             language_pending: None,
@@ -202,12 +208,25 @@ impl Api {
         api
     }
     pub fn notice(&mut self, msg: impl Into<String>) {
+        if self.message.as_ref().is_some_and(|(error, _)| *error) {
+            return;
+        }
+        self.notice_requires_attention = false;
         self.message = Some((false, msg.into()));
     }
+    pub fn attention(&mut self, msg: impl Into<String>) {
+        if self.message.as_ref().is_some_and(|(error, _)| *error) {
+            return;
+        }
+        self.message = Some((false, msg.into()));
+        self.notice_requires_attention = true;
+    }
     pub fn error(&mut self, msg: impl Into<String>) {
+        self.notice_requires_attention = false;
         self.message = Some((true, msg.into()));
     }
     pub fn clear_message(&mut self) {
+        self.notice_requires_attention = false;
         self.message = None;
     }
     pub fn clear_notice(&mut self) {
@@ -366,6 +385,22 @@ impl Api {
         self.enqueue_live("providers_models", kind, payload)
     }
 
+    pub(crate) fn live_snapshot(&mut self) -> Arc<Value> {
+        self.live_view.snapshot(&self.snapshot)
+    }
+
+    pub(crate) fn save_runtime_setting(&mut self, key: &str, value: &str) -> u64 {
+        self.enqueue_live("runtime", "set_setting", json!({"key":key,"value":value}))
+    }
+
+    pub(crate) fn save_service_preference(&mut self, kind: &str, field: &str, value: Value) -> u64 {
+        let id = self.enqueue_live("service", kind, json!({}));
+        if self.replies.get(&id).is_none() {
+            self.live_view.service(id, field, value);
+        }
+        id
+    }
+
     pub fn save_relay_key(&mut self, kind: &str, payload: Value) -> u64 {
         self.enqueue_live("relay_accounts", kind, payload)
     }
@@ -400,6 +435,7 @@ impl Api {
             self.refresh();
             return id;
         };
+        self.live_view.push(id, domain, kind, &payload);
         let edit = LiveEdit {
             id,
             domain,
@@ -427,6 +463,7 @@ impl Api {
         if !self.message.as_ref().is_some_and(|(error, _)| *error) {
             self.notice(self.live_error(LiveError::Saving));
         }
+        self.ctx.request_repaint();
         self.pump_live();
         id
     }
@@ -441,6 +478,7 @@ impl Api {
     }
 
     fn cancel_live(&mut self, error: &str) {
+        self.live_view.clear();
         let Some(batch) = self.live_batch.take() else {
             return;
         };
@@ -476,15 +514,16 @@ impl Api {
         let revision = batch
             .revision
             .max(self.snapshot["revision"].as_u64().unwrap_or_default());
-        let transport = self.rpc(
-            "dispatch",
+        let params = if edit.domain == "service" {
+            json!({"revision":revision,"action":{"type":edit.kind,"payload":edit.payload}})
+        } else {
             json!({
                 "revision": revision,
                 "apply": true,
                 "action": {"domain":edit.domain,"type":edit.kind,"payload":edit.payload}
-            }),
-            Purpose::LiveWrite(edit.id),
-        );
+            })
+        };
+        let transport = self.rpc("dispatch", params, Purpose::LiveWrite(edit.id));
         self.live_batch.as_mut().expect("live batch remains").flight =
             Some(LiveFlight { edit, transport });
     }
@@ -493,16 +532,18 @@ impl Api {
         let Some(batch) = self.live_batch.as_ref() else {
             return;
         };
-        if !batch
+        let Some(flight) = batch
             .flight
             .as_ref()
-            .is_some_and(|flight| flight.edit.id == id && flight.transport == transport)
-        {
+            .filter(|flight| flight.edit.id == id && flight.transport == transport)
+        else {
             return;
-        }
+        };
         let result = match result {
             Ok(value)
-                if value["action_summary"]["applied"] == true && value["revision"].is_u64() =>
+                if value["revision"].is_u64()
+                    && (flight.edit.domain == "service"
+                        || value["action_summary"]["applied"] == true) =>
             {
                 let revision = value["revision"].as_u64().expect("checked revision");
                 let batch = self.live_batch.as_mut().expect("checked live batch");
@@ -514,6 +555,13 @@ impl Api {
             Err(error) => Err(error),
         };
         let failure = result.as_ref().err().cloned();
+        self.live_view.finish(
+            id,
+            result
+                .as_ref()
+                .ok()
+                .and_then(|value| value["revision"].as_u64()),
+        );
         let batch = self.live_batch.as_mut().expect("checked live batch");
         batch.flight = None;
         batch.needs_refresh = failure.is_some();
@@ -554,9 +602,9 @@ impl Api {
                     let _ = root.set_attribute("lang", if english { "en" } else { "zh-CN" });
                 }
                 doc.set_title(if english {
-                    "Young Router"
+                    "Mothaw"
                 } else {
-                    "漾路由 · Young Router"
+                    "模畅 · Mothaw"
                 });
             }
         }
@@ -1648,6 +1696,7 @@ mod event_tests {
 mod live_tests {
     use super::{Api, Completion, LiveError, Purpose, TestRequest, live_message};
     use serde_json::{Value, json};
+    use std::sync::Arc;
 
     fn view(instance: &str, revision: u64, projected: u64, dirty: bool) -> Value {
         json!({
@@ -1714,6 +1763,97 @@ mod live_tests {
         assert!(id != 0);
         complete(api, id, Purpose::Snapshot, Ok(json!({"snapshot":value})));
         api.poll();
+    }
+
+    #[test]
+    fn live_view_keeps_newer_clicks_and_rolls_back_only_the_failed_write() {
+        let mut api = fixture();
+        Arc::make_mut(&mut api.snapshot)["domains"]["providers_models"]["providers"] = json!([
+            {"id":"p","models":[{"id":"one","order_mode":"manual","order":4,"manual_order":4,"max_concurrency":null}]}
+        ]);
+        let provider_view = |api: &mut Api| {
+            api.live_snapshot()["domains"]["providers_models"]["providers"][0]["models"][0].clone()
+        };
+        let patch = |api: &mut Api, changes: Value| {
+            api.dispatch_live(
+                "model.patch",
+                json!({"provider_id":"p","model_id":"one","changes":changes}),
+            )
+        };
+
+        let first = patch(
+            &mut api,
+            json!({"order_mode":"relay_multiplier","order":0.25}),
+        );
+        let first_write = live_request(&mut api);
+        assert_eq!(provider_view(&mut api)["effective_order"], 0.25);
+        let second = patch(&mut api, json!({"order_mode":"manual","order":4}));
+        let third = patch(&mut api, json!({"max_concurrency":16}));
+        assert_eq!(provider_view(&mut api)["order_mode"], "manual");
+        assert_eq!(provider_view(&mut api)["max_concurrency"], 16);
+
+        accept_write(&mut api, &first_write, 8);
+        assert!(api.take(first).unwrap().is_ok());
+        assert_eq!(provider_view(&mut api)["order"], 4);
+        let second_write = live_request(&mut api);
+        complete(
+            &api,
+            second_write.id,
+            second_write.purpose,
+            Err("rejected".into()),
+        );
+        api.poll();
+        assert!(api.take(second).unwrap().is_err());
+        assert_eq!(provider_view(&mut api)["order_mode"], "relay_multiplier");
+        assert_eq!(provider_view(&mut api)["order"], 0.25);
+        assert_eq!(provider_view(&mut api)["max_concurrency"], 16);
+
+        let mut next = view("test", 8, 8, false);
+        next["domains"]["providers_models"]["providers"] = json!([
+            {"id":"p","models":[{"id":"one","order_mode":"relay_multiplier","order":0.25,"max_concurrency":null}]}
+        ]);
+        readback(&mut api, next.clone());
+        let third_write = live_request(&mut api);
+        accept_write(&mut api, &third_write, 9);
+        assert!(api.take(third).unwrap().is_ok());
+        assert_eq!(provider_view(&mut api)["max_concurrency"], 16);
+        next["revision"] = json!(9);
+        next["projected_revision"] = json!(9);
+        next["domains"]["providers_models"]["providers"][0]["models"][0]["max_concurrency"] =
+            json!(16);
+        readback(&mut api, next);
+        let confirmed = api.live_snapshot();
+        assert!(Arc::ptr_eq(&confirmed, &api.snapshot));
+    }
+
+    #[test]
+    fn runtime_live_edits_rollback_by_key_and_keep_later_edits() {
+        let mut api = fixture();
+        Arc::make_mut(&mut api.snapshot)["domains"]["runtime"] = json!({
+            "values":{"first":"0","second":"old"},
+            "settings":[{"key":"first","value":"0"},{"key":"second","value":"old"}],
+        });
+        let first = api.save_runtime_setting("first", "1");
+        let write = live_request(&mut api);
+        assert_eq!(write.body["params"]["apply"], true);
+        assert_eq!(write.body["params"]["action"]["domain"], "runtime");
+        api.save_runtime_setting("second", "new");
+        assert_eq!(
+            api.live_snapshot()["domains"]["runtime"]["values"],
+            json!({"first":"1","second":"new"})
+        );
+        complete(&api, write.id, write.purpose, Err("rejected".into()));
+        api.poll();
+        assert!(api.take(first).unwrap().is_err());
+        let optimistic = api.live_snapshot();
+        assert_eq!(
+            optimistic["domains"]["runtime"]["values"],
+            json!({"first":"0","second":"new"})
+        );
+        assert_eq!(
+            optimistic["domains"]["runtime"]["settings"][1]["value"],
+            "new"
+        );
     }
 
     #[test]

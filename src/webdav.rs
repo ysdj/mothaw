@@ -1,6 +1,7 @@
 mod http;
 pub(crate) mod merge;
 pub(crate) mod recovery;
+pub(crate) mod tasks;
 use crate::config::{Config, save};
 use anyhow::{Context, Result, ensure};
 use chrono::{SecondsFormat, Utc};
@@ -120,6 +121,109 @@ impl<'de> Deserialize<'de> for StrictJson {
         }
 
         deserializer.deserialize_any(StrictVisitor)
+    }
+}
+
+#[cfg(test)]
+mod host_task_sidecar_tests {
+    use super::*;
+    use axum::{
+        Router,
+        body::Bytes,
+        extract::State,
+        http::{Method, StatusCode},
+    };
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Dav(Arc<Mutex<BTreeMap<String, Vec<u8>>>>);
+
+    async fn route(
+        State(dav): State<Dav>,
+        method: Method,
+        uri: axum::http::Uri,
+        body: Bytes,
+    ) -> (StatusCode, Bytes) {
+        let path = uri.path().to_owned();
+        match method.as_str() {
+            "PUT" => {
+                dav.0.lock().unwrap().insert(path, body.to_vec());
+                (StatusCode::CREATED, Bytes::new())
+            }
+            "PROPFIND" => {
+                let files = dav
+                    .0
+                    .lock()
+                    .unwrap()
+                    .keys()
+                    .map(|name| format!("<d:response><d:href>{name}</d:href></d:response>"))
+                    .collect::<String>();
+                (
+                    StatusCode::MULTI_STATUS,
+                    Bytes::from(format!(
+                        r#"<d:multistatus xmlns:d="DAV:">{files}</d:multistatus>"#
+                    )),
+                )
+            }
+            "GET" => match dav.0.lock().unwrap().get(&path).cloned() {
+                Some(bytes) => (StatusCode::OK, Bytes::from(bytes)),
+                None => (StatusCode::NOT_FOUND, Bytes::new()),
+            },
+            _ => (StatusCode::METHOD_NOT_ALLOWED, Bytes::new()),
+        }
+    }
+
+    #[tokio::test]
+    async fn task_status_sidecar_roundtrips_without_executable_paths() {
+        let dav = Dav::default();
+        let app = Router::new()
+            .fallback(axum::routing::any(route))
+            .with_state(dav.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::tempdir().unwrap();
+        let runtime = dir.path().join(".litellm-runtime");
+        fs::create_dir_all(&runtime).unwrap();
+        fs::write(runtime.join("webdav-sync.enabled"), "1").unwrap();
+        fs::write(
+            dir.path().join("webdav-sync.json"),
+            json!({"url":format!("http://{address}/dav/config.json"),"sync_interval_minutes":2})
+                .to_string(),
+        )
+        .unwrap();
+        let client = tasks::Dav::open(&runtime).unwrap();
+        let rows = vec![
+            json!({"kind":"host","id":"host:lv-media-sync","title":"Media","enabled":true,"interval_minutes":60,"executable":"/private/job"}),
+            json!({"kind":"shared_prompt","id":format!("shared:{}",uuid::Uuid::new_v4()),"enabled":false,"prompt":"private","last_result":"private"}),
+        ];
+        client.publish("LV", &rows).await.unwrap();
+        client.publish("desktop-2", &rows).await.unwrap();
+        let statuses = client.statuses().await.unwrap();
+        assert_eq!(statuses.len(), 2);
+        assert!(
+            statuses
+                .iter()
+                .all(|s| s["tasks"].as_array().unwrap().len() == 2)
+        );
+        assert!(statuses.iter().any(|status| status["source"] == "LV"));
+        assert!(
+            statuses
+                .iter()
+                .any(|status| status["source"] == "desktop-2")
+        );
+        let bytes = dav.0.lock().unwrap()["/dav/assistant-host-tasks-LV.json"].clone();
+        assert!(!String::from_utf8(bytes).unwrap().contains("private"));
+        client.publish("LV", &[]).await.unwrap();
+        assert!(
+            client
+                .statuses()
+                .await
+                .unwrap()
+                .iter()
+                .any(|s| s["source"] == "LV" && s["tasks"] == json!([]))
+        );
+        server.abort();
     }
 }
 
@@ -624,7 +728,7 @@ fn validate_bundle_header(manifest: &Value) -> Result<()> {
     if manifest["app"] != "young-router" || manifest["version"] != 1 {
         return Err(coded_error(
             INCOMPATIBLE_BUNDLE_CODE,
-            "WebDAV sync bundle was not created by this Young Router version",
+            "WebDAV sync bundle was not created by this Mothaw version",
         ));
     }
     if manifest["format"] != "json" {
@@ -2661,12 +2765,12 @@ fn transfer_cli_output(
     let mut lines = Vec::new();
     match action {
         "push" => {
-            lines.push(format!("Pushed Young Router config to {url}"));
+            lines.push(format!("Pushed Mothaw config to {url}"));
             lines.push(format!("Bundle bytes: {}", bundle_bytes.unwrap_or(0)));
             lines.push(snapshot_summary_line("Local snapshot", Some(synced)));
         }
         "pull" => {
-            lines.push(format!("Pulled Young Router config from {url}"));
+            lines.push(format!("Pulled Mothaw config from {url}"));
             lines.push(snapshot_summary_line("Remote snapshot", remote));
             if installed.installed.is_empty()
                 && installed.removed.is_empty()
@@ -3910,7 +4014,7 @@ mod parity_tests {
                 &local,
                 &empty,
             ),
-            "Pushed Young Router config to https://dav.example.test/dav/config.json\n\
+            "Pushed Mothaw config to https://dav.example.test/dav/config.json\n\
              Bundle bytes: 42\n\
              Local snapshot: providers=1 active_models=2 disabled_models=3 created_at=2026-12-25T01:02:03Z"
         );
@@ -3926,7 +4030,7 @@ mod parity_tests {
                 &remote,
                 &empty,
             ),
-            "Pulled Young Router config from https://dav.example.test/dav/config.json\n\
+            "Pulled Mothaw config from https://dav.example.test/dav/config.json\n\
              Remote snapshot: providers=2 active_models=2 disabled_models=3 created_at=2026-12-25T01:03:04Z\n\
              WebDAV pull: already up to date"
         );
@@ -3942,7 +4046,7 @@ mod parity_tests {
                 &remote,
                 &installed,
             ),
-            "Pulled Young Router config from https://dav.example.test/dav/config.json\n\
+            "Pulled Mothaw config from https://dav.example.test/dav/config.json\n\
              Remote snapshot: providers=2 active_models=2 disabled_models=3 created_at=2026-12-25T01:03:04Z\n\
              Installed: /tmp/router.yaml\n\
              Removed: /tmp/router.disabled-models.yaml\n\
@@ -4189,7 +4293,7 @@ mod parity_tests {
         assert!(
             error
                 .to_string()
-                .contains("not created by this Young Router version")
+                .contains("not created by this Mothaw version")
         );
         assert_eq!(error_code(&anyhow::anyhow!("WebDAV sync failed")), None);
     }

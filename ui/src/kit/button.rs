@@ -96,6 +96,7 @@ pub(crate) struct Button<'a> {
     reserve_busy_slot: bool,
     icon: Option<&'a Icon>,
     width: Option<f32>,
+    height: Option<f32>,
 }
 
 impl<'a> Button<'a> {
@@ -112,6 +113,7 @@ impl<'a> Button<'a> {
             reserve_busy_slot: false,
             icon: None,
             width: None,
+            height: None,
         }
     }
 
@@ -157,6 +159,11 @@ impl<'a> Button<'a> {
         self
     }
 
+    pub(crate) fn height(mut self, height: f32) -> Self {
+        self.height = Some(height);
+        self
+    }
+
     fn opens_popup(&self) -> bool {
         self.has_chevron()
             || matches!(
@@ -177,7 +184,8 @@ impl<'a> Button<'a> {
 
     pub(crate) fn show(self, ui: &mut Ui) -> Response {
         let width = self.width.unwrap_or_else(|| self.measured_width(ui));
-        self.allocate(ui, Vec2::new(width, BUTTON_HEIGHT))
+        let height = self.height.unwrap_or(BUTTON_HEIGHT);
+        self.allocate(ui, Vec2::new(width, height))
     }
 
     /// Equal-width decision buttons use a single shared 28 pt geometry.
@@ -405,13 +413,23 @@ pub(crate) fn tool_menu(ui: &mut Ui, icon: &Icon, label: &str) -> Response {
         .allocate(ui, Vec2::splat(TOOL_SIZE))
 }
 
+pub(crate) fn touch_tool(ui: &mut Ui, icon: &Icon, label: &str, enabled: bool) -> Response {
+    Button::tool(label, icon)
+        .enabled(enabled)
+        .allocate(ui, Vec2::splat(crate::mobile::TARGET))
+}
+
 pub(crate) fn inline_menu(ui: &mut Ui, value: &str, max_width: f32, enabled: bool) -> Response {
     let button = Button::new(Intent::InlineMenu, value).enabled(enabled);
     let width = button
         .measured_width(ui)
         .min(max_width)
         .min(ui.available_width());
-    button.answer(ui, width)
+    if crate::mobile::active(ui.ctx()) {
+        button.width(width).height(crate::mobile::TARGET).show(ui)
+    } else {
+        button.answer(ui, width)
+    }
 }
 
 pub(crate) fn suggestion(ui: &mut Ui, icon: &Icon, label: &str, width: f32) -> Response {
@@ -421,10 +439,19 @@ pub(crate) fn suggestion(ui: &mut Ui, icon: &Icon, label: &str, width: f32) -> R
 }
 
 pub(crate) fn composer_action(ui: &mut Ui, icon: &Icon, label: &str, enabled: bool) -> Response {
+    let size = composer_height(ui.ctx());
     Button::new(Intent::Composer, label)
         .icon(icon)
         .enabled(enabled)
-        .allocate(ui, Vec2::splat(ANSWER_HEIGHT))
+        .allocate(ui, Vec2::splat(size))
+}
+
+pub(crate) fn composer_height(ctx: &egui::Context) -> f32 {
+    if crate::mobile::active(ctx) {
+        crate::mobile::TARGET
+    } else {
+        ANSWER_HEIGHT
+    }
 }
 
 pub(crate) fn busy_tool_button(
@@ -448,7 +475,14 @@ pub(crate) fn tool_at(
     name: &str,
     enabled: bool,
 ) -> Response {
-    let rect = Rect::from_center_size(slot.center(), Vec2::splat(TOOL_SIZE));
+    let size = if crate::mobile::active(ui.ctx()) {
+        slot.width()
+            .min(slot.height())
+            .clamp(TOOL_SIZE, crate::mobile::TARGET)
+    } else {
+        TOOL_SIZE
+    };
+    let rect = Rect::from_center_size(slot.center(), Vec2::splat(size));
     Button::tool(name, icon)
         .enabled(enabled)
         .paint(ui, rect, ui.id().with(("tool", salt)))
@@ -464,7 +498,12 @@ pub(crate) fn login_submit(ui: &mut Ui, english: bool, enabled: bool, busy: bool
 }
 
 pub(crate) fn filter_menu(ui: &mut Ui, active: bool, name: &str) -> Response {
-    Button::new(Intent::Filter(active), name).allocate(ui, Vec2::splat(TOOL_SIZE))
+    let size = if crate::mobile::active(ui.ctx()) {
+        crate::mobile::TARGET
+    } else {
+        TOOL_SIZE
+    };
+    Button::new(Intent::Filter(active), name).allocate(ui, Vec2::splat(size))
 }
 
 /// Enter belongs to a focused widget or popup first. Never make a held key
@@ -711,5 +750,50 @@ mod tests {
             Some(egui::accesskit::HasPopup::Menu)
         );
         assert_eq!(node("Options").is_expanded(), Some(false));
+    }
+
+    fn text_top(output: &egui::FullOutput, label: &str) -> f32 {
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos.y),
+                _ => None,
+            })
+            .expect("the button label is painted")
+    }
+
+    #[test]
+    fn pressing_a_button_does_not_move_its_label() {
+        let ctx = egui::Context::default();
+        crate::install_style(&ctx);
+        let mut rect = Rect::NOTHING;
+        let _ = ctx.run_ui(input(vec![]), |ui| {
+            rect = Button::secondary("分组")
+                .icon(&lucide::FOLDERS)
+                .show(ui)
+                .rect;
+        });
+        let center = rect.center();
+        let frame = |events| {
+            ctx.run_ui(input(events), |ui| {
+                Button::secondary("分组").icon(&lucide::FOLDERS).show(ui);
+            })
+        };
+        let hover = frame(vec![egui::Event::PointerMoved(center)]);
+        let press = frame(vec![egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        let release = frame(vec![egui::Event::PointerButton {
+            pos: center,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        }]);
+        assert_eq!(text_top(&hover, "分组"), text_top(&press, "分组"));
+        assert_eq!(text_top(&hover, "分组"), text_top(&release, "分组"));
     }
 }

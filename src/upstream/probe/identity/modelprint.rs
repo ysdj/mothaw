@@ -51,6 +51,7 @@ impl Client<'_> {
         body["model"] = self.route.probe_model().into();
         self.calls.fetch_add(1, Ordering::Relaxed);
         let response = request(self.app, self.route, Wire::Chat, &body)
+            .await
             .send()
             .await
             .map_err(|_| "network error")?;
@@ -89,6 +90,10 @@ fn failure(reply: &Reply) -> String {
 fn usable(value: &str) -> bool {
     let s = value.trim().to_ascii_lowercase();
     !s.is_empty()
+        && !(s.contains("key limit")
+            || s.contains("insufficient credits")
+            || s.contains("no endpoints")
+            || s.contains("://"))
         && ![
             "probe-failed",
             "model busy",
@@ -437,7 +442,7 @@ async fn collect(client: &Client<'_>) -> Result<BTreeMap<String, String>, &'stat
 }
 
 fn engine() -> Value {
-    json!({"name":"modelprint","source":"https://github.com/unclecode/modelprint","mode":"quick","available":true})
+    json!({"name":"modelprint","source":format!("https://github.com/unclecode/modelprint/tree/{MODELPRINT_COMMIT}/fingerprints"),"snapshot":MODELPRINT_GENERATED,"mode":"quick","available":true})
 }
 fn error(client: &Client<'_>, reason: &str) -> Value {
     json!({"status":"unavailable","target":client.route.probe_model(),"protocol":"openai","surface":"openai/chat","label":null,"verdict":"","score":null,"cause":reason,"detail":match reason {"timeout"=>"The identity probe exceeded its time budget", "invalid_config"=>"This route has no credential or upstream name", "auth_error"=>"The identity endpoint rejected this credential", "rate_limited"=>"The identity endpoint rate-limited this check", "upstream_error"=>"The identity endpoint returned a server error", _=>"The identity probe could not read the route"},"checked_at":checked_at(),"engine":engine(),"detectors":[],"brands":[],"candidates":[],"calls":client.calls.load(Ordering::Relaxed)})
@@ -450,6 +455,9 @@ async fn measure(client: &Client<'_>) -> Value {
     {
         return error(client, "invalid_config");
     }
+    if !has_reference(client.route) {
+        return super::dubias::run(client.app, client.route, client.sequence).await;
+    }
     let observed = match collect(client).await {
         Ok(v) => v,
         Err(reason) => return error(client, reason),
@@ -458,14 +466,18 @@ async fn measure(client: &Client<'_>) -> Value {
     let verdict = match label.as_deref() {
         Some(name) if same(name, client.route.probe_model()) => "passed",
         Some(_) => "failed",
-        None => "marginal",
+        None => "inconclusive",
     };
     let measured = observed.iter().filter(|(_, v)| usable(v)).count();
     let detectors=observed.iter().map(|(name,value)|json!({"name":name,"status":if usable(value){"pass"}else{"fail"},"score":null,"value":value})).collect::<Vec<_>>();
-    let detail = match label.as_deref() {
-        Some(name) if verdict == "passed" => format!("The tokenizer and shape rows match {name}"),
-        Some(name) => format!("The tokenizer and shape rows match {name}"),
-        None => "No baseline matched firmly enough to name a model".into(),
+    let detail = match (&label, verdict) {
+        (Some(name), "passed") => format!("The answer features match the reference for {name}. This is evidence about shared serving, not proof of identity"),
+        (Some(name), _) => format!("The answer features resemble {name}, rather than the expected model. This is a difference from the recorded reference, not proof of substitution or quality"),
+        (None, _) => if measured == 0 {
+            "The endpoint returned no usable tokenizer or shape rows; no identity conclusion follows"
+        } else {
+            "No recorded reference matched closely enough to name the model. No match does not establish substitution or quality"
+        }.into(),
     };
     let brands = candidates
         .iter()
@@ -476,8 +488,22 @@ async fn measure(client: &Client<'_>) -> Value {
         .into_iter()
         .take(8)
         .collect::<Vec<_>>();
-    json!({"status":match verdict{"passed"=>"matched","failed"=>"mismatch",_=>"unknown"},"target":client.route.probe_model(),"protocol":"openai","surface":"openai/chat","label":label,"label_confidence":(confidence*1000.).round()/1000.,"label_source":source,"verdict":verdict,"score":if verdict=="marginal" {0.}else{(confidence*1000.).round()/10.},"cause":"","detail":detail,"checked_at":checked_at(),"engine":engine(),"numbers":measured,"detectors":detectors,"brands":brands,"candidates":candidates,"calls":client.calls.load(Ordering::Relaxed)})
+    json!({"status":match verdict{"passed"=>"matched","failed"=>"mismatch",_=>"unknown"},"target":client.route.probe_model(),"protocol":"openai","surface":"openai/chat","label":label,"label_confidence":(confidence*1000.).round()/1000.,"label_source":source,"verdict":verdict,"score":if label.is_some() {(confidence*1000.).round()/10.}else{0.},"cause":"","detail":detail,"checked_at":checked_at(),"engine":engine(),"numbers":measured,"detectors":detectors,"brands":brands,"candidates":candidates,"calls":client.calls.load(Ordering::Relaxed)})
 }
+
+pub(super) fn has_reference(route: &Route) -> bool {
+    let data: Value = serde_json::from_str(BASELINES).expect("bundled model data");
+    let direct = route.info.get("reference_fingerprint").is_some();
+    direct
+        || data.as_array().is_some_and(|rows| {
+            rows.iter().any(|r| {
+                r["model"]
+                    .as_str()
+                    .is_some_and(|m| same(m, route.probe_model()))
+            })
+        })
+}
+
 pub(super) async fn run(app: &App, route: &Route, sequence: u64) -> Value {
     let client = Client {
         app,

@@ -8,6 +8,7 @@ mod form;
 #[allow(dead_code)] // shared control layer; call sites move over file by file
 mod kit;
 mod language;
+mod mobile;
 #[cfg(target_os = "macos")]
 mod native_relay_login;
 #[cfg(target_os = "macos")]
@@ -30,7 +31,7 @@ use eframe::egui::{self, RichText, Vec2};
 
 use providers::Providers;
 use settings::Settings;
-use theme::{SUCCESS, ThemeTokens};
+use theme::ThemeTokens;
 
 const SEMIBOLD_FAMILY: &str = "semibold";
 const MEDIUM_FAMILY: &str = "medium";
@@ -39,10 +40,10 @@ pub(crate) const UI_FONT_SIZE: f32 = 13.;
 pub(crate) const UI_TIP_FONT_SIZE: f32 = 12.;
 pub(crate) const SOURCE_LIST_FONT_SIZE: f32 = 13.5;
 pub(crate) const PAGE_TITLE_FONT_SIZE: f32 = 15.;
-/// The app size of a shadcn `Select` that fits the status bar (24 pt).
-pub(crate) const STATUS_SELECT_SIZE: shadcn_egui::style::AppVariant<
+/// Compact 24 pt select for the online-usage pager.
+pub(crate) const PAGER_SELECT_SIZE: shadcn_egui::style::AppVariant<
     shadcn_egui::components::select::SelectSize,
-> = shadcn_egui::components::select::SelectSize::app("status-bar");
+> = shadcn_egui::components::select::SelectSize::app("usage-pager");
 
 pub(crate) trait SemiboldText {
     fn semibold(self) -> Self;
@@ -135,6 +136,7 @@ enum Page {
     Export,
     Logs,
     Assistant,
+    More,
 }
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 enum Nav {
@@ -146,8 +148,13 @@ enum Nav {
     Sync,
     Activity,
     Assistant,
+    More,
 }
 impl Nav {
+    fn is_primary_mobile(self) -> bool {
+        matches!(self, Self::Assistant | Self::Providers | Self::Activity)
+    }
+
     fn title(self, en: bool) -> &'static str {
         match (self, en) {
             (Self::General, true) => "General",
@@ -164,28 +171,10 @@ impl Nav {
             (Self::Activity, false) => "任务与日志",
             (Self::Assistant, true) => "Assistant",
             (Self::Assistant, false) => "助手",
+            (Self::More, true) => "More",
+            (Self::More, false) => "更多",
         }
     }
-    /// Touch targets carry short captions as well as their full accessible title.
-    fn caption(self, english: bool) -> &'static str {
-        match (self, english) {
-            (Self::General, true) => "General",
-            (Self::General, false) => "常规",
-            (Self::Providers, true) => "Models",
-            (Self::Providers, false) => "模型",
-            (Self::Runtime, true) => "Runtime",
-            (Self::Runtime, false) => "运行时",
-            (Self::External, true) => "Clients",
-            (Self::External, false) => "客户端",
-            (Self::Sync, true) => "Sync",
-            (Self::Sync, false) => "同步",
-            (Self::Activity, true) => "Logs",
-            (Self::Activity, false) => "日志",
-            (Self::Assistant, true) => "Chat",
-            (Self::Assistant, false) => "助手",
-        }
-    }
-
     fn initial_page(self) -> Page {
         match self {
             Self::General => Page::General,
@@ -195,6 +184,7 @@ impl Nav {
             Self::Sync => Page::Webdav,
             Self::Activity => Page::Logs,
             Self::Assistant => Page::Assistant,
+            Self::More => Page::More,
         }
     }
 }
@@ -213,87 +203,16 @@ fn style_picker(ui: &mut egui::Ui) {
     }
 }
 
-fn service_label(state: &str, port: Option<u64>, en: bool) -> String {
-    match (state, en) {
-        ("running", true) => {
-            port.map_or_else(|| "Running".into(), |p| format!("Running (port {p})"))
-        }
-        ("running", false) => {
-            port.map_or_else(|| "运行中".into(), |p| format!("运行中 (端口 {p})"))
-        }
-        ("starting", true) => "Starting".into(),
-        ("starting", false) => "启动中".into(),
-        ("unhealthy", true) => "Unhealthy".into(),
-        ("unhealthy", false) => "服务异常".into(),
-        ("stopped", true) => "Stopped".into(),
-        ("stopped", false) => "已停止".into(),
-        (_, true) => "Unknown".into(),
-        (_, false) => "未知".into(),
-    }
-}
-
-fn idle_status(ui: &mut egui::Ui, en: bool) {
-    let label = if en { "Ready" } else { "就绪" };
-    ui.horizontal_centered(|ui| {
-        ui.label(
-            RichText::new(label)
-                .size(12.)
-                .color(ui.tokens().muted_foreground),
-        );
-    });
-}
-
-/// The service state stays visible even while the footer shows a transaction or a pager.
-fn service_status(ui: &mut egui::Ui, api: &Api, compact: bool) {
-    use shadcn_egui::icons::lucide;
-    let service = &api.snapshot["service"];
-    let Some(state) = service["state"].as_str() else {
-        return;
-    };
-    let tokens = ui.tokens();
-    let (icon, ink) = match state {
-        "running" => (&lucide::ACTIVITY, tokens.success()),
-        "starting" => (&lucide::CLOCK, theme::WARNING),
-        "unhealthy" => (&lucide::CIRCLE_ALERT, tokens.destructive),
-        "stopped" => (&lucide::CIRCLE_STOP, theme::WARNING),
-        _ => (&lucide::CIRCLE_HELP, tokens.muted_foreground),
-    };
-    let port = service["port"].as_u64();
-    let full = service_label(state, port, api.english());
-    let label = if compact {
-        service_label(state, None, api.english())
-    } else {
-        full.clone()
-    };
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label, medium_font(UI_TIP_FONT_SIZE), ink);
-    let width = galley.size().x + 22.;
-    if width > ui.available_width() {
-        return;
-    }
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 20.), egui::Sense::hover());
-    shadcn_egui::components::icon::paint_icon(
-        ui.painter(),
-        egui::Rect::from_center_size(rect.left_center() + Vec2::new(8., 0.), Vec2::splat(16.)),
-        icon,
-        ink,
-        1.8,
-    );
-    ui.painter().galley(
-        rect.left_center() + Vec2::new(22., -galley.size().y / 2.),
-        galley,
-        ink,
-    );
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, true, &full));
-}
-
 fn logout_button(ui: &mut egui::Ui, english: bool) -> egui::Response {
     let label = if english { "Sign out" } else { "退出登录" };
     kit::tool_button(ui, &shadcn_egui::icons::lucide::LOG_OUT, label, true)
 }
 
 fn section_tabs(ui: &mut egui::Ui, id: &str, selected: &mut usize, labels: &[&str]) {
+    if mobile::active(ui.ctx()) {
+        mobile::tabs(ui, id, selected, labels);
+        return;
+    }
     let width = labels
         .iter()
         .map(|label| {
@@ -443,7 +362,7 @@ fn settings_tabs<T: Clone + PartialEq>(
     egui::Frame::NONE
         .inner_margin(egui::Margin::symmetric(gutter, 4))
         .show(ui, |ui| {
-            if ui.available_width() < 500. {
+            if mobile::active(ui.ctx()) || ui.available_width() < 500. {
                 section_tabs(ui, id, &mut index, &labels);
             } else {
                 line_tabs(ui, &mut index, &labels);
@@ -1038,7 +957,7 @@ impl YoungApp {
             }
             "show-version" => {
                 self.api
-                    .notice(format!("Young Router {}", env!("CARGO_PKG_VERSION")));
+                    .attention(format!("Mothaw {}", env!("CARGO_PKG_VERSION")));
             }
             "close-window" => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1069,11 +988,12 @@ impl YoungApp {
         nav: Nav,
         icon: &shadcn_egui::Icon,
         size: Vec2,
-        label: kit::NavLabel<'_>,
-    ) {
+        label: kit::NavLabel,
+    ) -> bool {
         let en = self.api.english();
         let waiting = nav == Nav::Assistant && self.chatbox.has_proposal();
-        let response = kit::navigation_item(ui, size, icon, nav.title(en), self.nav == nav, label);
+        let selected = self.nav == nav || (nav == Nav::More && !self.nav.is_primary_mobile());
+        let response = kit::navigation_item(ui, size, icon, nav.title(en), selected, label);
         if waiting {
             ui.painter().circle_filled(
                 response.rect.right_top() + egui::vec2(-8., 8.),
@@ -1088,16 +1008,89 @@ impl YoungApp {
                 });
             });
         }
-        if response.clicked() {
+        let clicked = response.clicked();
+        if clicked {
             self.navigate(nav);
         }
+        clicked
+    }
+
+    fn mobile_navigation(&mut self, root: &mut egui::Ui, english: bool) {
+        use shadcn_egui::icons::lucide;
+        let items = [
+            (
+                Nav::Providers,
+                &lucide::DATABASE,
+                if english { "Models" } else { "模型" },
+            ),
+            (
+                Nav::Activity,
+                &lucide::SCROLL_TEXT,
+                if english {
+                    "Activity"
+                } else {
+                    "任务与日志"
+                },
+            ),
+            (
+                Nav::Assistant,
+                &lucide::SPARKLES,
+                Nav::Assistant.title(english),
+            ),
+            (Nav::More, &lucide::ELLIPSIS, Nav::More.title(english)),
+        ];
+        egui::Panel::bottom("mobile-navigation")
+            .exact_size(54.)
+            .show_separator_line(true)
+            .frame(
+                egui::Frame::NONE
+                    .fill(root.tokens().sidebar)
+                    .inner_margin(egui::Margin::symmetric(4, 3)),
+            )
+            .show_inside(root, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 0.;
+                    let size = Vec2::new(ui.available_width() / items.len() as f32, 48.);
+                    for (nav, icon, caption) in items {
+                        self.navigation_item(ui, nav, icon, size, kit::NavLabel::Bottom(caption));
+                    }
+                });
+            });
+        if root.ctx().content_rect().height() < 400. && self.nav != Nav::More {
+            return;
+        }
+        let sign_out = if english { "Sign out" } else { "退出登录" };
+        let target = mobile::TARGET;
+        egui::Panel::top("mobile-header")
+            .exact_size(target + 8.)
+            .show_separator_line(true)
+            .frame(
+                egui::Frame::NONE
+                    .fill(root.tokens().sidebar)
+                    .inner_margin(egui::Margin::symmetric(8, 4)),
+            )
+            .show_inside(root, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.;
+                    ui.add_space(4.);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if kit::touch_tool(ui, &lucide::LOG_OUT, sign_out, true).clicked() {
+                            self.api.logout();
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(self.nav.title(english)).size(16.).semibold(),
+                                )
+                                .truncate(),
+                            );
+                        });
+                    });
+                });
+            });
     }
 
     fn app(&mut self, root: &mut egui::Ui) {
-        #[cfg(target_os = "macos")]
-        let native_maximized = Some(self.window_geometry.maximized);
-        #[cfg(not(target_os = "macos"))]
-        let native_maximized = None;
         let context = root.ctx().clone();
         let ctx = &context;
         let english = self.api.english();
@@ -1114,55 +1107,15 @@ impl YoungApp {
         // bar, as Young Router 1 does.  Keep the traffic lights in the native
         // position and reserve the same 32 pt inset plus 38 pt header row.
         let titlebar_height = if cfg!(target_os = "macos") { 70. } else { 36. };
-        let compact = self.api.is_web() && ctx.content_rect().width() < 760.;
+        mobile::set_web(ctx, self.api.is_web());
+        let compact = mobile::active(ctx);
+        if !compact && self.nav == Nav::More {
+            self.navigate(Nav::General);
+        }
         let page_title = self.nav.title(english);
         let previous_nav = self.nav;
         if compact {
-            egui::Panel::top("mobile-navigation")
-                .exact_size(88.)
-                .show_separator_line(false)
-                .frame(
-                    egui::Frame::NONE
-                        .fill(tokens.sidebar)
-                        .inner_margin(egui::Margin::symmetric(8, 4)),
-                )
-                .show_inside(root, |ui| {
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(ui.available_width(), 26.),
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            if logout_button(ui, english).clicked() {
-                                self.api.logout();
-                            }
-                            service_status(ui, &self.api, true);
-                            ui.with_layout(
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.add(egui::Image::new((self.logo.id(), Vec2::splat(20.))));
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(page_title).size(15.).semibold(),
-                                        )
-                                        .truncate(),
-                                    );
-                                },
-                            );
-                        },
-                    );
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.;
-                        let width = ui.available_width() / self.icons.len() as f32;
-                        for (nav, icon) in self.icons {
-                            self.navigation_item(
-                                ui,
-                                nav,
-                                icon,
-                                Vec2::new(width, 46.),
-                                kit::NavLabel::Caption(nav.caption(english)),
-                            );
-                        }
-                    });
-                });
+            self.mobile_navigation(root, english);
         } else {
             egui::Panel::top("application-titlebar")
                 .exact_size(titlebar_height)
@@ -1192,8 +1145,7 @@ impl YoungApp {
                                 ctx.options(|options| options.input_options.max_click_dist),
                             )
                         {
-                            let maximized =
-                                native_maximized.unwrap_or(self.window_geometry.maximized);
+                            let maximized = self.window_geometry.maximized;
                             if maximized {
                                 self.window_geometry.request_restore();
                             }
@@ -1217,13 +1169,9 @@ impl YoungApp {
                             ui.add(egui::Image::new((self.logo.id(), Vec2::splat(24.))));
                             if sidebar > 52. {
                                 ui.label(
-                                    RichText::new(if english {
-                                        "Young Router"
-                                    } else {
-                                        "漾路由"
-                                    })
-                                    .size(PAGE_TITLE_FONT_SIZE)
-                                    .semibold(),
+                                    RichText::new(if english { "Mothaw" } else { "模畅" })
+                                        .size(PAGE_TITLE_FONT_SIZE)
+                                        .semibold(),
                                 );
                             }
                             ui.add_space(
@@ -1236,7 +1184,6 @@ impl YoungApp {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.add_space(f32::from(kit::PAGE_GUTTER));
-                                    service_status(ui, &self.api, false);
                                 },
                             );
                         },
@@ -1302,7 +1249,7 @@ impl YoungApp {
                 return;
             }
         }
-        self.workspace(root, compact);
+        self.workspace(root);
         self.providers.show_auth_challenge(ctx, &mut self.api);
         if self.providers.take_open_provider() {
             self.page = Page::Providers;
@@ -1316,78 +1263,101 @@ impl YoungApp {
         }
     }
 
-    fn workspace_footer(&mut self, root: &mut egui::Ui, compact: bool) -> Option<egui::Ui> {
-        let logs = self.page == Page::Logs && !self.api.snapshot.is_null();
-        let gutter = if compact { 12 } else { kit::PAGE_GUTTER };
-        let height = if logs {
-            self.settings
-                .log_footer_height(root.available_width() - 2. * f32::from(gutter))
-                .max(32.)
-        } else {
-            32.
-        };
-        egui::Panel::bottom("operation-feedback")
-            .exact_size(height)
-            .frame(
-                egui::Frame::NONE
-                    .fill(root.tokens().background)
-                    .inner_margin(egui::Margin::symmetric(gutter, 0)),
-            )
-            .show_inside(root, |ui| {
-                let en = self.api.english();
-                let Some((error, message)) = self.api.message.as_ref() else {
-                    // Log counts and paging depend on the current frame's tab and records.
-                    if logs {
-                        return Some(ui.new_child(egui::UiBuilder::new().id_salt("log-footer")));
-                    }
-                    idle_status(ui, en);
-                    return None;
-                };
-                let mut rect = ui.max_rect();
-                let close = egui::Rect::from_min_max(
-                    egui::pos2(rect.right() - kit::TOOL_SIZE, rect.top()),
-                    rect.max,
-                );
-                let dismiss = kit::tool_at(
-                    ui,
-                    close,
-                    "dismiss-feedback",
-                    &shadcn_egui::icons::lucide::X,
-                    if en {
-                        "Dismiss message"
-                    } else {
-                        "关闭提示"
-                    },
-                    true,
-                )
-                .clicked();
-                rect.max.x = close.left() - 8.;
-                let color = if *error {
-                    ui.tokens().destructive
-                } else {
-                    SUCCESS
-                };
-                let response =
-                    ui.interact(rect, ui.id().with("feedback-text"), egui::Sense::hover());
-                response.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::WidgetType::Label, true, message)
-                });
-                if kit::truncated_line(ui, rect, message, egui::FontId::proportional(12.), color)
-                    || message.contains('\n')
-                {
-                    kit::tooltip(ui, &response, message);
-                }
+    fn workspace_feedback(&mut self, ui: &mut egui::Ui) {
+        use shadcn_egui::components::alert::{Alert, AlertAction, AlertVariant};
+        use shadcn_egui::icons::lucide;
 
-                if dismiss {
-                    self.api.clear_message();
-                }
-                None
-            })
-            .inner
+        let Some((error, message)) = self.api.message.as_ref() else {
+            return;
+        };
+        if !error && !self.api.notice_requires_attention {
+            return;
+        }
+        let en = self.api.english();
+        let content = ui.ctx().content_rect();
+        let compact = mobile::active(ui.ctx());
+        let width = (content.width() - if compact { 24. } else { 40. })
+            .min(900.)
+            .max(120.);
+        let x = content.center().x - width * 0.5;
+        let y = content.top() + if compact { 58. } else { 78. };
+        let mut dismiss = false;
+        egui::Area::new(ui.id().with("workspace-feedback"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(x, y))
+            .movable(false)
+            .constrain(false)
+            .show(ui.ctx(), |ui| {
+                ui.set_width(width);
+                Alert::new()
+                    .id_salt("workspace-feedback-alert")
+                    .variant(if *error {
+                        AlertVariant::Destructive
+                    } else {
+                        AlertVariant::Default
+                    })
+                    .icon(if *error {
+                        lucide::CIRCLE_ALERT
+                    } else {
+                        lucide::INFO
+                    })
+                    .show(ui, |ui| {
+                        let height = (content.height() * 0.3_f32).clamp(80., 200.);
+                        crate::scroll::PersistentVertical::new()
+                            .id_salt("feedback-detail")
+                            .max_height(height)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                ui.add(egui::Label::new(message).wrap());
+                            });
+                        AlertAction::new().show(ui, |ui| {
+                            dismiss = kit::tool_button(
+                                ui,
+                                &lucide::X,
+                                if en { "Dismiss alert" } else { "关闭警示" },
+                                true,
+                            )
+                            .clicked();
+                        });
+                    });
+            });
+        if dismiss {
+            self.api.clear_message();
+        }
     }
 
-    fn workspace(&mut self, root: &mut egui::Ui, compact: bool) {
-        let log_footer = self.workspace_footer(root, compact);
+    fn provider_workspace(&mut self, ui: &mut egui::Ui, previous: Page) {
+        let mut draw = |ui: &mut egui::Ui| {
+            let routes = self
+                .providers
+                .provider_toolbar(ui, &self.api, previous == Page::Routes);
+            self.page = if routes {
+                Page::Routes
+            } else {
+                Page::Providers
+            };
+            self.providers.show(
+                ui,
+                &mut self.api,
+                if routes { "routes" } else { "providers" },
+            );
+        };
+        // Leave room for rows beneath the toolbars and the model key picker.
+        // Scroll the full workbench when the keyboard or landscape reduces it.
+        const MIN_WORKSPACE_HEIGHT: f32 = 360.;
+        if mobile::active(ui.ctx()) && ui.available_height() < MIN_WORKSPACE_HEIGHT {
+            crate::scroll::PersistentVertical::new()
+                .id_salt("compact-provider-workspace")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.allocate_ui(Vec2::new(ui.available_width(), MIN_WORKSPACE_HEIGHT), draw);
+                });
+        } else {
+            draw(ui);
+        }
+    }
+
+    fn workspace(&mut self, root: &mut egui::Ui) {
         let english = self.api.english();
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(root.tokens().background))
@@ -1430,6 +1400,24 @@ impl YoungApp {
                 }
                 let previous = self.page;
                 match self.nav {
+                    Nav::More => {
+                        kit::scroll_body(ui, "mobile-more", |ui| {
+                            for (nav, icon) in self.icons {
+                                if !nav.is_primary_mobile() {
+                                    let size = Vec2::new(ui.available_width(), 52.);
+                                    if self.navigation_item(
+                                        ui,
+                                        nav,
+                                        icon,
+                                        size,
+                                        kit::NavLabel::Full,
+                                    ) {
+                                        ui.ctx().request_repaint();
+                                    }
+                                }
+                            }
+                        });
+                    }
                     Nav::Assistant => self.chatbox.show(ui, &mut self.api),
                     Nav::General => {
                         crate::scroll::PersistentVertical::new()
@@ -1474,11 +1462,16 @@ impl YoungApp {
                             Page::OpenCode => "opencode",
                             _ => unreachable!(),
                         };
-                        self.assistant.header(ui, &self.api, client);
+                        if !mobile::active(ui.ctx()) {
+                            self.assistant.header(ui, &self.api, client);
+                        }
                         crate::scroll::PersistentVertical::new()
                             .id_salt(("client-settings", client))
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
+                                if mobile::active(ui.ctx()) {
+                                    self.assistant.header(ui, &self.api, client);
+                                }
                                 let margin = egui::Margin {
                                     top: 0,
                                     ..kit::page_inset(ui.available_width())
@@ -1499,21 +1492,7 @@ impl YoungApp {
                             if self.nav == Nav::Activity {
                                 self.settings.logs(ui, &mut self.api);
                             } else {
-                                let routes = self.providers.provider_toolbar(
-                                    ui,
-                                    &self.api,
-                                    previous == Page::Routes,
-                                );
-                                self.page = if routes {
-                                    Page::Routes
-                                } else {
-                                    Page::Providers
-                                };
-                                self.providers.show(
-                                    ui,
-                                    &mut self.api,
-                                    if routes { "routes" } else { "providers" },
-                                );
+                                self.provider_workspace(ui, previous);
                             }
                         });
                     }
@@ -1522,9 +1501,7 @@ impl YoungApp {
                     self.api.clear_notice();
                 }
             });
-        if let Some(mut footer) = log_footer {
-            self.settings.log_status_bar(&mut footer, &mut self.api);
-        }
+        self.workspace_feedback(root);
     }
 }
 
@@ -1736,8 +1713,38 @@ mod line_tabs_tests {
 mod status_navigation_tests {
     use super::*;
 
+    fn feedback_anchor_positions(output: &egui::FullOutput) -> Vec<(String, egui::Pos2)> {
+        ["Filter models", "Models", "sample-model"]
+            .into_iter()
+            .map(|label| {
+                let pos = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing layout anchor {label}"));
+                (label.to_owned(), pos)
+            })
+            .collect()
+    }
+
+    fn provider_frame(app: &mut YoungApp, ctx: &egui::Context) -> egui::FullOutput {
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    Vec2::new(990., 620.),
+                )),
+                ..Default::default()
+            },
+            |ui| app.app(ui),
+        )
+    }
+
     #[test]
-    fn feedback_stays_in_one_fixed_bar_before_during_and_after_save() {
+    fn ordinary_feedback_reserves_no_space_and_errors_wrap_in_an_alert() {
         let ctx = egui::Context::default();
         install_style(&ctx);
         let mut app = YoungApp::with_api(Api::new(
@@ -1746,47 +1753,102 @@ mod status_navigation_tests {
             None,
             None,
         ));
-        app.nav = Nav::Providers;
-        app.page = Page::Providers;
         app.api.snapshot = serde_json::json!({
-            "language":"zh-Hans", "revision":1, "core_instance_id":"test",
-            "service":{"state":"running","route_count":190},
-            "domains":{"providers_models":{"providers":[]}}
+            "language":"en",
+            "revision":1,
+            "domains":{"providers_models":{"providers":[{
+                "id":"sample-provider",
+                "display_name":"Sample provider",
+                "enabled":true,
+                "models":[{
+                    "id":"sample-model-id",
+                    "model_name":"sample-model",
+                    "upstream_model":"sample-model",
+                    "enabled":true
+                }]
+            }]}}
         })
         .into();
-        let frame = |app: &mut YoungApp| {
-            let mut reserved = 0.;
-            let output = ctx.run_ui(Default::default(), |ui| {
-                let before = ui.available_height();
-                assert!(app.workspace_footer(ui, false).is_none());
-                reserved = before - ui.available_height();
-            });
-            let labels = output
-                .shapes
-                .into_iter()
-                .filter_map(|shape| match shape.shape {
-                    egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-            (reserved, labels)
-        };
-        let (height, idle) = frame(&mut app);
-        assert!(height >= 32.);
-        assert_eq!(idle, ["就绪"]);
-        app.api.dispatch_live(
-            "model.patch",
-            serde_json::json!({"model_id":"one","changes":{"enabled":false}}),
-        );
-        assert_eq!(frame(&mut app), (height, vec!["正在保存更改…".into()]));
-        app.api.notice("更改已实时保存。");
-        assert_eq!(frame(&mut app), (height, vec!["更改已实时保存。".into()]));
+        let baseline = feedback_anchor_positions(&provider_frame(&mut app, &ctx));
+        let message = "Could not save the configuration. The file changed externally. Reload the latest settings and retry.";
+        app.api.error(message);
+        let error_output = provider_frame(&mut app, &ctx);
+        assert_eq!(feedback_anchor_positions(&error_output), baseline);
+        let text = error_output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == message => Some(text),
+                _ => None,
+            })
+            .expect("error is visible");
+        assert!(!text.galley.elided);
+
         app.api.clear_message();
-        assert_eq!(frame(&mut app), (height, idle));
+        let dismissed = feedback_anchor_positions(&provider_frame(&mut app, &ctx));
+        assert_eq!(dismissed, baseline);
+        app.api.attention("Restart the client to apply the change.");
+        let attention = provider_frame(&mut app, &ctx);
+        assert_eq!(feedback_anchor_positions(&attention), baseline);
+        assert!(attention.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "Restart the client to apply the change.")
+        }));
+        app.api.notice("Changes saved.");
+        assert!(!app.api.notice_requires_attention);
+        let quiet = provider_frame(&mut app, &ctx);
+        assert_eq!(feedback_anchor_positions(&quiet), baseline);
+        assert!(!quiet.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "Changes saved.")
+        }));
     }
 
     #[test]
-    fn idle_footer_fits_compact_navigation_and_ignores_drafts_in_both_languages() {
+    fn clean_pages_show_no_idle_or_running_status_in_both_languages() {
+        let ctx = egui::Context::default();
+        install_style(&ctx);
+        let mut app = YoungApp::with_api(Api::new(
+            ctx.clone(),
+            "http://ui-fixture.invalid".into(),
+            None,
+            None,
+        ));
+        for english in [true, false] {
+            app.api.snapshot = serde_json::json!({
+                "language":if english {"en"} else {"zh-Hans"},
+                "service":{"state":"running","port":12390},
+                "domains":{"providers_models":{"providers":[]}}
+            })
+            .into();
+            for width in [320., 375., 760., 990.] {
+                let output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            Vec2::new(width, 620.),
+                        )),
+                        ..Default::default()
+                    },
+                    |ui| app.app(ui),
+                );
+                for shape in output.shapes {
+                    if let egui::Shape::Text(text) = shape.shape {
+                        assert!(!matches!(
+                            text.galley.text(),
+                            "Ready"
+                                | "就绪"
+                                | "Running"
+                                | "运行中"
+                                | "Running (port 12390)"
+                                | "运行中 (端口 12390)"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn short_mobile_workspace_scrolls_to_provider_rows_without_moving_navigation() {
         let ctx = egui::Context::default();
         install_style(&ctx);
         let mut app = YoungApp::with_api(Api::new(
@@ -1795,63 +1857,76 @@ mod status_navigation_tests {
             None,
             None,
         ));
-        for english in [true, false] {
-            app.api.snapshot = serde_json::json!({
-                "language":if english {"en"} else {"zh-Hans"},
-                "service":{"state":"stopped","port":12390},
-                "drafts":{"providers_models":{"dirty":true}},
-                "domains":{"providers_models":{"providers":[]}}
-            })
-            .into();
-            for width in [320., 375., 760., 990.] {
-                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width, 620.));
-                let output = ctx.run_ui(
-                    egui::RawInput {
-                        screen_rect: Some(screen),
-                        ..Default::default()
-                    },
-                    |ui| app.app(ui),
-                );
-                let text_rect = |label: &str| {
-                    output
-                        .shapes
-                        .iter()
-                        .find_map(|clipped| match &clipped.shape {
-                            egui::Shape::Text(text) if text.galley.text() == label => {
-                                Some(text.galley.rect.translate(text.pos.to_vec2()))
-                            }
-                            _ => None,
-                        })
+        app.nav = Nav::Providers;
+        app.page = Page::Providers;
+        let providers: Vec<_> = (0..8)
+            .map(|index| {
+                let name = if index == 0 {
+                    "Alpha fixture".to_owned()
+                } else {
+                    format!("Provider {index}")
                 };
-                for label in [
-                    "Review changes",
-                    "检查待处理更改",
-                    "Pending provider changes",
-                    "供应商与模型有待应用的更改",
-                ] {
-                    assert!(text_rect(label).is_none(), "{width}: {label}");
-                }
-                let ready = text_rect(if english { "Ready" } else { "就绪" }).unwrap();
-                assert!(screen.contains_rect(ready) && ready.bottom() > screen.bottom() - 32.);
-                assert!(
-                    text_rect(&service_label("stopped", None, english)).is_some(),
-                    "{width}: service state"
-                );
-                if width < 760. {
-                    let mut right = 0.;
-                    for (nav, _) in app.icons {
-                        let caption = nav.caption(english);
-                        let rect =
-                            text_rect(caption).unwrap_or_else(|| panic!("missing {caption}"));
-                        assert!(
-                            screen.contains_rect(rect) && rect.left() >= right,
-                            "{width}: {caption} {rect:?}"
-                        );
-                        right = rect.right();
+                serde_json::json!({
+                    "id":format!("provider-{index}"),
+                    "display_name":name,
+                    "enabled":true,
+                    "models":[{"id":"model", "model_name":"Fixture chat", "upstream_model":"chat"}]
+                })
+            })
+            .collect();
+        app.api.snapshot = serde_json::json!({
+            "language":"en", "revision":1,
+            "domains":{"providers_models":{"providers":providers}}
+        })
+        .into();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320., 300.));
+        let mut frame = |events| {
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| app.app(ui),
+            )
+        };
+        let visible_text = |output: &egui::FullOutput, label: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        let rect = text.galley.rect.translate(text.pos.to_vec2());
+                        clipped.clip_rect.contains_rect(rect).then_some(rect)
                     }
-                }
-            }
+                    _ => None,
+                })
+        };
+        let _ = frame(vec![]);
+        let before = frame(vec![]);
+        let nav = visible_text(&before, "Activity").expect("fixed bottom navigation");
+        assert!(nav.top() > 246. && screen.contains_rect(nav));
+        assert!(visible_text(&before, "Alpha fixture").is_some());
+        assert!(visible_text(&before, "Provider 7").is_none());
+        let _ = frame(vec![egui::Event::PointerMoved(egui::pos2(165., 220.))]);
+        for _ in 0..3 {
+            let _ = frame(vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0., -180.),
+                phase: egui::TouchPhase::Move,
+                modifiers: egui::Modifiers::NONE,
+            }]);
         }
+        let after = frame(vec![]);
+        let reached = (1..8)
+            .filter_map(|index| {
+                let label = format!("Provider {index}");
+                visible_text(&after, &label)
+            })
+            .collect::<Vec<_>>();
+        assert!(!reached.is_empty(), "scroll reaches later providers");
+        assert!(reached.iter().all(|row| row.bottom() < 246.));
+        assert_eq!(visible_text(&after, "Activity"), Some(nav));
     }
 
     #[test]
@@ -2393,10 +2468,18 @@ fn install_style(ctx: &egui::Context, #[cfg(target_arch = "wasm32")] sc_font: Ve
             recipes.input.pad_right.set(28.);
         },
     );
-    // A select that fits the 24 pt status bar, where the page-size picker
-    // of the online-usage pager sits.
+    theme = theme.variant(
+        kit::COMPACT_SEARCH_INPUT,
+        shadcn_egui::components::input::InputVariant::Default,
+        |recipes, _| {
+            recipes.input.height.set(mobile::TARGET);
+            recipes.input.pad_left.set(28.);
+            recipes.input.pad_right.set(mobile::TARGET);
+        },
+    );
+    // The page-size picker shares the pager navigation buttons’ height.
     theme = theme.size(
-        STATUS_SELECT_SIZE,
+        PAGER_SELECT_SIZE,
         shadcn_egui::components::select::SelectSize::Sm,
         |recipes, _| {
             recipes.select_trigger.height.set(24.0);
@@ -3152,7 +3235,7 @@ pub fn run_native(
     #[cfg(target_os = "macos")]
     deep_link::install();
     let viewport = egui::ViewportBuilder::default()
-        .with_title("漾路由")
+        .with_title("模畅")
         .with_visible(false)
         .with_transparent(true)
         .with_inner_size(if cfg!(target_os = "windows") {
@@ -3236,6 +3319,7 @@ pub async fn start(
             canvas,
             options,
             Box::new(move |cc| {
+                mobile::detect_touch(&cc.egui_ctx);
                 install_style(&cc.egui_ctx, sc_font);
                 Ok(Box::new(YoungApp::new(cc, String::new(), None, None)))
             }),

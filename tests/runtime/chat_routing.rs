@@ -9,6 +9,9 @@ const SECOND: &str = "bbbb2222";
 const FALLBACK: &str = "cccc3333";
 const MEDIA: &str = "dddd4444";
 const LEGACY: &str = "Legacy[1m]";
+const CATALOG_PROVIDER: &str = "catalog-fixture";
+const CATALOG_KEY: &str = "fixture-catalog-secret";
+const CATALOG_MODEL: &str = "Upstream-Only-v2";
 const LEGACY_ROW: &str = r#"  - model_name: 'Legacy[1m]'
     litellm_params: {model: openai/legacy, order: 4}
     model_info: {provider: local, api_key_name: Default, mode: chat}
@@ -16,7 +19,7 @@ const LEGACY_ROW: &str = r#"  - model_name: 'Legacy[1m]'
 
 struct Upstream {
     addr: std::net::SocketAddr,
-    requests: mpsc::UnboundedReceiver<String>,
+    requests: mpsc::UnboundedReceiver<(String, bool)>,
     release_tool_call: std::sync::Arc<Notify>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -39,8 +42,8 @@ impl Upstream {
             async move {
                 assert!(body.get("deployment_id").is_none());
                 let model = body["model"].as_str().unwrap();
-                tx.send(model.to_owned()).unwrap();
-                let message = match (model, first) {
+                tx.send((model.to_owned(), body["stream"] == true)).unwrap();
+                let mut message = match (model, first) {
                     ("first", First::Busy) => {
                         let echo = body["messages"]
                             .as_array()
@@ -62,11 +65,12 @@ impl Upstream {
                     }
                     ("first", First::RouteChanges) => route_change_reply(&body),
                     (_,First::DraftTask) if !body["tools"].as_array().unwrap().iter().any(|t|t["function"]["name"]=="draft_scheduled_task")=>{
-                        assert!(body["tools"].as_array().unwrap().iter().all(|t|matches!(t["function"]["name"].as_str(),Some("list_routes"|"get_app_status"|"list_chat_models"|"read_logs"|"list_scheduled_tasks"))));
+                        assert!(body["tools"].as_array().unwrap().iter().all(|t|matches!(t["function"]["name"].as_str(),Some("list_routes"|"get_app_status"|"list_chat_models"|"list_upstream_providers"|"fetch_upstream_models"|"read_logs"|"list_scheduled_tasks"))));
                         assert!(body["messages"].as_array().unwrap().iter().any(|m|m["role"]=="user"&&m["content"]=="Count routes"));
                         json!({"role":"assistant","content":"agent completed"})
                     }
                     ("first", First::Diagnostics) => diagnostics_reply(&body),
+                    ("first", First::Catalog) => catalog_reply(&body, &release).await,
                     ("first", First::DraftTask) => {
                         assert_eq!(body["reasoning_effort"], "high");
                         let tools = body["tools"].as_array().unwrap();
@@ -97,6 +101,41 @@ impl Upstream {
                 } else {
                     "stop"
                 };
+                if body["stream"] == true && !matches!(first, First::JsonOnly) {
+                    if let Some(calls) = message["tool_calls"].as_array_mut() {
+                        for (index, call) in calls.iter_mut().enumerate() {
+                            call["index"] = index.into();
+                        }
+                    }
+                    let chunk = |delta: Value, reason: Option<&str>| {
+                        let value = json!({
+                            "id":"fixture-reply", "object":"chat.completion.chunk", "created":123,
+                            "model":model,"choices":[{"index":0,"delta":delta,"finish_reason":reason}]
+                        });
+                        format!("data: {value}\n\n")
+                    };
+                    let usage = json!({"id":"fixture-reply","object":"chat.completion.chunk","created":123,
+                        "model":model,"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}});
+                    let mut end = chunk(json!({}), Some(finish));
+                    end.push_str(&format!("data: {usage}\n\ndata: [DONE]\n\n"));
+                    let begin = if matches!(first, First::HeldText | First::Interrupted) {
+                        end.insert_str(0, &chunk(json!({"content":"completed"}), None));
+                        chunk(json!({"role":"assistant","content":"fixture "}), None)
+                    } else {
+                        chunk(message, None)
+                    };
+                    let stream = async_stream::stream! {
+                        yield Ok::<_, std::convert::Infallible>(begin);
+                        if matches!(first, First::Interrupted) {
+                            return;
+                        }
+                        if matches!(first, First::HeldText) {
+                            release.notified().await;
+                        }
+                        yield Ok(end);
+                    };
+                    return ([("content-type","text/event-stream; charset=utf-8")],axum::body::Body::from_stream(stream)).into_response();
+                }
                 Json(json!({
                     "id":"fixture-reply", "object":"chat.completion", "created":123,
                     "model":model,"choices":[{"index":0,"message":message,"finish_reason":finish}],
@@ -119,13 +158,26 @@ impl Upstream {
     }
 
     fn server_with_legacy(&self, include_legacy: bool) -> Server {
+        self.start_server(include_legacy, None)
+    }
+
+    fn start_server(
+        &self,
+        include_legacy: bool,
+        catalog_addr: Option<std::net::SocketAddr>,
+    ) -> Server {
+        let catalog_provider = catalog_addr.map_or_else(String::new, |addr| {
+            format!(
+                "  {CATALOG_PROVIDER}:\n    api_base: http://{addr}/v1\n    api_keys: [{{name: Default, value: fixture-default-catalog-key}}, {{name: Scoped, value: {CATALOG_KEY}}}]\n"
+            )
+        });
         let mut raw = format!(
             r#"general_settings: {{master_key: fixture-gateway}}
 providers:
   local:
     api_base: http://{addr}/v1
     api_keys: [{{name: Default, value: fixture-provider}}]
-router_settings:
+{catalog_provider}router_settings:
   fallbacks: [{{'{PUBLIC}': [Fallback]}}]
 model_list:
   - model_name: '{PUBLIC}'
@@ -143,6 +195,11 @@ model_list:
 "#,
             addr = self.addr,
         );
+        if catalog_addr.is_some() {
+            raw.push_str(&format!(
+                "  - model_name: 'Catalog route'\n    litellm_params: {{model: openai/catalog-upstream, order: 5}}\n    model_info: {{id: eeee5555, provider: {CATALOG_PROVIDER}, api_key_name: Scoped, mode: chat}}\n"
+            ));
+        }
         if include_legacy {
             raw.push_str(LEGACY_ROW);
         }
@@ -164,10 +221,14 @@ model_list:
     }
 
     async fn expect(&mut self, model: &str) {
+        self.expect_request(model, true).await;
+    }
+
+    async fn expect_request(&mut self, model: &str, streaming: bool) {
         let selected = tokio::time::timeout(Duration::from_secs(5), self.requests.recv())
             .await
             .expect("expected an upstream call");
-        assert_eq!(selected.as_deref(), Some(model));
+        assert_eq!(selected, Some((model.to_owned(), streaming)));
     }
 
     fn no_pending_calls(&mut self) {
@@ -181,10 +242,123 @@ model_list:
 #[derive(Clone, Copy)]
 enum First {
     Busy,
+    HeldText,
+    Interrupted,
+    JsonOnly,
     HeldToolCall,
     RouteChanges,
     DraftTask,
     Diagnostics,
+    Catalog,
+}
+
+async fn catalog_reply(body: &Value, release: &Notify) -> Value {
+    let messages = body["messages"].as_array().unwrap();
+    let user = messages.iter().rposition(|m| m["role"] == "user").unwrap();
+    let results: Vec<Value> = messages[user + 1..]
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .map(|m| {
+            let content = m["content"].as_str().unwrap();
+            assert!(!content.contains(CATALOG_KEY));
+            assert!(!content.contains("fixture-default-catalog-key"));
+            assert!(!content.contains("fixture-provider"));
+            serde_json::from_str(content).expect("expected a JSON tool result")
+        })
+        .collect();
+    let call = |id: &str, name: &str, args: Value| {
+        json!({"role":"assistant","tool_calls":[{
+            "id":id,"type":"function","function":{"name":name,"arguments":args.to_string()}
+        }]})
+    };
+    match results.as_slice() {
+        [] => {
+            let tools = body["tools"].as_array().unwrap();
+            for (name, fetch) in [
+                ("list_upstream_providers", false),
+                ("fetch_upstream_models", true),
+            ] {
+                let tool = tools
+                    .iter()
+                    .find(|tool| tool["function"]["name"] == name)
+                    .unwrap_or_else(|| panic!("missing foreground tool {name}"));
+                let schema = &tool["function"]["parameters"];
+                let properties = &schema["properties"];
+                assert_eq!(schema["additionalProperties"], false);
+                if fetch {
+                    assert_eq!(properties["targets"]["type"], "array");
+                    assert_eq!(
+                        properties["match_mode"]["enum"],
+                        json!(["all", "family", "substring", "exact"])
+                    );
+                    assert_eq!(schema["required"], json!(["targets"]));
+                } else {
+                    assert_eq!(properties.as_object().unwrap().len(), 1);
+                    assert!(schema["required"].is_null() || schema["required"] == json!([]));
+                }
+                assert_eq!(properties["query"]["type"], "string");
+            }
+            call(
+                "fixture_providers",
+                "list_upstream_providers",
+                json!({"query":"catalog"}),
+            )
+        }
+        [providers] => {
+            let rows = providers["providers"].as_array().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert!(rows[0]["route_targets"].as_array().is_some_and(|targets| {
+                targets
+                    .iter()
+                    .any(|target| target["route_id"] == "eeee5555")
+            }));
+            assert!(providers["truncated"] == false);
+            if body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|tool| tool["function"]["name"] == "draft_scheduled_task")
+            {
+                release.notified().await;
+            }
+            call(
+                "fixture_multi_target_catalog",
+                "fetch_upstream_models",
+                json!({"targets":[
+                    {"provider_id":"nonexistent-catalog"},
+                    {"provider_id":rows[0]["provider_id"],"route_id":"eeee5555"}
+                ],"query":"upstream only","match_mode":"family"}),
+            )
+        }
+        [_, fetched] => {
+            assert!(fetched["truncated"] == false);
+            let rows = fetched["results"].as_array().unwrap();
+            assert_eq!(rows.len(), 2);
+            let unknown = rows
+                .iter()
+                .find(|row| row["provider_id"] == "nonexistent-catalog")
+                .unwrap();
+            assert!(unknown["status"] == "failed");
+            assert!(
+                unknown["reason"]
+                    .as_str()
+                    .is_some_and(|reason| !reason.trim().is_empty() && !reason.contains("://"))
+            );
+            let catalog = rows
+                .iter()
+                .find(|row| row["provider_id"] == CATALOG_PROVIDER)
+                .unwrap();
+            assert!(catalog["source"] == "upstream");
+            assert!(catalog["route_id"] == "eeee5555");
+            assert!(
+                catalog["complete"] == true && catalog["status"] == "complete",
+                "expected a complete route catalog: {catalog}"
+            );
+            assert!(catalog["models"] == json!([CATALOG_MODEL]));
+            json!({"role":"assistant","content":"Upstream catalog checked."})
+        }
+        _ => panic!("unexpected number of catalog tool results"),
+    }
 }
 
 fn diagnostics_reply(body: &Value) -> Value {
@@ -497,6 +671,100 @@ async fn task_draft_is_owned_by_its_chat_and_only_explicit_save_schedules_it() {
     upstream.no_pending_calls();
 }
 
+async fn partial_reply(server: &Server, cookie: &str, upstream: &mut Upstream) -> Value {
+    let (_, turn) = chat(
+        server,
+        cookie,
+        "start",
+        json!({"model":PUBLIC,"deployment_id":FIRST,"message":"check"}),
+    )
+    .await;
+    upstream.expect("first").await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let (_, snapshot) = chat(server, cookie, "poll", ids(&turn)).await;
+            assert_eq!(snapshot["state"], "running");
+            if snapshot["reply"] == "fixture " {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("assistant buffered the stream");
+    turn
+}
+
+#[tokio::test]
+async fn assistant_publishes_text_before_the_stream_finishes() {
+    let mut upstream = Upstream::start(First::HeldText).await;
+    let server = upstream.server();
+    let cookie = server.login_cookie().await;
+    let turn = partial_reply(&server, &cookie, &mut upstream).await;
+    upstream.release_tool_call.notify_one();
+    let answer = terminal(&server, &cookie, &turn).await;
+    assert_eq!(answer["state"], "complete");
+    assert_eq!(answer["reply"], "fixture completed");
+    assert!(request_log(&server).iter().any(|line| {
+        let row: Value = serde_json::from_str(line).unwrap();
+        row["status"] == "success"
+            && row["deployment_id"] == FIRST
+            && row["stream"] == true
+            && row["upstream_stream"] == true
+            && row["upstream_format"] == "sse"
+    }));
+    upstream.no_pending_calls();
+}
+
+#[tokio::test]
+async fn cancelling_a_stream_removes_partial_text_and_aborts_the_request() {
+    let mut upstream = Upstream::start(First::HeldText).await;
+    let server = upstream.server();
+    let cookie = server.login_cookie().await;
+    let turn = partial_reply(&server, &cookie, &mut upstream).await;
+    assert_eq!(chat(&server, &cookie, "cancel", ids(&turn)).await.0, 200);
+    let answer = terminal(&server, &cookie, &turn).await;
+    assert_eq!(answer["state"], "cancelled");
+    assert!(answer.get("reply").is_none());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if request_log(&server).iter().any(|line| {
+                let row: Value = serde_json::from_str(line).unwrap();
+                row["status"] == "aborted"
+                    && row["stream"] == true
+                    && row.get("route_key").is_none()
+            }) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("stream was not cancelled privately");
+    upstream.no_pending_calls();
+}
+
+#[tokio::test]
+async fn assistant_rejects_json_and_interrupted_streams_without_nonstream_retry() {
+    for first in [First::JsonOnly, First::Interrupted] {
+        let mut upstream = Upstream::start(first).await;
+        let server = upstream.server();
+        let cookie = server.login_cookie().await;
+        let (_, turn) = chat(
+            &server,
+            &cookie,
+            "start",
+            json!({"model":PUBLIC,"deployment_id":FIRST,"message":"check"}),
+        )
+        .await;
+        upstream.expect("first").await;
+        let answer = terminal(&server, &cookie, &turn).await;
+        assert_eq!(answer["state"], "failed");
+        assert!(answer.get("reply").is_none());
+        upstream.no_pending_calls();
+    }
+}
+
 #[tokio::test]
 async fn diagnostic_tools_read_sanitized_requests_and_scheduled_tasks() {
     let mut upstream = Upstream::start(First::Diagnostics).await;
@@ -539,6 +807,110 @@ async fn diagnostic_tools_read_sanitized_requests_and_scheduled_tasks() {
     upstream.expect("first").await;
     upstream.expect("first").await;
     upstream.no_pending_calls();
+}
+
+#[tokio::test]
+async fn assistant_fetches_the_configured_upstream_catalog_without_exposing_credentials() {
+    use axum::{extract::Request, http::Method};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, mut catalog_requests) = mpsc::unbounded_channel();
+    // Record even unexpected requests so a wrong method or URL cannot pass silently.
+    let router = Router::new().fallback(move |request: Request| {
+        let tx = tx.clone();
+        async move {
+            let exact_request = request.method() == Method::GET
+                && request.uri().path_and_query().map(|uri| uri.as_str()) == Some("/v1/models");
+            let mut auth = request.headers().get_all("authorization").iter();
+            let expected_auth = format!("Bearer {CATALOG_KEY}");
+            let exact_auth = auth.next().and_then(|value| value.to_str().ok())
+                == Some(expected_auth.as_str())
+                && auth.next().is_none();
+            tx.send((exact_request, exact_auth)).unwrap();
+            if !exact_request || !exact_auth {
+                return StatusCode::BAD_REQUEST.into_response();
+            }
+            Json(json!({"object":"list","data":[{"id":CATALOG_MODEL},{"id":"Unrelated-v1"},{"id":format!("Upstream-Only-{CATALOG_KEY}")}]}))
+                .into_response()
+        }
+    });
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut upstream = Upstream::start(First::Catalog).await;
+    let server = upstream.start_server(false, Some(addr));
+    let start =
+        json!({"model":PUBLIC,"deployment_id":FIRST,"message":"Check the upstream catalog"});
+    assert_eq!(chat(&server, "", "start", start.clone()).await.0, 401);
+    let cookie = server.login_cookie().await;
+    let (status, turn) = chat(&server, &cookie, "start", start).await;
+    assert_eq!(status, 200);
+    upstream.expect("first").await;
+    // The next model turn is held before the batch query is issued.
+    assert_eq!(
+        catalog_requests.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    );
+    upstream.release_tool_call.notify_one();
+    let answer = terminal(&server, &cookie, &turn).await;
+    let snapshot = answer.to_string();
+    assert!(!snapshot.contains(CATALOG_KEY));
+    assert!(!snapshot.contains("fixture-default-catalog-key"));
+    assert!(!snapshot.contains("fixture-provider"));
+    assert_eq!(answer["state"], "complete");
+    assert_eq!(answer["reply"], "Upstream catalog checked.");
+    upstream.expect("first").await;
+    upstream.expect("first").await;
+    upstream.no_pending_calls();
+    assert_eq!(catalog_requests.try_recv(), Ok((true, true)));
+    assert_eq!(
+        catalog_requests.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    );
+    let draft = json!({"title":"Catalog check","model":PUBLIC,"interval_minutes":1,"prompt":"Check the upstream catalog"});
+    let (status, saved) = chat(
+        &server,
+        &cookie,
+        "tasks",
+        json!({"action":"save","draft":draft,"enabled":true}),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let id = saved["tasks"][0]["id"].clone();
+    let server = server.restart_with(|root| {
+        let path = root
+            .join(runtime_paths::RUNTIME_DIRECTORY)
+            .join("chat-tasks.json");
+        runtime_store::update_document(&path, |doc| {
+            assert!(doc["tasks"][0]["id"] == id);
+            doc.get_mut("tasks").unwrap()[0]["next_run_at"] = json!(1);
+        })
+        .unwrap();
+    });
+    let cookie = server.login_cookie().await;
+    for _ in 0..3 {
+        upstream.expect("first").await;
+    }
+    let result = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (_, rows) = chat(&server, &cookie, "tasks", json!({"action":"list"})).await;
+            let row = &rows["tasks"][0];
+            if row["last_run_at"].is_number() {
+                break row.clone();
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("scheduler did not publish the catalog result");
+    assert_eq!(result["last_result"], "Upstream catalog checked.");
+    assert_eq!(result["enabled"], true);
+    assert_eq!(catalog_requests.try_recv(), Ok((true, true)));
+    assert_eq!(
+        catalog_requests.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    );
+    upstream.no_pending_calls();
+    task.abort();
 }
 
 #[tokio::test]
@@ -637,6 +1009,7 @@ async fn selected_child_never_fails_over_and_chat_omits_content_from_logs() {
     assert!(attempts.iter().any(|row| row["deployment_id"] == SECOND
         && row["status"] == "success"
         && row["usage"]["total_tokens"] == 18));
+    assert!(attempts.iter().all(|row| row["stream"] == true));
     assert!(traces.contains(FIRST) && traces.contains(SECOND));
 
     let response = server
@@ -652,7 +1025,7 @@ async fn selected_child_never_fails_over_and_chat_omits_content_from_logs() {
         response.json::<Value>().await.unwrap()["choices"][0]["message"]["content"],
         "fixture completed"
     );
-    upstream.expect("second").await;
+    upstream.expect_request("second", false).await;
     upstream.no_pending_calls();
 }
 

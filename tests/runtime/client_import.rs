@@ -4821,7 +4821,7 @@ async fn claude_model_list_switch_enforces_plugin_ownership_and_reports_empty_ca
     );
     assert_eq!(
         unavailable["error"]["message"],
-        "Young Router is not running or exposes no models"
+        "Mothaw is not running or exposes no models"
     );
 }
 

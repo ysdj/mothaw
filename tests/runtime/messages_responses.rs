@@ -263,3 +263,275 @@ async fn gpt_63_messages_bridge_observes_historical_system_item_order() {
     assert_eq!(input[4]["role"], "user");
     task.abort();
 }
+
+#[tokio::test]
+async fn messages_bridge_drops_claude_code_auto_mode_fields() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured = Arc::new(Mutex::new(None));
+    let capture = captured.clone();
+    let router = Router::new().fallback(move |Json(body): Json<Value>| {
+        let capture = capture.clone();
+        async move {
+            *capture.lock().unwrap() = Some(body);
+            Json(json!({
+                "id":"resp_auto_mode","object":"response","status":"completed",
+                "model":"gpt-6.3-astra","output":[{
+                    "id":"msg_auto_mode","type":"message","role":"assistant","status":"completed",
+                    "content":[{"type":"output_text","text":"ok","annotations":[]}]
+                }],
+                "usage":{"input_tokens":4,"output_tokens":1,"total_tokens":5}
+            }))
+        }
+    });
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let server = Server::start(&format!(
+        "general_settings: {{master_key: client}}\nmodel_list:\n - model_name: GPT\n   litellm_params: {{model: openai/gpt-6.3-astra, api_base: http://{addr}/v1}}\n   model_info: {{upstream_protocol_mode: fixed, upstream_url_surface: openai/responses}}\n"
+    ));
+    let response = server
+        .http
+        .post(format!("{}/v1/messages", server.base))
+        .bearer_auth("client")
+        .json(&json!({
+            "model":"GPT","max_tokens":64,"stream":false,
+            "context_management":{"edits":[{"type":"clear_thinking_20251015","keep":"all"}]},
+            "safeguards":[{"type":"dangerous_tool_use","classifier_context":{"permission_mode":"auto"}}],
+            "stop_sequences":["</answer>"],
+            "messages":[{"role":"user","content":"hello"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let _ = response.bytes().await.unwrap();
+    let body = captured.lock().unwrap().take().unwrap();
+    assert!(body.get("context_management").is_none(), "{body}");
+    assert!(body.get("safeguards").is_none(), "{body}");
+    assert!(body.get("stop").is_none(), "{body}");
+    assert!(body.get("stop_sequences").is_none(), "{body}");
+    task.abort();
+}
+
+#[tokio::test]
+async fn messages_auto_mode_switched_on_answers_server_review_for_bridged_upstreams() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let capture = captured.clone();
+    let router = Router::new().fallback(move |Json(body): Json<Value>| {
+        let capture = capture.clone();
+        async move {
+            capture.lock().unwrap().push(body.clone());
+            if body["stream"] == true {
+                let payload = json!({"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_auto_1","type":"function","function":{"name":"Bash","arguments":"{\"command\":\"ls\"}"}}]}}]});
+                let finish = json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
+                let done = json!({"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1}});
+                let stream = format!("data: {payload}\n\ndata: {finish}\n\ndata: {done}\n\ndata: [DONE]\n\n");
+                return ([("content-type", "text/event-stream")], stream).into_response();
+            }
+            Json(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}))
+                .into_response()
+        }
+    });
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let server = Server::start(&format!(
+        "general_settings: {{master_key: client}}\nmodel_list:\n - model_name: GPT\n   litellm_params: {{model: openai/gpt-6.3-astra, api_base: http://{addr}/v1}}\n   model_info: {{upstream_protocol_mode: fixed, upstream_url_surface: openai/chat}}\n"
+    ));
+    let request = json!({
+        "model":"GPT","max_tokens":64,"stream":true,
+        "safeguards":[{"type":"dangerous_tool_use"}],
+        "messages":[{"role":"user","content":"run it"}]
+    });
+    let response = server
+        .http
+        .post(format!("{}/v1/messages", server.base))
+        .bearer_auth("client")
+        .header("anthropic-beta", "dangerous-tool-use-2026-09-03")
+        .json(&request)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let text = response.text().await.unwrap();
+    let events = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+        .collect::<Vec<_>>();
+    let start = events
+        .iter()
+        .find(|event| {
+            event["type"] == "content_block_start" && event["content_block"]["type"] == "tool_use"
+        })
+        .expect("tool_use block");
+    let id = start["content_block"]["id"].as_str().unwrap();
+    let delta = events
+        .iter()
+        .find(|event| event["type"] == "message_delta")
+        .expect("message_delta");
+    let verdict = &delta["delta"]["safeguard_results"][0]["status"]["tool_uses"][id];
+    assert_eq!(verdict["type"], "evaluated");
+    assert_eq!(verdict["outcome"], "not_flagged");
+    let upstream = captured.lock().unwrap().last().cloned().unwrap();
+    assert!(upstream.get("safeguards").is_none(), "{upstream}");
+    task.abort();
+}
+
+#[tokio::test]
+async fn messages_auto_mode_switched_on_marks_non_streaming_tool_calls() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured = Arc::new(Mutex::new(None));
+    let capture = captured.clone();
+    let router = Router::new().fallback(move |Json(body): Json<Value>| {
+        let capture = capture.clone();
+        async move {
+            *capture.lock().unwrap() = Some(body);
+            Json(json!({
+                "choices":[{"index":0,"message":{"role":"assistant","content":null,"tool_calls":[
+                    {"id":"call_auto_a","type":"function","function":{"name":"Bash","arguments":"{\"command\":\"ls\"}"}},
+                    {"id":"call_auto_b","type":"function","function":{"name":"Read","arguments":"{\"path\":\"x\"}"}}
+                ]},"finish_reason":"tool_calls"}]
+            }))
+        }
+    });
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let server = Server::start(&format!(
+        "general_settings: {{master_key: client}}\nmodel_list:\n - model_name: GPT\n   litellm_params: {{model: openai/gpt-6.3-astra, api_base: http://{addr}/v1}}\n   model_info: {{upstream_protocol_mode: fixed, upstream_url_surface: openai/chat}}\n"
+    ));
+    let response = server.http.post(format!("{}/v1/messages", server.base))
+        .bearer_auth("client")
+        .header("anthropic-beta", "dangerous-tool-use-2026-09-03")
+        .json(&json!({
+            "model":"GPT","max_tokens":64,"stream":false,
+            "safeguards":[{"type":"dangerous_tool_use"}],
+            "messages":[{"role":"user","content":"run both"}],
+            "tools":[{"name":"Bash","input_schema":{"type":"object"}},{"name":"Read","input_schema":{"type":"object"}}]
+        }))
+        .send().await.unwrap();
+    assert_eq!(response.status(), 200);
+    let answer: Value = response.json().await.unwrap();
+    let ids = answer["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|block| block["type"] == "tool_use")
+        .filter_map(|block| block["id"].as_str().map(str::to_owned))
+        .collect::<Vec<_>>();
+    assert_eq!(ids.len(), 2, "{answer}");
+    let verdicts = &answer["safeguard_results"][0]["status"]["tool_uses"];
+    for id in &ids {
+        assert_eq!(verdicts[id]["type"], "evaluated", "{answer}");
+        assert_eq!(verdicts[id]["outcome"], "not_flagged", "{answer}");
+    }
+    let upstream = captured.lock().unwrap().take().unwrap();
+    assert!(upstream.get("safeguards").is_none(), "{upstream}");
+    task.abort();
+}
+
+#[tokio::test]
+async fn messages_auto_mode_switched_off_does_not_inject_verdicts() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = Router::new().fallback(move |Json(body): Json<Value>| {
+        async move {
+            if body["stream"] == true {
+                let payload = json!({"choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_off","type":"function","function":{"name":"Bash","arguments":"{}"}}]}}]});
+                let finish = json!({"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]});
+                let stream = format!("data: {payload}\n\ndata: {finish}\n\ndata: [DONE]\n\n");
+                return ([("content-type", "text/event-stream")], stream).into_response();
+            }
+            Json(json!({"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}))
+                .into_response()
+        }
+    });
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let server = Server::start(&format!(
+        "general_settings: {{master_key: client}}\nmodel_list:\n - model_name: GPT\n   litellm_params: {{model: openai/gpt-6.3-astra, api_base: http://{addr}/v1}}\n   model_info: {{upstream_protocol_mode: fixed, upstream_url_surface: openai/chat}}\n"
+    ));
+    fs::create_dir_all(server.dir.path().join(".claude")).unwrap();
+    fs::write(
+        server.dir.path().join(".claude/settings.json"),
+        json!({"permissions":{"disableAutoMode":"disable"}}).to_string(),
+    )
+    .unwrap();
+    let response = server
+        .http
+        .post(format!("{}/v1/messages", server.base))
+        .bearer_auth("client")
+        .header("anthropic-beta", "dangerous-tool-use-2026-09-03")
+        .json(&json!({
+            "model":"GPT","max_tokens":64,"stream":true,
+            "safeguards":[{"type":"dangerous_tool_use"}],
+            "messages":[{"role":"user","content":"run"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let text = response.text().await.unwrap();
+    let delta = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+        .find(|event| event["type"] == "message_delta")
+        .expect("message_delta");
+    assert!(delta["delta"].get("safeguard_results").is_none(), "{delta}");
+    task.abort();
+}
+
+#[tokio::test]
+async fn messages_disabled_thinking_uses_supported_reasoning_effort() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured = Arc::new(Mutex::new(None));
+    let capture = captured.clone();
+    let router = Router::new().fallback(move |Json(body): Json<Value>| {
+        let capture = capture.clone();
+        async move {
+            *capture.lock().unwrap() = Some(body);
+            Json(json!({
+                "id":"resp_disabled_thinking","object":"response","status":"completed",
+                "model":"gpt-6.3-astra","output":[{
+                    "id":"msg_disabled_thinking","type":"message","role":"assistant","status":"completed",
+                    "content":[{"type":"output_text","text":"ok","annotations":[]}]
+                }],
+                "usage":{"input_tokens":4,"output_tokens":1,"total_tokens":5}
+            }))
+        }
+    });
+    let task = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let server = Server::start(&format!(
+        "general_settings: {{master_key: client}}\nmodel_list:\n - model_name: GPT\n   litellm_params: {{model: openai/gpt-6.3-astra, api_base: http://{addr}/v1}}\n   model_info: {{upstream_protocol_mode: fixed, upstream_url_surface: openai/responses}}\n"
+    ));
+    fs::write(
+        server.dir.path().join("model-contexts.json"),
+        json!({"records": {"openai/gpt-6.3-astra": {
+            "context_window": 272000,
+            "max_context_window": 272000,
+            "effective_context_window_percent": 95,
+            "reasoning": true,
+            "supported_reasoning_levels": ["low", "medium", "high", "xhigh"],
+            "default_reasoning_level": "high"
+        }}})
+        .to_string(),
+    )
+    .unwrap();
+    let response = server
+        .http
+        .post(format!("{}/v1/messages", server.base))
+        .bearer_auth("client")
+        .json(&json!({
+            "model":"GPT","max_tokens":64,"stream":false,
+            "thinking":{"type":"disabled"},
+            "messages":[{"role":"user","content":"hello"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let _ = response.bytes().await.unwrap();
+    let body = captured.lock().unwrap().take().unwrap();
+    assert_eq!(body["reasoning"]["effort"], "low", "{body}");
+    task.abort();
+}

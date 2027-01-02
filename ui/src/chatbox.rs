@@ -321,6 +321,11 @@ fn route_menu(
             node.set_value(*value);
         }
     });
+    let target = if crate::mobile::active(ui.ctx()) {
+        crate::mobile::TARGET
+    } else {
+        26.
+    };
     let mode = response.id.with("deployments");
     if response.clicked() {
         ui.data_mut(|data| data.remove::<bool>(mode));
@@ -340,7 +345,7 @@ fn route_menu(
                 .max_height(height);
             if route.is_some() {
                 rows = rows
-                    .max_height((height - 42.).max(26.))
+                    .max_height((height - target.max(30.) - 12.).max(target))
                     .auto_shrink([false, false]);
             }
             rows.show(ui, |ui| {
@@ -348,7 +353,7 @@ fn route_menu(
                     let row = ui.add(
                         egui::Button::selectable(active, name)
                             .truncate()
-                            .min_size(Vec2::new(ui.available_width(), 26.)),
+                            .min_size(Vec2::new(ui.available_width(), target)),
                     );
                     kit::tooltip(ui, &row, name);
                     if row.clicked() {
@@ -398,7 +403,7 @@ fn route_menu(
                 };
                 let footer = kit::navigation_item(
                     ui,
-                    Vec2::new(ui.available_width(), 30.),
+                    Vec2::new(ui.available_width(), target.max(30.)),
                     icon,
                     &name,
                     false,
@@ -1380,8 +1385,13 @@ impl Chatbox {
                 }
                 if !split || !self.current.is_new_thread() {
                     ui.horizontal(|ui| {
+                        let tool = if crate::mobile::active(ui.ctx()) {
+                            kit::touch_tool
+                        } else {
+                            kit::tool_button
+                        };
                         if !split
-                            && kit::tool_button(
+                            && tool(
                                 ui,
                                 &lucide::PANEL_LEFT,
                                 text(en, "Conversations", "会话列表"),
@@ -1712,7 +1722,7 @@ impl Conversation {
         self.tray.receive(ui, focused);
         let composer_height = self.tray.height(gap)
             + INPUT_HEIGHT
-            + kit::ANSWER_HEIGHT
+            + kit::composer_height(ui.ctx())
             + gap
             + 2. * (COMPOSER_PAD as f32 + COMPOSER_STROKE);
         let body_height = ui.available_height() - composer_height - gap;
@@ -2029,6 +2039,14 @@ impl Conversation {
                         text(en, "Checked available models", "已查看可用模型"),
                         text(en, "Checking available models", "正在查看可用模型"),
                     ),
+                    "list_upstream_providers" => (
+                        text(en, "Checked configured providers", "已查看配置的供应商"),
+                        text(en, "Checking configured providers", "正在查看配置的供应商"),
+                    ),
+                    "fetch_upstream_models" => (
+                        text(en, "Queried upstream catalog", "已查询上游模型目录"),
+                        text(en, "Querying upstream catalog", "正在查询上游模型目录"),
+                    ),
                     "list_routes" => (
                         text(en, "Checked routes", "已查看线路"),
                         text(en, "Checking routes", "正在查看线路"),
@@ -2142,7 +2160,7 @@ impl Conversation {
     fn composer(&mut self, ui: &mut egui::Ui, api: &mut Api) {
         let en = api.english();
         let tokens = ui.tokens();
-        let mut well = egui::Frame::NONE
+        let frame = egui::Frame::NONE
             .fill(tokens.background)
             .stroke(egui::Stroke::new(COMPOSER_STROKE, tokens.input))
             .corner_radius(kit::radius(ui.ctx(), Rung::Xl2))
@@ -2152,58 +2170,93 @@ impl Conversation {
                 spread: 0,
                 color: tokens.foreground.gamma_multiply(0.06),
             })
-            .inner_margin(COMPOSER_PAD)
-            .begin(ui);
-        self.tray.show(&mut well.content_ui, en);
-        let focused = self.editor(&mut well.content_ui, api);
+            .inner_margin(COMPOSER_PAD);
+        let mut well = frame.begin(ui);
+        let fields = well.content_ui.scope_builder(
+            egui::UiBuilder::new().sense(egui::Sense::click()),
+            |ui| {
+                self.tray.show(ui, en);
+                let surrender = ui
+                    .ctx()
+                    .options(|options| options.input_options.surrender_focus_on);
+                ui.ctx().options_mut(|options| {
+                    options.input_options.surrender_focus_on = egui::SurrenderFocusOn::Never;
+                });
+                let (focused, hovered) = self.editor(ui, api);
+                ui.ctx().options_mut(|options| {
+                    options.input_options.surrender_focus_on = surrender;
+                });
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.;
+                    self.tray.pick(ui, en);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let cancelling = self.can_cancel() || self.start_pending();
+                        let (label, icon, enabled) = if cancelling {
+                            (
+                                text(en, "Cancel", "取消"),
+                                &lucide::SQUARE,
+                                self.pending.is_none()
+                                    || self.start_pending()
+                                        && !self.cancel_after_start
+                                        && !self.reset_after_start,
+                            )
+                        } else {
+                            (text(en, "Send", "发送"), &lucide::ARROW_UP, self.can_send())
+                        };
+                        let action = kit::composer_action(ui, icon, label, enabled);
+                        kit::tooltip(
+                            ui,
+                            &action,
+                            if cancelling {
+                                label
+                            } else {
+                                text(
+                                    en,
+                                    "Enter to send, Shift+Enter for a new line",
+                                    "Enter 发送，Shift+Enter 换行",
+                                )
+                            },
+                        );
+                        if action.clicked() {
+                            if cancelling {
+                                self.cancel(api)
+                            } else {
+                                self.send(api)
+                            }
+                        }
+                        self.model_picker(ui, en);
+                    });
+                });
+                (focused, hovered)
+            },
+        );
+        let (mut focused, editor_hovered) = fields.inner;
+        let outer_rect = well.frame.widget_rect(fields.response.rect);
+        let blank = well
+            .content_ui
+            .interact(outer_rect, fields.response.id, egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::Text);
+        let blank_clicked = blank.clicked_by(egui::PointerButton::Primary);
+        if (blank.is_pointer_button_down_on() || blank_clicked)
+            && let Some(id) = self.input_id
+        {
+            ui.ctx().request_repaint();
+            ui.ctx().memory_mut(|memory| memory.request_focus(id));
+            focused = true;
+        } else if ui.input(|input| input.pointer.any_click())
+            && !editor_hovered
+            && let Some(id) = self.input_id
+        {
+            ui.ctx().memory_mut(|memory| memory.surrender_focus(id));
+            focused = false;
+        }
         if focused {
             well.frame.stroke.color = tokens.ring;
         }
-        well.content_ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 3.;
-            self.tray.pick(ui, en);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let cancelling = self.can_cancel() || self.start_pending();
-                let (label, icon, enabled) = if cancelling {
-                    (
-                        text(en, "Cancel", "取消"),
-                        &lucide::SQUARE,
-                        self.pending.is_none()
-                            || self.start_pending()
-                                && !self.cancel_after_start
-                                && !self.reset_after_start,
-                    )
-                } else {
-                    (text(en, "Send", "发送"), &lucide::ARROW_UP, self.can_send())
-                };
-                let action = kit::composer_action(ui, icon, label, enabled);
-                kit::tooltip(
-                    ui,
-                    &action,
-                    if cancelling {
-                        label
-                    } else {
-                        text(
-                            en,
-                            "Enter to send, Shift+Enter for a new line",
-                            "Enter 发送，Shift+Enter 换行",
-                        )
-                    },
-                );
-                if action.clicked() {
-                    if cancelling {
-                        self.cancel(api)
-                    } else {
-                        self.send(api)
-                    }
-                }
-                self.model_picker(ui, en);
-            });
-        });
         well.end(ui);
     }
 
-    fn editor(&mut self, ui: &mut egui::Ui, api: &mut Api) -> bool {
+    fn editor(&mut self, ui: &mut egui::Ui, api: &mut Api) -> (bool, bool) {
         let en = api.english();
         // Bound only the editor's viewport, not the text: pasting a long draft
         // must not push Send/Cancel off the canvas or silently truncate it.
@@ -2254,7 +2307,7 @@ impl Conversation {
                 if enter && self.can_send() {
                     self.send(api);
                 }
-                response.has_focus()
+                (response.has_focus(), response.hovered())
             })
             .inner
     }
@@ -2417,6 +2470,23 @@ mod tests {
         events
     }
 
+    fn has_stroke(shape: &egui::Shape, color: egui::Color32) -> bool {
+        match shape {
+            egui::Shape::Rect(rect) => {
+                rect.stroke.width == COMPOSER_STROKE && rect.stroke.color == color
+            }
+            egui::Shape::Vec(shapes) => shapes.iter().any(|shape| has_stroke(shape, color)),
+            _ => false,
+        }
+    }
+
+    fn has_composer_stroke(output: &egui::FullOutput, color: egui::Color32) -> bool {
+        output
+            .shapes
+            .iter()
+            .any(|shape| has_stroke(&shape.shape, color))
+    }
+
     #[test]
     fn assistant_is_a_peer_of_tasks_and_logs_at_every_width() {
         for en in [true, false] {
@@ -2461,58 +2531,43 @@ mod tests {
                 n.label() == Some(name) && n.role() == egui::accesskit::Role::Button
             })
         };
+        let mobile = size.x < 760.;
         let out = frame(&mut app, size.x, vec![]);
         assert!(app.nav == crate::Nav::Providers);
         let entry = nav_rect(&out, assistant);
         let activity = nav_rect(&out, logs);
-        if size.x < 760. {
+        if mobile {
+            let more = nav_rect(&out, text(en, "More", "更多"));
             assert_eq!(entry.y_range(), activity.y_range());
-            assert!(entry.left() >= activity.right() && entry.right() <= size.x + 1.);
+            assert!(entry.left() >= activity.right() && entry.right() <= more.left());
+            assert!(entry.top() >= size.y - 60. && more.right() <= size.x);
+            assert!(entry.height() >= crate::mobile::TARGET);
         } else {
             assert_eq!(entry.x_range(), activity.x_range());
-            assert!(entry.top() >= activity.bottom() && entry.right() <= 200.);
+            assert!(entry.top() >= activity.bottom() && entry.right() <= size.x);
+            assert!(entry.right() <= 200.);
         }
         frame(&mut app, size.x, click_at(entry.center()));
-        let out = frame(&mut app, size.x, vec![]);
         assert!(app.nav == crate::Nav::Assistant && app.page == crate::Page::Assistant);
-        let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+        let tabs = frame(&mut app, size.x, vec![]);
+        let nodes = &tabs
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes;
         let buttons = nodes
             .iter()
             .filter(|(_, n)| n.label() == Some(assistant))
             .collect::<Vec<_>>();
         assert_eq!(buttons.len(), 1, "no second entry in the title bar");
         assert_eq!(buttons[0].1.toggled(), Some(egui::accesskit::Toggled::True));
-        let sign_out = nav_rect(&out, text(en, "Sign out", "退出登录"));
-        assert!(
-            !entry.intersects(sign_out) && sign_out.bottom() <= size.y,
-            "Assistant {entry:?}, sign out {sign_out:?} at {size:?}"
-        );
-        if size.x < 760. {
-            for (nav, _) in app.icons {
-                let entry = nav_rect(&out, nav.title(en));
-                let caption = nav.caption(en);
-                let (ink, clip) = out
-                    .shapes
-                    .iter()
-                    .find_map(|clipped| match &clipped.shape {
-                        egui::Shape::Text(shape)
-                            if shape.galley.text() == caption
-                                && entry.contains(clipped.clip_rect.center()) =>
-                        {
-                            Some((
-                                shape.galley.rect.translate(shape.pos.to_vec2()),
-                                clipped.clip_rect,
-                            ))
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| panic!("missing compact caption: {caption}"));
-                assert!(
-                    entry.contains_rect(ink) && clip.contains_rect(ink),
-                    "{caption}: {ink:?} in {clip:?}"
-                );
-            }
+        let sign_out = nav_rect(&tabs, text(en, "Sign out", "退出登录"));
+        assert!(!entry.intersects(sign_out) && sign_out.bottom() <= size.y);
+        if mobile {
+            frame(&mut app, size.x, click_at(entry.center()));
         }
+        let out = frame(&mut app, size.x, vec![]);
         let editor = control_rect(&out, |n| n.label() == Some(input));
         let rail = if size.x < 760. {
             0.
@@ -2526,6 +2581,15 @@ mod tests {
         app.chatbox.current.input = "draft".into();
         frame(&mut app, size.x, click_at(entry.center()));
         assert!(app.nav.title(en) == assistant && app.chatbox.current.input == "draft");
+        if mobile {
+            let more = nav_rect(&out, text(en, "More", "更多"));
+            frame(&mut app, size.x, click_at(more.center()));
+            let choices = frame(&mut app, size.x, vec![]);
+            let settings = nav_rect(&choices, crate::Nav::General.title(en));
+            frame(&mut app, size.x, click_at(settings.center()));
+            assert!(app.nav == crate::Nav::General);
+            frame(&mut app, size.x, vec![]);
+        }
         let providers = nav_rect(&out, crate::Nav::Providers.title(en));
         frame(&mut app, size.x, click_at(providers.center()));
         let out = frame(&mut app, size.x, vec![]);
@@ -3025,6 +3089,149 @@ mod tests {
                     .any(|(_, n)| { n.label() == Some("Is the gateway running?") })
             );
         }
+    }
+
+    #[test]
+    fn composer_blank_space_focuses_the_editor() {
+        let (mut chat, mut api) = fixture();
+        api.context().enable_accesskit();
+        chat.current.input = "draft".into();
+        let frame = chat_frame(&mut chat, &mut api, vec![]);
+        let editor = control_rect(&frame, |node| node.label() == Some("Message to assistant"));
+        let send = control_rect(&frame, |node| node.label() == Some("Send"));
+        let attach = control_rect(&frame, |node| node.label() == Some("Attach files"));
+        let picker = control_rect(&frame, |node| node.label() == Some("Public model"));
+        let control_bottom = send.bottom() + COMPOSER_STROKE;
+        let right = editor.right() + crate::scroll::SCROLLER_STRIP_WIDTH;
+        let bottom = control_bottom + COMPOSER_PAD as f32 + COMPOSER_STROKE;
+        let points = [
+            (
+                "top padding",
+                egui::pos2(editor.center().x, editor.top() - 6.),
+            ),
+            (
+                "left padding",
+                egui::pos2(editor.left() - 6., editor.center().y),
+            ),
+            ("right padding", egui::pos2(right - 5.5, editor.center().y)),
+            (
+                "between editor and controls",
+                egui::pos2(editor.center().x, editor.bottom() + 3.),
+            ),
+            (
+                "controls row",
+                egui::pos2(picker.left() - 50., send.center().y),
+            ),
+            (
+                "bottom padding",
+                egui::pos2(editor.center().x, bottom - 5.5),
+            ),
+        ];
+        for (name, point) in points {
+            chat_frame(&mut chat, &mut api, click_at(point));
+            chat_frame(&mut chat, &mut api, vec![]);
+            let id = chat.current.input_id.unwrap();
+            assert!(
+                api.context().memory(|memory| memory.has_focus(id)),
+                "{name} at {point:?}"
+            );
+            chat_frame(&mut chat, &mut api, click_at(egui::pos2(5., 5.)));
+            chat_frame(&mut chat, &mut api, vec![]);
+            assert!(
+                !api.context().memory(|memory| memory.has_focus(id)),
+                "{name} blur"
+            );
+            chat_frame(&mut chat, &mut api, vec![]);
+        }
+
+        // Real controls keep their action and hand focus to their own control.
+        let frame = chat_frame(&mut chat, &mut api, vec![]);
+        let before = control_rect(&frame, |node| node.label() == Some("Attach files"));
+        let picker = control_rect(&frame, |node| node.label() == Some("Public model"));
+        let send = control_rect(&frame, |node| node.label() == Some("Send"));
+        assert_eq!(before, attach);
+        chat_frame(&mut chat, &mut api, click_at(points[0].1));
+        chat_frame(&mut chat, &mut api, vec![]);
+        assert!(
+            api.context()
+                .memory(|memory| memory.has_focus(chat.current.input_id.unwrap()))
+        );
+        let frame = chat_frame(&mut chat, &mut api, click_at(picker.center()));
+        assert!(
+            !api.context()
+                .memory(|memory| memory.has_focus(chat.current.input_id.unwrap()))
+        );
+        let menu = frame.platform_output.accesskit_update.as_ref().unwrap();
+        assert!(
+            menu.nodes
+                .iter()
+                .map(|(_, node)| node)
+                .any(|node| node.label() == Some("Exact-Model[1m]"))
+        );
+        chat_frame(&mut chat, &mut api, click_at(picker.center()));
+        chat_frame(&mut chat, &mut api, vec![]);
+        chat_frame(&mut chat, &mut api, click_at(send.center()));
+        assert!(chat.current.pending.is_some() && chat.current.input.is_empty());
+    }
+
+    #[test]
+    fn composer_blank_press_focuses_before_release() {
+        let (mut chat, mut api) = fixture();
+        chat.current.input = "hello".into();
+        chat_frame(&mut chat, &mut api, vec![]);
+        let id = chat.current.input_id.unwrap();
+        // A press in the line below the text starts editing without losing the
+        // key that arrives while the button is still down.
+        let press = click_at(egui::pos2(900., 300.));
+        chat_frame(
+            &mut chat,
+            &mut api,
+            vec![press[0].clone(), press[1].clone()],
+        );
+        chat_frame(&mut chat, &mut api, vec![egui::Event::Text("!".into())]);
+        assert_eq!(chat.current.input, "hello!");
+        assert!(api.context().memory(|memory| memory.has_focus(id)));
+    }
+
+    #[test]
+    fn composer_blank_click_keeps_focus_ring_steady() {
+        let (mut chat, mut api) = fixture();
+        api.context().enable_accesskit();
+        chat.current.input = "hello".into();
+        let initial = chat_frame(&mut chat, &mut api, vec![]);
+        let editor = control_rect(&initial, |node| {
+            node.label() == Some("Message to assistant")
+        });
+        let point = egui::pos2(editor.center().x, editor.top() - 6.);
+        let ring = api.context().tokens().ring;
+        let idle = api.context().tokens().input;
+        assert!(has_composer_stroke(&initial, idle));
+        assert!(!has_composer_stroke(&initial, ring));
+
+        let events = click_at(point);
+        let pressed = chat_frame(
+            &mut chat,
+            &mut api,
+            vec![events[0].clone(), events[1].clone()],
+        );
+        assert!(
+            api.context()
+                .memory(|memory| memory.has_focus(chat.current.input_id.unwrap()))
+        );
+        assert!(has_composer_stroke(&pressed, ring));
+        assert!(!has_composer_stroke(&pressed, idle));
+
+        let released = chat_frame(&mut chat, &mut api, vec![events[2].clone()]);
+        assert!(
+            api.context()
+                .memory(|memory| memory.has_focus(chat.current.input_id.unwrap()))
+        );
+        assert!(has_composer_stroke(&released, ring));
+        assert!(!has_composer_stroke(&released, idle));
+
+        let settled = chat_frame(&mut chat, &mut api, vec![]);
+        assert!(has_composer_stroke(&settled, ring));
+        assert!(!has_composer_stroke(&settled, idle));
     }
 
     #[test]

@@ -181,7 +181,9 @@ pub(super) fn validate(method: &str, params: &Value) -> Result<(), Failure> {
                 || params
                     .get("revision")
                     .is_some_and(|revision| !is_revision(revision))
-                || (!save_relay_key && crate::core::immediate_provider_dispatch(params).is_err())
+                || (!save_relay_key
+                    && !crate::core::immediate_runtime_dispatch(params)
+                    && crate::core::immediate_provider_dispatch(params).is_err())
             {
                 false
             } else {
@@ -575,6 +577,10 @@ mod tests {
             assert!(validate("dispatch", &params).is_ok());
             assert!(validate_schema_value(&params, contract).is_ok());
         }
+        let runtime =
+            json!({"revision":0,"apply":true,"action":{"domain":"runtime","type":"set_setting"}});
+        assert!(validate("dispatch", &runtime).is_ok());
+        assert!(validate_schema_value(&runtime, contract).is_ok());
         for params in [
             json!({"revision":0,"apply":true,"action":{"domain":"relay_accounts","type":"api_key.delete"}}),
             json!({"apply":true,"action":{"domain":"providers_models","type":"model.patch"}}),

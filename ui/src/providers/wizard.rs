@@ -1492,6 +1492,15 @@ impl Wizard {
                     id.clone()
                 }
             };
+            let label = if self.is_workbuddy() {
+                item["creditMultiplier"]
+                    .as_f64()
+                    .filter(|rate| rate.is_finite() && *rate >= 0.)
+                    .map(|rate| format!("{label} · x{rate:.2}"))
+                    .unwrap_or(label)
+            } else {
+                label
+            };
             if !choices.iter().any(|choice: &ModelChoice| choice.id == id) {
                 let capabilities = summary["model_capabilities"][id.as_str()]
                     .as_object()
@@ -6381,6 +6390,57 @@ mod tests {
         assert_eq!(wizard.models[0].id, "hy3");
         assert_eq!(wizard.models[0].label, "HY 3");
         assert!(wizard.selected_models.is_empty());
+    }
+
+    #[test]
+    fn workbuddy_model_choices_show_rates_without_changing_case_sensitive_ids() {
+        let mut wizard = Wizard {
+            kind: Kind::WorkBuddy,
+            ..Wizard::default()
+        };
+        wizard.apply_fetch(&json!({
+            "action_summary": {
+                "operation": "workbuddy_models",
+                "available": true,
+                "models": [
+                    {
+                        "id": "DeepSeek-V4.1-Flash",
+                        "name": "DeepSeek-V4.1-Flash",
+                        "publicName": "deepseek-v4.1-flash",
+                        "creditMultiplier": 0
+                    },
+                    {
+                        "id": "deepseek-v4.1-flash-paid",
+                        "name": "DeepSeek-V4.1-Flash",
+                        "publicName": "deepseek-v4.1-flash",
+                        "creditMultiplier": 0.11
+                    }
+                ]
+            }
+        }));
+
+        assert_eq!(
+            wizard
+                .models
+                .iter()
+                .map(|model| (model.id.as_str(), model.label.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("DeepSeek-V4.1-Flash", "DeepSeek-V4.1-Flash · x0.00"),
+                ("deepseek-v4.1-flash-paid", "DeepSeek-V4.1-Flash · x0.11")
+            ]
+        );
+
+        wizard
+            .selected_models
+            .extend(wizard.models.iter().map(|model| model.id.clone()));
+        let rows = wizard.model_rows();
+        assert_eq!(
+            rows.iter()
+                .map(|row| row["upstream_model"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["DeepSeek-V4.1-Flash", "deepseek-v4.1-flash-paid"]
+        );
     }
 
     #[test]

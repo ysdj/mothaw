@@ -84,7 +84,7 @@ mod video_status;
 mod vision;
 mod web_search_native;
 pub(crate) mod websocket;
-mod workbuddy;
+pub(crate) mod workbuddy;
 
 async fn with_deadline<T>(
     deadline: Option<tokio::time::Instant>,
@@ -118,6 +118,31 @@ fn wire_from_surface(surface: &str) -> Option<Wire> {
         "anthropic" => Some(Wire::Messages),
         _ => None,
     }
+}
+
+fn workbuddy_paid_fallback_target(
+    app: &Shared,
+    route: &Route,
+    provider: &str,
+    current_model: &str,
+) -> Option<String> {
+    let current_model = current_model.trim();
+    if current_model.is_empty() {
+        return None;
+    }
+    let observed = crate::account_credits::paid_fallback_for(&app.file, provider, current_model);
+    let saved = route
+        .info
+        .get("paidFallbackId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|paid| !paid.is_empty())
+        .map(str::to_owned);
+    match observed {
+        Some(paid) => paid,
+        None => saved,
+    }
+    .filter(|paid| paid != current_model)
 }
 
 fn route_recovery_poll_attempt_body(body: &Value) -> bool {
@@ -1423,7 +1448,10 @@ async fn serve_inner(
         mcp::auto_approve(&app.settings, &mut client_body);
     }
     let mut messages_search_blocks: Vec<Value> = Vec::new();
+    let mut claude_server_review = false;
     if client_wire == Wire::Messages && operation == "messages" {
+        claude_server_review = crate::claude_auto_mode::requested(&headers, &client_body)
+            && crate::clients::claude_auto_mode_for_gateway(&app);
         let image_budget_before = image_inputs::image_input_budget(&client_body);
         let body_before_image_context = image_budget_before.is_some().then(|| client_body.clone());
         crate::image_context::rewrite_messages(&app, &headers, &mut client_body);
@@ -1739,7 +1767,8 @@ async fn serve_inner(
     let request_log_spec = match gemini_log_body {
         Some(body) => request_log::Spec::new_gemini(body, name, &path),
         None => request_log::Spec::new(&client_body, name, &path, client_wire, streaming),
-    };
+    }
+    .with_affinity_session(affinity_session.clone());
     let gemini_recovery_origin =
         gemini_log_body.map(|body| trace_details::GeminiTraceRequest::new(body, &path, Some(name)));
     let request_log_slot = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -1784,6 +1813,7 @@ async fn serve_inner(
         .then(|| std::sync::Arc::new(std::sync::Mutex::new(stream::AnnouncedResponse::default())));
     let dispatch_announced_response_slot = announced_response_slot.clone();
     let dispatch_messages_search_blocks = messages_search_blocks.clone();
+    let dispatch_claude_server_review = claude_server_review;
     let dispatch_request_log = request_log_spec.clone();
     // Only the initial HTTP response needs the pending attempt. Retry closures
     // outlive it and must not keep a cancelled sibling's log open.
@@ -1899,6 +1929,7 @@ async fn serve_inner(
             let system_prompt_retry_slot = dispatch_system_prompt_retry_slot.clone();
             let announced_response_slot = dispatch_announced_response_slot.clone();
             let messages_search_blocks = dispatch_messages_search_blocks.clone();
+            let claude_server_review = dispatch_claude_server_review;
             let request_log_spec = dispatch_request_log.clone();
             let request_log_slot = dispatch_request_log_slot.clone();
             let gemini_origin = dispatch_gemini_origin.clone();
@@ -2208,6 +2239,12 @@ async fn serve_inner(
                         candidates = crate::affinity::prefer(
                             candidates,
                             session_affinity_deployment_id.as_deref(),
+                        );
+                        candidates = app.affinity.prefer_cache_healthy(
+                            &app.settings,
+                            candidates,
+                            affinity_session.as_deref(),
+                            name,
                         );
                         session_affinity_applied = session_affinity_deployment_id
                             .as_deref()
@@ -2591,6 +2628,9 @@ async fn serve_inner(
                         let mut image_bridge = false;
                         let mut thinking_retry = None;
                         let mut workbuddy_channel_retry: Option<Value> = None;
+                        let mut workbuddy_paid_retry_used = false;
+                        let mut workbuddy_paid_retry_active = false;
+                        let mut workbuddy_paid_notice: Option<String> = None;
                         let mut replay_retries: Vec<(Wire, reasoning_replay::RetryState)> = Vec::new();
                         let mut attempt_wire = wire;
                         let mut replay_elided = false;
@@ -3079,6 +3119,25 @@ async fn serve_inner(
                                     upstream_model,
                                 )
                             };
+                            if client_wire == Wire::Messages
+                                && let Some(capability) = route_reasoning_policy.as_ref()
+                            {
+                                // The Messages bridge derives a reasoning effort for
+                                // `thinking: {"type":"disabled"}`; reconcile that
+                                // derived value with this deployment's supported levels.
+                                reasoning_mapping::map_reasoning_fields(&mut translated, capability);
+                            }
+                            if claude_server_review && wire == Wire::Messages {
+                                // The upstream itself can produce server verdicts;
+                                // pass the review context through rather than
+                                // answering on its behalf. Only bridged wires are
+                                // stripped by `wire::translate` above.
+                                if let Some(safeguards) = client_body.get("safeguards")
+                                    && let Some(object) = translated.as_object_mut()
+                                {
+                                    object.insert("safeguards".into(), safeguards.clone());
+                                }
+                            }
                             history_repairs.apply(&mut translated);
                             if responses_chat_bridge_empty_retry_pending {
                                 responses_bridge::append_empty_retry_instruction(&mut translated);
@@ -3552,6 +3611,7 @@ async fn serve_inner(
                             let mut builder = app.client.request(method.clone(), request_url);
                             let mut upstream_stream = is_stream;
                             let mut wire_tool_choice = None;
+                            let mut buddy_prepared_body: Option<Value> = None;
                             // The library's chat identity headers, computed
                             // before the generic defaults so those defer to it.
                             let buddy_identity_headers: Vec<(String, String)> = if buddy_chat_send {
@@ -3611,6 +3671,9 @@ async fn serve_inner(
                                 upstream_stream = body["stream"] == true;
                                 if is_stream && client_wire == Wire::Responses {
                                     wire_tool_choice = codex_contract::required_tool_call_choice_on_wire(&body);
+                                }
+                                if buddy_chat_send {
+                                    buddy_prepared_body = Some(body.clone());
                                 }
                                 builder.json(&body)
                             };
@@ -3773,6 +3836,27 @@ async fn serve_inner(
                             if let Some(timeout) = request_timeout {
                                 builder = builder.timeout(timeout);
                             }
+                            let mut workbuddy_paid_retry_request = if buddy_chat_send
+                                && !workbuddy_paid_retry_used
+                                && workbuddy::auto_paid_fallback_enabled(
+                                    &app.settings,
+                                    buddy == Some(crate::workbuddy::GLOBAL),
+                                )
+                                && let Some(prepared_body) = buddy_prepared_body.clone()
+                                && workbuddy_paid_fallback_target(
+                                    &app,
+                                    route,
+                                    buddy.unwrap_or(crate::workbuddy::CN),
+                                    translated["model"].as_str().unwrap_or(upstream_model),
+                                )
+                                .is_some()
+                            {
+                                builder
+                                    .try_clone()
+                                    .map(|request| (request, prepared_body))
+                            } else {
+                                None
+                            };
                             let timeout = if image_bridge {
                                 bridge_timeout
                             } else {
@@ -3780,6 +3864,9 @@ async fn serve_inner(
                             };
                             let deadline =
                                 timeout.map(|duration| tokio::time::Instant::now() + duration);
+                            if exact_chat_model && !upstream_stream {
+                                return (StatusCode::BAD_GATEWAY, "Assistant requires upstream streaming").into_response();
+                            }
                             request_attempt.sending(upstream_stream);
                             let mut up = match with_deadline(deadline, builder.send()).await {
                                 Ok(Ok(up)) => up,
@@ -3937,6 +4024,150 @@ async fn serve_inner(
                                         }
                                     };
                                     consumed_error_body = Some(bytes);
+                                }
+                                let paid_retry = if !workbuddy_paid_retry_used
+                                    && buddy_chat_send
+                                    && workbuddy::is_paid_fallback_6004(
+                                        status.as_u16(),
+                                        consumed_error_body.as_deref().unwrap_or_default(),
+                                    )
+                                    && workbuddy::auto_paid_fallback_enabled(
+                                        &app.settings,
+                                        buddy == Some(crate::workbuddy::GLOBAL),
+                                    )
+                                {
+                                    let free_id = translated["model"]
+                                        .as_str()
+                                        .unwrap_or(upstream_model)
+                                        .trim()
+                                        .to_owned();
+                                    workbuddy_paid_fallback_target(
+                                        &app,
+                                        route,
+                                        buddy.unwrap_or(crate::workbuddy::CN),
+                                        &free_id,
+                                    )
+                                    .map(|paid_id| (free_id, paid_id))
+                                } else {
+                                    None
+                                };
+                                if let Some((free_id, paid_id)) = paid_retry
+                                    && let Some((paid_request, mut paid_body)) =
+                                        workbuddy_paid_retry_request.take()
+                                {
+                                    workbuddy_paid_retry_used = true;
+                                    workbuddy_paid_retry_active = true;
+                                    if let Some(object) = paid_body.as_object_mut() {
+                                        object.insert("model".into(), json!(paid_id));
+                                    }
+                                    let paid_body_bytes = serde_json::to_vec(&paid_body)
+                                        .expect("JSON value always serializes");
+                                    consumed_error_body = None;
+                                    checked_json = None;
+                                    request_attempt.set_upstream_model(&paid_id);
+                                    request_attempt.sending(upstream_stream);
+                                    app.activity.record(
+                                        "route-trace",
+                                        json!({
+                                            "event":"workbuddy_paid_fallback_start",
+                                            "model":name,
+                                            "deployment_id":route.id,
+                                            "deployment_order":route.order,
+                                            "route_key":route.info.get("route_key").cloned().unwrap_or(Value::Null),
+                                            "account_ref":route.info.get("x-young-router-account-ref").cloned().unwrap_or(Value::Null),
+                                            "api_key_name":route.info.get("api_key_name").cloned().unwrap_or(Value::Null),
+                                            "freeId":free_id,
+                                            "paidId":paid_id,
+                                            "free_id":free_id,
+                                            "paid_id":paid_id,
+                                            "attempt":2,
+                                            "attempts":2,
+                                        }),
+                                    );
+                                    match with_deadline(deadline, paid_request.body(paid_body_bytes).send()).await {
+                                        Ok(Ok(mut paid_up)) => {
+                                            status = paid_up.status();
+                                            up_headers = paid_up.headers().clone();
+                                            request_attempt.received_headers();
+                                            app.activity.record(
+                                                "route-trace",
+                                                json!({"event":"workbuddy_paid_fallback_response","model":name,"deployment_id":route.id,"freeId":free_id,"paidId":paid_id,"status":status.as_u16()}),
+                                            );
+                                            let paid_mime = up_headers
+                                                .get("content-type")
+                                                .and_then(|value| value.to_str().ok())
+                                                .unwrap_or_default()
+                                                .split(';')
+                                                .next()
+                                                .unwrap_or_default()
+                                                .trim();
+                                            let paid_sse = paid_mime.eq_ignore_ascii_case("text/event-stream");
+                                            if paid_sse {
+                                                request_attempt.response_format("sse");
+                                            } else if paid_mime.eq_ignore_ascii_case("application/json") {
+                                                request_attempt.response_format("json");
+                                            }
+                                            if collect_stream && status.is_success() && paid_sse {
+                                                up_headers.insert(
+                                                    "content-type",
+                                                    axum::http::HeaderValue::from_static("application/json"),
+                                                );
+                                                match auto_stream::read(
+                                                    &mut paid_up,
+                                                    wire,
+                                                    deadline,
+                                                    timers.gap(),
+                                                    &request_attempt,
+                                                    buddy_chat_send,
+                                                )
+                                                .await
+                                                {
+                                                    Ok(bytes) => checked_json = Some(Ok(bytes)),
+                                                    Err((code, bytes)) => {
+                                                        status = code;
+                                                        consumed_error_body = Some(bytes);
+                                                    }
+                                                }
+                                            }
+                                            if status.is_success() {
+                                                workbuddy_paid_notice = Some(workbuddy::paid_fallback_notice(
+                                                    &free_id,
+                                                    &paid_id,
+                                                ));
+                                            } else if consumed_error_body.is_none() {
+                                                match read_response_bytes(&mut paid_up).await {
+                                                    Ok(bytes) => consumed_error_body = Some(bytes),
+                                                    Err(error) => {
+                                                        status = if error.is_timeout() {
+                                                            StatusCode::GATEWAY_TIMEOUT
+                                                        } else {
+                                                            StatusCode::BAD_GATEWAY
+                                                        };
+                                                        consumed_error_body = Some(axum::body::Bytes::from_static(
+                                                            br#"{"error":{"type":"api_error","message":"Upstream paid fallback response interrupted"}}"#,
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                            up = paid_up;
+                                        }
+                                        Ok(Err(error)) => {
+                                            status = if error.is_timeout() {
+                                                StatusCode::GATEWAY_TIMEOUT
+                                            } else {
+                                                StatusCode::BAD_GATEWAY
+                                            };
+                                            consumed_error_body = Some(axum::body::Bytes::from_static(
+                                                br#"{"error":{"type":"api_error","message":"Upstream paid fallback request failed"}}"#,
+                                            ));
+                                        }
+                                        Err(_) => {
+                                            status = StatusCode::GATEWAY_TIMEOUT;
+                                            consumed_error_body = Some(axum::body::Bytes::from_static(
+                                                br#"{"error":{"type":"api_error","message":"Upstream paid fallback request timed out"}}"#,
+                                            ));
+                                        }
+                                    }
                                 }
                                 let bytes = consumed_error_body.as_deref().unwrap_or_default();
                                 if !upstream_session_renewed
@@ -4216,7 +4447,7 @@ async fn serve_inner(
                                             ),
                                             AntigravityFailure::IdleTimeout => (
                                                 "stream_idle_timeout".into(),
-                                                "Young Router stream idle timeout".into(),
+                                                "Mothaw stream idle timeout".into(),
                                                 StatusCode::GATEWAY_TIMEOUT,
                                             ),
                                             AntigravityFailure::Incomplete => (
@@ -4717,7 +4948,7 @@ async fn serve_inner(
                                         let (code, reason) = if opening_idle_timeout {
                                             (
                                                 StatusCode::GATEWAY_TIMEOUT,
-                                                "Young Router stream idle timeout",
+                                                "Mothaw stream idle timeout",
                                             )
                                         } else if timed_out {
                                             timers.start_timeout();
@@ -5252,6 +5483,9 @@ async fn serve_inner(
                                 && up_headers.get("content-type")
                                     .and_then(|value| value.to_str().ok())
                                     .is_some_and(|value| value.contains("text/event-stream"));
+                            if exact_chat_model && status.is_success() && !stream_health_pending {
+                                return (StatusCode::BAD_GATEWAY, "Expected upstream event stream").into_response();
+                            }
                             if status.is_success() && !native_operation {
                                 if let Some(mode) = reasoning_compat_active_mode.take() {
                                     reasoning_compat_finished = true;
@@ -6186,6 +6420,9 @@ async fn serve_inner(
                                             &client_body,
                                         )
                                     });
+                            if workbuddy_paid_retry_active {
+                                retry = false;
+                            }
                             if retry
                                 && !client_gate
                                 && !native_operation
@@ -6648,6 +6885,7 @@ async fn serve_inner(
                                                 .as_bool(),
                                         )
                                         .legacy(legacy)
+                                        .claude_auto_mode(claude_server_review)
                                         .tools(
                                             if client_wire == Wire::Responses {
                                                 &client_body["tools"]
@@ -6794,6 +7032,7 @@ async fn serve_inner(
                                             ),
                                         web_search_request: client_body.clone(),
                                         messages_search_blocks: messages_search_blocks.clone(),
+                                        claude_server_review,
                                         affinity_session: affinity_session.clone(),
                                         route_id: route.id.clone(),
                                         replayed_reasoning,
@@ -6824,6 +7063,7 @@ async fn serve_inner(
                                         native_gemini: native_gemini.is_some(),
                                         generation,
                                         workbuddy_chat: buddy_chat_send,
+                                        workbuddy_paid_notice: workbuddy_paid_notice.clone(),
                                     }
                                     .body(up, prefix)
                                 } else if fake_stream_active {
@@ -6968,7 +7208,7 @@ async fn serve_inner(
                                             && content_type.contains("application/json") =>
                                     {
                                         match serde_json::from_slice::<Value>(&b) {
-                                            Ok(value) => {
+                                            Ok(mut value) => {
                                                 if client_wire == Wire::Responses
                                                     && wire == Wire::Responses
                                                 {
@@ -6984,6 +7224,11 @@ async fn serve_inner(
                                                         &value,
                                                         &thinking_trace_context,
                                                     );
+                                                }
+                                                if wire == Wire::Chat
+                                                    && let Some(notice) = workbuddy_paid_notice.as_deref()
+                                                {
+                                                    workbuddy::prepend_chat_notice(&mut value, notice);
                                                 }
                                                 let mut answer =
                                                     crate::wire_response::json_response(
@@ -7148,6 +7393,13 @@ async fn serve_inner(
                                                                 "yielded": {},
                                                             }),
                                                         ),
+                                                    );
+                                                }
+                                                if client_wire == Wire::Messages
+                                                    && claude_server_review
+                                                {
+                                                    crate::claude_auto_mode::ensure_response(
+                                                        &mut answer,
                                                     );
                                                 }
                                                 if client_wire == Wire::Responses {
@@ -7388,6 +7640,12 @@ async fn serve_inner(
                                                     &mut value,
                                                     &client_body,
                                                 );
+                                            if wire == Wire::Chat
+                                                && let Some(notice) = workbuddy_paid_notice.as_deref()
+                                            {
+                                                workbuddy::prepend_chat_notice(&mut value, notice);
+                                                changed = true;
+                                            }
                                             if client_wire == Wire::Messages
                                                 && !messages_search_blocks.is_empty()
                                             {
@@ -7421,6 +7679,13 @@ async fn serve_inner(
                                                             "yielded": {},
                                                         }),
                                                     ),
+                                                );
+                                            }
+                                            if client_wire == Wire::Messages
+                                                && claude_server_review
+                                            {
+                                                changed |= crate::claude_auto_mode::ensure_response(
+                                                    &mut value,
                                                 );
                                             }
                                             if changed {

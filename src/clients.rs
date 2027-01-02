@@ -1953,7 +1953,7 @@ fn codex_text_apply_model_selection(
     let name = if selected["supports_responses_compaction"].as_bool() == Some(true) {
         "OpenAI"
     } else {
-        "Young Router"
+        "Mothaw"
     };
     result = codex_text_set_table(
         &result,
@@ -3013,15 +3013,7 @@ fn claude_surface_snapshot(settings: &Value) -> (bool, bool, bool) {
         .and_then(|env| env.get("CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK"))
         .map(python_scalar_text)
         .is_some_and(|value| matches!(value.trim(), "1" | "true" | "yes" | "on"));
-    let auto_mode = settings
-        .get("disableAutoMode")
-        .and_then(Value::as_str)
-        .is_none_or(|value| !value.trim().eq_ignore_ascii_case("disable"))
-        && settings
-            .get("permissions")
-            .and_then(|permissions| permissions.get("disableAutoMode"))
-            .and_then(Value::as_str)
-            .is_none_or(|value| !value.trim().eq_ignore_ascii_case("disable"));
+    let auto_mode = claude_auto_mode_enabled(settings);
     let auto_memory = settings.get("autoMemoryEnabled").and_then(Value::as_bool) != Some(false)
         && !env
             .and_then(|env| env.get("CLAUDE_CODE_DISABLE_AUTO_MEMORY"))
@@ -3033,6 +3025,33 @@ fn claude_surface_snapshot(settings: &Value) -> (bool, bool, bool) {
                 )
             });
     (nonstream, auto_mode, auto_memory)
+}
+
+fn claude_auto_mode_enabled(settings: &Value) -> bool {
+    settings
+        .get("disableAutoMode")
+        .and_then(Value::as_str)
+        .is_none_or(|value| !value.trim().eq_ignore_ascii_case("disable"))
+        && settings
+            .get("permissions")
+            .and_then(|permissions| permissions.get("disableAutoMode"))
+            .and_then(Value::as_str)
+            .is_none_or(|value| !value.trim().eq_ignore_ascii_case("disable"))
+}
+
+/// Whether Mothaw's auto permission switch is on. A staged draft of Claude's
+/// settings decides when the file is open in the editor; otherwise read the
+/// file the client actually sees. A missing or unreadable file keeps the
+/// gateway default (enabled), matching the settings snapshot.
+pub(crate) fn claude_auto_mode_for_gateway(app: &App) -> bool {
+    let settings = document_text(app, &Documents::default(), "claude", "settings")
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
+    match settings {
+        Some(settings) => claude_auto_mode_enabled(&settings),
+        None => true,
+    }
 }
 
 fn canonical_document(domain: &str, document: &str) -> (String, String) {
@@ -6005,7 +6024,7 @@ impl Documents {
             if listing["models"].as_array().is_none_or(Vec::is_empty) {
                 return Err((
                     "catalog_unavailable",
-                    "Young Router has no public models to publish",
+                    "Mothaw has no public models to publish",
                 ));
             }
             let body = serde_json::to_string_pretty(&listing).map_err(|_| INVALID)?;
@@ -7808,13 +7827,13 @@ impl Documents {
                 let Some(models) = claude_code_listing_models(app) else {
                     return Err((
                         "invalid_action",
-                        "Young Router is not running or exposes no models",
+                        "Mothaw is not running or exposes no models",
                     ));
                 };
                 if models.is_empty() {
                     return Err((
                         "invalid_action",
-                        "Young Router is not running or exposes no models",
+                        "Mothaw is not running or exposes no models",
                     ));
                 }
                 generated = models.iter().map(|row| row.0.clone()).collect();
@@ -7847,14 +7866,14 @@ impl Documents {
             let Some(rows) = claude_code_listing_models(app) else {
                 return Err((
                     "invalid_action",
-                    "Young Router is not running or exposes no models",
+                    "Mothaw is not running or exposes no models",
                 ));
             };
             let public: Vec<String> = rows.into_iter().map(|row| row.0).collect();
             if public.is_empty() {
                 return Err((
                     "invalid_action",
-                    "Young Router is not running or exposes no models",
+                    "Mothaw is not running or exposes no models",
                 ));
             }
             let mut alias_owner: HashMap<String, String> = HashMap::new();
@@ -7878,7 +7897,7 @@ impl Documents {
             if accepted.is_empty() {
                 return Err((
                     "invalid_action",
-                    "Young Router is not running or exposes no models",
+                    "Mothaw is not running or exposes no models",
                 ));
             }
             support::claude_desktop_set_model_names(&current, &accepted, &labels)

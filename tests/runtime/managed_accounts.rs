@@ -1,4 +1,5 @@
 use super::*;
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 const BALANCE: &str = "/billing/meter/get-user-resource-summary";
 const MODELS: &str = "/v3/config";
@@ -7,6 +8,7 @@ pub(super) struct WorkBuddyFixture {
     state: Arc<Mutex<String>>,
     calls: Arc<Mutex<Vec<String>>>,
     chats: Arc<Mutex<Vec<(Value, Vec<(String, String)>)>>>,
+    chat_failures: Arc<Mutex<VecDeque<(u16, Value)>>>,
     sse_chat: Arc<Mutex<bool>>,
     channel_gate_once: Arc<Mutex<bool>>,
     task: tokio::task::JoinHandle<()>,
@@ -17,9 +19,14 @@ impl Drop for WorkBuddyFixture {
     }
 }
 impl WorkBuddyFixture {
-    pub(super) fn new(state: &str, mut catalog: Value) -> Self {
+    pub(super) fn new(state: &str, catalog: Value) -> Self {
         use axum::{Json, Router, http::StatusCode, response::IntoResponse};
-        for model in catalog.as_array_mut().unwrap() {
+        let mut catalog = if catalog.is_array() {
+            json!({"models": catalog})
+        } else {
+            catalog
+        };
+        for model in catalog["models"].as_array_mut().unwrap() {
             model["maxInputTokens"] = model["contextWindow"].take();
             model["maxOutputTokens"] = 8192.into();
             model["credits"] = model["creditMultiplier"].take();
@@ -27,14 +34,15 @@ impl WorkBuddyFixture {
         let state = Arc::new(Mutex::new(state.to_owned()));
         let calls = Arc::new(Mutex::new(Vec::new()));
         let chats = Arc::new(Mutex::new(Vec::new()));
+        let chat_failures = Arc::new(Mutex::new(VecDeque::new()));
         let sse_chat = Arc::new(Mutex::new(false));
         let channel_gate_once = Arc::new(Mutex::new(false));
         let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         socket.set_nonblocking(true).unwrap();
         let base = format!("http://{}/v2", socket.local_addr().unwrap());
         let listener = tokio::net::TcpListener::from_std(socket).unwrap();
-        let app=Router::new().fallback({let state=state.clone();let calls=calls.clone();let chats=chats.clone();let sse_chat=sse_chat.clone();let channel_gate_once=channel_gate_once.clone();move |req:axum::extract::Request|{
-            let state=state.clone();let calls=calls.clone();let chats=chats.clone();let sse_chat=sse_chat.clone();let channel_gate_once=channel_gate_once.clone();let catalog=catalog.clone();
+        let app=Router::new().fallback({let state=state.clone();let calls=calls.clone();let chats=chats.clone();let chat_failures=chat_failures.clone();let sse_chat=sse_chat.clone();let channel_gate_once=channel_gate_once.clone();move |req:axum::extract::Request|{
+            let state=state.clone();let calls=calls.clone();let chats=chats.clone();let chat_failures=chat_failures.clone();let sse_chat=sse_chat.clone();let channel_gate_once=channel_gate_once.clone();let catalog=catalog.clone();
             async move{
                 let path=req.uri().path();
                 calls.lock().unwrap().push(path.to_owned());
@@ -47,6 +55,9 @@ impl WorkBuddyFixture {
                     let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
                     let sse = *sse_chat.lock().unwrap();
                     chats.lock().unwrap().push((body, headers));
+                    if let Some((status, body)) = chat_failures.lock().unwrap().pop_front() {
+                        return (StatusCode::from_u16(status).unwrap(), Json(body)).into_response();
+                    }
                     if *channel_gate_once.lock().unwrap() {
                         *channel_gate_once.lock().unwrap() = false;
                         return (
@@ -73,7 +84,7 @@ impl WorkBuddyFixture {
                     return Json(json!({"id":"test","model":"wb-chat","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]})).into_response();
                 }
                 let data=match path {
-                    MODELS=>json!({"models":catalog,"nickname":"Example User"}),
+                    MODELS=>{ let mut data=catalog.clone(); data["nickname"]=json!("Example User"); data },
                     BALANCE=>json!({"Packages":[{"CycleRemainCapacity":"40"},{"CycleRemainCapacity":2}],"nickname":"Example User"}),
                     _=>return StatusCode::NOT_FOUND.into_response()
                 };
@@ -86,6 +97,7 @@ impl WorkBuddyFixture {
             state,
             calls,
             chats,
+            chat_failures,
             sse_chat,
             channel_gate_once,
             task,
@@ -102,6 +114,9 @@ impl WorkBuddyFixture {
     }
     pub(super) fn answer_chat_with_sse(&self) {
         *self.sse_chat.lock().unwrap() = true;
+    }
+    pub(super) fn queue_chat_response(&self, status: u16, body: Value) {
+        self.chat_failures.lock().unwrap().push_back((status, body));
     }
     pub(super) fn refuse_next_chat_with_channel_gate(&self) {
         *self.channel_gate_once.lock().unwrap() = true;
@@ -1217,5 +1232,345 @@ async fn workbuddy_channel_gate_refusal_earns_one_neutral_head_rescue() {
     assert!(
         rescued.starts_with("You are a helpful assistant.\n\nYou are some future agent"),
         "{rescued}"
+    );
+}
+
+fn paid_fallback_catalog() -> Value {
+    json!({
+        "models": core_workbuddy_catalog(),
+        "productFeaturesConfig": {"ModelRateLimitCap": {"lines": [
+            {"freeId": "hy3", "paidId": "glm-5.3"}
+        ]}}
+    })
+}
+
+fn paid_fallback_route_config() -> String {
+    saved_workbuddy_route_config()
+        .replace("model: openai/wb-chat", "model: openai/hy3")
+        .replace(
+            "upstream_protocol_mode: fixed",
+            "upstream_protocol_mode: fixed\n      paidFallbackId: glm-5.3",
+        )
+}
+
+async fn record_paid_fallback_catalog(server: &Server, expect_pair: bool) {
+    let cookie = server.login_cookie().await;
+    let snapshot = server.ipc(&cookie, "snapshot", json!({})).await;
+    let revision = snapshot["result"]["snapshot"]["revision"].as_u64().unwrap();
+    let reply = server
+        .ipc(
+            &cookie,
+            "dispatch",
+            json!({
+                "revision": revision,
+                "action": {
+                    "domain": "providers_models",
+                    "type": "workbuddy_models",
+                    "payload": {"provider": "workbuddy", "refresh": true}
+                }
+            }),
+        )
+        .await;
+    assert_eq!(reply["ok"], true, "{reply}");
+    let snapshot = server.ipc(&cookie, "snapshot", json!({})).await;
+    let model =
+        snapshot["result"]["snapshot"]["domains"]["providers_models"]["providers"][0]["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|model| model["upstream_model"] == "hy3")
+            .unwrap();
+    if expect_pair {
+        assert_eq!(model["paidFallbackId"], "glm-5.3");
+    }
+}
+
+#[tokio::test]
+async fn workbuddy_paid_fallback_retries_once_on_the_same_account_and_prefixes_the_answer() {
+    let fixture = WorkBuddyFixture::new("signed-in", paid_fallback_catalog());
+    let server = fixture.start(&paid_fallback_route_config());
+    record_paid_fallback_catalog(&server, true).await;
+    server
+        .apply_runtime_setting("YOUNG_ROUTER_WORKBUDDY_AUTO_PAID_FALLBACK", "1")
+        .await;
+    fixture.queue_chat_response(429, json!({"code": 6004, "msg": "frequency limit"}));
+    fixture.answer_chat_with_sse();
+
+    let response = server
+        .http
+        .post(format!("{}/v1/chat/completions", server.proxy_base))
+        .bearer_auth("client")
+        .json(&json!({
+            "model": "wb-chat",
+            "stream": true,
+            "messages": [{"role": "user", "content": "hello"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let streamed = response.text().await.unwrap();
+    let content: String = streamed
+        .lines()
+        .filter_map(|line| line.strip_prefix("data:"))
+        .filter_map(|data| serde_json::from_str::<Value>(data.trim()).ok())
+        .filter_map(|frame| {
+            frame["choices"][0]["delta"]["content"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect();
+    assert!(
+        content.starts_with("\n\n> [dsh-connect-workbuddy] 免费模型「hy3」触发 6004，已改用官方付费线路「glm-5.3」回答（本次可能消耗积分）\n\n"),
+        "{content}"
+    );
+    assert!(content.ends_with("ok"), "{content}");
+
+    let chats = fixture.chats();
+    assert_eq!(chats.len(), 2, "one free attempt then one paid attempt");
+    assert_eq!(chats[0].0["model"], "hy3");
+    assert_eq!(chats[1].0["model"], "glm-5.3");
+    let mut first = chats[0].0.clone();
+    let mut second = chats[1].0.clone();
+    first.as_object_mut().unwrap().remove("model");
+    second.as_object_mut().unwrap().remove("model");
+    assert_eq!(first, second, "only the top-level model changes");
+    let normalised = |headers: &[(String, String)]| {
+        let mut headers: Vec<_> = headers
+            .iter()
+            .filter(|(name, _)| name != "content-length")
+            .cloned()
+            .collect();
+        headers.sort();
+        headers
+    };
+    assert_eq!(
+        normalised(&chats[0].1),
+        normalised(&chats[1].1),
+        "the paid retry keeps every identity header, including the conversation id"
+    );
+    assert_eq!(
+        chats[0]
+            .1
+            .iter()
+            .find(|(name, _)| name == "authorization")
+            .map(|(_, value)| value.as_str()),
+        chats[1]
+            .1
+            .iter()
+            .find(|(name, _)| name == "authorization")
+            .map(|(_, value)| value.as_str())
+    );
+
+    let cookie = server.login_cookie().await;
+    let audit = server
+        .ipc(&cookie, "logs", json!({"tab": "route-trace"}))
+        .await;
+    let records = audit["result"]["log"]["records"].as_array().unwrap();
+    let trace = records
+        .iter()
+        .find(|record| record["event"] == "workbuddy_paid_fallback_start")
+        .unwrap();
+    assert_eq!(trace["freeId"], "hy3", "{trace}");
+    assert_eq!(trace["paidId"], "glm-5.3", "{trace}");
+    assert_eq!(trace["deployment_id"], "a1b2c3d4", "{trace}");
+    assert_eq!(trace["attempts"], 2, "{trace}");
+    assert_eq!(trace["api_key_name"], "WorkBuddy", "{trace}");
+
+    fixture.queue_chat_response(429, json!({"code": 6004, "msg": "frequency limit"}));
+    let answer: Value = server
+        .http
+        .post(format!("{}/v1/chat/completions", server.proxy_base))
+        .bearer_auth("client")
+        .json(&json!({"model": "wb-chat", "stream": false, "messages": [{"role": "user", "content": "hello"}]}))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let content = answer["choices"][0]["message"]["content"].as_str().unwrap();
+    assert!(
+        content.starts_with("\n\n> [dsh-connect-workbuddy] 免费模型「hy3」触发 6004，已改用官方付费线路「glm-5.3」回答（本次可能消耗积分）\n\n"),
+        "{content}"
+    );
+    assert!(content.ends_with("ok"), "{content}");
+}
+
+#[tokio::test]
+async fn workbuddy_paid_fallback_stops_after_the_paid_line_also_returns_6004() {
+    let fixture = WorkBuddyFixture::new("signed-in", paid_fallback_catalog());
+    let server = fixture.start(&paid_fallback_route_config());
+    record_paid_fallback_catalog(&server, true).await;
+    server
+        .apply_runtime_setting("YOUNG_ROUTER_WORKBUDDY_AUTO_PAID_FALLBACK", "1")
+        .await;
+    fixture.queue_chat_response(429, json!({"code": 6004, "msg": "frequency limit"}));
+    fixture.queue_chat_response(429, json!({"code": 6004, "msg": "frequency limit"}));
+
+    let response = server
+        .http
+        .post(format!("{}/v1/chat/completions", server.proxy_base))
+        .bearer_auth("client")
+        .json(&json!({"model": "wb-chat", "messages": [{"role": "user", "content": "hello"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 429);
+    let chats = fixture.chats();
+    assert_eq!(chats.len(), 2, "the paid attempt is final");
+    assert_eq!(chats[0].0["model"], "hy3");
+    assert_eq!(chats[1].0["model"], "glm-5.3");
+}
+
+#[tokio::test]
+async fn workbuddy_paid_fallback_clears_a_saved_pair_when_the_live_catalog_omits_it() {
+    let fixture = WorkBuddyFixture::new("signed-in", core_workbuddy_catalog());
+    let server = fixture.start(&paid_fallback_route_config());
+    record_paid_fallback_catalog(&server, false).await;
+    let cookie = server.login_cookie().await;
+    let snapshot = server.ipc(&cookie, "snapshot", json!({})).await;
+    let model =
+        snapshot["result"]["snapshot"]["domains"]["providers_models"]["providers"][0]["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|model| model["upstream_model"] == "hy3")
+            .unwrap();
+    assert!(model["paidFallbackId"].is_null(), "{model}");
+
+    server
+        .apply_runtime_setting("YOUNG_ROUTER_WORKBUDDY_AUTO_PAID_FALLBACK", "1")
+        .await;
+    fixture.queue_chat_response(429, json!({"code": 6004, "msg": "frequency limit"}));
+    let response = server
+        .http
+        .post(format!("{}/v1/chat/completions", server.proxy_base))
+        .bearer_auth("client")
+        .json(&json!({"model": "wb-chat", "messages": [{"role": "user", "content": "hello"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 429);
+    assert!(
+        fixture
+            .chats()
+            .iter()
+            .all(|(body, _)| body["model"] == "hy3")
+    );
+}
+
+#[tokio::test]
+async fn workbuddy_paid_fallback_is_off_by_default() {
+    let fixture = WorkBuddyFixture::new("signed-in", paid_fallback_catalog());
+    let server = fixture.start(&paid_fallback_route_config());
+    record_paid_fallback_catalog(&server, true).await;
+    fixture.queue_chat_response(429, json!({"code": 6004, "msg": "frequency limit"}));
+    let response = server
+        .http
+        .post(format!("{}/v1/chat/completions", server.proxy_base))
+        .bearer_auth("client")
+        .json(&json!({"model": "wb-chat", "messages": [{"role": "user", "content": "hello"}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 429);
+    assert!(
+        fixture
+            .chats()
+            .iter()
+            .all(|(body, _)| body["model"] == "hy3")
+    );
+}
+
+#[tokio::test]
+async fn workbuddy_protocol_probe_uses_chat_for_case_sensitive_free_and_paid_models() {
+    let fixture = WorkBuddyFixture::new("signed-in", core_workbuddy_catalog());
+    fixture.answer_chat_with_sse();
+    let server = fixture.start(
+        r#"general_settings: {master_key: client}
+providers:
+  "WorkBuddy QA":
+    enabled: true
+    api_base: os.environ/YOUNG_ROUTER_WORKBUDDY_BASE
+    api_keys:
+      - name: WorkBuddy
+        value: os.environ/YOUNG_ROUTER_WORKBUDDY_KEY
+    x-young-router-provider-auth: {kind: workbuddy_login, credential_ref: workbuddy}
+    auth_accounts: [{ref: workbuddy, label: WorkBuddy, enabled: true}]
+model_list:
+  - model_name: deepseek-v4.1-flash
+    litellm_params: {model: openai/DeepSeek-V4.1-Flash}
+    model_info:
+      id: f0000001
+      provider: "WorkBuddy QA"
+      api_key_name: WorkBuddy
+      upstream_url_surface: openai/chat
+      upstream_protocol_mode: fallback
+  - model_name: deepseek-v4.1-flash-paid
+    litellm_params: {model: openai/deepseek-v4.1-flash-paid}
+    model_info:
+      id: f0000002
+      provider: "WorkBuddy QA"
+      api_key_name: WorkBuddy
+      upstream_url_surface: openai/chat
+      upstream_protocol_mode: fallback
+"#,
+    );
+    let cookie = server.login_cookie().await;
+
+    for (id, expected_model) in [
+        ("f0000001", "DeepSeek-V4.1-Flash"),
+        ("f0000002", "deepseek-v4.1-flash-paid"),
+    ] {
+        let result = server
+            .ipc(
+                &cookie,
+                "probe",
+                json!({"kind":"reachability","model_id":id}),
+            )
+            .await;
+        assert_eq!(
+            result["result"]["protocols"],
+            json!(["openai/chat"]),
+            "{result}"
+        );
+        assert_eq!(result["result"]["surfaces"][0]["status"], "ok", "{result}");
+        assert_eq!(
+            result["result"]["summary"]["statuses"]["openai/responses"], "unsupported",
+            "{result}"
+        );
+
+        let chats = fixture.chats();
+        let (body, headers) = chats.last().unwrap();
+        assert_eq!(body["model"], expected_model);
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["messages"][0]["role"], "system");
+        assert!(
+            headers
+                .iter()
+                .any(|(name, value)| { name == "authorization" && value == "Bearer fixture" })
+        );
+        assert!(
+            headers
+                .iter()
+                .any(|(name, value)| { name == "x-conversation-id" && !value.is_empty() })
+        );
+        assert!(
+            headers
+                .iter()
+                .any(|(name, value)| { name == "x-codebuddy-request" && value == "1" })
+        );
+    }
+
+    let chats = fixture.chats();
+    assert_eq!(chats.len(), 2);
+    assert_eq!(
+        fixture
+            .calls()
+            .iter()
+            .filter(|path| **path == "/v2/chat/completions")
+            .count(),
+        2
     );
 }

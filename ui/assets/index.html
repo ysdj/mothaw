@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
 <meta name="theme-color" content="#ffffff">
 <link rel="icon" href="data:,">
 <title></title>
@@ -10,8 +10,11 @@
 :root{--background:#fff;--foreground:#0a0a0a;--primary:#171717;--primary-foreground:#fafafa;--muted-foreground:#737373;--border:#e5e5e5;--destructive:#e7000b}
 *{box-sizing:border-box}
 html,body{margin:0;width:100%;height:100%;overflow:hidden;background:var(--background);color:var(--foreground);font:14px system-ui,sans-serif}
-#canvas{width:100%;height:100%;display:block;touch-action:none}
-#loading{position:fixed;inset:0;display:flex;overflow:auto;padding:20px;z-index:1;background:inherit}
+#canvas,#loading{position:fixed;top:calc(var(--view-top,0px) + env(safe-area-inset-top,0px));left:env(safe-area-inset-left,0px);width:calc(100% - env(safe-area-inset-left,0px) - env(safe-area-inset-right,0px));height:calc(var(--view-height,100%) - env(safe-area-inset-top,0px) - env(safe-area-inset-bottom,0px))}
+#canvas{display:block;touch-action:none}
+/* The canvas text input must not trigger Safari's 16px focus zoom. */
+body>input{font-size:16px}
+#loading{display:flex;overflow:auto;padding:20px;z-index:1;background:inherit}
 section{width:min(100%,352px);margin:auto}
 form{display:flex;gap:6px;border:1px solid var(--border);border-radius:14px;padding:6px;box-shadow:0 2px 6px #0000000a}
 form:focus-within{border-color:var(--primary);box-shadow:0 0 0 3px #00000018}
@@ -56,6 +59,20 @@ p:empty,[hidden]{display:none}
 </main>
 <canvas id="canvas"></canvas>
 <script type="module">
+// Safari shrinks the visual viewport, not the layout viewport, for the keyboard.
+// Leave pinch zoom under the browser's control.
+const view = window.visualViewport;
+if (view) {
+  function resizeView() {
+    const root = document.documentElement;
+    if (Math.abs(view.scale - 1) > 0.01) return;
+    root.style.setProperty('--view-height', view.height + 'px');
+    root.style.setProperty('--view-top', view.offsetTop + 'px');
+  }
+  view.addEventListener('resize', resizeView);
+  view.addEventListener('scroll', resizeView);
+  resizeView();
+}
 let language;
 try { language = localStorage.getItem('ui.language'); } catch { /* Storage is disabled. */ }
 const en = language === 'en' || (language !== 'zh-Hans' && !navigator.language.toLowerCase().startsWith('zh'));
@@ -82,7 +99,7 @@ if (en) {
 function showForm() {
   status.textContent = '';
   form.hidden = false;
-  password.focus();
+  if (!matchMedia('(pointer: coarse)').matches) password.focus();
 }
 
 async function authenticate(path, params) {

@@ -1,4 +1,4 @@
-//! Safe projection of Young Router routes into Antigravity's native model file.
+//! Safe projection of Mothaw routes into Antigravity's native model file.
 //! Only router-owned entries are published through the integrated gateway.
 use serde_json::{Value, json};
 use std::path::Path;
@@ -69,7 +69,7 @@ pub fn project(listing: &Value, base_url: &str, api_key: &str) -> Vec<Value> {
         let mut row = json!({
             "name": name,
             "displayName": entry["displayName"].as_str().unwrap_or(id),
-            "description": "Young Router route served through the Antigravity native catalog bridge.",
+            "description": "Mothaw route served through the Antigravity native catalog bridge.",
             "provider": "custom",
             "apiFormat": "openai",
             "apiUrl": endpoint,

@@ -236,7 +236,7 @@ pub(crate) fn claude_prompt_caching(model: &str, info: &Value) -> bool {
 /// Metadata resolved once for one model-listing request.
 ///
 /// LiteLLM builds `/v1/models` from two independent registries: its cost map
-/// supplies `mode` and token limits, while Young Router's context registry
+/// supplies `mode` and token limits, while Mothaw's context registry
 /// adds the managed context window and the generator/conversation marker.  The
 /// runtime config path is required for the second half; tests that construct
 /// an inline config without a file keep the deterministic catalog defaults.
@@ -2757,6 +2757,9 @@ impl Registry {
     fn stated_for_route(&self, model: &str) -> Option<u64> {
         let wire = model.trim();
         let wire = wire.split_once('/').map_or(wire, |(_, rest)| rest);
+        if let Some(window) = self.stated.get(wire) {
+            return Some(*window);
+        }
         let key = wire.to_ascii_lowercase();
         self.stated.get(&key).copied().or_else(|| {
             self.stated
@@ -4370,6 +4373,23 @@ mod tests {
         assert_eq!(
             registry.default_record_for("mixed-group").context_window,
             128_000
+        );
+    }
+
+    #[test]
+    fn stated_windows_prefer_the_exact_case_of_the_route_id() {
+        let mut registry = Registry::default();
+        registry.remember_stated_windows([
+            ("DeepSeek-V4.1-Flash".to_owned(), 128_000),
+            ("deepseek-v4.1-flash".to_owned(), 1_000_000),
+        ]);
+        assert_eq!(
+            registry.stated_for_route("openai/DeepSeek-V4.1-Flash"),
+            Some(128_000)
+        );
+        assert_eq!(
+            registry.stated_for_route("openai/deepseek-v4.1-flash"),
+            Some(1_000_000)
         );
     }
 

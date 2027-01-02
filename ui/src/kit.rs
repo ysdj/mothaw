@@ -6,8 +6,9 @@ use eframe::egui::{self, Color32, Context, FontId, Rect, Response, RichText, Sen
 mod button;
 pub(crate) use button::{
     ANSWER_HEIGHT, BUTTON_HEIGHT, Button, DecisionKind, TOOL_SIZE, busy_action_enabled,
-    busy_tool_button, button_width, composer_action, default_enter, filter_menu, help_at,
-    help_button, inline_menu, login_submit, suggestion, tool_at, tool_button, tool_menu,
+    busy_tool_button, button_width, composer_action, composer_height, default_enter, filter_menu,
+    help_at, help_button, inline_menu, login_submit, suggestion, tool_at, tool_button, tool_menu,
+    touch_tool,
 };
 use shadcn_egui::components::input::{Input, InputVariant};
 use shadcn_egui::components::label::description;
@@ -159,27 +160,35 @@ pub(crate) fn tooltip(ui: &mut Ui, response: &Response, text: &str) {
     });
 }
 
-pub(crate) enum NavLabel<'a> {
+pub(crate) enum NavLabel {
     Full,
     Icon,
-    Caption(&'a str),
+    Bottom(&'static str),
 }
 
-/// Sidebar and compact top bar share selection, keyboard and hover feedback.
+/// Navigation items share selection and keyboard feedback across layouts.
 pub(crate) fn navigation_item(
     ui: &mut Ui,
     size: Vec2,
     icon: &Icon,
     title: &str,
     selected: bool,
-    label: NavLabel<'_>,
+    label: NavLabel,
 ) -> Response {
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let tokens = ui.tokens();
     let corner = radius(ui.ctx(), shadcn_egui::style::Rung::Md);
     if selected || response.hovered() {
+        let fill_rect = if matches!(label, NavLabel::Bottom(_)) {
+            Rect::from_center_size(
+                egui::pos2(rect.center().x, rect.top() + 16.),
+                Vec2::new(48., 26.),
+            )
+        } else {
+            rect
+        };
         ui.painter().rect_filled(
-            rect,
+            fill_rect,
             corner,
             if selected {
                 tokens.menu_active()
@@ -197,7 +206,7 @@ pub(crate) fn navigation_item(
     let center = match label {
         NavLabel::Full => rect.left_center() + Vec2::new(21., 0.),
         NavLabel::Icon => rect.center(),
-        NavLabel::Caption(_) => rect.center() - Vec2::new(0., 8.),
+        NavLabel::Bottom(_) => egui::pos2(rect.center().x, rect.top() + 16.),
     };
     shadcn_egui::components::icon::paint_icon(
         ui.painter(),
@@ -224,18 +233,22 @@ pub(crate) fn navigation_item(
             }
         }
         NavLabel::Icon => tooltip(ui, &response, title),
-        NavLabel::Caption(caption) => {
-            let size = if rect.width() < 56. { 10. } else { 11.5 };
+        NavLabel::Bottom(caption) => {
+            let text = Rect::from_min_max(
+                egui::pos2(rect.left() + 3., rect.top() + 27.),
+                egui::pos2(rect.right() - 3., rect.bottom()),
+            );
             let font = if selected {
-                crate::semibold_font(size)
+                crate::semibold_font(11.)
             } else {
-                crate::medium_font(size)
+                crate::medium_font(11.)
             };
-            ui.painter().with_clip_rect(rect).text(
-                rect.center() + Vec2::new(0., 10.),
-                egui::Align2::CENTER_CENTER,
-                caption,
-                font,
+            let galley = ui.painter().layout_no_wrap(caption.into(), font, ink);
+            ui.painter().with_clip_rect(text).galley(
+                egui::Align2::CENTER_CENTER
+                    .anchor_size(text.center(), galley.size())
+                    .min,
+                galley,
                 ink,
             );
         }
@@ -374,6 +387,8 @@ pub(crate) fn value_label(
 
 pub(crate) const SEARCH_INPUT: shadcn_egui::style::AppVariant<InputVariant> =
     InputVariant::app("filter");
+pub(crate) const COMPACT_SEARCH_INPUT: shadcn_egui::style::AppVariant<InputVariant> =
+    InputVariant::app("compact-filter");
 
 /// Both glyphs occupy padding inside the field; editing can't move the toolbar.
 pub(crate) fn search_field(
@@ -384,11 +399,17 @@ pub(crate) fn search_field(
     hint: &str,
     en: bool,
 ) -> Response {
+    let compact = crate::mobile::active(ui.ctx());
+    let variant = if compact {
+        COMPACT_SEARCH_INPUT
+    } else {
+        SEARCH_INPUT
+    };
     let mut response = ui.add(
         Input::new(value)
             .id_salt(id)
             .max_width(width)
-            .variant(SEARCH_INPUT)
+            .variant(variant)
             .hint(hint.to_owned()),
     );
     crate::form::edit_menu(ui, &mut response, value, false, false);
@@ -738,7 +759,11 @@ pub(crate) fn row_background(ui: &Ui, response: &Response, selection: RowSelecti
             rect,
             0.,
             if selected {
-                tokens.menu_active()
+                if crate::mobile::active(ui.ctx()) {
+                    tokens.compact_selected()
+                } else {
+                    tokens.menu_active()
+                }
             } else if group && response.hovered() && response.sense.senses_click() {
                 tokens.control_hover()
             } else if group {

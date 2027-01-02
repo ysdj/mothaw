@@ -86,9 +86,9 @@ impl Tray {
         {
             let label = |en, zh| if english { en } else { zh };
             let about = PredefinedMenuItem::about(
-                Some(label("About Young Router", "关于漾路由")),
+                Some(label("About Mothaw", "关于模畅")),
                 Some(AboutMetadata {
-                    name: Some(label("Young Router", "漾路由").into()),
+                    name: Some(label("Mothaw", "模畅").into()),
                     version: Some(env!("CARGO_PKG_VERSION").into()),
                     ..Default::default()
                 }),
@@ -122,7 +122,7 @@ impl Tray {
             );
             let quit = MenuItem::with_id(
                 "quit",
-                label("Quit Young Router", "退出漾路由"),
+                label("Quit Mothaw", "退出模畅"),
                 true,
                 Some(Accelerator::new(Some(Modifiers::SUPER), Code::KeyQ)),
             );
@@ -137,7 +137,7 @@ impl Tray {
                 PredefinedMenuItem::select_all(Some(label("Select All", "全选"))),
             ];
             let app_menu = Submenu::with_items(
-                label("Young Router", "漾路由"),
+                label("Mothaw", "模畅"),
                 true,
                 &[
                     &about,
@@ -276,7 +276,7 @@ impl Tray {
             menu.append(&help_menu).map_err(|error| error.to_string())?;
             menu.init_for_nsapp();
             let tray = TrayIconBuilder::new()
-                .with_tooltip("漾路由")
+                .with_tooltip("模畅")
                 .with_icon(icon)
                 .with_icon_as_template(true)
                 .with_menu_on_left_click(false)
@@ -348,14 +348,14 @@ impl Tray {
             append("service-reload", "重载服务", true)?;
             append("service-health", "检查健康状态", true)?;
             append("show-version", "版本信息", true)?;
-            append("quit", "退出漾路由", true)?;
+            append("quit", "退出模畅", true)?;
             let quit = actions
                 .iter()
                 .find(|(id, _)| id == "quit")
                 .map(|(_, item)| item.clone())
                 .expect("quit tray item");
             let tray = TrayIconBuilder::new()
-                .with_tooltip("漾路由")
+                .with_tooltip("模畅")
                 .with_icon(icon)
                 .with_menu(Box::new(menu))
                 .with_menu_on_left_click(false)
@@ -452,7 +452,7 @@ impl Tray {
         #[cfg(target_os = "macos")]
         {
             let label = |en, zh| if english { en } else { zh };
-            self.app_menu.set_text(label("Young Router", "漾路由"));
+            self.app_menu.set_text(label("Mothaw", "模畅"));
             self.edit_menu.set_text(label("Edit", "编辑"));
             for (menu, title) in self
                 .standard_menus
@@ -461,8 +461,7 @@ impl Tray {
             {
                 menu.set_text(title);
             }
-            self.about
-                .set_text(label("About Young Router", "关于漾路由"));
+            self.about.set_text(label("About Mothaw", "关于模畅"));
             for (item, title) in self.edit_items.iter().zip([
                 label("Undo", "撤销"),
                 label("Redo", "重做"),
@@ -479,7 +478,7 @@ impl Tray {
                     "open-data-management" => label("Data Management", "数据管理"),
                     "service-reload" => label("Reload", "重载"),
                     "close-window" => label("Close Window", "关闭窗口"),
-                    "quit" => label("Quit Young Router", "退出漾路由"),
+                    "quit" => label("Quit Mothaw", "退出模畅"),
                     _ => continue,
                 };
                 item.set_text(title);

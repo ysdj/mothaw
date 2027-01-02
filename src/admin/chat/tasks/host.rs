@@ -73,7 +73,7 @@ fn load(path: &Path) -> TaskResult<Vec<Job>> {
 
 pub(super) struct Runtime {
     jobs: Vec<Job>,
-    standby: bool,
+    pub(super) standby: bool,
     instance: String,
 }
 
@@ -396,6 +396,24 @@ mod tests {
         assert_eq!(jobs[0].next(3_600), 7_200);
         fs::write(&config, r#"{"tasks":[{"id":"../escape","title":"Bad","interval_minutes":1,"executable":"/bin/true"}]}"#).unwrap();
         assert!(load(&config).is_err());
+    }
+
+    #[tokio::test]
+    async fn executable_python_wrapper_runs_via_its_shebang() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("job-result.txt");
+        let executable = dir.path().join("run-media-sync");
+        fs::write(
+            &executable,
+            format!("#!/usr/bin/python3\nfrom pathlib import Path\nPath({:?}).write_text('provider sync ran')\n", output.display().to_string()),
+        )
+        .unwrap();
+        fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(matches!(
+            execute(&executable, TIMEOUT).await,
+            (Outcome::Success, Some(0))
+        ));
+        assert_eq!(fs::read_to_string(output).unwrap(), "provider sync ran");
     }
 
     #[tokio::test]

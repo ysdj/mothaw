@@ -230,21 +230,57 @@ fn catalog_entry_for_selector<'a>(
 ) -> Option<&'a serde_json::Map<String, Value>> {
     let id =
         |entry: &&serde_json::Map<String, Value>| string_value(entry.get("id")).trim().to_owned();
+    let field_matches = |entry: &&serde_json::Map<String, Value>, key: &str, label: &str| {
+        string_value(entry.get(key)).trim() == label
+    };
     if let Some(entry) = entries.iter().find(|entry| id(entry) == selector) {
         return Some(*entry);
     }
-    let matches: Vec<_> = entries
+    let name_matches: Vec<_> = entries
         .iter()
-        .filter(|entry| string_value(entry.get("publicName")).trim() == selector)
+        .filter(|entry| field_matches(entry, "name", selector))
         .collect();
-    if matches.len() == 1 {
-        return Some(*matches[0]);
+    if name_matches.len() == 1 {
+        return Some(*name_matches[0]);
+    }
+    let public_matches: Vec<_> = entries
+        .iter()
+        .filter(|entry| field_matches(entry, "publicName", selector))
+        .collect();
+    if public_matches.len() == 1 {
+        return Some(*public_matches[0]);
     }
     let label_and_id = selector.strip_suffix(')')?.rsplit_once(" (")?;
     let entry = entries
         .iter()
         .find(|entry| id(entry) == label_and_id.1.trim())?;
-    (string_value(entry.get("publicName")).trim() == label_and_id.0.trim()).then_some(*entry)
+    ["name", "publicName"]
+        .into_iter()
+        .any(|key| field_matches(entry, key, label_and_id.0.trim()))
+        .then_some(*entry)
+}
+
+fn imported_model_rate(entry: &serde_json::Map<String, Value>) -> f64 {
+    entry
+        .get("creditMultiplier")
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite() && *value >= 0.)
+        .unwrap_or(f64::INFINITY)
+}
+
+fn imported_model_is_paid(entry: &serde_json::Map<String, Value>) -> bool {
+    let rate = imported_model_rate(entry);
+    rate.is_finite() && rate > 0.
+}
+
+fn cheapest_imported_paid<'a>(
+    group: &[&'a serde_json::Map<String, Value>],
+) -> Option<&'a serde_json::Map<String, Value>> {
+    let mut sorted = group.to_vec();
+    sorted.sort_by(|a, b| imported_model_rate(a).total_cmp(&imported_model_rate(b)));
+    sorted
+        .into_iter()
+        .find(|entry| imported_model_is_paid(entry))
 }
 
 /// Shape one account's live catalog as the rows a new provider imports.
@@ -253,7 +289,7 @@ pub(crate) fn imported_models(
     display: &str,
     selected: Option<&[String]>,
 ) -> Result<Vec<Value>, String> {
-    let mut entries: Vec<_> = document
+    let entries: Vec<_> = document
         .get("models")
         .and_then(Value::as_array)
         .into_iter()
@@ -261,73 +297,105 @@ pub(crate) fn imported_models(
         .filter_map(Value::as_object)
         .filter(|entry| !string_value(entry.get("id")).trim().is_empty())
         .collect();
-    if let Some(selected) = selected {
-        let mut wanted = std::collections::BTreeSet::new();
+    let selected_ids = if let Some(selected) = selected {
+        let mut wanted = std::collections::HashSet::new();
         for selector in selected {
             let entry = catalog_entry_for_selector(&entries, selector.trim())
                 .ok_or_else(|| "The service catalog no longer lists a selected model".to_owned())?;
             wanted.insert(string_value(entry.get("id")).trim().to_owned());
         }
-        entries.retain(|entry| wanted.contains(string_value(entry.get("id")).trim()));
+        Some(wanted)
     } else {
-        // Default imports group variants by display name. Explicit selections above
-        // still have access to the full catalog, including more expensive variants.
-        let mut groups = Vec::new();
-        let mut indices = BTreeMap::new();
-        for entry in entries.drain(..) {
-            let name = entry
-                .get("name")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| entry["id"].as_str().unwrap_or_default());
-            let index = *indices.entry(name).or_insert_with(|| {
-                groups.push(Vec::new());
-                groups.len() - 1
-            });
-            let rate = entry
-                .get("creditMultiplier")
-                .and_then(Value::as_f64)
-                .filter(|v| *v >= 0.)
-                .unwrap_or(f64::INFINITY);
-            groups[index].push((rate, entry));
-        }
-        for mut group in groups {
-            group.sort_by(|a, b| a.0.total_cmp(&b.0));
-            entries.push(group[0].1);
-            if group[0].0 == 0.
-                && let Some((_, paid)) = group
-                    .iter()
-                    .find(|(rate, _)| rate.is_finite() && *rate > 0.)
+        None
+    };
+
+    // Variants share one display name. The upstream roster keeps a default
+    // import to the cheapest row plus its cheapest paid peer; an explicit
+    // selection keeps every selected row in catalog order and still appends
+    // the cheapest finite positive peer when the selection names no paid tier.
+    let mut groups: Vec<Vec<&serde_json::Map<String, Value>>> = Vec::new();
+    let mut indices = BTreeMap::new();
+    for entry in &entries {
+        let name = entry
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| entry["id"].as_str().unwrap_or_default());
+        let index = *indices.entry(name.to_owned()).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        groups[index].push(entry);
+    }
+    let mut entries = Vec::new();
+    for group in &groups {
+        if let Some(wanted) = &selected_ids {
+            let enabled: Vec<_> = group
+                .iter()
+                .copied()
+                .filter(|entry| wanted.contains(string_value(entry.get("id")).trim()))
+                .collect();
+            if enabled.is_empty() {
+                continue;
+            }
+            let has_paid = enabled.iter().any(|entry| imported_model_is_paid(entry));
+            entries.extend(enabled);
+            if !has_paid && let Some(paid) = cheapest_imported_paid(group) {
+                entries.push(paid);
+            }
+        } else {
+            let mut sorted = group.to_vec();
+            sorted.sort_by(|a, b| imported_model_rate(a).total_cmp(&imported_model_rate(b)));
+            let cheapest = sorted[0];
+            entries.push(cheapest);
+            if imported_model_rate(cheapest) == 0.
+                && let Some(paid) = cheapest_imported_paid(group)
             {
-                entries.push(*paid);
+                entries.push(paid);
             }
         }
     }
     if entries.is_empty() && selected.is_none() {
         return Err(format!("The {display} account reported no models"));
     }
+    // Public route lookup is case-insensitive, so display labels that differ
+    // only by case must still receive distinct names. The upstream model ids
+    // themselves remain byte-for-byte unchanged in `upstream_model`.
     let mut taken = std::collections::BTreeSet::new();
     let mut models = Vec::new();
     for entry in entries {
         let model_id = string_value(entry.get("id")).trim().to_owned();
-        let preferred = string_value(entry.get("publicName")).trim().to_owned();
+        let preferred = ["name", "publicName"]
+            .into_iter()
+            .map(|key| string_value(entry.get(key)).trim().to_owned())
+            .find(|name| !name.is_empty())
+            .unwrap_or_default();
         let base = if preferred.is_empty() {
-            model_id.to_lowercase()
+            model_id.clone()
         } else {
-            preferred.to_lowercase()
+            preferred
         };
         let mut name = base.clone();
         let mut suffix = 2usize;
-        while !taken.insert(name.clone()) {
+        while !taken.insert(name.to_lowercase()) {
             name = format!("{base} ({suffix})");
             suffix += 1;
         }
-        models.push(json!({
+        let mut model = json!({
             "name": name,
             "upstream_model": model_id,
             "enabled": true,
             "order": 0,
-        }));
+        });
+        if let Some(paid_id) = entry
+            .get("paidFallbackId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|paid_id| !paid_id.is_empty() && *paid_id != model_id)
+        {
+            model["paidFallbackId"] = json!(paid_id);
+        }
+        models.push(model);
     }
     Ok(models)
 }
@@ -698,7 +766,7 @@ mod tests {
             {"id":"free","name":"A","creditMultiplier":0}, {"id":"low","name":"A","creditMultiplier":0.03},
             {"id":"tie","name":"A","creditMultiplier":0.03}
         ]});
-        let ids = |selected| {
+        let ids = |selected: Option<&[String]>| {
             imported_models(&doc, "CN", selected)
                 .unwrap()
                 .into_iter()
@@ -707,6 +775,70 @@ mod tests {
         };
         assert_eq!(ids(None), ["free", "low"]);
         assert_eq!(ids(Some(&["high".into(), "tie".into()])), ["high", "tie"]);
+        let free = ["free".to_string()];
+        let unknown = ["unknown".to_string()];
+        let unknown_and_free = ["unknown".to_string(), "free".to_string()];
+        let free_and_high = ["free".to_string(), "high".to_string()];
+        let low = ["low".to_string()];
+        assert_eq!(ids(Some(&free)), ["free", "low"]);
+        assert_eq!(ids(Some(&unknown)), ["unknown", "low"]);
+        assert_eq!(ids(Some(&unknown_and_free)), ["unknown", "free", "low"]);
+        assert_eq!(ids(Some(&free_and_high)), ["high", "free"]);
+        assert_eq!(ids(Some(&low)), ["low"]);
+    }
+
+    #[test]
+    fn imported_models_keep_the_official_paid_fallback_id() {
+        let doc = json!({"models":[
+            {"id":"free","name":"Free","creditMultiplier":0,"paidFallbackId":"paid"},
+            {"id":"paid","name":"Free","creditMultiplier":0.2}
+        ]});
+        let imported = imported_models(&doc, "CN", Some(&["free".into()])).unwrap();
+        assert_eq!(imported.len(), 2);
+        assert_eq!(imported[0]["upstream_model"], "free");
+        assert_eq!(imported[0]["paidFallbackId"], "paid");
+        assert!(imported[1].get("paidFallbackId").is_none());
+    }
+
+    #[test]
+    fn imported_models_preserve_display_case_and_match_name_selectors() {
+        let doc = json!({"models":[
+            {"id":"DeepSeek-V4.1-Flash","name":"DeepSeek-V4.1-Flash","publicName":"deepseek-v4.1-flash","creditMultiplier":0},
+            {"id":"deepseek-v4.1-flash-sg","name":"deepseek-v4.1-flash","publicName":"DeepSeek-V4.1-Flash","creditMultiplier":0.03},
+            {"id":"DEEPSEEK-V4.1-FLASH","name":"DEEPSEEK-V4.1-FLASH","creditMultiplier":1.0}
+        ]});
+        let all = imported_models(&doc, "CN", None).unwrap();
+        let rows: Vec<_> = all
+            .iter()
+            .map(|row| {
+                (
+                    row["name"].as_str().unwrap().to_owned(),
+                    row["upstream_model"].as_str().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                ("DeepSeek-V4.1-Flash".into(), "DeepSeek-V4.1-Flash".into()),
+                (
+                    "deepseek-v4.1-flash (2)".into(),
+                    "deepseek-v4.1-flash-sg".into()
+                ),
+                (
+                    "DEEPSEEK-V4.1-FLASH (3)".into(),
+                    "DEEPSEEK-V4.1-FLASH".into()
+                ),
+            ]
+        );
+
+        let selected = ["DeepSeek-V4.1-Flash".to_owned()];
+        let selected = imported_models(&doc, "CN", Some(&selected)).unwrap();
+        let ids: Vec<&str> = selected
+            .iter()
+            .filter_map(|row| row["upstream_model"].as_str())
+            .collect();
+        assert_eq!(ids, ["DeepSeek-V4.1-Flash"]);
     }
 
     #[test]

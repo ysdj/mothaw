@@ -382,12 +382,18 @@ async fn codex_deepseek_progress_without_a_call_keeps_the_turn_open() {
 
 #[tokio::test]
 async fn codex_deepseek_progress_from_chat_keeps_the_turn_open() {
-    let body = sse([
-        json!({"id":"chat-1","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"Checking."}}]}),
-        json!({"id":"chat-1","choices":[{"index":0,"delta":{"content":"复现时发现窗口已铺满屏幕。我正在用隔离实例区分两种可能：事件未触发，还是还原失败。","refusal":""}}]}),
-        json!({"id":"chat-1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":200,"completion_tokens":40,"total_tokens":240}}),
-    ]) + "data: [DONE]\n\n";
-    assert_deepseek_progress("openai/chat", body).await;
+    for progress in [
+        "复现时发现窗口已铺满屏幕。我正在用隔离实例区分两种可能：事件未触发，还是还原失败。",
+        "本机依赖已经更新；我先确认安装包是否包含这次变更，再验证启动。",
+        "最小请求返回 200。现在我会重放实际请求，检查请求体差异。",
+    ] {
+        let body = sse([
+            json!({"id":"chat-1","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"Checking."}}]}),
+            json!({"id":"chat-1","choices":[{"index":0,"delta":{"content":progress,"refusal":""}}]}),
+            json!({"id":"chat-1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":200,"completion_tokens":40,"total_tokens":240}}),
+        ]) + "data: [DONE]\n\n";
+        assert_deepseek_progress("openai/chat", body).await;
+    }
 }
 
 async fn assert_deepseek_progress(surface: &str, body: String) {
@@ -427,11 +433,19 @@ async fn assert_deepseek_progress(surface: &str, body: String) {
     let frames = events(&raw);
     let terminal = frames.last().unwrap();
     assert_eq!(terminal["type"], "response.completed");
-    assert_eq!(terminal["response"]["end_turn"], false);
+    if surface == "openai/chat" {
+        assert_eq!(terminal["response"]["end_turn"], false);
+    } else {
+        assert!(terminal["response"]["end_turn"].is_null());
+    }
     assert_eq!(terminal["response"]["usage"]["output_tokens"], 40);
     let output = terminal["response"]["output"].as_array().unwrap();
     assert_eq!(output.len(), 2);
-    assert_eq!(output[1]["phase"], "commentary");
+    if surface == "openai/chat" {
+        assert_eq!(output[1]["phase"], "commentary");
+    } else {
+        assert!(output[1]["phase"].is_null());
+    }
     let done = frames
         .iter()
         .find(|frame| {

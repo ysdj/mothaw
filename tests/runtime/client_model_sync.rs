@@ -682,6 +682,360 @@ async fn antigravity_native_stream_uses_gateway_once_and_wraps_terminal_event() 
 }
 
 #[tokio::test]
+async fn antigravity_native_tool_results_reach_chat_upstream_with_matching_ids() {
+    use axum::{Router, http::HeaderMap, routing::post};
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = socket.local_addr().unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    let router = Router::new().route(
+        "/v1/chat/completions",
+        post(move |_: HeaderMap, axum::Json(body): axum::Json<Value>| {
+            let seen = seen.clone();
+            async move {
+                seen.lock().unwrap().push(body);
+                let first = json!({"choices":[{"index":0,"delta":{"tool_calls":[
+                    {"index":0,"id":"call_run_command","type":"function","function":{"name":"run_command","arguments":"{\"CommandLine\":\"pwd\"}"}},
+                    {"index":1,"id":"call_date","type":"function","function":{"name":"date","arguments":"{}"}}
+                ]}}]});
+                let second = json!({"choices":[{"index":0,"delta":{"content":"Workspace confirmed."},"finish_reason":"stop"}],"usage":{"prompt_tokens":42,"completion_tokens":5,"total_tokens":47}});
+                ([( "content-type","text/event-stream" )], format!("data: {first}\n\ndata: {second}\n\ndata: [DONE]\n\n"))
+            }
+        }),
+    );
+    let upstream = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("router.yaml"),
+        config(&["demo"]).replace("127.0.0.1:9", &address.to_string()),
+    )
+    .unwrap();
+    let data = dir.path().join(".gemini/antigravity");
+    fs::create_dir_all(&data).unwrap();
+    let marker = data.join("native_catalog.on");
+    fs::write(&marker, "1\n").unwrap();
+    let server = Server::launch_with(dir, "300", &[]);
+    let url = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Ok(raw) = fs::read_to_string(&marker)
+                && raw.starts_with(&server.proxy_base)
+            {
+                break raw.trim().to_owned();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let call_id = "c4ca20a0-4f68-4a0a-8541-d6a2e633e63a";
+    let date_id = "0e5b04e1-0ba9-4db5-96c3-b2bbfe25c372";
+    let response = server
+        .http
+        .post(format!("{url}/v1internal:streamGenerateContent?alt=sse"))
+        .bearer_auth("fixture")
+        .json(&json!({
+            "model":"MODEL_PLACEHOLDER_M100",
+            "request":{
+                "systemInstruction":{"parts":[{"text":"Use shell tools when needed."}]},
+                "tools":[{"functionDeclarations":[
+                    {"name":"run_command","parameters":{"type":"OBJECT","properties":{"CommandLine":{"type":"STRING"}},"required":["CommandLine"]}},
+                    {"name":"date","parameters":{"type":"OBJECT","properties":{}}}
+                ]}],
+                "contents":[
+                    {"role":"user","parts":[{"text":"Check the workspace, then answer."}]},
+                    {"role":"model","parts":[
+                        {"functionCall":{"id":call_id,"name":"run_command","args":{"CommandLine":"pwd"}},"thoughtSignature":"fixture"},
+                        {"functionCall":{"id":date_id,"name":"date","args":{}}}
+                    ]},
+                    {"role":"model","parts":[
+                        {"functionResponse":{"id":call_id,"name":"run_command","response":{"output":"/Users/mba/www"}}},
+                        {"functionResponse":{"id":date_id,"name":"date","response":{"output":"Sat Jan  2 19:48:37 CST 2027"}}}
+                    ]}
+                ]
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let frames = response.text().await.unwrap();
+    assert!(frames.contains("Workspace confirmed."), "{frames}");
+    let calls = calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0]["model"], "demo");
+    assert_eq!(calls[0]["stream"], true);
+    assert_eq!(
+        calls[0]["messages"][0],
+        json!({"role":"system","content":"Use shell tools when needed."})
+    );
+    assert_eq!(
+        calls[0]["messages"][1],
+        json!({"role":"user","content":"Check the workspace, then answer."})
+    );
+    assert_eq!(
+        calls[0]["messages"][2],
+        json!({"role":"assistant","content":null,"tool_calls":[
+            {"id":call_id,"type":"function","function":{"name":"run_command","arguments":"{\"CommandLine\": \"pwd\"}"}},
+            {"id":date_id,"type":"function","function":{"name":"date","arguments":"{}"}}
+        ]})
+    );
+    assert_eq!(
+        calls[0]["messages"].as_array().unwrap()[3..],
+        [
+            json!({"role":"tool","tool_call_id":call_id,"content":"{\"output\": \"/Users/mba/www\"}"}),
+            json!({"role":"tool","tool_call_id":date_id,"content":"{\"output\": \"Sat Jan  2 19:48:37 CST 2027\"}"})
+        ]
+    );
+    drop(calls);
+    upstream.abort();
+}
+
+#[derive(Clone, Debug)]
+struct OfficialRequest {
+    method: String,
+    uri: String,
+    headers: axum::http::HeaderMap,
+    body: Vec<u8>,
+}
+
+async fn official_antigravity_fixture() -> (
+    Server,
+    String,
+    Arc<Mutex<Vec<OfficialRequest>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use axum::{Router, body::Bytes, extract::Request, response::IntoResponse, routing::any};
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = socket.local_addr().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    let router = Router::new().fallback(any(move |request: Request| async move {
+        let seen = seen.clone();
+        let method = request.method().to_string();
+        let uri = request.uri().to_string();
+        let headers = request.headers().clone();
+        let body = axum::body::to_bytes(request.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap()
+            .to_vec();
+        let body_for_reply = body.clone();
+        seen.lock().unwrap().push(OfficialRequest {
+            method,
+            uri: uri.clone(),
+            headers,
+            body,
+        });
+        if uri.contains("force=error") {
+            return (
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                [("content-type", "application/json"), ("retry-after", "17")],
+                body_for_reply,
+            )
+                .into_response();
+        }
+        if uri.starts_with("/v1internal:fetchAvailableModels") {
+            return (
+                [("content-type", "application/json")],
+                json!({"response":{"models":{"official-model":{"model":"official-model"},"custom-demo":{"model":"official-conflict"}},"groupedModels":{"official":{"displayName":"Official"}},"agentModelSorts":[{"groups":[{"modelIds":["official-model","custom-demo"]}]}]}}).to_string(),
+            )
+                .into_response();
+        }
+        let stream = async_stream::stream! {
+            yield Ok::<_, std::io::Error>(Bytes::from_static(b"data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"official answer\"}]},\"finishReason\":\"STOP\"}]}}\n\n"));
+            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+            yield Ok::<_, std::io::Error>(Bytes::from_static(b"data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"after first frame\"}]}}]}}\n\n"));
+        };
+        (
+            [("content-type", "text/event-stream; charset=utf-8")],
+            axum::body::Body::from_stream(stream),
+        )
+            .into_response()
+    }));
+    let upstream = tokio::spawn(async move { axum::serve(socket, router).await.unwrap() });
+
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("router.yaml"),
+        config(&["demo"]).replace("127.0.0.1:9", &address.to_string()),
+    )
+    .unwrap();
+    let data = dir.path().join(".gemini/antigravity");
+    fs::create_dir_all(&data).unwrap();
+    fs::write(data.join("native_catalog.on"), "1\n").unwrap();
+    let marker = data.join("native_catalog.on");
+    let server = Server::launch_with(
+        dir,
+        "300",
+        &[(
+            "YOUNG_ROUTER_ANTIGRAVITY_GOOGLE_BASE_URL".into(),
+            format!("http://{address}"),
+        )],
+    );
+    let url = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let raw = fs::read_to_string(&marker).unwrap();
+            if raw.starts_with(&server.proxy_base) {
+                break raw.trim().to_owned();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    (server, url, requests, upstream)
+}
+
+#[tokio::test]
+async fn antigravity_native_official_requests_pass_through_without_local_rewriting() {
+    let (server, url, requests, upstream) = official_antigravity_fixture().await;
+    let mut official = server
+        .http
+        .post(format!(
+            "{url}/v1internal:streamGenerateContent?alt=sse&trace=original"
+        ))
+        .header("authorization", "Bearer fixture-oauth")
+        .header("cookie", "fixture=companion")
+        .header("user-agent", "Antigravity fixture")
+        .header("x-goog-api-client", "fixture-client")
+        .header("x-goog-user-project", "fixture-project")
+        .header("x-cloudaicompanion-trace-id", "fixture-trace")
+        .json(&json!({"model":"gemini-helium-high","request":{"contents":[{"role":"user","parts":[{"text":"fixture prompt"}]}]}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(official.status(), 200);
+    assert_eq!(
+        official.headers().get("content-type").unwrap(),
+        "text/event-stream; charset=utf-8"
+    );
+    let first = tokio::time::timeout(std::time::Duration::from_millis(700), official.chunk())
+        .await
+        .expect("the first official frame should not wait for the complete stream")
+        .unwrap()
+        .unwrap();
+    assert!(
+        std::str::from_utf8(&first)
+            .unwrap()
+            .contains("official answer")
+    );
+    let rest = official.text().await.unwrap();
+    assert!(rest.contains("after first frame"));
+
+    for (path, model) in [
+        (
+            "v1internal:streamGenerateContent?alt=sse",
+            "gemini-helium-high",
+        ),
+        (
+            "v1beta/models/gemini-helium-high:streamGenerateContent?alt=sse",
+            "gemini-helium-high",
+        ),
+        (
+            "v1beta/models/gemini-2.5-pro:generateContent?alt=json",
+            "gemini-2.5-pro",
+        ),
+    ] {
+        let response = server
+            .http
+            .post(format!("{url}/{path}"))
+            .bearer_auth("fixture-oauth")
+            .json(&json!({"model":model,"request":{"contents":[]}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200, "{path}");
+        assert!(response.text().await.unwrap().contains("official answer"));
+    }
+    let counts = server
+        .http
+        .post(format!("{url}/v1internal:countTokens"))
+        .bearer_auth("fixture-oauth")
+        .json(&json!({"model":"gemini-helium-high","request":{"contents":[]}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(counts.status(), 200);
+    assert!(counts.text().await.unwrap().contains("official answer"));
+
+    let failure = server
+        .http
+        .post(format!(
+            "{url}/v1internal:streamGenerateContent?alt=sse&force=error&original=query"
+        ))
+        .header("authorization", "Bearer fixture-oauth")
+        .json(&json!({"model":"gemini-helium-high"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(failure.status(), 429);
+    assert_eq!(failure.headers().get("retry-after").unwrap(), "17");
+    assert_eq!(
+        failure.text().await.unwrap(),
+        "{\"model\":\"gemini-helium-high\"}"
+    );
+
+    let catalog = server
+        .http
+        .post(format!("{url}/v1internal:fetchAvailableModels?alt=json"))
+        .bearer_auth("fixture-oauth")
+        .json(&json!({"metadata":"fixture"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(catalog.status(), 200);
+    let catalog: Value = catalog.json().await.unwrap();
+    assert!(catalog["models"]["official-model"].is_object());
+    assert!(catalog["models"]["custom-demo"].is_object());
+    assert_eq!(
+        catalog["models"]["custom-demo"]["model"],
+        "MODEL_PLACEHOLDER_M100"
+    );
+    let groups = catalog["agentModelSorts"][0]["groups"][0]["modelIds"]
+        .as_array()
+        .unwrap();
+    assert!(groups.contains(&json!("official-model")));
+    assert!(groups.contains(&json!("custom-demo")));
+
+    let calls = requests.lock().unwrap().clone();
+    assert_eq!(calls.len(), 7);
+    let first = &calls[0];
+    assert_eq!(first.method, "POST");
+    assert_eq!(
+        first.uri,
+        "/v1internal:streamGenerateContent?alt=sse&trace=original"
+    );
+    assert_eq!(first.headers["authorization"], "Bearer fixture-oauth");
+    assert_eq!(first.headers["cookie"], "fixture=companion");
+    assert_eq!(first.headers["user-agent"], "Antigravity fixture");
+    assert_eq!(first.headers["x-goog-api-client"], "fixture-client");
+    assert_eq!(first.headers["x-goog-user-project"], "fixture-project");
+    assert_eq!(
+        first.headers["x-cloudaicompanion-trace-id"],
+        "fixture-trace"
+    );
+    assert_eq!(first.headers["content-type"], "application/json");
+    let first_body: Value = serde_json::from_slice(&first.body).unwrap();
+    assert_eq!(first_body["model"], "gemini-helium-high");
+    assert_eq!(first_body["request"]["model"], Value::Null);
+    assert_eq!(
+        calls[3].uri,
+        "/v1beta/models/gemini-2.5-pro:generateContent?alt=json"
+    );
+    let generate_body: Value = serde_json::from_slice(&calls[3].body).unwrap();
+    assert_eq!(generate_body["model"], "gemini-2.5-pro");
+    assert_eq!(generate_body["request"]["model"], Value::Null);
+    assert_eq!(calls[4].uri, "/v1internal:countTokens");
+    assert_eq!(
+        calls[5].uri,
+        "/v1internal:streamGenerateContent?alt=sse&force=error&original=query"
+    );
+    assert_eq!(calls[5].body, br#"{"model":"gemini-helium-high"}"#);
+    assert_eq!(calls[6].uri, "/v1internal:fetchAvailableModels?alt=json");
+    assert_eq!(calls[6].body, br#"{"metadata":"fixture"}"#);
+    upstream.abort();
+}
+
+#[tokio::test]
 async fn external_router_change_refreshes_enabled_antigravity_native_catalog() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(dir.path().join("router.yaml"), config(&["before"])).unwrap();

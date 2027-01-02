@@ -415,7 +415,7 @@ impl Catalog {
             }
         }
         if entries.is_empty() {
-            api.notice(if en {
+            api.attention(if en {
                 "The provider returned no models."
             } else {
                 "供应商未返回模型。"

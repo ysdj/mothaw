@@ -2845,6 +2845,16 @@ fn safe_route_trace_record(
             "payload_bytes",
             "refusal",
         ],
+        "workbuddy_paid_fallback_start" | "workbuddy_paid_fallback_response" => &[
+            "freeId",
+            "paidId",
+            "free_id",
+            "paid_id",
+            "account_ref",
+            "api_key_name",
+            "attempt",
+            "attempts",
+        ],
         _ => &[],
     };
     for key in extra_keys {

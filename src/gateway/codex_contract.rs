@@ -537,35 +537,6 @@ pub(super) fn declared_tool_names(body: &Value) -> HashSet<String> {
         .collect()
 }
 
-/// Match a standalone work commitment or an observation ending in ongoing work.
-/// An introductory promise followed by the actual answer must still end the turn.
-pub(super) fn message_promises_tool_work(item: &Value) -> bool {
-    use regex::Regex;
-    use std::sync::LazyLock;
-
-    static CHINESE: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r"(?:^(?:好的?[，,] *)?(?:我(?:会|将|先|来)|接下来(?:我会|我将|先))",
-            r"(?:先|再|继续|现在|把[^，。！？\n]+)?",
-            r"|(?:^|[。！？\n])\s*我正在(?:用[^，。！？：；\n]+)?)",
-            r"(?:检查|查看|读取|搜索|运行|执行|测试|验证|核对|调查|修复|修改|更新|构建|复现|打开|确认|同步|收尾|区分|排查|对比)",
-            r"(?:[^了过。！？\n][^。！？\n]*)?(?:。(?:先|再|然后|接下来|最后)[^。！？\n]+)*。?$",
-        ))
-        .unwrap()
-    });
-    static ENGLISH: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(concat!(
-            r"(?i)^(?:(?:ok|okay|sure), +)?(?:i['’]ll|i will|i am going to|i['’]m going to|let me) +",
-            r"(?:check|inspect|read|search|run|test|verify|validate|investigate|review|fix|repair|edit|update|build|reproduce|confirm|open|look at|finish|complete)\b",
-            r"(?:[^.!?\n]|\.\w)*\.?$",
-        ))
-        .unwrap()
-    });
-    let text = message_text(item);
-    let text = text.trim();
-    CHINESE.is_match(text) || ENGLISH.is_match(text)
-}
-
 /// Whether this request declares the client's deferred tool search.
 ///
 /// Codex sends the hosted `{"type": "tool_search"}` declaration; a surface
@@ -800,7 +771,6 @@ fn descendant_state(body: &Value) -> Option<&'static str> {
     let mut explicitly_interrupted = HashSet::new();
     let mut waited_for_descendants = false;
     let mut snapshot_valid = false;
-    let mut had_lifecycle_call = false;
     let mut pending_lifecycle_calls: HashMap<usize, Option<String>> = HashMap::new();
     let mut final_positions: HashMap<String, usize> = HashMap::new();
 
@@ -826,14 +796,10 @@ fn descendant_state(body: &Value) -> Option<&'static str> {
             batch = 0;
             batch_open = false;
             lifecycle_batches.clear();
-            snapshot_active.clear();
-            snapshot_interrupted.clear();
-            known_active.clear();
-            snapshot_valid = false;
-            had_lifecycle_call = false;
-            pending_lifecycle_calls.clear();
+            // A new user turn is not evidence that previously observed agents
+            // disappeared. Keep the last lifecycle snapshot and unresolved
+            // calls; child finals and explicit followups update them below.
             waited_for_descendants = false;
-            final_positions.clear();
             continue;
         }
         let item_type = item["type"].as_str().unwrap_or_default();
@@ -866,7 +832,6 @@ fn descendant_state(body: &Value) -> Option<&'static str> {
             }
             if let Some(name) = name {
                 if DESCENDANT_LIFECYCLE_TOOLS.contains(&name) {
-                    had_lifecycle_call = true;
                     lifecycle_batches.insert(batch);
                     pending_lifecycle_calls
                         .insert(position, target.as_ref().map(|(_, target)| target.clone()));
@@ -881,6 +846,7 @@ fn descendant_state(body: &Value) -> Option<&'static str> {
                             explicitly_interrupted.remove(&target);
                             resumed.insert(target.clone());
                             snapshot_interrupted.remove(&target);
+                            final_positions.remove(&target);
                         }
                     }
                     if matches!(name, "spawn_agent" | "followup_task") {
@@ -918,6 +884,12 @@ fn descendant_state(body: &Value) -> Option<&'static str> {
                 && target.starts_with("/root/")
                 && pending_lifecycle_calls.contains_key(&call_position)
             {
+                if final_positions
+                    .get(&target)
+                    .is_some_and(|position| *position <= call_position)
+                {
+                    final_positions.remove(&target);
+                }
                 if final_positions
                     .get(&target)
                     .is_some_and(|position| *position > call_position)
@@ -984,9 +956,8 @@ fn descendant_state(body: &Value) -> Option<&'static str> {
         }
         return Some("active_descendants");
     }
-    // Without a snapshot, only matching final answers can have cleared this
-    // turn's pending calls. Prior-turn history alone still needs a snapshot.
-    (!snapshot_valid && !had_lifecycle_call).then_some("snapshot_missing")
+    // A wait or a partial listing alone never creates a child.
+    None
 }
 
 fn descendant_final_authors(body: &Value, items: &[Value]) -> HashSet<String> {
@@ -2515,7 +2486,7 @@ fn with_descendant_cleanup_barrier(body: &mut Value, codex: bool) -> Option<Stri
     let mut chosen = None;
     if body["tool_choice"].is_null() || body["tool_choice"] == "auto" {
         let (required, name) = match state {
-            "snapshot_missing" | "snapshot_invalidated" => (
+            "snapshot_invalidated" => (
                 json!({"type":"function","name":"list_agents"}),
                 "list_agents",
             ),
@@ -2744,22 +2715,11 @@ fn progress_enabled() -> bool {
     })
 }
 
-pub(super) fn has_automatic_function_tool(body: &Value) -> bool {
-    progress_enabled()
-        && !explicit_choice(body)
-        && declared_tools(body).iter().any(|tool| {
-            matches!(
-                tool["type"].as_str(),
-                Some("function" | "tool_search" | "custom")
-            )
-        })
-}
-
 fn progress_message_contract(body: &mut Value, codex: bool) -> bool {
     if !progress_enabled() || !codex || declared_tool_names(body).is_empty() {
         return false;
     }
-    let (trailing_progress, trailing_commentary) = progress_tail(body);
+    let trailing_progress = required_tool_call_trailing_progress(body);
     if trailing_progress == 0 || (explicit_choice(body) && injected_choice(body).is_none()) {
         return false;
     }
@@ -2774,7 +2734,7 @@ fn progress_message_contract(body: &mut Value, codex: bool) -> bool {
     }
     // The checkpoint permits a final answer. Replayed commentary alone does
     // not justify forcing an unrelated tool or demoting that answer again.
-    if trailing_commentary >= 2 && lifecycle_choice.is_none() && textual_choice.is_none() {
+    if lifecycle_choice.is_none() && textual_choice.is_none() {
         return true;
     }
     let effective_choice = match lifecycle_choice.as_deref() {
@@ -2964,7 +2924,7 @@ pub(super) fn required_tool_call_choice(body: &Value) -> Option<String> {
                 "required" | "list_agents" | "followup_task" | "wait_agent"
             )
         }),
-        Some("snapshot_missing" | "snapshot_invalidated") => Some("list_agents".into()),
+        Some("snapshot_invalidated") => Some("list_agents".into()),
         Some("interrupted_descendants") => Some("followup_task".into()),
         Some(state) if needs_descendant_wait(body, state) => Some("wait_agent".into()),
         Some(_) => Some("required".into()),
@@ -2990,15 +2950,10 @@ pub(super) fn required_tool_call_choice_on_wire(body: &Value) -> Option<String> 
 /// response after the router already continued the step is a loop. The limit
 /// keeps that loop bounded while one ordinary continuation stays untouched.
 pub(super) fn required_tool_call_trailing_progress(body: &Value) -> usize {
-    progress_tail(body).0
-}
-
-fn progress_tail(body: &Value) -> (usize, usize) {
     let Some(items) = body["input"].as_array() else {
-        return (0, 0);
+        return 0;
     };
     let mut trailing = 0usize;
-    let mut commentary = 0usize;
     for item in items {
         let item_type = item["type"].as_str();
         if matches!(
@@ -3013,7 +2968,6 @@ fn progress_tail(body: &Value) -> (usize, usize) {
             )
         ) {
             trailing = 0;
-            commentary = 0;
             continue;
         }
         let role = item["role"].as_str().unwrap_or_default();
@@ -3027,22 +2981,18 @@ fn progress_tail(body: &Value) -> (usize, usize) {
         }
         if !role.is_empty() && !role.eq_ignore_ascii_case("assistant") {
             trailing = 0;
-            commentary = 0;
             continue;
         }
         if !role.eq_ignore_ascii_case("assistant") {
             continue;
         }
-        if !message_text(item).trim().is_empty() {
+        if item["phase"] == "final_answer" {
+            trailing = 0;
+        } else if !message_text(item).trim().is_empty() {
             trailing += 1;
-            if item["phase"] == "commentary" {
-                commentary += 1;
-            } else {
-                commentary = 0;
-            }
         }
     }
-    (trailing, commentary)
+    trailing
 }
 
 pub(super) fn required_call_unanswered_message(model: &str, choice: &str) -> String {
@@ -3871,7 +3821,7 @@ mod tests {
     }
 
     #[test]
-    fn one_progress_message_waits_for_thinking_but_holds_a_non_thinking_turn() {
+    fn replayed_prose_never_requires_a_tool_even_without_thinking() {
         let mut thinking = as_root(root_request());
         thinking["reasoning"] = json!({"effort":"max","summary":"auto"});
         thinking["input"]
@@ -3883,57 +3833,22 @@ mod tests {
 
         thinking["reasoning"] = json!({"effort":"none"});
         prepare(&mut thinking, &HeaderMap::new()).unwrap();
-        assert_eq!(thinking["tool_choice"], "required");
+        assert_eq!(thinking["tool_choice"], "auto");
     }
 
     #[test]
-    fn one_deepseek_progress_message_stays_automatic_when_thinking() {
-        let mut request = as_root(root_request());
-        request["model"] = "deepseek-v4.1-flash".into();
-        request["reasoning"] = json!({"effort":"max","summary":"auto"});
-        request["input"]
-            .as_array_mut()
-            .unwrap()
-            .push(json!({"role":"assistant","content":[{"type":"output_text","text":"progress"}]}));
-        prepare(&mut request, &HeaderMap::new()).unwrap();
-        assert_eq!(request["tool_choice"], "auto");
-        assert_eq!(required_tool_call_choice(&request), None);
-    }
-
-    #[test]
-    fn only_actionable_first_person_commitments_count_as_tool_work() {
-        for text in [
-            "我会先检查日志，再运行测试。",
-            "我会把这次修复收尾。先确认测试环境，再检查日志并同步到本地。",
-            "我将查看真实的运行情况。",
-            "我来读取这个文件。",
-            "复现时发现窗口已铺满屏幕。我正在用隔离实例区分两种可能：没有触发，还是触发后没有执行还原；这决定修复位置。",
-            "已定位到异常。\n我正在核对路由记录。",
-            "I'll check the logs and run the test.",
-            "I will inspect the running process.",
-            "I'm going to fix the routing and verify the result.",
-            "Let me read the configuration.",
-        ] {
-            assert!(message_promises_tool_work(&json!({"content":text})));
-        }
-        for text in [
-            "我先解释原因，结论如下。",
-            "我会介绍这种情况。",
-            "我先检查了日志，错误来自上游。",
-            "我会先检查日志。结果是配置缺失。",
-            "我将说明如何运行测试。",
-            "已经复现。我正在用隔离实例验证。结果是事件未触发。",
-            "示例文案是“我正在检查日志。”",
-            "我正在使用修复后的版本。",
-            "我正在等待你的确认。",
-            "I'll check the logs. The service is healthy.",
-            "I will run the tests.\nAll checks passed.",
-            "I'll checkmate next move.",
-            "The answer is 42.",
-            "I will explain how this works.",
-            "This is a recommendation to inspect the logs.",
-        ] {
-            assert!(!message_promises_tool_work(&json!({"content":text})));
+    fn one_assistant_message_never_forces_a_tool_from_its_wording() {
+        for text in ["我会先检查日志，再运行测试。", "I'll inspect the logs now."] {
+            let mut request = as_root(root_request());
+            request["model"] = "deepseek-v4.1-flash".into();
+            request["reasoning"] = json!({"effort":"max","summary":"auto"});
+            request["input"].as_array_mut().unwrap().push(json!({
+                "role":"assistant",
+                "content":[{"type":"output_text","text":text}]
+            }));
+            prepare(&mut request, &HeaderMap::new()).unwrap();
+            assert_eq!(request["tool_choice"], "auto", "{text}");
+            assert_eq!(required_tool_call_choice(&request), None, "{text}");
         }
     }
 
@@ -4663,6 +4578,19 @@ mod tests {
     }
 
     #[test]
+    fn prior_wait_and_final_do_not_require_a_snapshot() {
+        let mut request = as_root(root_request());
+        append_call(&mut request, "wait", "wait_agent", "{}", "{}");
+        request["input"].as_array_mut().unwrap().extend([
+            json!({"role":"assistant","phase":"commentary","content":"progress"}),
+            json!({"role":"assistant","phase":"final_answer","content":"answer"}),
+        ]);
+        prepare(&mut request, &HeaderMap::new()).unwrap();
+        assert_eq!(request["tool_choice"], "auto");
+        assert_eq!(required_tool_call_trailing_progress(&request), 0);
+    }
+
+    #[test]
     fn parallel_spawns_settle_without_an_initial_snapshot() {
         let mut request = as_root(root_request());
         for name in ["audit", "review"] {
@@ -4692,6 +4620,11 @@ mod tests {
             prepare(&mut body, &HeaderMap::new()).unwrap();
             assert_eq!(body["tool_choice"], "auto");
             assert_eq!(required_tool_call_choice(&body), None);
+            body["input"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"role":"user","content":"Start another task."}));
+            assert_eq!(descendant_state(&body), None);
         }
     }
 
@@ -4810,7 +4743,11 @@ mod tests {
                         .as_array_mut()
                         .unwrap()
                         .push(json!({"role":"user","content":"Start a new task."}));
-                    assert_eq!(descendant_state(&request), Some("snapshot_missing"));
+                    assert_eq!(
+                        descendant_state(&request),
+                        (!completed).then_some("active_descendants"),
+                        "new user turn must preserve observed child state"
+                    );
                 }
             }
         }

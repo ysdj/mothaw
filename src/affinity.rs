@@ -11,7 +11,12 @@ use std::{
 };
 
 const ENABLED: &str = "YOUNG_ROUTER_SESSION_DEPLOYMENT_AFFINITY";
+const CACHE_GUARD_ENABLED: &str = "YOUNG_ROUTER_CACHE_ANOMALY_GUARD_ENABLED";
 const TTL: f64 = 7.0 * 24.0 * 3600.0;
+const CACHE_SUSPECT_SECONDS: f64 = 5.0 * 60.0;
+const CACHE_BASELINE_SECONDS: f64 = 10.0 * 60.0;
+const CACHE_MIN_INPUT: u64 = 20_000;
+const CACHE_MIN_EXPECTED: f64 = 4_000.0;
 const LIMIT: usize = 512;
 const FRAGMENTS: &[&str] = &["session_id", "thread_id", "conversation_id", "chat_id"];
 
@@ -23,6 +28,57 @@ struct Entry {
     rejected_by_deployment: HashMap<String, Vec<String>>,
     tool_replay: HashMap<String, HashMap<String, ToolReplay>>,
     upstream_cache_keys: HashMap<String, UpstreamCacheKey>,
+    cache_health: HashMap<String, CacheHealth>,
+}
+
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+struct CacheHealth {
+    expected_ratio: f64,
+    last_warm_at: f64,
+    warm_streak: u8,
+    suspect_until: f64,
+    recovery_streak: u8,
+}
+
+impl CacheHealth {
+    fn observe(&mut self, input: u64, cached: u64, at: f64) {
+        if input < CACHE_MIN_INPUT {
+            return;
+        }
+        let ratio = cached.min(input) as f64 / input as f64;
+        let expected = self.expected_ratio * input as f64;
+        if self.suspect_until > at {
+            if expected >= CACHE_MIN_EXPECTED && cached as f64 >= expected * 0.60 {
+                self.recovery_streak = self.recovery_streak.saturating_add(1);
+                if self.recovery_streak >= 2 {
+                    self.suspect_until = 0.0;
+                    self.recovery_streak = 0;
+                    self.warm_streak = 2;
+                    self.expected_ratio = ratio;
+                    self.last_warm_at = at;
+                }
+            } else {
+                self.recovery_streak = 0;
+            }
+            return;
+        }
+        if ratio >= 0.35 {
+            self.warm_streak = self.warm_streak.saturating_add(1).min(2);
+            self.last_warm_at = at;
+            self.expected_ratio = if self.warm_streak <= 1 {
+                ratio
+            } else {
+                self.expected_ratio * 0.75 + ratio * 0.25
+            };
+        } else if self.warm_streak >= 2
+            && at - self.last_warm_at <= CACHE_BASELINE_SECONDS
+            && expected >= CACHE_MIN_EXPECTED
+            && (cached as f64) < expected * 0.20
+        {
+            self.suspect_until = at + CACHE_SUSPECT_SECONDS;
+            self.recovery_streak = 0;
+        }
+    }
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -326,10 +382,15 @@ fn decode_values(values: Map<String, Value>) -> HashMap<String, Entry> {
                 .get("upstream_cache_keys")
                 .and_then(|keys| serde_json::from_value(keys.clone()).ok())
                 .unwrap_or_default();
+            let cache_health: HashMap<String, CacheHealth> = value
+                .get("cache_health")
+                .and_then(|health| serde_json::from_value(health.clone()).ok())
+                .unwrap_or_default();
             if deployment_id.is_empty()
                 && rejected_by_deployment.is_empty()
                 && tool_replay.is_empty()
                 && upstream_cache_keys.is_empty()
+                && cache_health.is_empty()
             {
                 return None;
             }
@@ -346,6 +407,7 @@ fn decode_values(values: Map<String, Value>) -> HashMap<String, Entry> {
                     rejected_by_deployment,
                     tool_replay,
                     upstream_cache_keys,
+                    cache_health,
                 },
             ))
         })
@@ -388,6 +450,9 @@ fn encode_values(entries: HashMap<String, Entry>) -> Map<String, Value> {
         }
         if !entry.upstream_cache_keys.is_empty() {
             value["upstream_cache_keys"] = serde_json::json!(entry.upstream_cache_keys);
+        }
+        if !entry.cache_health.is_empty() {
+            value["cache_health"] = serde_json::json!(entry.cache_health);
         }
         values.insert(key, value);
     }
@@ -438,6 +503,105 @@ impl Store {
             .get(&key(session, model))
             .map(|entry| entry.deployment_id.clone())
             .filter(|id| !id.is_empty())
+    }
+
+    pub(crate) fn prefer_cache_healthy<'a>(
+        &self,
+        settings: &Runtime,
+        routes: Vec<&'a crate::config::Route>,
+        session: Option<&str>,
+        model: &str,
+    ) -> Vec<&'a crate::config::Route> {
+        if settings
+            .get(CACHE_GUARD_ENABLED)
+            .is_some_and(|value| value != "1")
+        {
+            return routes;
+        }
+        let Some(session) = session else {
+            return routes;
+        };
+        let Some(min_order) = routes
+            .iter()
+            .map(|route| route.order)
+            .min_by(f64::total_cmp)
+        else {
+            return routes;
+        };
+        let _guard = self.lock.lock().unwrap();
+        let entries = prune(self.read(), now());
+        let Some(entry) = entries.get(&key(session, model)) else {
+            return routes;
+        };
+        let at = now();
+        let has_warm_healthy = routes.iter().any(|route| {
+            route.order == min_order
+                && entry
+                    .cache_health
+                    .get(&route.id)
+                    .is_some_and(|health| health.warm_streak >= 2 && health.suspect_until <= at)
+        });
+        if !has_warm_healthy {
+            return routes;
+        }
+        let mut warm = Vec::new();
+        let mut unknown = Vec::new();
+        let mut suspect = Vec::new();
+        let mut other_tiers = Vec::new();
+        for route in routes {
+            if route.order != min_order {
+                other_tiers.push(route);
+                continue;
+            }
+            match entry.cache_health.get(&route.id) {
+                Some(health) if health.warm_streak >= 2 && health.suspect_until > at => {
+                    suspect.push(route);
+                }
+                Some(health) if health.warm_streak >= 2 => warm.push(route),
+                _ => unknown.push(route),
+            }
+        }
+        warm.into_iter()
+            .chain(unknown)
+            .chain(suspect)
+            .chain(other_tiers)
+            .collect()
+    }
+
+    pub(crate) fn observe_cache_usage(
+        &self,
+        settings: &Runtime,
+        session: Option<&str>,
+        model: &str,
+        deployment_id: &str,
+        usage: &Value,
+    ) {
+        if settings
+            .get(CACHE_GUARD_ENABLED)
+            .is_some_and(|value| value != "1")
+        {
+            return;
+        }
+        let (Some(session), Some(input), Some(cached)) = (
+            session,
+            usage["input_tokens"].as_u64(),
+            usage["cache_read_tokens"].as_u64(),
+        ) else {
+            return;
+        };
+        let at = now();
+        let _guard = self.lock.lock().unwrap();
+        let _ = crate::runtime_store::update_document(&self.path, |payload| {
+            let mut entries = prune(decode_values(payload.clone()), at);
+            let entry = entries.entry(key(session, model)).or_default();
+            entry.updated_at = at;
+            entry
+                .cache_health
+                .entry(deployment_id.to_owned())
+                .or_default()
+                .observe(input, cached, at);
+            *payload = encode_values(prune(entries, at));
+        });
     }
 
     /// Signed reasoning ids removed by this deployment for the session/model.
@@ -626,6 +790,7 @@ impl Store {
             if entry.rejected_by_deployment.is_empty()
                 && entry.tool_replay.is_empty()
                 && entry.upstream_cache_keys.is_empty()
+                && entry.cache_health.is_empty()
             {
                 entries.remove(&entry_key);
             } else {
@@ -811,6 +976,7 @@ mod tests {
                 rejected_by_deployment: HashMap::new(),
                 tool_replay: HashMap::new(),
                 upstream_cache_keys: HashMap::new(),
+                cache_health: HashMap::new(),
             },
         );
         entries.insert(
@@ -822,9 +988,113 @@ mod tests {
                 rejected_by_deployment: HashMap::new(),
                 tool_replay: HashMap::new(),
                 upstream_cache_keys: HashMap::new(),
+                cache_health: HashMap::new(),
             },
         );
         assert_eq!(prune(entries, at).keys().collect::<Vec<_>>(), ["fresh"]);
+    }
+
+    #[test]
+    fn cache_health_requires_warm_baseline_detects_drop_and_recovers() {
+        let mut health = CacheHealth::default();
+        health.observe(100_000, 80_000, 10.0);
+        assert_eq!(health.warm_streak, 1);
+        assert_eq!(health.suspect_until, 0.0);
+        health.observe(102_000, 81_600, 20.0);
+        assert_eq!(health.warm_streak, 2);
+        health.observe(101_000, 0, 30.0);
+        assert_eq!(health.suspect_until, 30.0 + CACHE_SUSPECT_SECONDS);
+        health.observe(100_000, 80_000, 40.0);
+        assert!(health.suspect_until > 40.0);
+        health.observe(100_000, 80_000, 50.0);
+        assert_eq!(health.suspect_until, 0.0);
+        assert_eq!(health.warm_streak, 2);
+    }
+
+    #[test]
+    fn cache_health_ignores_small_or_non_anomalous_requests() {
+        let mut health = CacheHealth::default();
+        health.observe(19_999, 0, 10.0);
+        assert_eq!(health.warm_streak, 0);
+        health.observe(100_000, 80_000, 20.0);
+        health.observe(100_000, 80_000, 30.0);
+        health.observe(100_000, 30_000, 40.0);
+        assert_eq!(health.suspect_until, 0.0);
+    }
+
+    #[test]
+    fn cache_health_does_not_flag_a_cold_request_after_idle_expiry() {
+        let mut health = CacheHealth::default();
+        health.observe(100_000, 80_000, 10.0);
+        health.observe(100_000, 80_000, 20.0);
+        health.observe(100_000, 0, 20.0 + CACHE_BASELINE_SECONDS + 1.0);
+        assert_eq!(health.suspect_until, 0.0);
+    }
+
+    #[test]
+    fn suspected_cache_route_moves_behind_a_known_warm_peer() {
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Runtime::open(dir.path()).unwrap();
+        let store = Store::open(dir.path());
+        for deployment in ["bad", "warm"] {
+            store.observe_cache_usage(
+                &settings,
+                Some("session"),
+                "model",
+                deployment,
+                &serde_json::json!({"input_tokens":100_000,"cache_read_tokens":80_000}),
+            );
+            store.observe_cache_usage(
+                &settings,
+                Some("session"),
+                "model",
+                deployment,
+                &serde_json::json!({"input_tokens":100_000,"cache_read_tokens":80_000}),
+            );
+        }
+        store.observe_cache_usage(
+            &settings,
+            Some("session"),
+            "model",
+            "bad",
+            &serde_json::json!({"input_tokens":100_000,"cache_read_tokens":0}),
+        );
+        let mut bad = test_route("bad", crate::wire::Wire::Responses);
+        let mut warm = test_route("warm", crate::wire::Wire::Responses);
+        let mut cold = test_route("cold", crate::wire::Wire::Responses);
+        bad.order = 0.0;
+        warm.order = 0.0;
+        cold.order = 0.0;
+        let preferred = store.prefer_cache_healthy(
+            &settings,
+            vec![&bad, &warm, &cold],
+            Some("session"),
+            "model",
+        );
+        assert_eq!(
+            preferred
+                .iter()
+                .map(|route| route.id.as_str())
+                .collect::<Vec<_>>(),
+            ["warm", "cold", "bad"]
+        );
+    }
+
+    #[test]
+    fn cache_anomaly_guard_is_default_on_and_can_be_disabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let default_settings = Runtime::open(dir.path()).unwrap();
+        assert_eq!(
+            default_settings.get(CACHE_GUARD_ENABLED).as_deref(),
+            Some("1")
+        );
+        let path = dir.path().join("runtime-settings.env");
+        std::fs::write(&path, format!("{CACHE_GUARD_ENABLED}=0\n")).unwrap();
+        let disabled_settings = Runtime::open(dir.path()).unwrap();
+        assert_eq!(
+            disabled_settings.get(CACHE_GUARD_ENABLED).as_deref(),
+            Some("0")
+        );
     }
 
     #[test]

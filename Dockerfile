@@ -18,7 +18,7 @@ ADD https://github.com/Ebony-Vinyl/dsh-our-free-model.git/info/refs?service=git-
 ADD https://github.com/chipfighter/context-attachment-manager.git/info/refs?service=git-upload-pack /tmp/releases/context-attachment-manager
 ADD https://github.com/unclecode/modelprint.git/info/refs?service=git-upload-pack /tmp/releases/modelprint
 ADD https://raw.githubusercontent.com/ToseaAI/llm-fingerprint-detector/HEAD/package.json /tmp/releases/llm-fingerprint-detector
-RUN YR_BUILD_METADATA=/tmp/releases yr-upstream-check
+RUN --network=none YR_BUILD_METADATA=/tmp/releases yr-upstream-check
 
 FROM base AS web-build
 RUN rustup target add wasm32-unknown-unknown
@@ -28,6 +28,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,targe
 COPY build.rs ./
 COPY ui ./ui
 COPY src/chat_attachment.rs ./src/chat_attachment.rs
+COPY src/upstream/generated ./src/upstream/generated
 COPY scripts/build-web.sh ./scripts/
 COPY --from=upstream-build /src/src/upstream/versions.json ./src/upstream/versions.json
 ENV YOUNG_ROUTER_UPSTREAMS_CHECKED=1
@@ -44,8 +45,7 @@ COPY ui/assets/index.html ui/assets/authenticated.html ui/assets/
 COPY resources ./resources
 COPY src ./src
 COPY --from=upstream-build /src/src/upstream ./src/upstream
-ENV YOUNG_ROUTER_UPSTREAMS_CHECKED=1
-RUN --mount=type=cache,target=/src/target --mount=type=cache,target=/usr/local/cargo/registry cargo build --locked --release && cp target/release/young-router /young-router
+RUN --mount=type=cache,target=/src/target --mount=type=cache,target=/usr/local/cargo/registry YR_BUILD_METADATA=/tmp/releases cargo build --locked --release && cp target/release/young-router /young-router
 
 FROM debian:bookworm-slim AS gateway
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl libssl3 chromium chromium-sandbox fonts-liberation fonts-noto-cjk procps python3 \

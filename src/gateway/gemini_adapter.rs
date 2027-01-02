@@ -11,7 +11,7 @@
 //! * Chat SSE to Gemini SSE, including usage/finish deferral and streaming tool
 //!   argument accumulation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 
 use axum::body::{Body, Bytes};
 use futures_util::StreamExt;
@@ -574,7 +574,67 @@ fn content_parts(value: Option<&Value>) -> Vec<&Value> {
     }
 }
 
-fn function_response(part: &Value) -> Option<Value> {
+#[derive(Default)]
+struct ToolCallIds {
+    used: BTreeSet<String>,
+    pending: HashMap<String, VecDeque<String>>,
+}
+
+impl ToolCallIds {
+    fn fresh(&mut self, name: &str) -> String {
+        let base = format!("call_{name}");
+        if self.used.insert(base.clone()) {
+            return base;
+        }
+        let mut suffix = 2;
+        loop {
+            let candidate = format!("{base}_{suffix}");
+            if self.used.insert(candidate.clone()) {
+                return candidate;
+            }
+            suffix += 1;
+        }
+    }
+
+    fn call(&mut self, name: &str, explicit: Option<&str>) -> String {
+        let id = match explicit {
+            Some(id) => {
+                self.used.insert(id.to_owned());
+                id.to_owned()
+            }
+            None => self.fresh(name),
+        };
+        self.pending
+            .entry(name.to_owned())
+            .or_default()
+            .push_back(id.clone());
+        id
+    }
+
+    fn response(&mut self, name: &str, explicit: Option<&str>) -> String {
+        if let Some(id) = explicit {
+            if let Some(pending) = self.pending.get_mut(name)
+                && let Some(position) = pending.iter().position(|candidate| candidate == id)
+            {
+                pending.remove(position);
+            }
+            return id.to_owned();
+        }
+        self.pending
+            .get_mut(name)
+            .and_then(VecDeque::pop_front)
+            .unwrap_or_else(|| self.fresh(name))
+    }
+}
+
+fn function_id(value: &Map<String, Value>) -> Option<&str> {
+    value
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+}
+
+fn function_response(part: &Value, ids: &mut ToolCallIds) -> Option<Value> {
     let object = part.as_object()?;
     let response = ["functionResponse", "function_response"]
         .into_iter()
@@ -587,6 +647,7 @@ fn function_response(part: &Value) -> Option<Value> {
         .get("name")
         .and_then(Value::as_str)
         .unwrap_or("unknown");
+    let call_id = ids.response(name, function_id(response));
     let result = python_json_dumps(response.get("response").unwrap_or(&json!({})));
     let mut media = Vec::new();
     if let Some(Value::Array(parts)) = response.get("parts") {
@@ -605,12 +666,12 @@ fn function_response(part: &Value) -> Option<Value> {
     };
     Some(json!({
         "role": "tool",
-        "tool_call_id": format!("call_{name}"),
+        "tool_call_id": call_id,
         "content": content,
     }))
 }
 
-fn function_call(part: &Value) -> Option<Value> {
+fn function_call(part: &Value, ids: &mut ToolCallIds) -> Option<Value> {
     let object = part.as_object()?;
     let call = ["functionCall", "function_call"]
         .into_iter()
@@ -625,22 +686,19 @@ fn function_call(part: &Value) -> Option<Value> {
         .unwrap_or("unknown");
     let function_name = call.get("name").and_then(Value::as_str).unwrap_or("");
     let arguments = python_json_dumps(call.get("args").unwrap_or(&json!({})));
+    let call_id = ids.call(name, function_id(call));
     Some(json!({
-        "id": format!("call_{name}"),
+        "id": call_id,
         "type": "function",
         "function": {"name": function_name, "arguments": arguments},
     }))
 }
 
-fn content_messages(content: &Value) -> Vec<Value> {
+fn content_messages(content: &Value, ids: &mut ToolCallIds) -> Vec<Value> {
     let Some(object) = content.as_object() else {
         return Vec::new();
     };
     let parts = content_parts(object.get("parts"));
-    let converted = parts
-        .iter()
-        .filter_map(|part| message_part(part))
-        .collect::<Vec<_>>();
     let role = match object.get("role") {
         None => "user",
         Some(role) => match role.as_str() {
@@ -650,6 +708,10 @@ fn content_messages(content: &Value) -> Vec<Value> {
     };
     match role {
         "user" => {
+            let converted = parts
+                .iter()
+                .filter_map(|part| message_part(part))
+                .collect::<Vec<_>>();
             let mut messages = Vec::new();
             if !converted.is_empty() {
                 let content = if converted.len() == 1 && converted[0]["type"] == "text" {
@@ -660,13 +722,17 @@ fn content_messages(content: &Value) -> Vec<Value> {
                 messages.push(json!({"role":"user","content":content}));
             }
             for part in parts {
-                if let Some(response) = function_response(part) {
+                if let Some(response) = function_response(part, ids) {
                     messages.push(response);
                 }
             }
             messages
         }
         "model" => {
+            let converted = parts
+                .iter()
+                .filter_map(|part| message_part(part))
+                .collect::<Vec<_>>();
             let text = converted
                 .iter()
                 .filter(|part| part["type"] == "text")
@@ -674,8 +740,19 @@ fn content_messages(content: &Value) -> Vec<Value> {
                 .collect::<String>();
             let calls = parts
                 .iter()
-                .filter_map(|part| function_call(part))
+                .filter_map(|part| function_call(part, ids))
                 .collect::<Vec<_>>();
+            let responses = parts
+                .iter()
+                .filter_map(|part| function_response(part, ids))
+                .collect::<Vec<_>>();
+            // Antigravity labels function results as `model` instead of
+            // Gemini's usual `user`.  The parts determine what the content
+            // is; a response-only block must not become an empty assistant
+            // turn that hides every tool result from the upstream.
+            if converted.is_empty() && calls.is_empty() {
+                return responses;
+            }
             let assistant_content = if converted.iter().any(|part| part["type"] != "text") {
                 Value::Array(converted)
             } else if text.is_empty() {
@@ -689,7 +766,9 @@ fn content_messages(content: &Value) -> Vec<Value> {
             if !calls.is_empty() {
                 message.insert("tool_calls".into(), Value::Array(calls));
             }
-            vec![Value::Object(message)]
+            let mut messages = vec![Value::Object(message)];
+            messages.extend(responses);
+            messages
         }
         _ => Vec::new(),
     }
@@ -803,8 +882,9 @@ fn translate_to_chat(
         Value::Array(items) => items.as_slice(),
         value => std::slice::from_ref(value),
     };
+    let mut tool_call_ids = ToolCallIds::default();
     for content in contents {
-        messages.extend(content_messages(content));
+        messages.extend(content_messages(content, &mut tool_call_ids));
     }
 
     let mut request = Map::new();
@@ -1390,7 +1470,7 @@ mod tests {
         let response =
             json!({"functionResponse":{"name":"fetch","response":{},"parts":[{"text":"VID-001"}]}});
         assert_eq!(
-            function_response(&response).unwrap()["content"][1]["text"],
+            function_response(&response, &mut ToolCallIds::default()).unwrap()["content"][1]["text"],
             "VID-001"
         );
     }
@@ -1418,6 +1498,36 @@ mod tests {
             "tool_choice": "required"
         });
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn antigravity_model_role_tool_results_keep_their_call_ids_and_order() {
+        let body = json!({
+            "contents": [
+                {"role":"user","parts":[{"text":"inspect the workspace"}]},
+                {"role":"model","parts":[
+                    {"functionCall":{"id":"c4ca20a0-4f68-4a0a-8541-d6a2e633e63a","name":"run_command","args":{"CommandLine":"ls -la"}},"thoughtSignature":"opaque"},
+                    {"functionCall":{"id":"0e5b04e1-0ba9-4db5-96c3-b2bbfe25c372","name":"run_command","args":{"CommandLine":"date"}}}
+                ]},
+                {"role":"model","parts":[
+                    {"functionResponse":{"id":"c4ca20a0-4f68-4a0a-8541-d6a2e633e63a","name":"run_command","response":{"output":"Cargo.toml\nREADME.md"}}},
+                    {"functionResponse":{"id":"0e5b04e1-0ba9-4db5-96c3-b2bbfe25c372","name":"run_command","response":{"output":"Sat Jan  2 19:48:37 CST 2027"}}}
+                ]}
+            ]
+        });
+        let actual = to_chat_request(&body, "M", ToChatOptions::default()).unwrap();
+        assert_eq!(
+            actual["messages"],
+            json!([
+                {"role":"user","content":"inspect the workspace"},
+                {"role":"assistant","content":null,"tool_calls":[
+                    {"id":"c4ca20a0-4f68-4a0a-8541-d6a2e633e63a","type":"function","function":{"name":"run_command","arguments":"{\"CommandLine\": \"ls -la\"}"}},
+                    {"id":"0e5b04e1-0ba9-4db5-96c3-b2bbfe25c372","type":"function","function":{"name":"run_command","arguments":"{\"CommandLine\": \"date\"}"}}
+                ]},
+                {"role":"tool","tool_call_id":"c4ca20a0-4f68-4a0a-8541-d6a2e633e63a","content":"{\"output\": \"Cargo.toml\\nREADME.md\"}"},
+                {"role":"tool","tool_call_id":"0e5b04e1-0ba9-4db5-96c3-b2bbfe25c372","content":"{\"output\": \"Sat Jan  2 19:48:37 CST 2027\"}"}
+            ])
+        );
     }
 
     #[test]

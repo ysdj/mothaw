@@ -583,6 +583,13 @@ pub(crate) fn immediate_provider_dispatch(params: &Value) -> Result<bool, Failur
     Ok(true)
 }
 
+pub(crate) fn immediate_runtime_dispatch(params: &Value) -> bool {
+    params["apply"] == true
+        && params["revision"].is_u64()
+        && params["action"]["domain"] == "runtime"
+        && params["action"]["type"] == "set_setting"
+}
+
 fn canonical_domain_name(raw: &str) -> Option<&'static str> {
     Some(match raw {
         "providers-models" | "providers_models" => "providers_models",
@@ -1957,7 +1964,8 @@ impl Core {
             if let Some(value) = self.staged_disabled.take() {
                 self.disabled = value;
             }
-            self.publish(app, cfg);
+            self.invalidate_probes(&cfg);
+            self.publish_keep_probes(app, cfg);
         } else if provider_metadata_normalized {
             let raw = serde_yaml::to_string(&cfg.doc).map_err(|_| INVALID)?;
             if save(&app.file, &raw).is_err() {
@@ -1965,7 +1973,8 @@ impl Core {
                 return Err(IO);
             }
             self.original = raw;
-            self.publish(app, cfg);
+            self.invalidate_probes(&cfg);
+            self.publish_keep_probes(app, cfg);
         }
         Ok(())
     }
@@ -2277,7 +2286,8 @@ impl Core {
         if self.original != source || self.disabled != disabled {
             self.disabled = disabled;
             self.original = source;
-            self.publish(app, cfg);
+            self.invalidate_probes(&cfg);
+            self.publish_keep_probes(app, cfg);
             app.activity.publish(self.rev, "webdav.sync");
         }
         self.reset_disk_baseline(app, "relay_accounts");
@@ -2743,56 +2753,65 @@ impl Core {
             return;
         }
         let old = self.probe_config().ok();
-        let unchanged = |id: &str| {
+        self.pending_probes
+            .retain(|id, _| Self::probe_ids_unchanged(old.as_ref(), next, id));
+        self.probe_overlay
+            .retain(|id, _| Self::probe_ids_unchanged(old.as_ref(), next, id));
+    }
+    fn probe_ids_unchanged(old: Option<&Config>, next: &Config, id: &str) -> bool {
             let Some(before) = old
-                .as_ref()
                 .and_then(|c| c.routes.iter().find(|r| r.id == id))
             else {
                 return false;
             };
             next.routes.iter().find(|r| r.id == id).is_some_and(|r| {
-                // Dispatch rebuilds this display label for every row, including
-                // untouched routes on the first edit. Its parsed endpoint/key
-                // effects still participate below (including legacy host hints).
-                let same_info = match (r.info.as_object(), before.info.as_object()) {
-                    (Some(after), Some(before)) => {
-                        after
-                            .iter()
-                            .filter(|(key, _)| key.as_str() != "route_key")
-                            .count()
-                            == before
+                // A probe describes the endpoint and model it measured. Order,
+                // multiplier mode and presentation metadata are routing choices
+                // and do not change any request or reading produced by a probe.
+                // Compare the inputs explicitly so an unrelated edit cannot
+                // cancel a running check or discard its result. `route_key` is
+                // a derived display label rebuilt for untouched routes too.
+                let same_probe_inputs = ["provider", "extra_headers", "headers"]
+                    .into_iter()
+                    .all(|key| r.info.get(key) == before.info.get(key));
+                let same_references = ["reference_fingerprint", "precision_reference"]
+                    .into_iter()
+                    .all(|key| r.info.get(key) == before.info.get(key));
+                let same_declared_window = r.context == before.context
+                    && (!next
+                        .routes
+                        .iter()
+                        .any(|candidate| candidate.name == r.name && candidate.id != id)
+                        || old.and_then(|config| {
+                            config
+                                .routes
                                 .iter()
-                                .filter(|(key, _)| key.as_str() != "route_key")
-                                .count()
-                            && after.iter().all(|(key, value)| {
-                                key == "route_key" || before.get(key) == Some(value)
-                            })
-                    }
-                    _ => r.info == before.info,
-                };
+                                .filter(|route| route.name == before.name)
+                                .filter_map(|route| route.context)
+                                .min()
+                        }) == next
+                            .routes
+                            .iter()
+                            .filter(|route| route.name == r.name)
+                            .filter_map(|route| route.context)
+                            .min());
                 r.key == before.key
                     && r.base == before.base
                     && r.stored_model == before.stored_model
                     && r.upstream == before.upstream
+                    && r.managed_provider == before.managed_provider
+                    && r.native_gemini == before.native_gemini
                     && r.wire == before.wire
                     && r.fixed == before.fixed
                     && r.model_mode == before.model_mode
                     && r.image() == before.image()
                     && r.video() == before.video()
                     && r.audio == before.audio
-                    && same_info
+                    && same_probe_inputs
+                    && same_references
                     && r.name == before.name
-                    // Context probes start at the smallest declared window in
-                    // the public group, not just this deployment's own limit.
-                    && old.as_ref().and_then(|config| {
-                        config.routes.iter().filter(|route| route.name == before.name)
-                            .filter_map(|route| route.context).min()
-                    }) == next.routes.iter().filter(|route| route.name == r.name)
-                        .filter_map(|route| route.context).min()
+                    && same_declared_window
             })
-        };
-        self.pending_probes.retain(|id, _| unchanged(id));
-        self.probe_overlay.retain(|id, _| unchanged(id));
     }
     fn provider_validation(source: &str) -> Value {
         if Config::parse(source).is_ok() {
@@ -2903,7 +2922,8 @@ impl Core {
         p: &Value,
     ) -> Result<Value, Failure> {
         self.expire_pending_provider_keys();
-        if method == "dispatch" && immediate_provider_dispatch(p)? {
+        if method == "dispatch" && !immediate_runtime_dispatch(p) && immediate_provider_dispatch(p)?
+        {
             reject_plaintext_secret_dispatch(&p["action"])?;
             if !self.revision_is_current(&p["revision"]) {
                 return Err(CONFLICT);
@@ -3385,11 +3405,24 @@ impl Core {
             || (matches!(method, "apply" | "reload" | "validate")
                 && (p["domain"] == "runtime" || p["domains"] == json!(["runtime"])))
         {
-            let mut draft = self.runtime_draft(app)?;
+            let immediate = method == "dispatch" && immediate_runtime_dispatch(p);
+            let mut draft = if immediate {
+                if self.domain_dirty("runtime") {
+                    return Err((
+                        "unapplied_changes",
+                        "Apply or discard the runtime draft before editing this setting",
+                    ));
+                }
+                let mut draft = app.settings.draft()?;
+                draft.patch(&p["action"])?;
+                draft
+            } else {
+                self.runtime_draft(app)?
+            };
             let mut master_key_changed = false;
             let mut committed = false;
             let mut codex_synced = false;
-            match method {
+            match if immediate { "apply" } else { method } {
                 "dispatch" => {
                     draft.patch(&p["action"])?;
                     self.runtime_draft = Some(draft.clone());
@@ -3511,6 +3544,9 @@ impl Core {
                 self.reset_disk_baseline(app, "codex");
             }
             app.activity.publish(self.rev, "runtime.settings");
+            if immediate {
+                return Ok(json!({"revision":self.rev,"action_summary":{"applied":true}}));
+            }
             return Ok(
                 json!({"revision":self.rev,"domain":"runtime","runtime":draft.snapshot(self.rev),"dirty":draft.dirty() || self.master_key_dirty(),"master_key_changed":master_key_changed}),
             );
@@ -4300,6 +4336,7 @@ impl Core {
                     self.staged_disabled = None;
                     self.draft = None;
                     self.relay = relay;
+                    self.invalidate_probes(&cfg);
                     self.publish(app, cfg);
                     let summary = json!({
                         "operation": "provider_relay_key_delete",
@@ -4486,6 +4523,7 @@ impl Core {
                             })
                             .unwrap_or_default(),
                     );
+                    self.invalidate_probes(&cfg);
                     self.publish(app, cfg);
                     app.provider_auth
                         .cleanup_deleted_provider(&deleted_auth.0, &deleted_auth.1);
@@ -4626,6 +4664,7 @@ impl Core {
         }
         self.disabled = disabled;
         self.original = raw;
+        self.invalidate_probes(&cfg);
         self.publish(app, cfg);
         Ok(())
     }
@@ -4648,6 +4687,9 @@ impl Core {
     fn publish(&mut self, app: &App, cfg: Config) {
         self.pending_probes.clear();
         self.probe_overlay.clear();
+        self.publish_config(app, cfg);
+    }
+    fn publish_keep_probes(&mut self, app: &App, cfg: Config) {
         self.publish_config(app, cfg);
     }
     fn publish_config(&mut self, app: &App, mut cfg: Config) {
@@ -5367,6 +5409,10 @@ mod tests {
                 "/model_list/0/model_info/precision_reference",
                 json!({"fingerprint":{"cells":{"fixture":1}}}),
             ),
+            (
+                "/model_list/0/model_info/extra_headers",
+                json!({"x-upstream-header":"changed"}),
+            ),
             ("/model_list/0/model_info/max_input_tokens", json!(65536)),
             ("/model_list/1/model_info/max_input_tokens", json!(8192)),
         ] {
@@ -5409,6 +5455,51 @@ mod tests {
         assert!(!config.routes[0].base.is_empty());
         core.invalidate_probes(&config);
         assert!(!core.probe_current("abcdef01", pending));
+    }
+
+    #[test]
+    fn scheduling_and_presentation_edits_keep_the_probe_and_its_result() {
+        let mut doc = json!({
+            "general_settings":{"master_key":"fixture"},
+            "providers":{"fixture":{"api_base":"http://127.0.0.1:9/v1",
+                "api_keys":[{"name":"Main","value":"fixture-key"}]}},
+            "model_list":[{"model_name":"Public",
+                "litellm_params":{"model":"openai/actual"},
+                "model_info":{"id":"abcdef01","provider":"fixture",
+                    "api_key_name":"Main","max_input_tokens":32768}}]
+        });
+        let mut core = Core::new(serde_yaml::to_string(&doc).unwrap(), None);
+        let result = json!({"available":true,"detail":"fixture-completed"});
+        core.probe_overlay.insert("abcdef01".into(), result.clone());
+        let pending = core.begin_probe("abcdef01");
+        for (pointer, value) in [
+            ("/model_list/0/model_info/order", json!(0.07)),
+            ("/model_list/0/litellm_params/order", json!(0.07)),
+            ("/model_list/0/model_info/effective_order", json!(0.07)),
+            (
+                "/model_list/0/model_info/x-young-router-manual-order",
+                json!(0.2),
+            ),
+            (
+                "/model_list/0/model_info/x-young-router-order-mode",
+                json!("relay_multiplier"),
+            ),
+            ("/model_list/0/model_info/max_concurrency", json!(32)),
+            ("/model_list/0/model_info/remark", json!("note")),
+            ("/model_list/0/model_info/credit_multiplier", json!(0.07)),
+            ("/model_list/0/model_info/enabled", json!(true)),
+        ] {
+            let (parent, field) = pointer.rsplit_once('/').unwrap();
+            doc.pointer_mut(parent).unwrap()[field] = value;
+            let config = Config::parse(&serde_yaml::to_string(&doc).unwrap()).unwrap();
+            core.invalidate_probes(&config);
+            assert!(core.probe_current("abcdef01", pending), "{pointer}");
+            assert_eq!(
+                core.probe_overlay.get("abcdef01"),
+                Some(&result),
+                "{pointer}"
+            );
+        }
     }
 
     #[test]

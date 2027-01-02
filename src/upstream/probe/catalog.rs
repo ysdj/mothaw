@@ -30,9 +30,40 @@ fn resolve(value: &str) -> Result<String, Failure> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MatchMode {
+    All,
+    Exact,
+    Substring,
+    Family,
+}
+
+fn family_key(value: &str) -> String {
+    value
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn model_matches(candidate: &str, query: &str, mode: MatchMode) -> bool {
+    match mode {
+        MatchMode::All => true,
+        MatchMode::Exact => candidate == query,
+        MatchMode::Substring => candidate
+            .to_ascii_lowercase()
+            .contains(&query.to_ascii_lowercase()),
+        MatchMode::Family => {
+            let query = family_key(query);
+            !query.is_empty() && family_key(candidate).contains(&query)
+        }
+    }
+}
+
 #[derive(Clone, Default)]
 struct Listing {
     models: Vec<String>,
+    truncated: bool,
     windows: BTreeMap<String, u64>,
     capabilities: BTreeMap<String, serde_json::Map<String, Value>>,
     video_models: Vec<String>,
@@ -83,7 +114,7 @@ fn listing_window(item: &Value) -> Option<u64> {
     .find_map(crate::providers::positive_int)
 }
 
-fn model_catalog(body: &[u8]) -> Option<Listing> {
+fn model_catalog(body: &[u8], query: Option<(&str, MatchMode)>) -> Option<Listing> {
     let payload: Value = serde_json::from_slice(body).ok()?;
     payload.as_object()?;
     if payload.get("error").is_some_and(json_truthy) || payload["success"] == false {
@@ -91,7 +122,12 @@ fn model_catalog(body: &[u8]) -> Option<Listing> {
     }
     let data = payload["data"].as_array()?;
     let mut listing = Listing::default();
+    listing.truncated = payload["has_more"] == true
+        || ["next", "next_page", "next_page_token", "next_cursor"]
+            .iter()
+            .any(|key| payload.get(key).is_some_and(json_truthy));
     let mut seen = HashSet::new();
+    let mut valid = false;
     for item in data {
         let value = match item {
             Value::Object(object) => object.get("id").and_then(Value::as_str),
@@ -105,6 +141,21 @@ fn model_catalog(body: &[u8]) -> Option<Listing> {
         }) else {
             continue;
         };
+        valid = true;
+        if query.is_some_and(|(query, mode)| !model_matches(candidate, query, mode)) {
+            continue;
+        }
+        if !seen.insert(candidate.to_owned()) {
+            continue;
+        }
+        if listing.models.len() == MAX_MODEL_CANDIDATES {
+            listing.truncated = true;
+            break;
+        }
+        listing.models.push(candidate.to_owned());
+        if query.is_some() {
+            continue;
+        }
         if let Some(window) = listing_window(item) {
             listing
                 .windows
@@ -129,15 +180,8 @@ fn model_catalog(body: &[u8]) -> Option<Listing> {
                 }
             }
         }
-        if !seen.insert(candidate.to_owned()) {
-            continue;
-        }
-        listing.models.push(candidate.to_owned());
-        if listing.models.len() >= MAX_MODEL_CANDIDATES {
-            break;
-        }
     }
-    if !data.is_empty() && listing.models.is_empty() {
+    if !data.is_empty() && !valid {
         return None;
     }
     Some(listing)
@@ -243,8 +287,15 @@ fn task_service_root(value: &str) -> String {
         .to_owned()
 }
 
-fn select_target(base: &str, parsed: &reqwest::Url, credential: &str) -> TargetSelection {
-    if let Some(tasks) = crate::gateway::tasks::tasks_url(&task_service_root(base)) {
+fn select_target(
+    base: &str,
+    parsed: &reqwest::Url,
+    credential: &str,
+    query: Option<(&str, MatchMode)>,
+) -> TargetSelection {
+    if query.is_none()
+        && let Some(tasks) = crate::gateway::tasks::tasks_url(&task_service_root(base))
+    {
         if credential.is_empty() {
             return TargetSelection::TaskCredentialRequired;
         }
@@ -456,6 +507,7 @@ async fn read_once(
     endpoint: &str,
     auth: &CatalogAuth,
     headers: &[(&str, &str)],
+    query: Option<(&str, MatchMode)>,
 ) -> Outcome {
     let mut request = client
         .get(endpoint)
@@ -487,7 +539,16 @@ async fn read_once(
                 listing: Listing::default(),
             };
         }
-        return failure("The provider model endpoint rejected the request", false);
+        return failure(
+            match response.status().as_u16() {
+                401 => "The provider rejected the configured credential (HTTP 401)",
+                403 => "The provider denied catalog access (HTTP 403)",
+                404 => "The provider does not serve a model catalog at this endpoint (HTTP 404)",
+                429 => "The provider rate-limited the model catalog (HTTP 429)",
+                _ => "The provider model endpoint rejected the request",
+            },
+            false,
+        );
     }
     if response
         .content_length()
@@ -520,7 +581,7 @@ async fn read_once(
             Err(_) => return failure("The provider model endpoint is unavailable", false),
         }
     }
-    if let Some(tasks) = crate::gateway::tasks::tasks_url(endpoint)
+    if let Some(tasks) = crate::gateway::tasks::tasks_url(&task_service_root(endpoint))
         && documentation_url(&tasks).is_some()
     {
         let modes = documented_task_models(&body, &tasks);
@@ -531,7 +592,11 @@ async fn read_once(
             );
         }
         let mut listing = Listing::default();
+        listing.truncated = true;
         for (model, mode) in modes {
+            if query.is_some_and(|(query, mode)| !model_matches(&model, query, mode)) {
+                continue;
+            }
             listing.models.push(model.clone());
             if mode == "video_generation" {
                 listing.video_models.push(model);
@@ -542,18 +607,20 @@ async fn read_once(
         return Outcome {
             available: true,
             attempts: Some(1),
-            detail: "Public asynchronous task models discovered",
+            detail: "Task API reference models are not a complete active account catalog",
             timed_out: false,
             listing,
         };
     }
-    let Some(mut listing) = model_catalog(&body) else {
+    let Some(mut listing) = model_catalog(&body, query) else {
         return failure(
             "The provider model endpoint returned an invalid model list",
             false,
         );
     };
-    merge_listing_image_metadata(config, &mut listing);
+    if query.is_none() {
+        merge_listing_image_metadata(config, &mut listing);
+    }
     Outcome {
         available: true,
         attempts: Some(1),
@@ -653,11 +720,90 @@ pub(super) async fn fetch_with_headers(
     headers: &[(&str, &str)],
 ) -> Result<Value, Failure> {
     let provider = &doc["providers"][id];
+    let (selected_name, credential) = provider_credential(provider, key_name)?;
+    let base = resolve(provider["api_base"].as_str().unwrap_or_default())?;
+    let Some(parsed) = endpoint(&base)? else {
+        return Ok(summary(
+            Outcome {
+                available: false,
+                attempts: None,
+                detail: "The provider model endpoint is not configured",
+                timed_out: false,
+                listing: Listing::default(),
+            },
+            id,
+            selected_name.as_deref(),
+            MODEL_PROTOCOLS,
+        ));
+    };
+    let key = resolve(&credential)?;
+    let target = match select_target(&base, &parsed, &key, None) {
+        TargetSelection::Request(target) => target,
+        TargetSelection::TaskCredentialRequired => {
+            return Ok(summary(
+                Outcome {
+                    available: false,
+                    attempts: Some(0),
+                    detail: "The provider task endpoint requires an API key",
+                    timed_out: false,
+                    listing: Listing::default(),
+                },
+                id,
+                selected_name.as_deref(),
+                TASK_PROTOCOLS,
+            ));
+        }
+    };
+    let outcome = read_once(
+        &app.client,
+        &app.file,
+        &target.endpoint,
+        &target.auth,
+        headers,
+        None,
+    )
+    .await;
+    remember_listing_generators(
+        &app.file,
+        &outcome.listing.video_models,
+        &outcome.listing.image_models,
+    );
+    let windows = outcome.listing.windows.clone();
+    let mut core = app
+        .core
+        .lock()
+        .map_err(|_| ("core_error", "Core unavailable"))?;
+    let current = core.probe_config()?;
+    let current_provider = &current.doc["providers"][id];
+    if current_provider["api_base"] != provider["api_base"]
+        || current_provider["api_key"] != provider["api_key"]
+        || current_provider["api_keys"] != provider["api_keys"]
+    {
+        return Err((
+            "revision_conflict",
+            "Provider connection changed while loading models",
+        ));
+    }
+    if !windows.is_empty() {
+        core.remember_listing_windows(id, windows);
+    }
+    Ok(summary(
+        outcome,
+        id,
+        selected_name.as_deref(),
+        target.protocols,
+    ))
+}
+
+fn provider_credential(
+    provider: &Value,
+    key_name: Option<&str>,
+) -> Result<(Option<String>, String), Failure> {
     let keys = provider["api_keys"]
         .as_array()
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let (selected_name, credential) = match key_name {
+    Ok(match key_name {
         Some(name) => {
             let name = crate::core::Core::validate_api_key_name(name)
                 .map_err(|_| ("domain_error", "The selected API key is unavailable"))?;
@@ -702,78 +848,344 @@ pub(super) async fn fetch_with_headers(
                 (name, credential)
             }
         }
+    })
+}
+
+pub(crate) async fn assistant_models(
+    app: &App,
+    id: &str,
+    route_id: Option<&str>,
+    account_index: Option<usize>,
+    query: Option<&str>,
+    mode: &str,
+) -> Result<Value, Failure> {
+    let mode = match mode {
+        "all" => MatchMode::All,
+        "exact" => MatchMode::Exact,
+        "substring" => MatchMode::Substring,
+        "family" => MatchMode::Family,
+        _ => return Err(("invalid_query", "Use exact, substring, or family matching")),
     };
-    let base = resolve(provider["api_base"].as_str().unwrap_or_default())?;
-    let Some(parsed) = endpoint(&base)? else {
-        return Ok(summary(
-            Outcome {
-                available: false,
-                attempts: None,
-                detail: "The provider model endpoint is not configured",
-                timed_out: false,
-                listing: Listing::default(),
-            },
-            id,
-            selected_name.as_deref(),
-            MODEL_PROTOCOLS,
+    if mode == MatchMode::Family && query.is_none() {
+        return Err((
+            "invalid_query",
+            "Family matching requires a model family query",
         ));
+    }
+    if mode != MatchMode::All && query.is_none() {
+        return Err(("invalid_query", "This matching mode requires a model query"));
+    }
+    if mode == MatchMode::All && query.is_some() {
+        return Err(("invalid_query", "All-model listing does not take a query"));
+    }
+    let config = app.current();
+    let provider = config.doc["providers"]
+        .get(id)
+        .ok_or(("unknown_provider", "No configured provider has that ID"))?;
+    if provider["enabled"] == false {
+        return Err(("provider_disabled", "The provider is disabled"));
+    }
+
+    let configured_accounts = crate::providers::provider_account_refs(&config.doc, id);
+    let auth_kind = provider["x-young-router-provider-auth"]["kind"]
+        .as_str()
+        .unwrap_or_default();
+    let is_account_provider = !configured_accounts.is_empty();
+    if is_account_provider && auth_kind != "openai_login" {
+        return Err((
+            "managed_account_unsupported",
+            "This provider uses a managed sign-in catalog that is not supported by this query",
+        ));
+    }
+    let selected_account = if let Some(index) = account_index {
+        Some(
+            configured_accounts
+                .get(index)
+                .ok_or((
+                    "account_required",
+                    "That account selection is no longer available",
+                ))?
+                .clone(),
+        )
+    } else {
+        None
     };
-    let key = resolve(&credential)?;
-    let target = match select_target(&base, &parsed, &key) {
-        TargetSelection::Request(target) => target,
-        TargetSelection::TaskCredentialRequired => {
-            return Ok(summary(
-                Outcome {
-                    available: false,
-                    attempts: Some(0),
-                    detail: "The provider task endpoint requires an API key",
-                    timed_out: false,
-                    listing: Listing::default(),
-                },
-                id,
-                selected_name.as_deref(),
-                TASK_PROTOCOLS,
+    if route_id.is_some() && account_index.is_some() {
+        return Err((
+            "invalid_target",
+            "Choose either a route or an account target",
+        ));
+    }
+    if account_index.is_some() && !is_account_provider {
+        return Err((
+            "invalid_target",
+            "That provider does not have selectable sign-in accounts",
+        ));
+    }
+
+    let route = if let Some(route_id) = route_id {
+        let mut routes = config
+            .routes
+            .iter()
+            .filter(|route| route.id == route_id && route.info["provider"].as_str() == Some(id));
+        let route = routes.next().ok_or((
+            "unknown_route",
+            "No active route matches that provider and route ID",
+        ))?;
+        if routes.next().is_some() {
+            return Err((
+                "ambiguous_route",
+                "More than one active route matches that ID",
             ));
         }
+        Some((
+            route.base.clone(),
+            route.key.clone(),
+            route.info["x-young-router-account-ref"]
+                .as_str()
+                .or_else(|| route.info["account_ref"].as_str())
+                .map(str::to_owned),
+        ))
+    } else {
+        None
     };
-    let outcome = read_once(
-        &app.client,
-        &app.file,
-        &target.endpoint,
-        &target.auth,
-        headers,
-    )
-    .await;
-    remember_listing_generators(
-        &app.file,
-        &outcome.listing.video_models,
-        &outcome.listing.image_models,
-    );
-    let windows = outcome.listing.windows.clone();
-    let mut core = app
-        .core
-        .lock()
-        .map_err(|_| ("core_error", "Core unavailable"))?;
-    let current = core.probe_config()?;
-    let current_provider = &current.doc["providers"][id];
-    if current_provider["api_base"] != provider["api_base"]
-        || current_provider["api_key"] != provider["api_key"]
-        || current_provider["api_keys"] != provider["api_keys"]
-    {
+
+    let mut listing = Listing::default();
+    let mut available = false;
+    let mut partial = false;
+    let detail: String;
+
+    if let Some((_, _, route_account)) = &route {
+        if route_account.is_some()
+            && selected_account
+                .as_ref()
+                .is_some_and(|selected| Some(selected) != route_account.as_ref())
+        {
+            return Err((
+                "invalid_target",
+                "The requested account does not match the route binding",
+            ));
+        }
+        let account_ref = route_account.as_ref().or(selected_account.as_ref());
+        if let Some(account_ref) = account_ref {
+            if !configured_accounts
+                .iter()
+                .any(|reference| reference == account_ref)
+            {
+                return Err((
+                    "account_required",
+                    "This route's signed-in account is unavailable",
+                ));
+            }
+            let route_account = provider["auth_accounts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|account| account["ref"].as_str() == Some(account_ref.as_str()));
+            if route_account.is_some_and(|account| account["enabled"] == false) {
+                return Err(("account_disabled", "That provider account is disabled"));
+            }
+            let account = fetch_account(app, &config.doc, id, account_ref).await?;
+            available = account["available"] == true;
+            partial = account["truncated"] == true;
+            detail = account["detail"]
+                .as_str()
+                .unwrap_or("Account model catalog unavailable")
+                .to_owned();
+            listing.models = account["models"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|model| query.is_none_or(|query| model_matches(model, query, mode)))
+                .map(str::to_owned)
+                .collect();
+        } else {
+            let (base, credential, _) = route.clone().unwrap();
+            if credential.starts_with(crate::provider_auth::MARKER) {
+                return Err((
+                    "account_required",
+                    "This route uses a signed-in account; select its account target",
+                ));
+            }
+            let parsed = endpoint(&base)?.ok_or((
+                "invalid_config",
+                "The route's model endpoint is not configured",
+            ))?;
+            let TargetSelection::Request(target) = select_target(
+                &base,
+                &parsed,
+                &credential,
+                query.map(|query| (query, mode)),
+            ) else {
+                return Err((
+                    "credential_required",
+                    "This route requires a task API credential",
+                ));
+            };
+            let outcome = read_once(
+                &app.client,
+                &app.file,
+                &target.endpoint,
+                &target.auth,
+                &[],
+                query.map(|query| (query, mode)),
+            )
+            .await;
+            available = outcome.available;
+            partial = outcome.listing.truncated;
+            detail = outcome.detail.into();
+            listing = outcome.listing;
+            if !credential.is_empty() {
+                listing.models.retain(|model| !model.contains(&credential));
+            }
+        }
+    } else if is_account_provider {
+        let account_refs = selected_account.into_iter().collect::<Vec<_>>();
+        if account_refs.is_empty() {
+            return Err((
+                "account_selection_required",
+                "Choose an account target from list_upstream_providers",
+            ));
+        }
+        for account_ref in account_refs {
+            if provider["auth_accounts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|account| account["ref"].as_str() == Some(account_ref.as_str()))
+                .is_some_and(|account| account["enabled"] == false)
+            {
+                return Err(("account_disabled", "That provider account is disabled"));
+            }
+            let account = fetch_account(app, &config.doc, id, &account_ref).await?;
+            if account["available"] != true {
+                partial = true;
+                continue;
+            }
+            available = true;
+            partial |= account["truncated"] == true;
+            for value in account["models"].as_array().into_iter().flatten() {
+                let Some(model) = value.as_str() else {
+                    continue;
+                };
+                if query.is_none_or(|query| model_matches(model, query, mode))
+                    && !listing.models.iter().any(|existing| existing == model)
+                {
+                    listing.models.push(model.to_owned());
+                }
+            }
+        }
+        detail = "Selected signed-in provider account catalog checked".into();
+    } else {
+        let (base, credential) = if let Some((base, key, _)) = route.clone() {
+            (base, key)
+        } else {
+            let (_, credential) = provider_credential(provider, None)?;
+            let base =
+                crate::config::resolve(text(&provider["api_base"]).trim()).map_err(|_| {
+                    (
+                        "invalid_config",
+                        "The provider model endpoint is not configured",
+                    )
+                })?;
+            (
+                base,
+                crate::config::resolve(&credential).map_err(|_| {
+                    (
+                        "credential_unavailable",
+                        "The configured provider credential is unavailable",
+                    )
+                })?,
+            )
+        };
+        if let Some(account_index) = account_index {
+            let account = provider["auth_accounts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|account| account["ref"] == configured_accounts[account_index]);
+            if account.is_some_and(|account| account["enabled"] == false) {
+                return Err(("account_disabled", "That provider account is disabled"));
+            }
+        }
+        let parsed = endpoint(&base)?.ok_or((
+            "invalid_config",
+            "The provider model endpoint is not configured",
+        ))?;
+        let TargetSelection::Request(target) = select_target(
+            &base,
+            &parsed,
+            &credential,
+            query.map(|query| (query, mode)),
+        ) else {
+            return Err((
+                "credential_required",
+                "This provider requires a task API credential",
+            ));
+        };
+        let outcome = read_once(
+            &app.client,
+            &app.file,
+            &target.endpoint,
+            &target.auth,
+            &[],
+            query.map(|query| (query, mode)),
+        )
+        .await;
+        available = outcome.available;
+        partial = outcome.listing.truncated;
+        detail = outcome.detail.into();
+        listing = outcome.listing;
+        if !credential.is_empty() {
+            listing.models.retain(|model| !model.contains(&credential));
+        }
+    }
+
+    let current = app.current();
+    if current.doc["providers"].get(id) != Some(provider) {
         return Err((
             "revision_conflict",
             "Provider connection changed while loading models",
         ));
     }
-    if !windows.is_empty() {
-        core.remember_listing_windows(id, windows);
+    if let Some((expected_base, expected_key, expected_account)) = route.as_ref()
+        && !current.routes.iter().any(|route| {
+            route.id == route_id.unwrap_or_default()
+                && route.info["provider"].as_str() == Some(id)
+                && route.base == *expected_base
+                && route.key == *expected_key
+                && route.info["x-young-router-account-ref"]
+                    .as_str()
+                    .or_else(|| route.info["account_ref"].as_str())
+                    == expected_account.as_deref()
+        })
+    {
+        return Err((
+            "revision_conflict",
+            "Provider route changed while loading models",
+        ));
     }
-    Ok(summary(
-        outcome,
-        id,
-        selected_name.as_deref(),
-        target.protocols,
-    ))
+    let mut truncated = false;
+    if listing.models.len() > 32 {
+        listing.models.truncate(32);
+        truncated = true;
+    }
+    partial |= truncated;
+    Ok(json!({
+        "provider_id":id,
+        "route_id":route_id,
+        "account_index":account_index,
+        "account_bound":route.as_ref().is_some_and(|(_,_,account)| account.is_some()),
+        "query":query,
+        "match_mode":match mode { MatchMode::All => "all", MatchMode::Exact => "exact", MatchMode::Substring => "substring", MatchMode::Family => "family" },
+        "available":available,
+        "complete":available && !partial,
+        "status":if !available { "failed" } else if partial { "partial" } else { "complete" },
+        "detail":detail,
+        "truncated":partial,
+        "models":listing.models,
+    }))
 }
 
 pub(super) async fn fetch_pending(
@@ -814,7 +1226,7 @@ pub(super) async fn fetch_pending(
     let Some(parsed) = endpoint(api_base)? else {
         return Err(("domain_error", "The staged provider is unavailable"));
     };
-    let target = match select_target(api_base, &parsed, &credential) {
+    let target = match select_target(api_base, &parsed, &credential, None) {
         TargetSelection::Request(target) => target,
         TargetSelection::TaskCredentialRequired => {
             return Ok(summary(
@@ -831,7 +1243,15 @@ pub(super) async fn fetch_pending(
             ));
         }
     };
-    let outcome = read_once(&app.client, &app.file, &target.endpoint, &target.auth, &[]).await;
+    let outcome = read_once(
+        &app.client,
+        &app.file,
+        &target.endpoint,
+        &target.auth,
+        &[],
+        None,
+    )
+    .await;
     remember_listing_generators(
         &app.file,
         &outcome.listing.video_models,
@@ -1025,6 +1445,10 @@ fn account_roster(body: &[u8], mut summary: Value) -> Value {
     };
     let mut names: Vec<String> = Vec::new();
     let mut capabilities = serde_json::Map::new();
+    let mut truncated = payload["has_more"] == true
+        || ["next", "next_page", "next_page_token", "next_cursor"]
+            .iter()
+            .any(|key| payload.get(key).is_some_and(json_truthy));
     for entry in payload["models"].as_array().into_iter().flatten() {
         if !entry.is_object() {
             continue;
@@ -1040,8 +1464,16 @@ fn account_roster(body: &[u8], mut summary: Value) -> Value {
                 break;
             }
         }
-        let Some(name) = name else { continue };
+        let Some(name) =
+            name.filter(|name| name.len() <= 256 && !name.chars().any(char::is_control))
+        else {
+            continue;
+        };
         if !names.contains(&name) {
+            if names.len() == MAX_MODEL_CANDIDATES {
+                truncated = true;
+                break;
+            }
             names.push(name.clone());
         }
         if let Some(declared) = codex_persistent_declaration(entry, true) {
@@ -1055,6 +1487,7 @@ fn account_roster(body: &[u8], mut summary: Value) -> Value {
     } else {
         "This account lists no models".into()
     };
+    summary["truncated"] = truncated.into();
     summary["models"] = json!(names);
     summary["model_count"] = count.into();
     if !capabilities.is_empty() {
@@ -1208,6 +1641,35 @@ mod task_reference_tests {
     use super::*;
 
     #[test]
+    fn catalog_family_matching_preserves_exact_ids_and_detects_partial_pages() {
+        assert!(model_matches(
+            "Grok-4.7-preview",
+            "grok 4_7",
+            MatchMode::Family
+        ));
+        assert!(!model_matches("Grok-4.7", "grok-4.7", MatchMode::Exact));
+        assert!(model_matches("Grok-4.7", "Grok-4.7", MatchMode::Exact));
+        let page = model_catalog(
+            br#"{"object":"list","has_more":true,"data":[{"id":"Grok-4.7"},{"id":"unrelated"}]}"#,
+            Some(("grok 4_7", MatchMode::Family)),
+        )
+        .unwrap();
+        assert_eq!(page.models, ["Grok-4.7"]);
+        assert!(page.truncated);
+        let empty = model_catalog(br#"{"object":"list","data":[]}"#, None).unwrap();
+        assert!(empty.models.is_empty() && !empty.truncated);
+        let mut rows = Vec::new();
+        for index in 0..=MAX_MODEL_CANDIDATES {
+            rows.push(json!({"id":format!("model-{index}")}));
+        }
+        let payload = json!({"object":"list","data":rows});
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        let capped = model_catalog(&bytes, None).unwrap();
+        assert_eq!(capped.models.len(), MAX_MODEL_CANDIDATES);
+        assert!(capped.truncated);
+    }
+
+    #[test]
     fn documented_task_tables_keep_order_and_mode() {
         let document = br#"<!doctype html><html><body><p>X-Card-Key POST /api/v1/tasks GET /api/v1/tasks/{task_id} /file-url</p><h2>Video tasks</h2><p>| task_name | use |<br>| `task_video_b` | first |<br>| `task_video_a` | second |</p><h2>Image tasks</h2><p>| task_name | use |<br>| `task_image` | picture |</p></body></html>"#;
         assert_eq!(
@@ -1266,6 +1728,7 @@ mod task_reference_tests {
             "https://www.runlive.top/mnmx/v1/chat/completions",
             &parsed,
             "secret",
+            None,
         ) {
             TargetSelection::Request(target) => {
                 assert_eq!(target.endpoint, "https://www.runlive.top/susu/");
@@ -1296,6 +1759,7 @@ mod task_reference_tests {
             &format!("http://{address}/v1/models"),
             &CatalogAuth::None,
             &[],
+            None,
         )
         .await;
         assert!(!outcome.available);

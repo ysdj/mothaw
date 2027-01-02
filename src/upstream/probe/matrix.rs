@@ -231,7 +231,7 @@ fn surface(wire: Wire) -> &'static str {
 
 async fn ask(app: &App, route: &Route, wire: Wire) -> Value {
     let surface = surface(wire);
-    let body = match wire {
+    let mut body = match wire {
         Wire::Chat => {
             json!({"model":route.probe_model(),"messages":[{"role":"user","content":"Reply with OK."}],"max_tokens":8,"stream":false})
         }
@@ -243,16 +243,28 @@ async fn ask(app: &App, route: &Route, wire: Wire) -> Value {
         }
         Wire::Images => unreachable!(),
     };
+    let workbuddy = route
+        .managed_provider
+        .as_deref()
+        .filter(|provider| crate::workbuddy::PROVIDERS.contains(provider));
+    if workbuddy.is_some() && wire == Wire::Chat {
+        crate::gateway::workbuddy::prepare_chat_body(&mut body);
+    }
     let mut headers = json!({"Accept":"application/json","Content-Type":"application/json"});
     if wire == Wire::Messages {
         headers["anthropic-version"] = "2023-06-01".into()
     }
-    let original =
-        json!({"method":"POST","url":wire.endpoint(&route.base),"headers":headers,"body":body});
+    let original = json!({
+        "method":"POST",
+        "url":super::endpoint_for_route(&route.base, route.managed_provider.as_deref(), wire),
+        "headers":headers,
+        "body":body.clone()
+    });
     let status = if route.key.is_empty() {
         "invalid_config"
     } else {
-        match request(app, route, wire, &body)
+        match super::request(app, route, wire, &body)
+            .await
             .timeout(Duration::from_secs_f64(
                 app.settings
                     .seconds("YOUNG_ROUTER_MODEL_PROBE_TIMEOUT_SECONDS"),
@@ -294,7 +306,15 @@ async fn ask(app: &App, route: &Route, wire: Wire) -> Value {
                                     Wire::Images => false,
                                 }
                         });
-                        if valid { "ok" } else { "invalid_response" }
+                        if valid
+                            || (workbuddy.is_some()
+                                && wire == Wire::Chat
+                                && valid_workbuddy_chat_stream(&bytes))
+                        {
+                            "ok"
+                        } else {
+                            "invalid_response"
+                        }
                     }
                     401 | 403
                         if body
@@ -312,6 +332,64 @@ async fn ask(app: &App, route: &Route, wire: Wire) -> Value {
         }
     };
     json!({"surface":surface,"available":status=="ok","status":status,"original_request":original})
+}
+
+fn valid_workbuddy_chat_stream(bytes: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return false;
+    };
+    let mut data_lines = Vec::new();
+    let mut saw_chat_chunk = false;
+    let mut saw_terminal_chunk = false;
+    let mut saw_done = false;
+
+    let mut finish_event = |data: &str| {
+        if data == "[DONE]" {
+            if !saw_chat_chunk || !saw_terminal_chunk {
+                return false;
+            }
+            saw_done = true;
+            return true;
+        }
+        if saw_done {
+            return false;
+        }
+        let Ok(event) = serde_json::from_str::<Value>(data) else {
+            return false;
+        };
+        if event.get("error").is_some_and(|error| !error.is_null()) {
+            return false;
+        }
+        let Some(choices) = event["choices"]
+            .as_array()
+            .filter(|choices| !choices.is_empty())
+        else {
+            return false;
+        };
+        saw_chat_chunk = true;
+        saw_terminal_chunk |= choices.iter().any(|choice| {
+            choice
+                .get("finish_reason")
+                .is_some_and(|reason| !reason.is_null() && reason != "")
+        });
+        true
+    };
+
+    for line in text.lines() {
+        if line.is_empty() {
+            if !data_lines.is_empty() {
+                let data = data_lines.join("\n");
+                if !finish_event(&data) {
+                    return false;
+                }
+                data_lines.clear();
+            }
+        } else if let Some(data) = line.strip_prefix("data:") {
+            data_lines.push(data.strip_prefix(' ').unwrap_or(data).to_owned());
+        }
+    }
+
+    saw_done && data_lines.is_empty()
 }
 
 pub(super) async fn run(app: &App, route: &Route, measured: Option<&Value>) -> Value {
@@ -413,4 +491,33 @@ fn summarize(route: &Route, surfaces: Vec<Value>) -> Value {
         "No usable model API surface was found".into()
     };
     json!({"ok":ok,"available":ok,"unreachable":unreachable_all,"provider_id":route.info["provider"],"model_id":route.id,"protocols":available,"recommended_surface":recommended,"summary":{"available_surfaces":available,"unavailable_surfaces":unavailable,"unreachable_surfaces":unreachable,"transport":status,"statuses":status_map},"detail":detail,"surfaces":surfaces})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::valid_workbuddy_chat_stream;
+
+    const VALID: &str = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+
+    #[test]
+    fn workbuddy_chat_stream_needs_a_valid_completed_chat_response() {
+        assert!(valid_workbuddy_chat_stream(VALID.as_bytes()));
+        assert!(!valid_workbuddy_chat_stream(b"data: [DONE]\n\n"));
+        assert!(!valid_workbuddy_chat_stream(
+            b"data: {\"choices\":[{\"delta\":{}}]}\n\n"
+        ));
+        assert!(!valid_workbuddy_chat_stream(
+            b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+        ));
+        assert!(!valid_workbuddy_chat_stream(
+            b"data: not-json\n\ndata: [DONE]\n\n"
+        ));
+        assert!(!valid_workbuddy_chat_stream(
+            b"data: [DONE]\n\ndata: {}\n\n"
+        ));
+    }
 }

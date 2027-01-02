@@ -496,6 +496,121 @@ async fn successful_probe_is_projected_into_snapshot_until_route_edit() {
 }
 
 #[tokio::test]
+async fn changing_route_order_keeps_running_and_completed_probes() {
+    use axum::{Json, Router, routing::post};
+    use std::sync::Arc;
+    use tokio::sync::{Notify, Semaphore};
+
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Semaphore::new(0));
+    let observed_start = started.clone();
+    let observed_release = release.clone();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let upstream = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let started = observed_start.clone();
+            let release = observed_release.clone();
+            async move {
+                started.notify_one();
+                release.acquire().await.unwrap().forget();
+                Json(json!({"choices":[{"message":{"content":"OK"},"finish_reason":"stop"}]}))
+            }
+        }),
+    );
+    let mock = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+    let config = format!(
+        "general_settings: {{master_key: client}}\nmodel_list:\n - model_name: Demo\n   litellm_params: {{model: openai/demo, api_key: fixture, api_base: {origin}/v1, order: 0.07}}\n   model_info: {{provider: demo, id: a1b2c3d4, api_key_name: default, x-young-router-order-mode: relay_multiplier}}\n"
+    );
+    let s = Server::start(&config);
+    let c = s.login_cookie().await;
+    let request = s
+        .http
+        .post(format!("{}/ipc", s.base))
+        .header("cookie", &c)
+        .json(&json!({"protocol_version":1,"request_id":"ordered-probe","method":"probe","params":{
+            "domain":"providers_models","provider_id":"demo","model_id":"a1b2c3d4","kind":"reachability"
+        }}));
+    let probe =
+        tokio::spawn(async move { request.send().await.unwrap().json::<Value>().await.unwrap() });
+    tokio::time::timeout(std::time::Duration::from_secs(10), started.notified())
+        .await
+        .unwrap();
+    let dispatch = |changes: Value| {
+        let http = s.http.post(format!("{}/ipc", s.base)).header("cookie", &c);
+        let body = json!({"protocol_version":1,"request_id":"order-change","method":"dispatch","params":{
+            "revision":0,"apply":true,"action":{"domain":"providers_models","type":"model.patch","payload":{
+                "provider_id":"demo","model_id":"a1b2c3d4","changes":changes
+            }}
+        }});
+        async move {
+            http.json(&body)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        }
+    };
+    let reply = dispatch(json!({"order_mode":"relay_multiplier","order":0.05})).await;
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["result"]["revision"], 1, "{reply}");
+    release.add_permits(1);
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(10), probe)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["result"]["available"], true, "{reply}");
+    assert_ne!(reply["result"]["status"], "cancelled", "{reply}");
+
+    // A completed probe must survive switching the same route's sorting mode,
+    // including while the document still has the legacy implicit key binding.
+    let done = s
+        .ipc(&c, "probe", json!({"kind":"reachability","model_id":"a1b2c3d4"}))
+        .await;
+    assert_eq!(done["result"]["available"], true, "{done}");
+    let mut current = s.ipc(&c, "snapshot", json!({})).await;
+    let mut revision = current["result"]["snapshot"]["revision"].as_u64().unwrap();
+    let switch = |mode: String, order: f64, revision: u64| {
+        let http = s.http.post(format!("{}/ipc", s.base)).header("cookie", &c);
+        async move {
+            let body = json!({
+                "protocol_version": 1,
+                "request_id": "order-mode",
+                "method": "dispatch",
+                "params": {
+                    "revision": revision,
+                    "apply": true,
+                    "action": {
+                        "domain": "providers_models",
+                        "type": "model.patch",
+                        "payload": {
+                            "provider_id": "demo",
+                            "model_id": "a1b2c3d4",
+                            "changes": {"order_mode": mode, "order": order}
+                        }
+                    }
+                }
+            });
+            http.json(&body).send().await.unwrap().json::<Value>().await.unwrap()
+        }
+    };
+    let manual = switch("manual".to_owned(), 0.2, revision).await;
+    assert_eq!(manual["ok"], true, "{manual}");
+    revision = manual["result"]["revision"].as_u64().unwrap();
+    let following = switch("relay_multiplier".to_owned(), 0.05, revision).await;
+    assert_eq!(following["ok"], true, "{following}");
+    current = s.ipc(&c, "snapshot", json!({})).await;
+    let kept = &current["result"]["snapshot"]["domains"]["providers_models"]["providers"][0]["models"][0];
+    assert_eq!(kept["probe"]["available"], true, "{current}");
+    assert_eq!(kept["order_mode"], "relay_multiplier", "{current}");
+    mock.abort();
+}
+
+#[tokio::test]
 async fn identity_probe_runs_actual_wire_and_returns_fingerprint() {
     use axum::{Json, Router};
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

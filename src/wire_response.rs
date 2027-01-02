@@ -571,6 +571,7 @@ pub fn legacy_answer(v: &mut Value) {
 pub struct Bridge {
     include_usage: Option<bool>,
     legacy: bool,
+    claude_auto_mode: bool,
     from: Wire,
     to: Wire,
     model: String,
@@ -597,6 +598,12 @@ impl Bridge {
         self.legacy = on;
         self
     }
+    /// Mothaw's auto permission switch answers Claude's server-side review for
+    /// bridged upstreams that cannot produce the Anthropic verdict itself.
+    pub fn claude_auto_mode(mut self, on: bool) -> Self {
+        self.claude_auto_mode = on;
+        self
+    }
     pub fn tools(mut self, declarations: &Value) -> Self {
         self.tools = ToolMap::new(declarations);
         self
@@ -604,6 +611,7 @@ impl Bridge {
     pub fn new(from: Wire, to: Wire, model: String) -> Self {
         Self {
             legacy: false,
+            claude_auto_mode: false,
             include_usage: None,
             from,
             to,
@@ -876,7 +884,20 @@ impl Bridge {
             }
             Messages => {
                 self.close(out);
-                self.emit(json!({"type":"message_delta","delta":{"stop_reason":end.messages(),"stop_sequence":null},"usage":usage(&self.tokens,self.from,Messages)}),out);
+                let mut delta = json!({"stop_reason":end.messages(),"stop_sequence":null});
+                if self.claude_auto_mode {
+                    let ids = self
+                        .blocks
+                        .iter()
+                        .filter(|block| block["type"] == "function_call")
+                        .filter_map(|block| block["call_id"].as_str())
+                        .map(str::to_owned)
+                        .collect::<Vec<_>>();
+                    let mut payload = json!({"delta":delta});
+                    crate::claude_auto_mode::ensure_delta(&mut payload, &ids);
+                    delta = payload["delta"].take();
+                }
+                self.emit(json!({"type":"message_delta","delta":delta,"usage":usage(&self.tokens,self.from,Messages)}),out);
                 self.emit(json!({"type":"message_stop"}), out)
             }
             Responses => {

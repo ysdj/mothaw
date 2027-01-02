@@ -182,6 +182,7 @@ impl Client<'_> {
         self.calls.fetch_add(1, Ordering::Relaxed);
         let body = json!({"model":self.route.probe_model(),"max_tokens":max,"messages":[{"role":"user","content":format!("{prompt}{SUFFIX}")}]});
         let response = request(self.app, self.route, Wire::Messages, &body)
+            .await
             .header("user-agent", "young-router-probe/1")
             .send()
             .await

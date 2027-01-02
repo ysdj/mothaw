@@ -1,7 +1,7 @@
 use crate::Api;
 use crate::SemiboldText;
 use crate::kit;
-use crate::theme::{SUCCESS, ThemeTokens, WARNING};
+use crate::theme::{ThemeTokens, WARNING};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use eframe::egui::{self, RichText};
 use serde_json::json;
@@ -23,8 +23,6 @@ pub(super) struct Packages {
     file: Option<mpsc::Receiver<FileResult>>,
     preview: Option<ImportPreview>,
     export_selected: [bool; SECTIONS.len()],
-    import_status: Option<Status>,
-    export_status: Option<Status>,
     confirming: bool,
 }
 
@@ -35,8 +33,6 @@ impl Default for Packages {
             file: None,
             preview: None,
             export_selected: [true; SECTIONS.len()],
-            import_status: None,
-            export_status: None,
             confirming: false,
         }
     }
@@ -50,28 +46,6 @@ struct ImportPreview {
     selected: [bool; SECTIONS.len()],
     replaces_draft: [bool; SECTIONS.len()],
     staged: Option<[bool; SECTIONS.len()]>,
-}
-
-#[derive(Clone)]
-struct Status {
-    error: bool,
-    text: String,
-}
-
-impl Status {
-    fn success(text: &str) -> Self {
-        Self {
-            error: false,
-            text: text.to_owned(),
-        }
-    }
-
-    fn error(text: impl Into<String>) -> Self {
-        Self {
-            error: true,
-            text: text.into(),
-        }
-    }
 }
 
 enum FileResult {
@@ -155,17 +129,6 @@ fn warning(ui: &mut egui::Ui, text: &str) {
         .show(ui, |ui| {
             ui.add(egui::Label::new(RichText::new(text).size(13.).color(WARNING)).wrap());
         });
-}
-
-fn status_label(ui: &mut egui::Ui, status: &Status) {
-    // The result stands on the row beside the button that produced it: a
-    // secondary line, wrapped rather than cut, like every other pane status.
-    let color = if status.error {
-        ui.tokens().destructive
-    } else {
-        SUCCESS
-    };
-    ui.add(egui::Label::new(RichText::new(status.text.as_str()).size(12.).color(color)).wrap());
 }
 
 struct SectionList<'a> {
@@ -342,7 +305,6 @@ impl Packages {
             return;
         }
         self.confirming = false;
-        self.import_status = None;
         let id = api.ipc(
             "import",
             json!({
@@ -367,7 +329,6 @@ impl Packages {
         if sections.is_empty() {
             return;
         }
-        self.export_status = None;
         let id = api.host(
             "/host/file-download",
             json!({"purpose": "export", "name": FILE_NAME}),
@@ -383,15 +344,14 @@ impl Packages {
             self.file = None;
             match result {
                 FileResult::Picked(_, data) if data.len() > 6 * 1024 * 1024 => {
-                    self.import_status = Some(Status::error(localized(
+                    api.error(localized(
                         en,
                         "The configuration package cannot exceed 6 MiB.",
                         "配置包不能超过 6 MiB。",
-                    )));
+                    ));
                 }
                 FileResult::Picked(name, data) => {
                     self.preview = None;
-                    self.import_status = None;
                     let payload = json!({
                         "name": name,
                         "size": data.len(),
@@ -401,24 +361,9 @@ impl Packages {
                     let id = api.host("/host/file-upload", payload);
                     self.pending = Some((id, Step::Upload));
                 }
-                FileResult::Saved => {
-                    self.export_status = Some(Status::success(localized(
-                        en,
-                        "Export complete",
-                        "导出完成",
-                    )));
-                }
-                FileResult::Cancelled => {
-                    self.export_status = None;
-                }
-                FileResult::Error(error) => {
-                    self.export_status = Some(Status::error(localized(
-                        en,
-                        "File operation failed.",
-                        "文件操作失败。",
-                    )));
-                    api.error(error);
-                }
+                FileResult::Saved => {}
+                FileResult::Cancelled => {}
+                FileResult::Error(error) => api.error(error),
             }
         }
         let Some((id, _)) = &self.pending else {
@@ -428,7 +373,6 @@ impl Packages {
             return;
         };
         let (_, step) = self.pending.take().unwrap();
-        let import_step = matches!(&step, Step::Upload | Step::Preview | Step::Import);
         match (step, reply) {
             (Step::Destination(sections), Ok(value)) => {
                 let id = api.ipc(
@@ -450,13 +394,11 @@ impl Packages {
                     .and_then(|data| STANDARD.decode(data).ok())
                 {
                     Some(data) => self.choose(ui.ctx(), Some(data)),
-                    None => {
-                        self.export_status = Some(Status::error(localized(
-                            en,
-                            "The exported file is empty.",
-                            "导出的文件内容为空。",
-                        )));
-                    }
+                    None => api.error(localized(
+                        en,
+                        "The exported file is empty.",
+                        "导出的文件内容为空。",
+                    )),
                 }
             }
             (Step::Upload, Ok(value)) => {
@@ -490,11 +432,6 @@ impl Packages {
                     replaces_draft,
                     staged: None,
                 });
-                self.import_status = Some(Status::success(localized(
-                    en,
-                    "Importable configuration detected",
-                    "已识别可导入的配置",
-                )));
                 self.confirming = false;
             }
             (Step::Import, Ok(value)) => {
@@ -507,21 +444,9 @@ impl Packages {
                     }
                     preview.staged = Some(staged);
                 }
-                self.import_status = Some(Status::success(localized(
-                    en,
-                    "Imported the selected sections.",
-                    "已导入所选配置。",
-                )));
                 api.refresh();
             }
-            (_, Err(error)) => {
-                let failed = Status::error(error);
-                if import_step {
-                    self.import_status = Some(failed);
-                } else {
-                    self.export_status = Some(failed);
-                }
-            }
+            (_, Err(error)) => api.error(error),
         }
     }
 
@@ -624,7 +549,6 @@ impl Packages {
             } else {
                 format!("已选择 {selected_count} 项")
             };
-            let status = self.export_status.clone();
             let mut export_clicked = false;
             field(ui, |ui| {
                 SectionList {
@@ -647,9 +571,6 @@ impl Packages {
                             .busy(pending_export_action)
                             .show(ui)
                             .clicked();
-                    if let Some(status) = &status {
-                        status_label(ui, status);
-                    }
                 });
                 help_slot(ui, |ui| {
                     warning(
@@ -680,7 +601,6 @@ impl Packages {
                             "以下为文件中识别到的配置项，默认全选。",
                         ),
                     );
-                    let status = self.import_status.clone();
                     let mut import_clicked = false;
                     let mut needs_confirmation = false;
                     if let Some(preview) = self.preview.as_mut() {
@@ -744,16 +664,14 @@ impl Packages {
                                 .busy(pending_import_action)
                                 .show(ui)
                                 .clicked();
-                                if let Some(status) = &status {
-                                    status_label(ui, status);
-                                }
                             });
                         });
-                    }
-                    if import_clicked && !pending_import_action {
-                        if needs_confirmation {
+                        if import_clicked && !pending_import_action && needs_confirmation {
                             self.confirming = true;
-                        } else if let Some(preview) = self.preview.clone() {
+                        } else if import_clicked
+                            && !pending_import_action
+                            && let Some(preview) = self.preview.clone()
+                        {
                             self.start_import(api, &preview);
                         }
                     }
@@ -767,10 +685,7 @@ impl Packages {
                         } else {
                             format!("已选择 {selected_count} 项")
                         };
-                        let summary = self
-                            .import_status
-                            .as_ref()
-                            .map_or(fallback.as_str(), |status| status.text.as_str());
+                        let summary = &fallback;
                         let mut selected = staged;
                         changed_file = SectionList {
                             available: &staged,

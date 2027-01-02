@@ -36,7 +36,7 @@ if [[ -z $commit ]]; then
     git add -- LICENSE
     git --work-tree="$dir" add -f -- "${assets[@]}"
     git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-      commit-tree "$(git write-tree)" -m "Young Router Web $revision"
+      commit-tree "$(git write-tree)" -m "Mothaw Web $revision"
   )
   git push origin "$commit:refs/tags/cdn-check-$commit"
   candidate=refs/tags/cdn-check-$commit
@@ -45,7 +45,7 @@ fi
 
 for asset in "${assets[@]}"; do
   curl -fsSL --connect-timeout 15 --max-time 120 --retry 3 --retry-all-errors \
-    "https://cdn.jsdelivr.net/gh/ysdj/young-router@$commit/$asset" -o "$work/download"
+    "https://cdn.jsdelivr.net/gh/ysdj/mothaw@$commit/$asset" -o "$work/download"
   cmp "$dir/$asset" "$work/download"
 done
 
@@ -64,7 +64,7 @@ for old in "${retired[@]}"; do
   [[ $old != "$commit" ]] || continue
   for asset in "${assets[@]}"; do
     if ! curl -fsS --connect-timeout 10 --max-time 25 --retry 2 \
-      "https://purge.jsdelivr.net/gh/ysdj/young-router@$old/$asset" |
+      "https://purge.jsdelivr.net/gh/ysdj/mothaw@$old/$asset" |
       jq -e '.status == "finished" and all(.paths[]; .throttled == false and all(.providers[]; . == true))' >/dev/null; then
       echo "Warning: CDN purge incomplete for $old/$asset" >&2
     fi

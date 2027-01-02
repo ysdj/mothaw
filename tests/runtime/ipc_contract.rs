@@ -189,6 +189,7 @@ async fn web_ui_requires_a_live_session_for_product_details_and_assets() {
             if stage == "authenticated" {
                 assert_eq!(status, 200);
                 if file.is_empty() {
+                    assert!(body.contains("document.title = en ? 'Mothaw' : '模畅 · Mothaw'"));
                     assert!(body.contains("import('./young_router_ui.js')"));
                     assert!(body.contains("readFont('./NotoSansSC.ttf')"));
                     assert!(body.contains("/ui/assets/NotoSansSC.ttf'"));
@@ -198,7 +199,17 @@ async fn web_ui_requires_a_live_session_for_product_details_and_assets() {
                 }
             } else if file.is_empty() {
                 assert_eq!(status, 200);
-                for marker in ["young", "漾", "yr-", "yr_", "ysdj", "cdncommit", ".wasm"] {
+                for marker in [
+                    "mothaw",
+                    "模畅",
+                    "young",
+                    "漾",
+                    "yr-",
+                    "yr_",
+                    "ysdj",
+                    "cdncommit",
+                    ".wasm",
+                ] {
                     assert!(!body.to_lowercase().contains(marker), "{stage}: {marker}");
                 }
             } else {
@@ -949,6 +960,55 @@ async fn ipc_json_bodies_use_one_gzip_member_only_when_requested_and_large() {
         .await
         .unwrap();
     assert!(small.headers().get("content-encoding").is_none());
+}
+
+#[tokio::test]
+async fn immediate_runtime_setting_persists_without_applying_an_existing_draft() {
+    let server = Server::start(include_str!("../../config.example.yaml"));
+    let cookie = server.login_cookie().await;
+    let key = "YOUNG_ROUTER_REQUEST_TIMEOUT_SECONDS";
+    let setting = |revision, value, immediate| {
+        let mut params = json!({"revision":revision,"action":{
+            "domain":"runtime","type":"set_setting","payload":{"key":key,"value":value}
+        }});
+        if immediate {
+            params["apply"] = true.into();
+        }
+        params
+    };
+    let saved = server
+        .ipc(&cookie, "dispatch", setting(0, "21", true))
+        .await;
+    assert_eq!(
+        saved["result"]["action_summary"]["applied"], true,
+        "{saved}"
+    );
+    let snapshot = server.ipc(&cookie, "snapshot", json!({})).await;
+    let view = &snapshot["result"]["snapshot"];
+    assert_eq!(view["domains"]["runtime"]["values"][key], "21");
+    assert_eq!(view["drafts"]["runtime"]["dirty"], false);
+
+    let staged = server
+        .ipc(&cookie, "dispatch", setting(1, "22", false))
+        .await;
+    assert_eq!(staged["result"]["revision"], 2, "{staged}");
+    let rejected = server
+        .ipc(&cookie, "dispatch", setting(2, "23", true))
+        .await;
+    assert_eq!(rejected["error"]["code"], "unapplied_changes", "{rejected}");
+    let snapshot = server.ipc(&cookie, "snapshot", json!({})).await;
+    let view = &snapshot["result"]["snapshot"];
+    assert_eq!(view["domains"]["runtime"]["values"][key], "22");
+    assert_eq!(view["drafts"]["runtime"]["dirty"], true);
+    let reloaded = server
+        .ipc(&cookie, "reload", json!({"domain":"runtime","revision":2}))
+        .await;
+    assert_eq!(reloaded["ok"], true, "{reloaded}");
+    let snapshot = server.ipc(&cookie, "snapshot", json!({})).await;
+    assert_eq!(
+        snapshot["result"]["snapshot"]["domains"]["runtime"]["values"][key],
+        "21"
+    );
 }
 
 #[tokio::test]

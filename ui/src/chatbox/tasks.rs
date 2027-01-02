@@ -1,4 +1,4 @@
-//! Local scheduled checks. The assistant contributes only a draft, never a task ID or action.
+//! Scheduled checks. The assistant contributes only a draft, never a task ID or action.
 use super::{Api, REQUEST_TIMEOUT, Request, SemiboldText, egui, kit, lucide, successful, text};
 use serde_json::{Value, json};
 use shadcn_egui::components::badge::{Badge, BadgeVariant};
@@ -35,7 +35,7 @@ impl Draft {
     }
 
     fn valid_prompt(&self) -> bool {
-        !self.model.is_empty() && self.prompt.len() <= 4096 && !self.prompt.trim().is_empty()
+        !self.model.trim().is_empty() && self.prompt.len() <= 4096 && !self.prompt.trim().is_empty()
     }
 
     fn valid(&self) -> bool {
@@ -91,9 +91,66 @@ enum TaskKind {
     Host {
         title: String,
         interval: u64,
+        source: String,
         running: bool,
         queued: bool,
     },
+    RemoteHost {
+        title: String,
+        interval: u64,
+        source: String,
+        running: bool,
+        queued: bool,
+        stale: bool,
+    },
+    SharedPrompt {
+        draft: Draft,
+        source: String,
+        devices: Vec<Device>,
+    },
+}
+
+struct Device {
+    source: String,
+    enabled: bool,
+    stale: bool,
+    next: Option<i64>,
+    last: Option<i64>,
+}
+
+impl Device {
+    fn parse(value: &Value) -> Option<Self> {
+        Some(Self {
+            source: value["source"].as_str()?.into(),
+            enabled: value["enabled"].as_bool()?,
+            stale: value["stale"] == true,
+            next: value["next_run_at"].as_i64(),
+            last: value["last_run_at"].as_i64(),
+        })
+    }
+}
+
+fn status(enabled: bool, en: bool) -> &'static str {
+    if enabled {
+        text(en, "Enabled", "已启用")
+    } else {
+        text(en, "Paused", "已暂停")
+    }
+}
+
+fn run_times(ui: &mut egui::Ui, en: bool, next: Option<i64>, last: Option<i64>) {
+    if let Some(next) = next {
+        kit::hint(
+            ui,
+            &format!("{}  {}", text(en, "Next run", "下次运行"), timestamp(next)),
+        );
+    }
+    if let Some(last) = last {
+        kit::hint(
+            ui,
+            &format!("{}  {}", text(en, "Last run", "上次运行"), timestamp(last)),
+        );
+    }
 }
 
 struct Task {
@@ -103,6 +160,8 @@ struct Task {
     next: Option<i64>,
     last: Option<i64>,
     result: Option<String>,
+    duplicate_enabled_instances: bool,
+    enabled_instance_count: u64,
 }
 
 impl Task {
@@ -112,10 +171,30 @@ impl Task {
                 id: row["id"].as_str()?.into(),
                 revision: row["revision"].as_u64()?,
             },
-            kind: if row["kind"] == "host" {
+            kind: if row["kind"] == "remote_host" {
+                TaskKind::RemoteHost {
+                    title: row["title"].as_str()?.into(),
+                    interval: row["interval_minutes"].as_u64()?,
+                    source: row["source"].as_str()?.into(),
+                    running: row["running"] == true,
+                    queued: row["queued"] == true,
+                    stale: row["stale"] == true,
+                }
+            } else if row["kind"] == "shared_prompt" {
+                TaskKind::SharedPrompt {
+                    draft: Draft::parse(row)?,
+                    source: row["source"].as_str()?.into(),
+                    devices: row["devices"]
+                        .as_array()?
+                        .iter()
+                        .map(Device::parse)
+                        .collect::<Option<_>>()?,
+                }
+            } else if row["kind"] == "host" {
                 TaskKind::Host {
                     title: row["title"].as_str()?.into(),
                     interval: row["interval_minutes"].as_u64()?,
+                    source: row["source"].as_str().unwrap_or("This device").into(),
                     running: row["running"] == true,
                     queued: row["queued"] == true,
                 }
@@ -123,9 +202,12 @@ impl Task {
                 TaskKind::Prompt(Draft::parse(row)?)
             },
             enabled: row["enabled"].as_bool()?,
+
             next: row["next_run_at"].as_i64(),
             last: row["last_run_at"].as_i64(),
             result: row["last_result"].as_str().map(str::to_owned),
+            duplicate_enabled_instances: row["duplicate_enabled_instances"] == true,
+            enabled_instance_count: row["enabled_instance_count"].as_u64().unwrap_or_default(),
         })
     }
 
@@ -136,11 +218,37 @@ impl Task {
                 draft.interval
             }
             TaskKind::Host {
+                title,
+                interval,
+                source,
+                ..
+            } => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        Badge::new(text(en, "Managed script", "托管脚本"))
+                            .variant(BadgeVariant::Secondary),
+                    );
+                    ui.add(egui::Label::new(egui::RichText::new(title).semibold()).wrap());
+                    kit::hint(ui, &format!("{}: {source}", text(en, "Source", "来源")));
+                });
+                *interval
+            }
+            TaskKind::SharedPrompt { draft, .. } => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.add(
+                        Badge::new(text(en, "Shared definition", "共享定义"))
+                            .variant(BadgeVariant::Secondary),
+                    );
+                    ui.add(egui::Label::new(egui::RichText::new(&draft.title).semibold()).wrap());
+                });
+                draft.interval
+            }
+            TaskKind::RemoteHost {
                 title, interval, ..
             } => {
                 ui.horizontal_wrapped(|ui| {
                     ui.add(
-                        Badge::new(text(en, "Managed job", "托管任务"))
+                        Badge::new(text(en, "Device status · Read-only", "设备执行状态 · 只读"))
                             .variant(BadgeVariant::Secondary),
                     );
                     ui.add(egui::Label::new(egui::RichText::new(title).semibold()).wrap());
@@ -148,28 +256,102 @@ impl Task {
                 *interval
             }
         };
-        let status = if self.enabled {
-            text(en, "Enabled", "已启用")
+        if let TaskKind::SharedPrompt {
+            source, devices, ..
+        } = &self.kind
+        {
+            kit::hint(ui, &cadence(interval, en));
+            ui.horizontal_wrapped(|ui| {
+                kit::hint(
+                    ui,
+                    &format!(
+                        "{} ({source}) · {}",
+                        text(en, "This device", "本机"),
+                        status(self.enabled, en)
+                    ),
+                );
+                if devices
+                    .iter()
+                    .any(|device| device.source == *source && device.stale)
+                {
+                    ui.add(
+                        Badge::new(text(en, "Stale", "已过期")).variant(BadgeVariant::Secondary),
+                    );
+                }
+            });
         } else {
-            text(en, "Paused", "已暂停")
-        };
-        kit::hint(ui, &format!("{status}  {}", cadence(interval, en)));
-        if let Some(next) = self.next {
             kit::hint(
                 ui,
-                &format!("{}  {}", text(en, "Next run", "下次运行"), timestamp(next)),
+                &format!("{}  {}", status(self.enabled, en), cadence(interval, en)),
             );
         }
-        if let Some(last) = self.last {
+        if self.duplicate_enabled_instances {
             kit::hint(
                 ui,
-                &format!("{}  {}", text(en, "Last run", "上次运行"), timestamp(last)),
+                &format!(
+                    "{} {}",
+                    text(en, "Enabled on", "已在"),
+                    if en {
+                        format!(
+                            "{} devices; may run more than once",
+                            self.enabled_instance_count
+                        )
+                    } else {
+                        format!("{} 个客户端启用，可能重复运行", self.enabled_instance_count)
+                    },
+                ),
             );
         }
+        if let TaskKind::RemoteHost {
+            source,
+            running,
+            queued,
+            stale,
+            ..
+        } = &self.kind
+        {
+            ui.horizontal_wrapped(|ui| {
+                kit::hint(ui, &format!("{}: {source}", text(en, "Source", "来源")));
+                for (active, label) in [
+                    (*running, text(en, "Running", "运行中")),
+                    (*queued, text(en, "Queued", "已排队")),
+                    (*stale, text(en, "Stale", "已过期")),
+                ] {
+                    if active {
+                        ui.add(Badge::new(label).variant(BadgeVariant::Secondary));
+                    }
+                }
+            });
+        }
+        run_times(ui, en, self.next, self.last);
         if let Some(result) = &self.result
-            && (self.last.is_some() || matches!(self.kind, TaskKind::Host { .. }))
+            && (self.last.is_some()
+                || matches!(
+                    self.kind,
+                    TaskKind::Host { .. } | TaskKind::RemoteHost { .. }
+                ))
         {
             ui.add(egui::Label::new(result).wrap().selectable(true));
+        }
+        if let TaskKind::SharedPrompt {
+            source, devices, ..
+        } = &self.kind
+        {
+            for device in devices.iter().filter(|device| device.source != *source) {
+                ui.horizontal_wrapped(|ui| {
+                    kit::hint(
+                        ui,
+                        &format!("{} · {}", device.source, status(device.enabled, en)),
+                    );
+                    if device.stale {
+                        ui.add(
+                            Badge::new(text(en, "Stale", "已过期"))
+                                .variant(BadgeVariant::Secondary),
+                        );
+                    }
+                    run_times(ui, en, device.next, device.last);
+                });
+            }
         }
     }
 
@@ -236,6 +418,7 @@ struct Editor {
     draft: Draft,
     original: Draft,
     key: Option<Key>,
+    shared: bool,
     from_chat: bool,
     preview: Option<String>,
     fields: Vec<egui::Id>,
@@ -249,6 +432,7 @@ impl Editor {
             original: draft.clone(),
             draft,
             key,
+            shared: false,
             from_chat,
             preview: None,
             fields: Vec::new(),
@@ -264,7 +448,11 @@ impl Editor {
     fn latest<'a>(&self, rows: &'a [Task]) -> Option<(&'a Task, &'a Draft)> {
         let id = &self.key.as_ref()?.id;
         rows.iter().find_map(|task| match &task.kind {
-            TaskKind::Prompt(draft) if &task.key.id == id => Some((task, draft)),
+            TaskKind::Prompt(draft) | TaskKind::SharedPrompt { draft, .. }
+                if &task.key.id == id =>
+            {
+                Some((task, draft))
+            }
             _ => None,
         })
     }
@@ -279,12 +467,23 @@ impl Editor {
         kit::divider(ui);
         ui.label(egui::RichText::new(text(en, "Current saved task", "当前保存的任务")).semibold());
         ui.add(egui::Label::new(&draft.title).wrap());
-        let status = if latest.enabled {
-            text(en, "Enabled", "已启用")
+        ui.label(format!(
+            "{} · {}",
+            text(en, "Agent", "执行模型"),
+            draft.model
+        ));
+        if self.shared {
+            kit::hint(ui, &cadence(draft.interval, en));
         } else {
-            text(en, "Paused", "已暂停")
-        };
-        kit::hint(ui, &format!("{status}  {}", cadence(draft.interval, en)));
+            kit::hint(
+                ui,
+                &format!(
+                    "{}  {}",
+                    status(latest.enabled, en),
+                    cadence(draft.interval, en)
+                ),
+            );
+        }
         ui.add(
             egui::Label::new(egui::RichText::new(&draft.prompt).monospace())
                 .wrap()
@@ -309,7 +508,36 @@ impl Editor {
         }
     }
 
-    fn fields(&mut self, ui: &mut egui::Ui, en: bool) -> bool {
+    fn fields(&mut self, ui: &mut egui::Ui, en: bool, sharing_available: bool) -> bool {
+        let mut model_changed = false;
+        if self.shared {
+            ui.add(
+                Badge::new(text(en, "Shared definition", "共享定义"))
+                    .variant(BadgeVariant::Secondary),
+            );
+            kit::hint(
+                ui,
+                if self.key.is_some() {
+                    text(
+                        en,
+                        "Changes apply to all devices. Each device keeps its own enabled state.",
+                        "修改将同步到所有设备，保留各设备的启用状态。",
+                    )
+                } else {
+                    text(
+                        en,
+                        "WebDAV is enabled globally. This definition is shared; enablement applies only to this device.",
+                        "WebDAV 全局开启，任务定义自动共享；是否启用只在本机决定。",
+                    )
+                },
+            );
+            if !sharing_available {
+                kit::error_text(
+                    ui,
+                    text(en, "WebDAV sharing is unavailable.", "WebDAV 共享不可用。"),
+                );
+            }
+        }
         let draft = &mut self.draft;
         let name = ui.label(text(en, "Task name", "任务名称"));
         let too_long = draft.title.len() > 160;
@@ -334,11 +562,30 @@ impl Editor {
                 response
             })
             .inner;
-        ui.label(format!(
-            "{} · {}",
-            text(en, "Agent", "执行模型"),
-            draft.model
-        ));
+        self.fields = vec![title.id, interval.id];
+        if !self.shared {
+            ui.label(format!(
+                "{} · {}",
+                text(en, "Agent", "执行模型"),
+                draft.model
+            ));
+        } else {
+            let label = ui.label(text(en, "Agent model", "执行模型"));
+            let empty = draft.model.trim().is_empty();
+            let model = kit::text_field(
+                ui,
+                "task-model",
+                &mut draft.model,
+                ui.available_width(),
+                true,
+                "",
+                empty,
+                false,
+            )
+            .labelled_by(label.id);
+            self.fields.push(model.id);
+            model_changed = model.changed();
+        }
         let prompt_label = ui.label(text(en, "Task prompt", "任务提示词"));
         let mut prompt = ui
             .add(
@@ -354,7 +601,7 @@ impl Editor {
             )
             .labelled_by(prompt_label.id);
         crate::form::edit_menu(ui, &mut prompt, &mut draft.prompt, false, true);
-        self.fields = vec![title.id, interval.id, prompt.id];
+        self.fields.push(prompt.id);
         if draft.title.trim().is_empty() {
             kit::hint(
                 ui,
@@ -385,7 +632,7 @@ impl Editor {
                 ),
             );
         }
-        prompt.changed()
+        prompt.changed() || model_changed
     }
 }
 
@@ -397,6 +644,7 @@ enum Operation {
     Pause,
     Delete,
     HostAction,
+    LocalEnabled,
 }
 
 impl Operation {
@@ -409,6 +657,7 @@ impl Operation {
 pub(super) struct Tasks {
     pub(super) open: bool,
     rows: Vec<Task>,
+    sharing_available: bool,
     editor: Option<Editor>,
     confirming: Option<Key>,
     request: Option<(Request, Operation)>,
@@ -492,10 +741,9 @@ impl Tasks {
         self.open = true;
         self.error = None;
         self.editor = Some(Editor::new(draft, None, true));
+        self.editor.as_mut().unwrap().shared = self.sharing_available;
         self.confirming = None;
-        if self.pending(Operation::List) {
-            self.discard(api);
-        }
+        self.refresh(api);
     }
 
     pub(super) fn poll(&mut self, api: &mut Api, visible: bool) {
@@ -582,6 +830,12 @@ impl Tasks {
                 .map(Task::parse)
                 .collect::<Option<_>>()
                 .ok_or_else(invalid)?;
+            self.sharing_available = value["sharing_available"] == true;
+            if let Some(editor) = &mut self.editor
+                && editor.key.is_none()
+            {
+                editor.shared = self.sharing_available;
+            }
             if op == Operation::Save {
                 self.clear_editor(api.context());
             } else if let Some(editor) = &mut self.editor {
@@ -654,7 +908,11 @@ impl Tasks {
                     )
                     .clicked()
                     {
-                        self.refresh(api);
+                        if self.sharing_available {
+                            self.send(api, Operation::List, json!({"action":"refresh_shared"}));
+                        } else {
+                            self.refresh(api);
+                        }
                     }
                 });
             }
@@ -741,12 +999,15 @@ impl Tasks {
                 .review_revision(ui, en, &self.rows);
             ui.add_space(8.);
         }
-        let prompt_changed = ui
+        let preview_input_changed = ui
             .add_enabled_ui(!saving && !discarding, |ui| {
-                self.editor.as_mut().unwrap().fields(ui, en)
+                self.editor
+                    .as_mut()
+                    .unwrap()
+                    .fields(ui, en, self.sharing_available)
             })
             .inner;
-        if prompt_changed {
+        if preview_input_changed {
             if self.pending(Operation::Preview) {
                 self.discard(api);
             }
@@ -754,7 +1015,11 @@ impl Tasks {
         }
         let editor = self.editor.as_ref().unwrap();
         let idle = self.request.is_none() && !discarding;
-        let can_save = idle && editor.draft.valid() && editor.revision == Revision::Current;
+        let shared = editor.shared;
+        let can_save = (idle || (!discarding && !shared && self.pending(Operation::List)))
+            && editor.draft.valid()
+            && editor.revision == Revision::Current
+            && (!shared || self.sharing_available);
         let mut save = None;
         ui.add_space(4.);
         let preview = kit::Button::secondary(text(en, "Run preview", "试运行"))
@@ -776,26 +1041,40 @@ impl Tasks {
         }
         ui.add_space(8.);
         ui.horizontal_wrapped(|ui| {
+            if shared && editor.key.is_some() {
+                if kit::Button::primary(text(en, "Save shared definition", "保存共享定义"))
+                    .enabled(can_save)
+                    .show(ui)
+                    .clicked()
+                {
+                    save = Some(json!({"action":"save_shared","draft":editor.draft.body()}));
+                }
+                return;
+            }
+            let action = if shared { "save_shared" } else { "save" };
             if kit::Button::secondary(text(en, "Save paused", "保存并暂停"))
                 .enabled(can_save)
                 .show(ui)
                 .clicked()
             {
-                save = Some(false);
+                save = Some(json!({"action":action,"draft":editor.draft.body(),"enabled":false}));
             }
-            let enable = kit::Button::primary(text(en, "Save and enable", "保存并启用"))
-                .enabled(can_save)
-                .show(ui);
+            let enable = kit::Button::primary(if shared {
+                text(en, "Save and enable on this device", "保存并在本机启用")
+            } else {
+                text(en, "Save and enable", "保存并启用")
+            })
+            .enabled(can_save)
+            .show(ui);
             if enable.clicked() {
-                save = Some(true);
+                save = Some(json!({"action":action,"draft":editor.draft.body(),"enabled":true}));
             }
         });
         if preview {
             let body = json!({"action":"preview","draft":editor.draft.body()});
             self.editor.as_mut().unwrap().preview = None;
             self.send(api, Operation::Preview, body);
-        } else if let Some(enabled) = save {
-            let mut body = json!({"action":"save","draft":editor.draft.body(),"enabled":enabled});
+        } else if let Some(mut body) = save {
             if let Some(key) = &editor.key {
                 key.attach(&mut body);
             }
@@ -824,7 +1103,9 @@ impl Tasks {
                         prompt: String::new(),
                         model: model.into(),
                     };
-                    self.editor = Some(Editor::new(draft, None, false));
+                    let mut editor = Editor::new(draft, None, false);
+                    editor.shared = self.sharing_available;
+                    self.editor = Some(editor);
                 }
                 ask
             })
@@ -850,8 +1131,10 @@ impl Tasks {
             ui.push_id(&row.key.id, |ui| {
                 kit::divider(ui);
                 row.summary(ui, en);
-                let draft = match &row.kind {
-                    TaskKind::Prompt(draft) => draft,
+                let (draft, shared) = match &row.kind {
+                    TaskKind::Prompt(draft) => (draft, false),
+                    TaskKind::SharedPrompt { draft, .. } => (draft, true),
+                    TaskKind::RemoteHost { .. } => return,
                     TaskKind::Host {
                         running, queued, ..
                     } => {
@@ -863,39 +1146,82 @@ impl Tasks {
                         return;
                     }
                 };
+                let delete_label = if shared {
+                    text(en, "Delete from all devices", "从所有设备删除")
+                } else {
+                    text(en, "Delete task", "删除任务")
+                };
                 if self.confirming.as_ref() == Some(&row.key) {
-                    ui.label(text(en, "Delete this task?", "删除此任务？"));
-                    ui.horizontal(|ui| {
+                    ui.label(if shared {
+                        text(
+                            en,
+                            "Delete this shared definition from all devices?",
+                            "从所有设备删除此共享定义？",
+                        )
+                    } else {
+                        text(en, "Delete this task?", "删除此任务？")
+                    });
+                    ui.horizontal_wrapped(|ui| {
                         if kit::Button::secondary(text(en, "Cancel", "取消"))
                             .show(ui)
                             .clicked()
                         {
                             self.confirming = None;
                         }
-                        if kit::Button::destructive(text(en, "Delete task", "删除任务"))
+                        if kit::Button::destructive(delete_label)
                             .enabled(available)
                             .show(ui)
                             .clicked()
                         {
-                            let mut body = json!({"action":"delete"});
+                            let mut body =
+                                json!({"action":if shared { "delete_shared" } else { "delete" }});
                             row.key.attach(&mut body);
                             action = Some((Operation::Delete, body));
                         }
                     });
                 } else {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if kit::tool_button(
                             ui,
                             &lucide::SQUARE_PEN,
-                            text(en, "Edit task", "编辑任务"),
+                            if shared {
+                                text(en, "Edit shared definition", "编辑共享定义")
+                            } else {
+                                text(en, "Edit task", "编辑任务")
+                            },
                             available,
                         )
                         .clicked()
                         {
-                            self.editor =
-                                Some(Editor::new(draft.clone(), Some(row.key.clone()), false));
+                            let mut editor =
+                                Editor::new(draft.clone(), Some(row.key.clone()), false);
+                            editor.shared = shared;
+                            self.editor = Some(editor);
                         }
-                        if row.enabled {
+                        if shared {
+                            let (label, icon) = if row.enabled {
+                                (
+                                    text(en, "Pause on this device", "仅在本机暂停"),
+                                    &lucide::PAUSE,
+                                )
+                            } else {
+                                (
+                                    text(en, "Enable on this device", "仅在本机启用"),
+                                    &lucide::PLAY,
+                                )
+                            };
+                            if kit::Button::secondary(label)
+                                .icon(icon)
+                                .enabled(available)
+                                .show(ui)
+                                .clicked()
+                            {
+                                let mut body =
+                                    json!({"action":"set_local_enabled","enabled":!row.enabled});
+                                row.key.attach(&mut body);
+                                action = Some((Operation::LocalEnabled, body));
+                            }
+                        } else if row.enabled {
                             if kit::tool_button(
                                 ui,
                                 &lucide::PAUSE,
@@ -917,16 +1243,12 @@ impl Tasks {
                         )
                         .clicked()
                         {
-                            self.editor =
-                                Some(Editor::new(draft.clone(), Some(row.key.clone()), false));
+                            let mut editor =
+                                Editor::new(draft.clone(), Some(row.key.clone()), false);
+                            editor.shared = shared;
+                            self.editor = Some(editor);
                         }
-                        if kit::tool_button(
-                            ui,
-                            &lucide::TRASH_2,
-                            text(en, "Delete task", "删除任务"),
-                            available,
-                        )
-                        .clicked()
+                        if kit::tool_button(ui, &lucide::TRASH_2, delete_label, available).clicked()
                         {
                             self.confirming = Some(row.key.clone());
                         }
@@ -937,14 +1259,6 @@ impl Tasks {
         }
         if self.editor.is_some() {
             self.confirming = None;
-            if self.pending(Operation::List)
-                && self
-                    .editor
-                    .as_ref()
-                    .is_none_or(|editor| editor.revision == Revision::Current)
-            {
-                self.discard(api);
-            }
         }
         if let Some((op, body)) = action {
             self.confirming = None;
@@ -993,23 +1307,291 @@ mod tests {
         }]})
     }
 
+    fn remote_row(enabled: bool, running: bool, queued: bool, stale: bool) -> Value {
+        json!({
+            "kind":"remote_host","id":"remote:host:lv:backup","revision":4,"source":"LV",
+            "title":"Remote backup","interval_minutes":45,"enabled":enabled,
+            "next_run_at":enabled.then_some(4500),"last_run_at":2700,
+            "last_result":"Remote backup succeeded","running":running,"queued":queued,"stale":stale
+        })
+    }
+
+    const SHARED_ID: &str = "shared:7cbcff8b-62f0-45cc-804f-b5ac76ecaf52";
+
+    fn shared_list(revision: u64, enabled: bool) -> Value {
+        json!({"ok":true,"sharing_available":true,"tasks":[{
+            "kind":"shared_prompt","id":SHARED_ID,"revision":revision,"source":"Desk",
+            "title":"Local check","interval_minutes":60,"model":"Exact-Model[1m]","prompt":"model_count",
+            "enabled":enabled,"next_run_at":enabled.then_some(3600),"last_run_at":1800,"last_result":"Check succeeded",
+            "enabled_instance_count":if enabled {2} else {1},"duplicate_enabled_instances":enabled,
+            "devices":[
+                {"source":"Laptop","enabled":true,"stale":true,"next_run_at":7200,"last_run_at":2700},
+                {"source":"Desk","enabled":enabled,"stale":false,"next_run_at":enabled.then_some(3600),"last_run_at":1800}
+            ]
+        }]})
+    }
+
+    fn shared_fixture() -> (super::super::Chatbox, Api) {
+        let (mut chat, mut api) = fixture();
+        api.context().enable_accesskit();
+        chat.tasks.open_list(&mut api);
+        reply(&mut chat, &mut api, Ok(shared_list(7, true)));
+        (chat, api)
+    }
+
+    fn assert_request(chat: &super::super::Chatbox, api: &Api, expected: Value) {
+        let id = chat.tasks.request_id().expect("pending task request");
+        assert!(api.recorded_test_request(id) == Some(("/host/chat/tasks", &expected)));
+    }
+
+    #[test]
+    fn shared_definition_has_one_editor_and_model_changes_invalidate_preview() {
+        let (mut chat, mut api) = shared_fixture();
+        let out = chat_frame(&mut chat, &mut api, vec![]);
+        let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+        assert_eq!(
+            nodes
+                .iter()
+                .filter(|(_, n)| n.role() == egui::accesskit::Role::Button
+                    && n.label() == Some("Edit shared definition"))
+                .count(),
+            1
+        );
+        for label in [
+            "Shared definition",
+            "This device (Desk) · Enabled",
+            "Laptop · Enabled",
+            "Stale",
+            "Check succeeded",
+            "Enabled on 2 devices; may run more than once",
+            &format!("Next run  {}", timestamp(3600)),
+            &format!("Last run  {}", timestamp(2700)),
+        ] {
+            assert!(
+                nodes
+                    .iter()
+                    .any(|(_, n)| n.label() == Some(label) || n.value() == Some(label)),
+                "{label}"
+            );
+        }
+        click_label(&mut chat, &mut api, "Edit shared definition");
+        chat.tasks.editor.as_mut().unwrap().preview = Some("old".into());
+        chat_frame(&mut chat, &mut api, vec![]);
+        let [_, _, model, _] = chat.tasks.editor.as_ref().unwrap().fields.as_slice() else {
+            panic!("expected name, interval, model and prompt fields");
+        };
+        let rect = api.context().read_response(*model).unwrap().rect;
+        chat_frame(&mut chat, &mut api, click_at(rect.center()));
+        chat_frame(&mut chat, &mut api, vec![egui::Event::Text("X".into())]);
+        let editor = chat.tasks.editor.as_ref().unwrap();
+        assert!(editor.preview.is_none());
+        assert_ne!(editor.draft.model, draft().model);
+        let edited = editor.draft.body();
+        click_label(&mut chat, &mut api, "Save shared definition");
+        assert_request(
+            &chat,
+            &api,
+            json!({"action":"save_shared","id":SHARED_ID,"revision":7,"draft":edited}),
+        );
+        reply(&mut chat, &mut api, Ok(shared_list(8, true)));
+        assert!(chat.tasks.editor.is_none());
+    }
+
+    #[test]
+    fn shared_conflict_reviews_current_model_before_retrying_definition_only() {
+        let (mut chat, mut api) = shared_fixture();
+        click_label(&mut chat, &mut api, "Edit shared definition");
+        let mut mine = draft();
+        mine.model = "Mine[1m]".into();
+        chat.tasks.editor.as_mut().unwrap().draft = mine.clone();
+        click_label(&mut chat, &mut api, "Save shared definition");
+        reply(
+            &mut chat,
+            &mut api,
+            Ok(
+                json!({"ok":false,"error":{"code":"task_revision_conflict","message":"Changed","retryable":false}}),
+            ),
+        );
+        assert_request(&chat, &api, json!({"action":"list"}));
+        let mut latest = shared_list(12, false);
+        latest["tasks"][0]["model"] = json!("Saved[1m]");
+        reply(&mut chat, &mut api, Ok(latest));
+        let out = chat_frame(&mut chat, &mut api, vec![]);
+        let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+        assert!(
+            nodes
+                .iter()
+                .any(|(_, n)| n.value() == Some("Agent · Saved[1m]")
+                    || n.label() == Some("Agent · Saved[1m]"))
+        );
+        assert!(
+            nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some("Save shared definition") && n.is_disabled())
+        );
+        click_label(&mut chat, &mut api, "Reviewed, keep my draft");
+        click_label(&mut chat, &mut api, "Save shared definition");
+        assert_request(
+            &chat,
+            &api,
+            json!({"action":"save_shared","id":SHARED_ID,"revision":12,"draft":mine.body()}),
+        );
+    }
+
+    #[test]
+    fn shared_enablement_is_local_and_never_sends_a_draft() {
+        let (mut chat, mut api) = shared_fixture();
+        for (label, enabled) in [
+            ("Pause on this device", false),
+            ("Enable on this device", true),
+        ] {
+            click_label(&mut chat, &mut api, label);
+            assert_request(
+                &chat,
+                &api,
+                json!({"action":"set_local_enabled","id":SHARED_ID,"revision":7,"enabled":enabled}),
+            );
+            reply(&mut chat, &mut api, Ok(shared_list(7, enabled)));
+            assert!(chat.tasks.editor.is_none());
+            assert_eq!(chat.tasks.rows[0].enabled, enabled);
+        }
+    }
+
+    #[test]
+    fn shared_deletion_requires_all_device_confirmation() {
+        let (mut chat, mut api) = shared_fixture();
+        click_label(&mut chat, &mut api, "Delete from all devices");
+        assert!(chat.tasks.request.is_none());
+        let out = chat_frame(&mut chat, &mut api, vec![]);
+        let question = Some("Delete this shared definition from all devices?");
+        control_rect(&out, |node| {
+            node.label() == question || node.value() == question
+        });
+        click_label(&mut chat, &mut api, "Cancel");
+        assert!(chat.tasks.request.is_none() && chat.tasks.confirming.is_none());
+        click_label(&mut chat, &mut api, "Delete from all devices");
+        click_label(&mut chat, &mut api, "Delete from all devices");
+        assert_request(
+            &chat,
+            &api,
+            json!({"action":"delete_shared","id":SHARED_ID,"revision":7}),
+        );
+        reply(
+            &mut chat,
+            &mut api,
+            Ok(json!({"ok":true,"sharing_available":false,"tasks":[]})),
+        );
+        assert!(chat.tasks.rows.is_empty() && !chat.tasks.sharing_available);
+    }
+
+    #[test]
+    fn webdav_global_setting_makes_new_tasks_shared_with_local_enablement() {
+        let (mut chat, mut api) = fixture();
+        api.context().enable_accesskit();
+        chat.tasks.open_list(&mut api);
+        click_label(&mut chat, &mut api, "New task");
+        chat.tasks.editor.as_mut().unwrap().draft = draft();
+        reply(
+            &mut chat,
+            &mut api,
+            Ok(json!({"ok":true,"sharing_available":true,"tasks":[]})),
+        );
+        let out = chat_frame(&mut chat, &mut api, vec![]);
+        assert!(
+            !out.platform_output
+                .accesskit_update
+                .unwrap()
+                .nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some("Share via WebDAV"))
+        );
+        assert!(chat.tasks.editor.as_ref().unwrap().shared);
+        click_label(&mut chat, &mut api, "Save paused");
+        assert_request(
+            &chat,
+            &api,
+            json!({"action":"save_shared","draft":draft().body(),"enabled":false}),
+        );
+    }
+
+    #[test]
+    fn pending_availability_check_does_not_block_a_private_save() {
+        let (mut chat, mut api) = fixture();
+        api.context().enable_accesskit();
+        chat.tasks.review(&mut api, draft());
+        assert!(chat.tasks.pending(Operation::List));
+        click_label(&mut chat, &mut api, "Save and enable");
+        assert_request(
+            &chat,
+            &api,
+            json!({"action":"save","draft":draft().body(),"enabled":true}),
+        );
+    }
+
+    #[test]
+    fn chat_draft_is_shared_when_webdav_is_global_and_enables_only_here() {
+        let (mut chat, mut api) = fixture();
+        api.context().enable_accesskit();
+        chat.tasks.review(&mut api, draft());
+        reply(
+            &mut chat,
+            &mut api,
+            Ok(json!({"ok":true,"sharing_available":true,"tasks":[]})),
+        );
+        assert!(chat.tasks.editor.as_ref().unwrap().shared);
+        click_label(&mut chat, &mut api, "Save and enable on this device");
+        assert_request(
+            &chat,
+            &api,
+            json!({"action":"save_shared","draft":draft().body(),"enabled":true}),
+        );
+    }
+
+    #[test]
+    fn webdav_global_edit_scope_has_no_per_task_toggle() {
+        let (mut chat, mut api) = shared_fixture();
+        click_label(&mut chat, &mut api, "Edit shared definition");
+        let out = chat_frame(&mut chat, &mut api, vec![]);
+        assert!(
+            !out.platform_output
+                .accesskit_update
+                .unwrap()
+                .nodes
+                .iter()
+                .any(|(_, n)| n.label() == Some("Share via WebDAV"))
+        );
+        assert!(chat.tasks.editor.as_ref().unwrap().shared);
+    }
+
     #[test]
     fn mixed_tasks_show_managed_schedule_and_keep_prompt_controls() {
         let (mut chat, mut api) = fixture();
         api.context().enable_accesskit();
         chat.tasks.open_list(&mut api);
-        reply(&mut chat, &mut api, Ok(mixed(7, true)));
-        assert_eq!(chat.tasks.rows.len(), 2);
+        let mut response = mixed(7, true);
+        response["tasks"]
+            .as_array_mut()
+            .unwrap()
+            .push(remote_row(true, false, false, false));
+        reply(&mut chat, &mut api, Ok(response));
+        assert_eq!(chat.tasks.rows.len(), 3);
         let out = chat_frame(&mut chat, &mut api, vec![]);
         let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
         for label in [
             "Local check",
-            "Managed job",
+            "Managed script",
             "Local backup",
             "Enabled  Every 30 min",
             &format!("Next run  {}", timestamp(3600)),
             &format!("Last run  {}", timestamp(1800)),
             "Backup succeeded",
+            "Remote backup",
+            "Device status · Read-only",
+            "Source: LV",
+            "Enabled  Every 45 min",
+            &format!("Next run  {}", timestamp(4500)),
+            &format!("Last run  {}", timestamp(2700)),
+            "Remote backup succeeded",
         ] {
             assert!(
                 nodes
@@ -1036,6 +1618,56 @@ mod tests {
         }
         click_label(&mut chat, &mut api, "Edit task");
         assert!(chat.tasks.editor.as_ref().unwrap().draft == draft());
+    }
+
+    #[test]
+    fn commandless_remote_hosts_show_status_without_action_buttons() {
+        for (running, queued, stale) in [
+            (false, false, false),
+            (false, true, false),
+            (true, false, true),
+        ] {
+            let (mut chat, mut api) = fixture();
+            api.context().enable_accesskit();
+            chat.tasks.open_list(&mut api);
+            let mut row = remote_row(running || queued, running, queued, stale);
+            row["last_run_at"] = Value::Null;
+            reply(&mut chat, &mut api, Ok(json!({"ok":true,"tasks":[row]})));
+            assert!(chat.tasks.list_error.is_none());
+            let out = chat_frame(&mut chat, &mut api, vec![]);
+            let nodes = &out.platform_output.accesskit_update.as_ref().unwrap().nodes;
+            for (label, expected) in [
+                ("Running", running),
+                ("Queued", queued),
+                ("Stale", stale),
+                ("Paused  Every 45 min", !running && !queued),
+                ("Remote backup succeeded", true),
+            ] {
+                assert_eq!(
+                    nodes
+                        .iter()
+                        .any(|(_, n)| n.label() == Some(label) || n.value() == Some(label)),
+                    expected,
+                    "{label}"
+                );
+            }
+            for label in [
+                "Pause task",
+                "Pause",
+                "Resume",
+                "Run now",
+                "Edit task",
+                "Review and enable",
+                "Delete task",
+            ] {
+                assert!(
+                    !nodes.iter().any(|(_, node)| {
+                        node.role() == egui::accesskit::Role::Button && node.label() == Some(label)
+                    }),
+                    "unexpected remote action: {label}"
+                );
+            }
+        }
     }
 
     #[test]

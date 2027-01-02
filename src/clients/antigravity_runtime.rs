@@ -7,6 +7,28 @@ use std::{
 };
 const ENV_START: &str = "# >>> young-router Antigravity native catalog >>>";
 const ENV_END: &str = "# <<< young-router Antigravity native catalog <<<";
+const ENV_SCRIPT: &str = r#"function _young_router_antigravity_url {
+  local url
+  [ -r "$HOME/.gemini/antigravity/native_catalog.on" ] || return 1
+  url=$(command cat "$HOME/.gemini/antigravity/native_catalog.on") || return 1
+  command curl -fs -m 1 --noproxy '*' -o /dev/null "$url/health" 2>/dev/null || return 1
+  printf '%s\n' "$url"
+}
+if [ -n "${ANTIGRAVITY_RESOLVING_ENVIRONMENT:-}" ]; then
+  if _yr_agy=$(_young_router_antigravity_url); then
+    export CLOUD_CODE_URL="$_yr_agy"
+  fi
+  unset _yr_agy
+else
+  function agy {
+    local url
+    if url=$(_young_router_antigravity_url); then
+      CLOUD_CODE_URL="$url" command agy "$@"
+    else
+      command agy "$@"
+    fi
+  }
+fi"#;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Status {
@@ -90,18 +112,7 @@ fn update_profile(home: &Path, enable: bool) -> Result<()> {
     let cleaned = without_profile_block(&before);
     let after = if enable {
         format!(
-            r#"{}
-
-{ENV_START}
-if [ -n "$ANTIGRAVITY_RESOLVING_ENVIRONMENT" ] && [ -r "$HOME/.gemini/antigravity/native_catalog.on" ]; then
-  _yr_agy=$(command cat "$HOME/.gemini/antigravity/native_catalog.on")
-  if command curl -fs -m 1 --noproxy '*' -o /dev/null "$_yr_agy/health" 2>/dev/null; then
-    export CLOUD_CODE_URL="$_yr_agy"
-  fi
-  unset _yr_agy
-fi
-{ENV_END}
-"#,
+            "{}\n\n{ENV_START}\n{ENV_SCRIPT}\n{ENV_END}\n",
             cleaned.trim_end()
         )
     } else {
@@ -201,7 +212,7 @@ pub fn install_native(
     let entries = crate::antigravity_bridge::project(listing, base_url, api_key);
     anyhow::ensure!(
         !entries.is_empty(),
-        "Young Router exposes no models for Antigravity"
+        "Mothaw exposes no models for Antigravity"
     );
     let models = crate::antigravity_bridge::data_path(home);
     let files = [models.clone(), marker(home), profile_path(home)?];
@@ -254,17 +265,10 @@ pub fn reconcile(home: &Path) -> Status {
             service: "unknown".into(),
         };
     }
-    let migrate = if home
-        .join(".gemini/antigravity/native_catalog.port")
-        .is_file()
-    {
-        update_profile(home, true).and_then(|_| retire_old_service(home))
-    } else {
-        Ok(())
-    };
+    let result = update_profile(home, true).and_then(|_| retire_old_service(home));
     Status {
         enabled: true,
-        service: if migrate.is_ok() {
+        service: if result.is_ok() {
             "running"
         } else {
             "unavailable"
@@ -320,5 +324,71 @@ mod tests {
                 service: "unknown".into()
             }
         );
+    }
+
+    #[test]
+    fn enabled_bridge_restores_missing_profile_block_on_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        fs::create_dir_all(marker(home).parent().unwrap()).unwrap();
+        fs::write(marker(home), "http://127.0.0.1:12390/antigravity/test\n").unwrap();
+        let profile = profile_path(home).unwrap();
+        fs::write(&profile, "# user settings\n").unwrap();
+
+        assert_eq!(reconcile(home).service, "running");
+        let saved = fs::read_to_string(&profile).unwrap();
+        assert!(saved.starts_with("# user settings\n"));
+        assert!(saved.contains(ENV_START));
+        assert!(saved.contains("function agy"));
+        assert_eq!(reconcile(home).service, "running");
+        assert_eq!(fs::read_to_string(profile).unwrap(), saved);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_routes_desktop_and_cli_without_exporting_the_url_to_the_shell() {
+        use std::{os::unix::fs::PermissionsExt, process::Command};
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let url = "http://127.0.0.1:12390/antigravity/test";
+        fs::create_dir_all(marker(home).parent().unwrap()).unwrap();
+        fs::write(marker(home), url).unwrap();
+        assert_eq!(reconcile(home).service, "running");
+        for (name, script) in [
+            ("curl", "#!/bin/sh\n[ \"$GATEWAY_READY\" = 1 ]\n"),
+            (
+                "agy",
+                "#!/bin/sh\nprintf '%s %s' \"$CLOUD_CODE_URL\" \"$1\"\n",
+            ),
+        ] {
+            let bin = home.join(name);
+            fs::write(&bin, script).unwrap();
+            fs::set_permissions(bin, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        for (resolving, ready, expected) in [
+            ("1", "1", format!("{url} {url} models")),
+            ("", "1", format!("original {url} models")),
+            ("1", "0", "original original models".to_owned()),
+            ("", "0", "original original models".to_owned()),
+        ] {
+            let output = Command::new("/bin/bash")
+                .env_clear()
+                .env("HOME", home)
+                .env("PATH", format!("{}:/bin:/usr/bin", home.display()))
+                .env("ANTIGRAVITY_RESOLVING_ENVIRONMENT", resolving)
+                .env("GATEWAY_READY", ready)
+                .env("CLOUD_CODE_URL", "original")
+                .args([
+                    "-c",
+                    "set -e; . \"$1\"; printf '%s ' \"$CLOUD_CODE_URL\"; agy models",
+                    "test",
+                ])
+                .arg(profile_path(home).unwrap())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{:?}", output);
+            assert_eq!(String::from_utf8(output.stdout).unwrap(), expected);
+        }
     }
 }

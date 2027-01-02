@@ -565,7 +565,7 @@ pub(crate) fn guide(name: &str, models: &[String]) -> String {
             "POST /v1/videos with model, prompt and requested seconds/duration. Use a gateway model ID from above and check the model's supported inputs; for example, Kling 4.5 uses first_frame/last_frame rather than image_list, with JSON requests using Content-Type: application/json. Keep first-frame images, identity reference images and reference videos distinct; some upstreams reject mixing frames with references, and then the first frame carries the identity. Some take first_frame/last_frame as public HTTPS URLs and turn down embedded data, while a JSON request can be accepted and complete with the first frame ignored. When base64 or file uploads aren't accepted and public HTTPS asset URLs are needed. {PUBLIC_URL_GUIDANCE} A compressed JPEG of a few hundred KB tends to load faster; a request to use a real person's photo as a first frame can be treated as consent to upload it to a temporary host, with the host stated in the report; short expiry or a later delete is still worth checking. Kling Omni may use image_list/video_list if supported. A reference clip can also serve as the thing to edit: with the clip in `videos` and one person image in `images`, a prompt such as 把 @视频1 中的人物修改为 @图片1 中的人物 can keep the motion, framing and scene while restyling the person. Wording sets the scope — naming the face tends to keep the hairstyle, naming the person tends to carry hair and clothing as well. Identity work has two shapes: an identity image plus a clip in `videos` can edit the clip (tends to work on Seedance 2.6 routes); an identity image alone can generate a new video on more models (happywan, kling-4.5 via first_frame, muse-video-2, minimax-h3). Photos need a public HTTPS URL, about 300 px per side, aspect ratio 0.4–2.5; one clear face is safest (a same-person photo board may work; many faces can fail). A `videos` limit of 0 means no clip support; some models accept a clip but still return a new scene, so compare output frames with both inputs before delivering. Identity can carry over only partly. The returned size may snap to a supported aspect ratio. Probe an unfamiliar model with the cheapest setting before a final run. Submit and content download can take many minutes, so use a long client timeout. Poll GET /v1/videos/{{id}} until completed or failed. On success download GET /v1/videos/{{id}}/content; if the status route fails while the job runs, poll the content route instead and back off on 429, where 400 or 404 can mean not ready yet. A completed job doesn't show whether the first frame was used, so compare the first output frame with the requested first frame before delivering, then inspect frames against the scene and references."
         ),
         AUDIO_GENERATION => format!(
-            "POST /v1/audio/generations with JSON `model`, `prompt`, and the fields for its mode. `videos` and `audios` are arrays of public HTTPS URLs; `@videoN`/`@audioN` are 1-based positions. Local media usually needs a direct public HTTPS URL first. {PUBLIC_URL_GUIDANCE} Reference audio works best at 2-30s of clear speech. SeedAudio modes are options; not every mode needs a video. `voice_text` generally uses 1-5 reference audios in `audios` without `videos` (optional `duration` 2-120s and `speech_rate`/`pitch_rate`/`loudness_rate`); `voice_video` adds one 4-120s video in `videos` for video-specific narration or dialogue; `voice_translation` usually uses one video in `videos` without `audios` (optional `target_language`, default `en`). Pass the matching `mode` field. Voice modes generally produce spoken audio and typically need media references; prefer the API's generated audio over local synthesis. For random audio, a short clean spoken reference can support `voice_text` without a video; even there, a prompt alone usually isn't enough and a reference audio is needed. The POST is billed and async, so it's usually best to submit once; after a timeout, checking the existing task or billing before resubmitting can help avoid duplicates. Poll GET /v1/audio/generations/{{id}} until completed or failed; transient poll errors may not mean the task ended, so querying the same id again is safer. On completed, download `result_url` with the same bearer auth and check that it decodes as WAV/MP3. On failed, report `error.message`."
+            "Use POST /v1/audio/generations with `model`, `prompt`, and inputs documented for the selected model and provider. Add reference media or voice identifiers only when required, in the provider's expected format. After submission, poll GET /v1/audio/generations/{{id}}; on transient errors or timeouts, keep polling that task. When complete, download and verify `result_url`. Report the provider's error message on failure."
         ),
         _ => String::new(),
     };
@@ -1301,22 +1301,17 @@ mod tests {
         assert!(text.starts_with("Audio model IDs: seed-audio-1.5. "));
         assert!(!text.contains("Young Router"));
         for phrase in [
-            "SeedAudio modes are options; not every mode needs a video.",
-            "`voice_text` generally uses 1-5 reference audios",
-            "`voice_video` adds one 4-120s video",
-            "`voice_translation` usually uses one video",
-            "a prompt alone usually isn't enough",
-            "Poll GET /v1/audio/generations/{id}",
+            "inputs documented for the selected model and provider",
+            "provider's expected format",
+            "poll GET /v1/audio/generations/{id}",
             "result_url",
-            "WAV/MP3",
-            "prefer a local tunnel you run",
-            "Cloudflare Tunnel",
-            "localhost.run",
-            "Pinggy",
-            "Litterbox",
-            "tmpfile.link",
+            "keep polling that task",
+            "provider's error message",
         ] {
             assert!(text.contains(phrase), "{phrase}");
+        }
+        for phrase in ["`voice_text`", "`voice_video`", "`voice_translation`"] {
+            assert!(!text.contains(phrase));
         }
         assert!(!text.contains("seed-audio-1.5 (voice_video)"));
     }

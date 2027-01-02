@@ -2,6 +2,8 @@
 mod anthropic_dsml;
 #[path = "runtime/antigravity.rs"]
 mod antigravity;
+#[path = "runtime/assistant_task_sharing.rs"]
+mod assistant_task_sharing;
 #[path = "runtime/audio.rs"]
 mod audio;
 #[path = "runtime/audio_generation.rs"]

@@ -29,6 +29,7 @@ fn surface(wire: Wire) -> &'static str {
 pub(super) struct Spec {
     request_id: String,
     model: String,
+    affinity_session: Option<String>,
     stream: bool,
     client_surface: &'static str,
     call_type: &'static str,
@@ -96,13 +97,15 @@ impl Spec {
                 .map(str::to_owned)
                 .or_else(|| (!value.is_null()).then(|| value.to_string()))
         });
+        let session = super::context_window::trace_session_value(body);
         Self {
             request_id,
             model: model.to_owned(),
+            affinity_session: session["id"].as_str().map(str::to_owned),
             stream: streaming,
             client_surface,
             call_type,
-            session: super::context_window::trace_session_value(body),
+            session,
             tool_types: tools["types"].clone(),
             tool_names: tools["names"].clone(),
             tool_count: tools["count"].as_u64().unwrap_or_default(),
@@ -117,6 +120,11 @@ impl Spec {
             has_image_input: tools["has_image_input"].as_bool().unwrap_or(false),
             router_response_cache_hit: body.get("cache_hit").cloned().unwrap_or(Value::Null),
         }
+    }
+
+    pub(super) fn with_affinity_session(mut self, session: Option<String>) -> Self {
+        self.affinity_session = session;
+        self
     }
 }
 
@@ -486,6 +494,13 @@ impl Attempt {
         self.app.activity.record("requests", record);
     }
 
+    pub(super) fn set_upstream_model(&self, model: &str) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(selected) = state.selected.as_mut() {
+            selected.upstream_model = model.to_owned();
+        }
+    }
+
     pub(super) fn received_headers(&self) {
         self.state.lock().unwrap().headers = Some(Instant::now());
     }
@@ -685,7 +700,24 @@ impl Attempt {
             state.terminal_written = true;
             self.finish_record(&state, status, error)
         };
+        let cache_sample = (status == "success")
+            .then(|| {
+                Some((
+                    record.get("usage")?.clone(),
+                    record["deployment_id"].as_str()?.to_owned(),
+                ))
+            })
+            .flatten();
         self.app.activity.record("requests", record);
+        if let Some((usage, deployment_id)) = cache_sample {
+            self.app.affinity.observe_cache_usage(
+                &self.app.settings,
+                self.spec.affinity_session.as_deref(),
+                &self.spec.model,
+                &deployment_id,
+                &usage,
+            );
+        }
     }
 
     fn observe_frame(&self, bytes: &Bytes) {

@@ -1147,6 +1147,7 @@ pub fn summary(
 ) -> Value {
     let mut list = Vec::new();
     let mut media_metadata = crate::model_contexts::ListingMetadata::new(doc, Some(config));
+    let paid_fallback_observations = crate::account_credits::read_observations(config);
     let rows = doc["model_list"]
         .as_array()
         .map(Vec::as_slice)
@@ -1251,6 +1252,10 @@ pub fn summary(
             crate::our_free_model::AUTH_KIND => our_free_model_provider,
             _ => None,
         };
+        let paid_fallback_map = managed_provider
+            .and_then(|provider| paid_fallback_observations.get(provider))
+            .and_then(|observation| observation.get("paid_fallbacks"))
+            .and_then(Value::as_object);
         let mut auth_accounts = Vec::new();
         for account in p["auth_accounts"].as_array().into_iter().flatten() {
             let reference = scalar_string(&account["ref"]).trim().to_owned();
@@ -1363,6 +1368,23 @@ pub fn summary(
                 .split_once('/')
                 .map_or(litellm_model.as_str(), |(_, model)| model)
                 .trim();
+            let paid_fallback_id = if managed_provider.is_some() {
+                if let Some(map) = paid_fallback_map {
+                    map.get(wire_model)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned)
+                } else {
+                    info.get("paidFallbackId")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .map(str::to_owned)
+                }
+            } else {
+                None
+            };
             let upstream_context_window = listing_windows
                 .get(managed_provider.unwrap_or(n.as_str()))
                 .or_else(|| listing_windows.get(&n))
@@ -1456,7 +1478,15 @@ pub fn summary(
                 "catalog_mode": binding.catalog_mode,
                 "source_model_id": binding.source_model_id,
             });
-            let extra_fields = json!({
+            let mut model_info_extra = model_info_extras(info);
+            if managed_provider.is_some() {
+                if let Some(id) = &paid_fallback_id {
+                    model_info_extra.insert("paidFallbackId".into(), Value::String(id.clone()));
+                } else {
+                    model_info_extra.remove("paidFallbackId");
+                }
+            }
+            let mut extra_fields = json!({
                 "credit_multiplier": info["credit_multiplier"],
                 "rate": info["rate"],
                 "max_concurrency": max_concurrency,
@@ -1475,8 +1505,11 @@ pub fn summary(
                 "serves_images": serves_images,
                 "serves_video": serves_video,
                 "serves_audio": serves_audio,
-                "model_info_extra": Value::Object(model_info_extras(info)),
+                "model_info_extra": Value::Object(model_info_extra),
             });
+            if let Some(id) = &paid_fallback_id {
+                extra_fields["paidFallbackId"] = Value::String(id.clone());
+            }
             let trailing_fields = json!({
                 "supports_responses_image_generation_tool": bool_value(
                     &info["supports_responses_image_generation_tool"],
@@ -1783,6 +1816,7 @@ fn update_model(row: &mut Value, p: &Value, provider: &Value) -> Result<()> {
         ("account_ref", "x-young-router-account-ref"),
         ("credit_multiplier", "credit_multiplier"),
         ("rate", "rate"),
+        ("paidFallbackId", "paidFallbackId"),
     ] {
         if let Some(v) = p.get(key) {
             if matches!(key, "description" | "remark") {

@@ -138,7 +138,7 @@ impl Documents {
             if rows.is_empty() {
                 return Err((
                     "antigravity_catalog_unavailable",
-                    "Young Router exposes no models for Antigravity",
+                    "Mothaw exposes no models for Antigravity",
                 ));
             }
         }

@@ -1,4 +1,5 @@
 # Sourced by dev-loop.sh for the installed macOS application.
+source_root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)
 bundle_executable() {
   local name
   name=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$1/Contents/Info.plist") || return 1
@@ -118,7 +119,7 @@ rollback() {
   fail "update failed; original app running again as PID $live"
 }
 sync_installed() {
-  local backup=$root/original resources tmp exe old_exe
+  local backup=$root/original resources tmp exe old_exe key name
   stage_dir=$(mktemp -d "${app%/*}/.young-router.XXXXXX")
   stage=$stage_dir/${app##*/}
   if [[ $action == restore ]]; then
@@ -134,6 +135,10 @@ sync_installed() {
       /usr/libexec/PlistBuddy -c "Set :CFBundleExecutable ${exe##*/}" "$stage/Contents/Info.plist"
       rm -f "$stage/$old_exe"
     fi
+    for key in CFBundleDisplayName CFBundleName; do
+      name=$(/usr/libexec/PlistBuddy -c "Print :$key" "$source_root/resources/macos/Info.plist")
+      /usr/libexec/PlistBuddy -c "Set :$key $name" "$stage/Contents/Info.plist"
+    done
     install -m 755 "$binary" "$stage/$exe"
     install -m 644 src/upstream/NOTICES.md "$resources/NOTICES.md"
     rm -f "$resources/web/bootstrap.js"

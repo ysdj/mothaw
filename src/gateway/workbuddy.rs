@@ -1,5 +1,5 @@
 //! WorkBuddy chat-wire shaping, ported from the staged dsh-connect-workbuddy
-//! library the Python worker drove (5.43.10).
+//! library the Python worker drove (5.43.14).
 //!
 //! Both gateways enforce rules an OpenAI-compatible client does not know:
 //! a non-streaming request is refused, a leading system message and the
@@ -883,7 +883,7 @@ fn normalize_tool_schemas(body: &mut Value) {
 /// fingerprinted openings off the gate, flatten tool_choice, repair refused
 /// schema spellings, drop a refused off effort, and mirror history reasoning.
 /// The body keeps every other byte.
-pub(super) fn prepare_chat_body(body: &mut Value) {
+pub(crate) fn prepare_chat_body(body: &mut Value) {
     let Some(object) = body.as_object_mut() else {
         return;
     };
@@ -1068,7 +1068,7 @@ fn canonical_content_key(content: &Value, strip_acp: bool) -> String {
 /// to: a hash of the model id, the first system message's full content and
 /// the first real user message's full content. Appended history is not part
 /// of the key, so the same prefix keeps one upstream prompt-cache bucket.
-pub(super) fn stable_conversation_id(body: &Value) -> Option<String> {
+pub(crate) fn stable_conversation_id(body: &Value) -> Option<String> {
     let model = body
         .get("model")
         .and_then(Value::as_str)
@@ -1115,7 +1115,7 @@ pub(super) fn stable_conversation_id(body: &Value) -> Option<String> {
 /// international gateway refuses a chat without it), the official client's
 /// attribution and the private-data permission. Request and message ids stay
 /// fresh per request; only the conversation id is pinned to the affinity key.
-pub(super) fn chat_headers(global: bool, stable: Option<String>) -> Vec<(String, String)> {
+pub(crate) fn chat_headers(global: bool, stable: Option<String>) -> Vec<(String, String)> {
     let message_id = uuid::Uuid::new_v4().to_string();
     let request_id = uuid::Uuid::new_v4().to_string();
     let conversation_id = stable.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
@@ -1225,6 +1225,131 @@ pub(super) fn normalize_chat_frame(frame: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     Some(format!("data: {payload}\n").into_bytes())
+}
+
+pub(super) const AUTO_PAID_FALLBACK_SETTING: &str = "YOUNG_ROUTER_WORKBUDDY_AUTO_PAID_FALLBACK";
+pub(super) const GLOBAL_AUTO_PAID_FALLBACK_SETTING: &str =
+    "YOUNG_ROUTER_WORKBUDDY_GLOBAL_AUTO_PAID_FALLBACK";
+
+pub(super) fn auto_paid_fallback_enabled(settings: &crate::runtime::Runtime, global: bool) -> bool {
+    settings
+        .get(if global {
+            GLOBAL_AUTO_PAID_FALLBACK_SETTING
+        } else {
+            AUTO_PAID_FALLBACK_SETTING
+        })
+        .is_some_and(|value| value == "1")
+}
+
+fn as_business_code(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(number) => number
+            .as_i64()
+            .or_else(|| number.as_u64().and_then(|value| i64::try_from(value).ok()))
+            .or_else(|| {
+                let value = number.as_f64()?;
+                (value.is_finite() && value.fract() == 0.).then_some(value as i64)
+            }),
+        Value::String(value) => {
+            let value = value.trim();
+            (4..=6)
+                .contains(&value.len())
+                .then(|| value.bytes().all(|byte| byte.is_ascii_digit()))
+                .is_some_and(|digits| digits)
+                .then(|| value.parse().ok())
+                .flatten()
+        }
+        _ => None,
+    }
+}
+
+fn document_business_code(value: &Value) -> Option<i64> {
+    let object = value.as_object()?;
+    if let Some(code) = object.get("code").and_then(as_business_code) {
+        return Some(code);
+    }
+    if let Some(error) = object.get("error").and_then(Value::as_object) {
+        if let Some(code) = error
+            .get("data")
+            .and_then(Value::as_object)
+            .and_then(|data| data.get("code"))
+            .and_then(as_business_code)
+        {
+            return Some(code);
+        }
+        if let Some(code) = error.get("code").and_then(as_business_code) {
+            return Some(code);
+        }
+    }
+    object
+        .get("data")
+        .and_then(Value::as_object)
+        .and_then(|data| data.get("code"))
+        .and_then(as_business_code)
+}
+
+/// The WorkBuddy business code for a failure body. The parsed forms follow
+/// the upstream's precedence (top-level, error.data, error, data); a truncated
+/// non-JSON body falls back to a quoted four-to-six digit code.
+pub(super) fn business_code(body: &[u8]) -> Option<i64> {
+    if let Ok(value) = serde_json::from_slice::<Value>(body) {
+        return document_business_code(&value);
+    }
+    static CODE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#""code"\s*:\s*"?([0-9]{4,6})"#).unwrap());
+    let text = String::from_utf8_lossy(body);
+    for capture in CODE.captures_iter(&text) {
+        let digits = capture.get(1)?;
+        if text
+            .as_bytes()
+            .get(digits.end())
+            .is_some_and(u8::is_ascii_digit)
+        {
+            continue;
+        }
+        return digits.as_str().parse().ok();
+    }
+    None
+}
+
+pub(super) fn is_paid_fallback_6004(status: u16, body: &[u8]) -> bool {
+    status == 429
+        && business_code(body) == Some(6004)
+        && !super::trace_classifier::balance_error(
+            &String::from_utf8_lossy(body).to_ascii_lowercase(),
+        )
+}
+
+pub(super) fn paid_fallback_notice(free_id: &str, paid_id: &str) -> String {
+    format!(
+        "\n\n> [dsh-connect-workbuddy] 免费模型「{free_id}」触发 6004，已改用官方付费线路「{paid_id}」回答（本次可能消耗积分）\n\n"
+    )
+}
+
+/// Put the paid-line notice before the visible answer of a non-streaming
+/// Chat Completions response. The streaming path prepends a Chat SSE delta.
+pub(super) fn prepend_chat_notice(answer: &mut Value, notice: &str) {
+    let Some(choice) = answer
+        .get_mut("choices")
+        .and_then(Value::as_array_mut)
+        .and_then(|choices| choices.first_mut())
+    else {
+        return;
+    };
+    let Some(message) = choice.get_mut("message").and_then(Value::as_object_mut) else {
+        return;
+    };
+    match message.get_mut("content") {
+        Some(Value::String(content)) => {
+            *content = format!("{notice}{content}");
+        }
+        Some(Value::Array(parts)) => {
+            parts.insert(0, json!({"type":"text","text":notice}));
+        }
+        _ => {
+            message.insert("content".into(), json!(notice));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1449,5 +1574,34 @@ mod tests {
                 .starts_with(FALLBACK_SYSTEM_PROMPT)
         );
         assert!(force_system_head(&rescued).is_none());
+    }
+
+    #[test]
+    fn business_code_reads_top_level_nested_string_and_truncated_forms() {
+        for body in [
+            r#"{"code":6004}"#,
+            r#"{"code":"6004"}"#,
+            r#"{"error":{"data":{"code":6004}}}"#,
+            r#"{"error":{"code":"6004"}}"#,
+            r#"{"data":{"code":6004}}"#,
+            r#"{"msg":"frequency limit","code":6004"#,
+        ] {
+            assert_eq!(business_code(body.as_bytes()), Some(6004), "{body}");
+        }
+        assert_eq!(business_code(br#"{"code":6020}"#), Some(6020));
+        assert_eq!(business_code(br#"{"code":60040}"#), Some(60040));
+        assert_eq!(business_code(br#"{"code":6004.0}"#), Some(6004));
+        assert_eq!(business_code(br#"{"extError":{"code":6004}}"#), None);
+        assert!(is_paid_fallback_6004(429, br#"{"code":6004}"#));
+        assert!(!is_paid_fallback_6004(400, br#"{"code":6004}"#));
+        assert!(!is_paid_fallback_6004(429, br#"{"code":6020}"#));
+    }
+
+    #[test]
+    fn paid_fallback_notice_has_the_library_wording() {
+        assert_eq!(
+            paid_fallback_notice("free", "paid"),
+            "\n\n> [dsh-connect-workbuddy] 免费模型「free」触发 6004，已改用官方付费线路「paid」回答（本次可能消耗积分）\n\n"
+        );
     }
 }

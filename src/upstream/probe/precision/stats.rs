@@ -72,6 +72,15 @@ impl Distribution {
     pub fn usable(&self) -> bool {
         total(&self.counts) >= SAMPLES as f64
     }
+    pub fn complete(&self) -> bool {
+        self.errors == 0
+            && self.invalid == 0
+            && self.refusal == 0
+            && self.empty == 0
+            && self.counts.values().sum::<u64>() == SAMPLES as u64
+            && total(&self.halves[0]) == (SAMPLES / 2) as f64
+            && total(&self.halves[1]) == (SAMPLES - SAMPLES / 2) as f64
+    }
     pub fn json(&mut self, cell: &Cell) -> Value {
         self.latency.sort_by(f64::total_cmp);
         let n = self.latency.len();
@@ -85,17 +94,70 @@ impl Distribution {
                 -p * p.log2()
             })
             .sum::<f64>();
-        json!({"cellId":cell.id,"counts":self.counts,"validCount":valid,"invalidCount":self.invalid,"errorCount":self.errors,"emptyCount":self.empty,"refusalCount":self.refusal,"totalCount":self.errors+n,"entropyBits":entropy,"normalizedEntropy":(entropy/cell.domain_size().log2()).min(1.),"medianLatencyMs":median,"meanCompletionTokens":mean(&self.tokens),"meanReasoningTokens":mean(&self.reasoning)})
+        let split = self.split();
+        let self_consistent = split.is_some_and(|value| value <= SPLIT_WARN);
+        json!({"cellId":cell.id,"counts":self.counts,"validCount":valid,"invalidCount":self.invalid,"errorCount":self.errors,"emptyCount":self.empty,"refusalCount":self.refusal,"totalCount":self.errors+n,"entropyBits":entropy,"normalizedEntropy":(entropy/cell.domain_size().log2()).min(1.),"medianLatencyMs":median,"meanCompletionTokens":mean(&self.tokens),"meanReasoningTokens":mean(&self.reasoning),"splitHalfJsd":split,"selfConsistent":self_consistent,"complete":self.errors+n==SAMPLES&&self.invalid==0&&self.refusal==0&&self.empty==0})
     }
 }
 
-pub(super) fn consistency(split: Option<f64>) -> Option<bool> {
-    split.map(|n| n <= SPLIT_WARN)
+pub(super) fn consistency(splits: &[f64], cells: usize, complete: bool) -> Option<bool> {
+    (complete && cells == super::CELLS.len() && splits.len() == cells)
+        .then(|| mean(splits).is_some_and(|n| n <= SPLIT_WARN))
 }
-pub(super) fn compare(scores: &[f64]) -> Value {
+pub(super) fn stored_consistency(baseline: &Value) -> Option<bool> {
+    let samples = baseline["samplesPerCell"].as_u64()?;
+    if samples != SAMPLES as u64 || baseline["protocol"] != super::PROTOCOL {
+        return None;
+    }
+    let cells = baseline["cells"].as_object()?;
+    if cells.len() != super::CELLS.len() {
+        return None;
+    }
+    let mut splits = Vec::with_capacity(cells.len());
+    for cell in &super::CELLS {
+        let entry = cells.get(cell.id)?;
+        if entry["cellId"] != cell.id
+            || entry["complete"] != true
+            || entry["selfConsistent"] != true
+            || entry["samplesPerCell"].as_u64().is_some_and(|value| value != samples)
+        {
+            return None;
+        }
+        let counts = entry["counts"].as_object()?;
+        let valid: u64 = counts.values().map(Value::as_u64).sum::<Option<_>>()?;
+        if valid != samples || entry["validCount"].as_u64() != Some(valid) {
+            return None;
+        }
+        if entry["totalCount"].as_u64() != Some(samples) {
+            return None;
+        }
+        let split = entry["splitHalfJsd"].as_f64()?;
+        if !split.is_finite() || !(0. ..=1.).contains(&split) || split > SPLIT_WARN {
+            return None;
+        }
+        splits.push(split);
+    }
+    consistency(&splits, cells.len(), true)
+}
+pub(super) fn compare(
+    scores: &[f64],
+    consistent: Option<bool>,
+    baseline_consistent: Option<bool>,
+    protocol_mismatch: bool,
+) -> Value {
     let jsd = mean(scores);
-    let verdict = super::verdict(jsd, scores.len());
-    json!({"status":"measured","verdict":verdict,"mean_jsd":jsd,"comparable_cells":scores.len(),"thresholds":{"match":MATCH,"mismatch":MISMATCH},"baselines":{"sameModelSelf":BASE_SELF,"sameModelCrossProvider":BASE_CROSS,"differentModel":BASE_DIFFERENT}})
+    let measured = super::verdict(jsd, scores.len());
+    let verdict = match measured {
+        "insufficient" => measured,
+        _ if consistent == Some(true)
+            && (baseline_consistent == Some(true) || baseline_consistent.is_none())
+            && !protocol_mismatch =>
+        {
+            measured
+        }
+        _ => "uncertain",
+    };
+    json!({"status":"measured","verdict":verdict,"mean_jsd":jsd,"comparable_cells":scores.len(),"self_consistent":consistent,"baseline_consistent":baseline_consistent,"protocol_mismatch":protocol_mismatch,"thresholds":{"match":MATCH,"mismatch":MISMATCH},"baselines":{"sameModelSelf":BASE_SELF,"sameModelCrossProvider":BASE_CROSS,"differentModel":BASE_DIFFERENT}})
 }
 
 #[cfg(test)]
@@ -109,9 +171,12 @@ mod tests {
         assert_eq!(distance(&a, &b, 10), Some(1.));
         assert_eq!(distance(&a, &mixed, 11), None);
         assert!((distance(&a, &mixed, 10).unwrap() - 0.31127812445913283).abs() < 1e-10);
-        assert_eq!(compare(&[0.; 3])["verdict"], "insufficient");
-        assert_eq!(compare(&[0.25; 4])["verdict"], "match");
-        assert_eq!(compare(&[0.35; 4])["verdict"], "uncertain");
-        assert_eq!(compare(&[0.3501; 4])["verdict"], "mismatch");
+        assert_eq!(compare(&[0.; 3], Some(true), Some(true), false)["verdict"], "insufficient");
+        assert_eq!(compare(&[0.25; 4], Some(true), Some(true), false)["verdict"], "match");
+        assert_eq!(compare(&[0.35; 4], Some(true), Some(true), false)["verdict"], "uncertain");
+        assert_eq!(compare(&[0.3501; 4], Some(true), Some(true), false)["verdict"], "mismatch");
+        assert_eq!(compare(&[0.3501; 8], Some(false), Some(true), false)["verdict"], "uncertain");
+        assert_eq!(compare(&[0.3501; 8], Some(true), None, false)["verdict"], "mismatch");
+        assert_eq!(compare(&[0.3501; 8], Some(true), Some(true), true)["verdict"], "uncertain");
     }
 }

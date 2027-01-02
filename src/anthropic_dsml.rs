@@ -575,6 +575,8 @@ pub(crate) struct MessagesSseRewriter {
     text_frames: usize,
     drained_tail_chars: usize,
     yielded: std::collections::BTreeMap<String, usize>,
+    claude_auto_mode: Option<bool>,
+    tool_use_ids: Vec<String>,
 }
 
 impl MessagesSseRewriter {
@@ -601,7 +603,14 @@ impl MessagesSseRewriter {
             text_frames: 0,
             drained_tail_chars: 0,
             yielded: std::collections::BTreeMap::new(),
+            claude_auto_mode: None,
+            tool_use_ids: Vec::new(),
         }
+    }
+
+    pub(crate) fn claude_auto_mode(mut self, on: bool) -> Self {
+        self.claude_auto_mode = Some(on);
+        self
     }
 
     pub(crate) fn feed(&mut self, chunk: &[u8]) -> Vec<Vec<u8>> {
@@ -708,6 +717,14 @@ impl MessagesSseRewriter {
         };
         match event_type.as_str() {
             "content_block_start" => {
+                if payload["content_block"]["type"] == "tool_use"
+                    && let Some(id) = payload["content_block"]["id"]
+                        .as_str()
+                        .filter(|id| !id.is_empty())
+                    && !self.tool_use_ids.iter().any(|known| known == id)
+                {
+                    self.tool_use_ids.push(id.to_owned());
+                }
                 if let Some(index) = payload.get("index").and_then(Value::as_i64)
                     && !self.open_blocks.contains(&index)
                 {
@@ -731,6 +748,7 @@ impl MessagesSseRewriter {
                     final_payload = with_tool_use_stop_reason(final_payload);
                 }
                 let final_payload = self.with_search_usage(final_payload);
+                let final_payload = self.apply_claude_auto_mode(final_payload);
                 if final_payload != original_payload || shifted_payload.is_some() {
                     out.push(crate::messages_web_search::sse_block(&final_payload));
                 } else {
@@ -822,6 +840,14 @@ impl MessagesSseRewriter {
         payload
     }
 
+    fn apply_claude_auto_mode(&mut self, mut payload: Value) -> Value {
+        if self.claude_auto_mode != Some(true) {
+            return payload;
+        }
+        crate::claude_auto_mode::ensure_delta(&mut payload, &self.tool_use_ids);
+        payload
+    }
+
     fn closing_events(&mut self) -> Vec<Vec<u8>> {
         let calls = self.filter.take_calls();
         self.parsed_calls = self.parsed_calls.max(calls.len());
@@ -835,6 +861,11 @@ impl MessagesSseRewriter {
             ));
         }
         for (offset, call) in calls.iter().enumerate() {
+            if let Some(id) = call["id"].as_str().filter(|id| !id.is_empty())
+                && !self.tool_use_ids.iter().any(|known| known == id)
+            {
+                self.tool_use_ids.push(id.to_owned());
+            }
             let index = 900 + offset;
             out.push(crate::messages_web_search::sse_block(&json!({
                 "type": "content_block_start",
@@ -878,6 +909,7 @@ fn with_tool_use_stop_reason(mut payload: Value) -> Value {
 pub(crate) fn rewrite_messages_sse<S>(
     stream: S,
     lead_blocks: Vec<Value>,
+    claude_auto_mode: bool,
     app: crate::Shared,
     trace_request: Value,
     model: String,
@@ -890,7 +922,7 @@ where
     async_stream::stream! {
         use futures_util::StreamExt;
         let mut inner = Box::pin(stream);
-        let mut rewriter = MessagesSseRewriter::new(lead_blocks);
+        let mut rewriter = MessagesSseRewriter::new(lead_blocks).claude_auto_mode(claude_auto_mode);
         while let Some(item) = inner.next().await {
             match item {
                 Ok(bytes) => {

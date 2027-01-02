@@ -156,6 +156,18 @@
     "unit_zh": ""
   },
   {
+    "key": "YOUNG_ROUTER_CACHE_ANOMALY_GUARD_ENABLED",
+    "category": "Routing",
+    "label": "Avoid routes with suspected cache loss",
+    "kind": "bool",
+    "default": "1",
+    "help": "After repeated warm cache reads in a session, detect a large unexpected cache drop and prefer a same-priority route already known to be warm for that session. Never retries the request that reported the drop.",
+    "category_zh": "路由与并行",
+    "label_zh": "避开疑似缓存失效的线路",
+    "help_zh": "同一会话连续确认缓存命中后，检测明显异常的命中骤降；后续请求优先选择同优先级且已确认对此会话有热缓存的线路。不会重试报告异常的当前请求。",
+    "unit_zh": ""
+  },
+  {
     "key": "YOUNG_ROUTER_STREAM_HEDGE_ENABLED",
     "category": "Routing",
     "label": "Parallel requests",
@@ -528,7 +540,7 @@
     "help": "Raw Codex context window used when no bundled, route, LiteLLM, or upstream metadata matches a model. 500000 displays about 475k at Codex’s 95% effective-window policy.",
     "category_zh": "模型与上下文",
     "label_zh": "未知模型的默认上下文窗口",
-    "help_zh": "当内置配置、实际路由、漾路由与上游元数据都无法识别模型时，供 Codex 使用的原始上下文窗口。默认 500000，按 Codex 95% 的有效窗口策略会显示约 475k。",
+    "help_zh": "当内置配置、实际路由、模畅与上游元数据都无法识别模型时，供 Codex 使用的原始上下文窗口。默认 500000，按 Codex 95% 的有效窗口策略会显示约 475k。",
     "unit_zh": "令牌"
   },
   {
@@ -1198,6 +1210,30 @@
     "label_zh": "WorkBuddy 账号缓存时长",
     "help_zh": "在此时长内再次打开供应商详情会复用账号、积分和倍率。手动刷新始终重新读取。设为 0 每次打开都读取。",
     "unit_zh": "秒"
+  },
+  {
+    "key": "YOUNG_ROUTER_WORKBUDDY_AUTO_PAID_FALLBACK",
+    "category": "Accounts",
+    "label": "WorkBuddy CN paid-line fallback after 6004",
+    "kind": "bool",
+    "default": "0",
+    "help": "When a free WorkBuddy CN model returns business code 6004, retry once on its official paid line on the same account. This may spend credits. Off by default.",
+    "category_zh": "账号与余额",
+    "label_zh": "WorkBuddy 国内区 6004 自动付费线路",
+    "help_zh": "免费 WorkBuddy 国内区模型返回业务码 6004 时，在同一账号上改用官方付费线路重试一次，本次可能消耗积分。默认关闭。",
+    "unit_zh": ""
+  },
+  {
+    "key": "YOUNG_ROUTER_WORKBUDDY_GLOBAL_AUTO_PAID_FALLBACK",
+    "category": "Accounts",
+    "label": "WorkBuddy Global paid-line fallback after 6004",
+    "kind": "bool",
+    "default": "0",
+    "help": "When a free WorkBuddy Global model returns business code 6004, retry once on its official paid line on the same account. This may spend credits. Off by default.",
+    "category_zh": "账号与余额",
+    "label_zh": "WorkBuddy 国际区 6004 自动付费线路",
+    "help_zh": "免费 WorkBuddy 国际区模型返回业务码 6004 时，在同一账号上改用官方付费线路重试一次，本次可能消耗积分。默认关闭。",
+    "unit_zh": ""
   },
   {
     "key": "YOUNG_ROUTER_RELAY_SESSION_RECHECK_SECONDS",

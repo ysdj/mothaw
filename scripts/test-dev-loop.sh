@@ -109,9 +109,13 @@ action=restore expect_failure
 binary="$app/$exe" deploy
 [[ ! -f $scratch/stops && -d $root/original ]]
 reject_probe=1 expect_failure
+binary="$scratch/new"
 [[ $(<"$app/$exe") == old && $(<"$scratch/stops") == $'71\n82' ]]
 deploy
 [[ $(<"$app/$exe") == new ]]
+for key in CFBundleDisplayName CFBundleName; do
+  [[ $(/usr/libexec/PlistBuddy -c "Print :$key" "$app/Contents/Info.plist") == Mothaw ]]
+done
 for asset in index.html NotoSansSC.ttf OFL.txt; do
   cmp "ui/assets/$asset" "$app/Contents/Resources/web/$asset"
 done

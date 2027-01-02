@@ -267,6 +267,85 @@ fn visible() -> Bytes {
     }))
 }
 
+fn messages_tool_use() -> Vec<Bytes> {
+    let event = |value: Value| Bytes::from(crate::messages_web_search::sse_block(&value));
+    vec![
+        event(
+            json!({"type":"message_start","message":{"id":"msg_auto","role":"assistant","content":[],"usage":{"input_tokens":1,"output_tokens":0}}}),
+        ),
+        event(
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_dsml","name":"Bash","input":{}}}),
+        ),
+        event(
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"command\":\"ls\"}"}}),
+        ),
+        event(json!({"type":"content_block_stop","index":0})),
+        event(
+            json!({"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":3}}),
+        ),
+        event(json!({"type":"message_stop"})),
+    ]
+}
+
+#[tokio::test]
+async fn messages_delivery_answers_claude_server_review_only_when_switched_on() {
+    let (_root, app) = isolated_app();
+    let permits = Arc::new(Slots::new(Some(4)));
+    let _ = std::fs::remove_file(app.home.join(".claude/settings.json"));
+    let make = |name: &'static str| -> StreamingRetry {
+        Arc::new(move |_route, _payload| {
+            Box::pin(async move {
+                (
+                    axum::http::Response::builder()
+                        .status(200)
+                        .body(Body::empty())
+                        .unwrap(),
+                    Some(name.to_owned()),
+                )
+            })
+        })
+    };
+    for enabled in [true, false] {
+        let mut delivery = delivery(
+            app.clone(),
+            json!({"model": MODEL, "messages": [], "stream": true}),
+            &permits,
+            ORIGINAL,
+            [make(ORIGINAL), make(ORIGINAL)],
+        );
+        delivery.wire = Wire::Messages;
+        delivery.client_wire = Wire::Messages;
+        delivery.require_answer = false;
+        delivery.claude_server_review = enabled;
+        let probe = UpstreamProbe::default();
+        let raw = axum::body::to_bytes(
+            delivery.body(upstream(messages_tool_use(), false, &probe), Vec::new()),
+            1024 * 1024,
+        )
+        .await
+        .unwrap();
+        let events = String::from_utf8(raw.to_vec())
+            .unwrap()
+            .split("\n\n")
+            .filter_map(|block| block.lines().find_map(|line| line.strip_prefix("data:")))
+            .filter_map(|data| serde_json::from_str::<Value>(data.trim()).ok())
+            .collect::<Vec<_>>();
+        let delta = events
+            .iter()
+            .find(|event| event["type"] == "message_delta")
+            .unwrap();
+        if enabled {
+            assert_eq!(
+                delta["delta"]["safeguard_results"][0]["status"]["tool_uses"]["toolu_dsml"]["outcome"],
+                "not_flagged",
+                "{delta}"
+            );
+        } else {
+            assert!(delta["delta"].get("safeguard_results").is_none(), "{delta}");
+        }
+    }
+}
+
 fn completed() -> Bytes {
     frame(json!({
         "type": "response.completed",
@@ -322,6 +401,7 @@ fn delivery(
         fast_tier_service_tier: None,
         web_search_request: request,
         messages_search_blocks: Vec::new(),
+        claude_server_review: false,
         affinity_session: None,
         route_id: route.into(),
         replayed_reasoning: Vec::new(),
@@ -339,6 +419,7 @@ fn delivery(
         native_gemini: false,
         generation: None,
         workbuddy_chat: false,
+        workbuddy_paid_notice: None,
     }
 }
 
