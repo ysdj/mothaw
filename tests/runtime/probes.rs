@@ -570,7 +570,11 @@ async fn changing_route_order_keeps_running_and_completed_probes() {
     // A completed probe must survive switching the same route's sorting mode,
     // including while the document still has the legacy implicit key binding.
     let done = s
-        .ipc(&c, "probe", json!({"kind":"reachability","model_id":"a1b2c3d4"}))
+        .ipc(
+            &c,
+            "probe",
+            json!({"kind":"reachability","model_id":"a1b2c3d4"}),
+        )
         .await;
     assert_eq!(done["result"]["available"], true, "{done}");
     let mut current = s.ipc(&c, "snapshot", json!({})).await;
@@ -596,20 +600,28 @@ async fn changing_route_order_keeps_running_and_completed_probes() {
                     }
                 }
             });
-            http.json(&body).send().await.unwrap().json::<Value>().await.unwrap()
+            http.json(&body)
+                .send()
+                .await
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
         }
     };
     let manual = switch("manual".to_owned(), 0.2, revision).await;
     assert_eq!(manual["ok"], true, "{manual}");
     revision = manual["result"]["revision"].as_u64().unwrap();
     current = s.ipc(&c, "snapshot", json!({})).await;
-    let manual_model = &current["result"]["snapshot"]["domains"]["providers_models"]["providers"][0]["models"][0];
+    let manual_model =
+        &current["result"]["snapshot"]["domains"]["providers_models"]["providers"][0]["models"][0];
     assert_eq!(manual_model["order_mode"], "manual", "{current}");
     assert_eq!(manual_model["probe"]["available"], true, "{current}");
     let following = switch("relay_multiplier".to_owned(), 0.05, revision).await;
     assert_eq!(following["ok"], true, "{following}");
     current = s.ipc(&c, "snapshot", json!({})).await;
-    let kept = &current["result"]["snapshot"]["domains"]["providers_models"]["providers"][0]["models"][0];
+    let kept =
+        &current["result"]["snapshot"]["domains"]["providers_models"]["providers"][0]["models"][0];
     assert_eq!(kept["probe"]["available"], true, "{current}");
     let _ = kept;
     mock.abort();
@@ -1006,26 +1018,30 @@ async fn precision_probe_captures_compares_and_preserves_baseline_after_restart(
                     .to_ascii_lowercase();
                 let system = body["messages"][0]["content"].as_str().unwrap_or_default();
                 let different = shift.load(Ordering::SeqCst);
-                let answer = if system.contains('只') {
-                    if different { "七" } else { "四十二" }
+                let answer = if body["messages"][0]["content"] == "Reply with OK." {
+                    "OK"
+                } else if prompt.contains("色") {
+                    if different { "红色" } else { "蓝色" }
+                } else if prompt.contains("100") {
+                    if different { "7" } else { "42" }
+                } else if prompt.contains("1 to 10") || prompt.contains("1 and 10") {
+                    if different { "3" } else { "7" }
                 } else if prompt.contains("color") {
                     if different { "red" } else { "grey" }
                 } else if prompt.contains("animal") {
                     if different { "dog" } else { "cat" }
                 } else if prompt.contains("letter") {
-                    "zed"
-                } else if prompt.contains("1 to 10") || prompt.contains("1 and 10") {
-                    "7"
-                } else if prompt.contains("颜色") {
-                    "蓝色"
+                    if different { "a" } else { "zed" }
                 } else if prompt.contains("coin") {
-                    "heads"
+                    if different { "tails" } else { "heads" }
                 } else if different {
-                    "seven"
+                    "七"
                 } else {
-                    "forty-two"
+                    "四十二"
                 };
-                Json(json!({"choices":[{"message":{"content":answer}}]}))
+                Json(
+                    json!({"choices":[{"message":{"content":answer}}],"usage":{"prompt_tokens":10}}),
+                )
             }
         }
     };
@@ -1046,7 +1062,7 @@ async fn precision_probe_captures_compares_and_preserves_baseline_after_restart(
     let request = json!({"kind":"precision","model_id":"a1b2c3d4","provider_id":"demo"});
     let first = server.ipc(&cookie, "probe", request.clone()).await;
     assert_eq!(first["result"]["precise"]["status"], "captured", "{first}");
-    assert_eq!(calls.load(Ordering::SeqCst), 81);
+    assert_eq!(calls.load(Ordering::SeqCst), 82);
     assert!(peak.load(Ordering::SeqCst) > 1 && peak.load(Ordering::SeqCst) <= 8);
     let capture = &first["result"]["degradation"]["precision_capture"]["fingerprint"];
     assert_eq!(
@@ -1082,7 +1098,7 @@ async fn precision_probe_captures_compares_and_preserves_baseline_after_restart(
     assert_eq!(same["result"]["precise"]["status"], "measured", "{same}");
     assert_eq!(same["result"]["precise"]["verdict"], "match", "{same}");
     assert_eq!(same["result"]["precise"]["comparable_cells"], 8, "{same}");
-    assert_eq!(calls.load(Ordering::SeqCst), 242);
+    assert_eq!(calls.load(Ordering::SeqCst), 164);
     shift.store(true, Ordering::SeqCst);
     let different = restarted.ipc(&cookie, "probe", request.clone()).await;
     assert_eq!(
@@ -1152,20 +1168,26 @@ async fn full_probe_reuses_speed_surface_and_captures_precision() {
                 counts[3].fetch_add(1, Ordering::SeqCst);
                 let prompt = body["messages"][1]["content"].as_str().unwrap_or_default();
                 let system = body["messages"][0]["content"].as_str().unwrap_or_default();
-                let answer = if system.contains('只') {
-                    "四十二"
+                let answer = if system.contains("只回答一个词") {
+                    if prompt.contains("颜色") {
+                        "蓝色"
+                    } else {
+                        "四十二"
+                    }
                 } else if prompt.contains("color") {
-                    "blue"
+                    "grey"
                 } else if prompt.contains("animal") {
                     "cat"
+                } else if prompt.contains("letter") {
+                    "zed"
                 } else if prompt.contains("1 to 10") || prompt.contains("1 and 10") {
                     "7"
-                } else if prompt.contains("颜色") {
-                    "蓝色"
+                } else if prompt.contains("coin") {
+                    "heads"
                 } else {
                     "42"
                 };
-                Json(json!({"choices":[{"message":{"content":answer}}]})).into_response()
+                Json(json!({"choices":[{"message":{"content":answer}}],"usage":{"prompt_tokens":10}})).into_response()
             }
         }
     };
@@ -1199,7 +1221,7 @@ async fn full_probe_reuses_speed_surface_and_captures_precision() {
     assert_eq!(counts[0].load(Ordering::SeqCst), 1);
     assert_eq!(counts[1].load(Ordering::SeqCst), 1);
     assert_eq!(counts[2].load(Ordering::SeqCst), 1);
-    assert_eq!(counts[3].load(Ordering::SeqCst), 94);
+    assert_eq!(counts[3].load(Ordering::SeqCst), 85);
     assert!(!result.to_string().contains("fixture"));
     task.abort();
 }
@@ -1634,8 +1656,9 @@ async fn modelprint_stops_immediately_on_credential_failure() {
             .await
             .unwrap()
     });
+    let reference = json!({"model":"probe","values":{"tok-english":"1"}});
     let s = Server::start(&format!(
-        "general_settings: {{master_key: client}}\nmodel_list:\n - model_name: Demo\n   litellm_params: {{model: openai/demo, api_key: fixture, api_base: http://{addr}}}\n   model_info: {{provider: demo, id: a1b2c3d4}}\n"
+        "general_settings: {{master_key: client}}\nmodel_list:\n - model_name: Demo\n   litellm_params: {{model: openai/demo, api_key: fixture, api_base: http://{addr}}}\n   model_info: {{provider: demo, id: a1b2c3d4, reference_fingerprint: {reference}}}\n"
     ));
     let c = s.login_cookie().await;
     let result = s

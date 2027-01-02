@@ -119,7 +119,9 @@ pub(super) fn stored_consistency(baseline: &Value) -> Option<bool> {
         if entry["cellId"] != cell.id
             || entry["complete"] != true
             || entry["selfConsistent"] != true
-            || entry["samplesPerCell"].as_u64().is_some_and(|value| value != samples)
+            || entry["samplesPerCell"]
+                .as_u64()
+                .is_some_and(|value| value != samples)
         {
             return None;
         }
@@ -171,13 +173,34 @@ mod tests {
         assert_eq!(distance(&a, &b, 10), Some(1.));
         assert_eq!(distance(&a, &mixed, 11), None);
         assert!((distance(&a, &mixed, 10).unwrap() - 0.31127812445913283).abs() < 1e-10);
-        assert_eq!(compare(&[0.; 3], Some(true), Some(true), false)["verdict"], "insufficient");
-        assert_eq!(compare(&[0.25; 4], Some(true), Some(true), false)["verdict"], "match");
-        assert_eq!(compare(&[0.35; 4], Some(true), Some(true), false)["verdict"], "uncertain");
-        assert_eq!(compare(&[0.3501; 4], Some(true), Some(true), false)["verdict"], "mismatch");
-        assert_eq!(compare(&[0.3501; 8], Some(false), Some(true), false)["verdict"], "uncertain");
-        assert_eq!(compare(&[0.3501; 8], Some(true), None, false)["verdict"], "mismatch");
-        assert_eq!(compare(&[0.3501; 8], Some(true), Some(true), true)["verdict"], "uncertain");
+        assert_eq!(
+            compare(&[0.; 3], Some(true), Some(true), false)["verdict"],
+            "insufficient"
+        );
+        assert_eq!(
+            compare(&[0.25; 4], Some(true), Some(true), false)["verdict"],
+            "match"
+        );
+        assert_eq!(
+            compare(&[0.35; 4], Some(true), Some(true), false)["verdict"],
+            "uncertain"
+        );
+        assert_eq!(
+            compare(&[0.3501; 4], Some(true), Some(true), false)["verdict"],
+            "mismatch"
+        );
+        assert_eq!(
+            compare(&[0.3501; 8], Some(false), Some(true), false)["verdict"],
+            "uncertain"
+        );
+        assert_eq!(
+            compare(&[0.3501; 8], Some(true), None, false)["verdict"],
+            "mismatch"
+        );
+        assert_eq!(
+            compare(&[0.3501; 8], Some(true), Some(true), true)["verdict"],
+            "uncertain"
+        );
     }
     #[test]
     fn baseline_without_both_halves_is_not_comparable() {

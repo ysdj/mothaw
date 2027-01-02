@@ -45,8 +45,10 @@ impl ProbeKind {
             (Self::Speed, true) => "Speed (first output / tokens per sec)",
             (Self::Identity, false) => "真伪（回答特征有已知基准才判定）",
             (Self::Identity, true) => "Identity (needs a known answer baseline)",
-            (Self::Precision, false) => "精度分布（比较本线路的答案分布）",
-            (Self::Precision, true) => "Answer distribution (compare this route)",
+            (Self::Precision, false) => "回答分布对比（同一线路前后比较；首次只记录基线）",
+            (Self::Precision, true) => {
+                "Answer distribution comparison (same route over time; first run records a baseline)"
+            }
             (Self::Context, false) => "上下文上限",
             (Self::Context, true) => "Context ceiling",
             (Self::Full, false) => "全部（较慢）",
@@ -783,9 +785,9 @@ fn precise_line(precise: &Value, english: bool, detailed: bool) -> String {
             join_nonempty(&[detail, reading], " · ")
         }
         "captured" => if english {
-            "Distribution saved on this route; not a quantisation verdict"
+            "Answer distribution recorded on this route for future comparison"
         } else {
-            "已保存本线路分布，暂无量化结论"
+            "已记录本线路的回答分布，仅作以后对比"
         }
         .to_owned(),
         "insufficient" => if english {
@@ -1871,7 +1873,7 @@ mod tests {
             probe_presentation(&json!({"probe": captured}), ProbeSource::Stored, false);
         assert_eq!(
             presentation.compact_sentence,
-            "已保存本线路分布，暂无量化结论"
+            "结果: 已记录本线路的回答分布，仅作以后对比"
         );
         assert!(!presentation.full.contains("一致"));
 

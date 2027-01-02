@@ -4,21 +4,35 @@ use super::data::ReferenceData;
 use super::features::{minimum_numbers, parse_numbers, raw_out_of_range_count, requested_numbers};
 use super::ranker::{calibrate, sequence_shape};
 use super::{
-    Analysis, AnalysisResult, Decision, Diagnostic, Error, Evidence, ModelVersion, Output, ProbabilityStatus,
+    Analysis, AnalysisResult, Decision, Diagnostic, Error, Evidence, ModelVersion, Output,
+    ProbabilityStatus,
 };
 
-pub(crate) const SCORING_FAILED: &str = "Scoring failed. Check that the reference bank and detector files are valid.";
+pub(crate) const SCORING_FAILED: &str =
+    "Scoring failed. Check that the reference bank and detector files are valid.";
 const MAX_SAFE_INTEGER: u64 = (1 << 53) - 1;
 
 fn evidence(label: &str, reason: String, method: &str) -> Evidence {
-    Evidence { insufficient: true, label: label.into(), reason, threshold: None, method: method.into() }
+    Evidence {
+        insufficient: true,
+        label: label.into(),
+        reason,
+        threshold: None,
+        method: method.into(),
+    }
 }
 
 /// Scores saved replies like `fpd --input`: extra numbers are cut in relaxed mode, short replies count as missing.
-pub(crate) fn analyze_outputs(outputs: &[Output], data: &ReferenceData, strict: bool) -> Result<Analysis, Error> {
+pub(crate) fn analyze_outputs(
+    outputs: &[Output],
+    data: &ReferenceData,
+    strict: bool,
+) -> Result<Analysis, Error> {
     if outputs.is_empty()
         || outputs.len() > 3
-        || outputs.iter().any(|o| o.expected_count == 0 || o.expected_count > MAX_SAFE_INTEGER)
+        || outputs
+            .iter()
+            .any(|o| o.expected_count == 0 || o.expected_count > MAX_SAFE_INTEGER)
     {
         return Err(Error::new(
             "Each input round must contain one to three outputs with text and a positive integer expected_count.",
@@ -39,17 +53,31 @@ pub(crate) fn analyze_outputs(outputs: &[Output], data: &ReferenceData, strict: 
             (text, expected)
         })
         .collect();
-    let prepared: Vec<(&str, u64)> = prepared.iter().map(|(text, expected)| (text.as_str(), *expected)).collect();
+    let prepared: Vec<(&str, u64)> = prepared
+        .iter()
+        .map(|(text, expected)| (text.as_str(), *expected))
+        .collect();
     score(&prepared, data, strict)
 }
 
 pub(crate) fn join(numbers: &[u32]) -> String {
-    numbers.iter().map(u32::to_string).collect::<Vec<_>>().join(", ")
+    numbers
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// Scores `(text, expected_count)` replies; numbers past the requested count are not ranked. Fails only when the ranking is not finite.
-pub(crate) fn score(outputs: &[(&str, u64)], data: &ReferenceData, strict: bool) -> Result<Analysis, Error> {
-    let parsed: Vec<Vec<u32>> = outputs.iter().map(|(text, _)| parse_numbers(text)).collect();
+pub(crate) fn score(
+    outputs: &[(&str, u64)],
+    data: &ReferenceData,
+    strict: bool,
+) -> Result<Analysis, Error> {
+    let parsed: Vec<Vec<u32>> = outputs
+        .iter()
+        .map(|(text, _)| parse_numbers(text))
+        .collect();
     let diagnostics: Vec<Diagnostic> = outputs
         .iter()
         .zip(&parsed)
@@ -66,14 +94,26 @@ pub(crate) fn score(outputs: &[(&str, u64)], data: &ReferenceData, strict: bool)
         })
         .collect();
     // Diagnostics count what was written; the ranking sees what enrollment kept of every reference answer.
-    let scored: Vec<Vec<u32>> =
-        parsed.iter().zip(outputs).map(|(numbers, (_, expected))| requested_numbers(numbers, *expected).to_vec()).collect();
-    let accepted: Vec<Vec<u32>> =
-        scored.iter().zip(&diagnostics).filter(|(_, d)| d.accepted).map(|(n, _)| n.clone()).collect();
+    let scored: Vec<Vec<u32>> = parsed
+        .iter()
+        .zip(outputs)
+        .map(|(numbers, (_, expected))| requested_numbers(numbers, *expected).to_vec())
+        .collect();
+    let accepted: Vec<Vec<u32>> = scored
+        .iter()
+        .zip(&diagnostics)
+        .filter(|(_, d)| d.accepted)
+        .map(|(n, _)| n.clone())
+        .collect();
     let used = accepted.len();
     let sequence = (used > 0).then(|| sequence_shape(&accepted, data.rerank.is_some()));
     let model_like = sequence.as_ref().is_some_and(|s| s.model_like);
-    let replay = data.replay.check(&scored, &diagnostics, data.rerank.as_deref().unwrap_or_default(), &data.models);
+    let replay = data.replay.check(
+        &scored,
+        &diagnostics,
+        data.rerank.as_deref().unwrap_or_default(),
+        &data.models,
+    );
     let exact = replay.as_ref().is_some_and(|r| r.exact());
     let mut analysis = Analysis {
         replay,
@@ -92,7 +132,9 @@ pub(crate) fn score(outputs: &[(&str, u64)], data: &ReferenceData, strict: bool)
         diagnostics,
         sequence,
         method: "shared-detector-v2".into(),
-        model_version: ModelVersion { base_sha256: data.base_sha256.clone() },
+        model_version: ModelVersion {
+            base_sha256: data.base_sha256.clone(),
+        },
         evidence: evidence(
             "Not enough valid samples",
             format!("Received {used}/3 valid samples. Three valid samples are required."),
@@ -116,7 +158,10 @@ pub(crate) fn score(outputs: &[(&str, u64)], data: &ReferenceData, strict: bool)
         not_model(&mut analysis);
         return Ok(analysis);
     }
-    let mut ranking = data.ranker.rank(if partial { &accepted } else { &scored }).ok_or_else(|| Error::new(SCORING_FAILED))?;
+    let mut ranking = data
+        .ranker
+        .rank(if partial { &accepted } else { &scored })
+        .ok_or_else(|| Error::new(SCORING_FAILED))?;
     if let Some(references) = &data.rerank {
         if !partial && scored.iter().all(|x| x.len() >= 80) {
             let mut top: Vec<usize> = (0..ranking.len()).collect();
@@ -130,13 +175,18 @@ pub(crate) fn score(outputs: &[(&str, u64)], data: &ReferenceData, strict: bool)
                 words.push(answer.len() as u32);
                 words.extend_from_slice(answer);
             }
-            let delta = super::rerank::score(&words, data.transitions).ok_or_else(|| Error::new(SCORING_FAILED))?;
+            let delta = super::rerank::score(&words, data.transitions)
+                .ok_or_else(|| Error::new(SCORING_FAILED))?;
             for (id, change) in top.into_iter().zip(delta) {
                 ranking[id] += change;
             }
         }
     }
-    let calibration = if partial || exact { None } else { data.calibration.as_ref() };
+    let calibration = if partial || exact {
+        None
+    } else {
+        data.calibration.as_ref()
+    };
     let probabilities = calibration.map(|(_, tau)| calibrate(&ranking, *tau));
     // Stable: ties keep bank order.
     let mut order: Vec<usize> = (0..ranking.len()).collect();
@@ -192,7 +242,8 @@ pub(crate) fn score(outputs: &[(&str, u64)], data: &ReferenceData, strict: bool)
         ),
         None => evidence(
             "Uncalibrated ranking",
-            "The confidence calibration does not match this detector. Confidence is unavailable.".into(),
+            "The confidence calibration does not match this detector. Confidence is unavailable."
+                .into(),
             "uncalibrated-ranking",
         ),
     };

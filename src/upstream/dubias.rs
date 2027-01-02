@@ -125,13 +125,77 @@ pub struct Detector {
 }
 
 impl Detector {
-    pub fn load_dir(path: &std::path::Path) -> Result<Self, Error> {
+    pub fn load_bytes(bank: &[u8], detector: &[u8]) -> Result<Self, Error> {
         Ok(Self {
-            data: data::read_dir(path)?,
+            data: data::decode(bank, detector)?,
         })
     }
 
     pub fn analyze(&self, outputs: &[Output], strict: bool) -> Result<Analysis, Error> {
         analysis::analyze_outputs(outputs, &self.data, strict)
+    }
+}
+
+#[cfg(test)]
+mod conformance {
+    use super::*;
+
+    /// The official Rust SDK's conformance cases, generated from the same
+    /// npm data snapshot embedded above. Compare every analysis field.
+    #[test]
+    fn official_analyze_cases_match_reference_results() {
+        let fixture: serde_json::Value =
+            serde_json::from_slice(include_bytes!("dubias/analyze-conformance.json")).unwrap();
+        assert_eq!(fixture["data"]["built_at"], "2026-12-30T05:56:00.421Z");
+        let detector = Detector::load_bytes(
+            include_bytes!("generated/dubias/unified_bank.json"),
+            include_bytes!("generated/dubias/shared_detector.bin"),
+        )
+        .unwrap();
+        let cases = fixture["cases"].as_array().unwrap();
+        assert_eq!(cases.len(), 21);
+        for case in cases {
+            let name = case["name"].as_str().unwrap();
+            let outputs: Vec<Output> = serde_json::from_value(case["outputs"].clone()).unwrap();
+            let actual = detector
+                .analyze(&outputs, case["strict"].as_bool().unwrap())
+                .unwrap();
+            let actual = serde_json::to_value(actual).unwrap();
+            compare(name, ".", &actual, &case["expected"]);
+        }
+    }
+
+    fn compare(case: &str, path: &str, actual: &serde_json::Value, expected: &serde_json::Value) {
+        use serde_json::Value;
+        match (actual, expected) {
+            (Value::Number(a), Value::Number(e)) => {
+                let (Some(a), Some(e)) = (a.as_f64(), e.as_f64()) else {
+                    panic!("{case} {path}: non-float number {a} != {e}");
+                };
+                assert!(
+                    (a - e).abs() <= 1e-9 * (1.0 + a.abs().max(e.abs())),
+                    "{case} {path}: {a} != {e}"
+                );
+            }
+            (Value::Array(a), Value::Array(e)) => {
+                assert_eq!(a.len(), e.len(), "{case} {path}: array length");
+                for (i, (a, e)) in a.iter().zip(e).enumerate() {
+                    compare(case, &format!("{path}[{i}]"), a, e);
+                }
+            }
+            (Value::Object(a), Value::Object(e)) => {
+                assert_eq!(
+                    a.len(),
+                    e.len(),
+                    "{case} {path}: object keys {:?} != {:?}",
+                    a.keys().collect::<Vec<_>>(),
+                    e.keys().collect::<Vec<_>>()
+                );
+                for (key, e) in e {
+                    compare(case, &format!("{path}.{key}"), a.get(key).unwrap(), e);
+                }
+            }
+            _ => assert_eq!(actual, expected, "{case} {path}"),
+        }
     }
 }

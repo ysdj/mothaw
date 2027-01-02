@@ -1,7 +1,4 @@
 //! Local loader for the official lmfpd Rust reference bank and detector.
-use std::fs;
-use std::path::Path;
-
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -9,8 +6,6 @@ use super::ranker::Ranker;
 use super::{Calibration, Error, codec};
 
 const DETECTOR_SCHEMA: &str = "shared-detector-v2";
-pub(super) const BANK: &str = "unified_bank.json";
-pub(super) const DETECTOR: &str = "shared_detector.bin";
 
 pub(crate) struct Model {
     pub id: String,
@@ -51,11 +46,7 @@ fn string<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 fn strings(value: Option<&Value>) -> Option<Vec<&str>> {
-    value?
-        .as_array()?
-        .iter()
-        .map(Value::as_str)
-        .collect()
+    value?.as_array()?.iter().map(Value::as_str).collect()
 }
 
 /// The calibration head of `calibrateRanking`, checked once at load instead
@@ -95,11 +86,11 @@ fn calibration(detector: &Value, model_ids: &[&str]) -> Option<(Calibration, f64
     })
 }
 
-/// Decode the detector and cross-check the bank metadata, as the official
-/// `decode_data` does. File source and schema are fixed by our checker.
-fn decode_data(bank: &[u8], detector: &[u8]) -> Result<ReferenceData, Error> {
-    let bank: Bank = serde_json::from_slice(bank)
-        .map_err(|_| Error::new("Cannot read unified_bank.json."))?;
+/// Decode the embedded detector and cross-check the bank metadata, as the
+/// official `decode_data` does. The file set is fixed by our checker.
+pub(super) fn decode(bank: &[u8], detector: &[u8]) -> Result<ReferenceData, Error> {
+    let bank: Bank =
+        serde_json::from_slice(bank).map_err(|_| Error::new("Cannot read unified_bank.json."))?;
     let bad = || Error::new("Cannot read shared_detector.bin.");
     let decoded = codec::decode(detector).ok_or_else(bad)?;
     let header = &decoded.header;
@@ -120,7 +111,9 @@ fn decode_data(bank: &[u8], detector: &[u8]) -> Result<ReferenceData, Error> {
             .zip(&response_counts)
             .all(|((model, id), count)| model.id == *id && model.response_count == *count);
     if !matches {
-        return Err(Error::new("The reference bank does not match its detector."));
+        return Err(Error::new(
+            "The reference bank does not match its detector.",
+        ));
     }
     let ranker = decoded.ranker(model_ids.len()).ok_or_else(bad)?;
     let calibration = calibration(header, &model_ids);
@@ -169,12 +162,4 @@ fn decode_data(bank: &[u8], detector: &[u8]) -> Result<ReferenceData, Error> {
         transitions: header["rerank_version"] == 2,
         calibration,
     })
-}
-
-pub(super) fn read_dir(dir: &Path) -> Result<ReferenceData, Error> {
-    let read = |name: &str| {
-        fs::read(dir.join(name))
-            .map_err(|_| Error::new(format!("Cannot read bundled {name}.")))
-    };
-    decode_data(&read(BANK)?, &read(DETECTOR)?)
 }

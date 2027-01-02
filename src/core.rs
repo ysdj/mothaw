@@ -2759,59 +2759,57 @@ impl Core {
             .retain(|id, _| Self::probe_ids_unchanged(old.as_ref(), next, id));
     }
     fn probe_ids_unchanged(old: Option<&Config>, next: &Config, id: &str) -> bool {
-            let Some(before) = old
-                .and_then(|c| c.routes.iter().find(|r| r.id == id))
-            else {
-                return false;
-            };
-            next.routes.iter().find(|r| r.id == id).is_some_and(|r| {
-                // A probe describes the endpoint and model it measured. Order,
-                // multiplier mode and presentation metadata are routing choices
-                // and do not change any request or reading produced by a probe.
-                // Compare the inputs explicitly so an unrelated edit cannot
-                // cancel a running check or discard its result. `route_key` is
-                // a derived display label rebuilt for untouched routes too.
-                let same_probe_inputs = ["provider", "extra_headers", "headers"]
-                    .into_iter()
-                    .all(|key| r.info.get(key) == before.info.get(key));
-                let same_references = ["reference_fingerprint", "precision_reference"]
-                    .into_iter()
-                    .all(|key| r.info.get(key) == before.info.get(key));
-                let same_declared_window = r.context == before.context
-                    && (!next
-                        .routes
-                        .iter()
-                        .any(|candidate| candidate.name == r.name && candidate.id != id)
-                        || old.and_then(|config| {
-                            config
-                                .routes
-                                .iter()
-                                .filter(|route| route.name == before.name)
-                                .filter_map(|route| route.context)
-                                .min()
-                        }) == next
+        let Some(before) = old.and_then(|c| c.routes.iter().find(|r| r.id == id)) else {
+            return false;
+        };
+        next.routes.iter().find(|r| r.id == id).is_some_and(|r| {
+            // A probe describes the endpoint and model it measured. Order,
+            // multiplier mode and presentation metadata are routing choices
+            // and do not change any request or reading produced by a probe.
+            // Compare the inputs explicitly so an unrelated edit cannot
+            // cancel a running check or discard its result. `route_key` is
+            // a derived display label rebuilt for untouched routes too.
+            let same_probe_inputs = ["provider", "extra_headers", "headers"]
+                .into_iter()
+                .all(|key| r.info.get(key) == before.info.get(key));
+            let same_references = ["reference_fingerprint", "precision_reference"]
+                .into_iter()
+                .all(|key| r.info.get(key) == before.info.get(key));
+            let same_declared_window = r.context == before.context
+                && (!next
+                    .routes
+                    .iter()
+                    .any(|candidate| candidate.name == r.name && candidate.id != id)
+                    || old.and_then(|config| {
+                        config
                             .routes
                             .iter()
-                            .filter(|route| route.name == r.name)
+                            .filter(|route| route.name == before.name)
                             .filter_map(|route| route.context)
-                            .min());
-                r.key == before.key
-                    && r.base == before.base
-                    && r.stored_model == before.stored_model
-                    && r.upstream == before.upstream
-                    && r.managed_provider == before.managed_provider
-                    && r.native_gemini == before.native_gemini
-                    && r.wire == before.wire
-                    && r.fixed == before.fixed
-                    && r.model_mode == before.model_mode
-                    && r.image() == before.image()
-                    && r.video() == before.video()
-                    && r.audio == before.audio
-                    && same_probe_inputs
-                    && same_references
-                    && r.name == before.name
-                    && same_declared_window
-            })
+                            .min()
+                    }) == next
+                        .routes
+                        .iter()
+                        .filter(|route| route.name == r.name)
+                        .filter_map(|route| route.context)
+                        .min());
+            r.key == before.key
+                && r.base == before.base
+                && r.stored_model == before.stored_model
+                && r.upstream == before.upstream
+                && r.managed_provider == before.managed_provider
+                && r.native_gemini == before.native_gemini
+                && r.wire == before.wire
+                && r.fixed == before.fixed
+                && r.model_mode == before.model_mode
+                && r.image() == before.image()
+                && r.video() == before.video()
+                && r.audio == before.audio
+                && same_probe_inputs
+                && same_references
+                && r.name == before.name
+                && same_declared_window
+        })
     }
     fn provider_validation(source: &str) -> Value {
         if Config::parse(source).is_ok() {
@@ -5900,4 +5898,3 @@ mod tests {
         );
     }
 }
-

@@ -8,7 +8,6 @@ impl Error {
     pub fn new(message: impl Into<String>) -> Self {
         Self(message.into())
     }
-
 }
 
 impl fmt::Display for Error {

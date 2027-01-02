@@ -129,12 +129,21 @@ impl ReplayIndex {
         self.longest = self.longest.max(seq.len());
         // At least one of k+1 disjoint blocks survives k edits.
         for block in seq.chunks_exact(8).take(seq.len() / 50 + 1) {
-            self.blocks.entry(block.try_into().ok()?).or_default().push(id);
+            self.blocks
+                .entry(block.try_into().ok()?)
+                .or_default()
+                .push(id);
         }
         Some(())
     }
 
-    fn lookup(&self, seq: &[u32], sample: usize, packed: &[Vec<u32>], models: &[Model]) -> Option<ReferenceMatch> {
+    fn lookup(
+        &self,
+        seq: &[u32],
+        sample: usize,
+        packed: &[Vec<u32>],
+        models: &[Model],
+    ) -> Option<ReferenceMatch> {
         if seq.len() < 80 {
             return None;
         }
@@ -142,7 +151,9 @@ impl ReplayIndex {
         let mut winner = None;
         let k = seq.len().min(self.longest) / 50;
         for block in seq.windows(8).take(9 * k + 1) {
-            let Some(ids) = self.blocks.get(block) else { continue };
+            let Some(ids) = self.blocks.get(block) else {
+                continue;
+            };
             for &id in ids {
                 if !seen.insert(id) {
                     continue;

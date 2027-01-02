@@ -61,12 +61,20 @@ mod changes_test {
     fn split_half_uses_the_stable_job_index_not_completion_order() {
         // Eight cells, ten jobs per cell. Completion order is deliberately
         // unrelated to the sample index; the record index is what splits the
-        // two halves. Both primed cells are identical distributions.
+        // two halves. Deliver in reverse order to verify the recorded sample
+        // number (not arrival order) assigns the halves.
+        let mut records: Vec<_> = (0..10).map(|sample| (sample % 5, sample)).collect();
+        records.reverse();
         let mut d = Distribution::default();
-        for _ in 0..10 {
+        for (_index, sample_number) in records {
             let cell = &CELLS[0];
-            let sample = Sample { text: "42".into(), ms: 1., tokens: None, reasoning: None };
-            d.record(cell, sample, 0);
+            let sample = Sample {
+                text: "42".into(),
+                ms: 1.,
+                tokens: None,
+                reasoning: None,
+            };
+            d.record(cell, sample, sample_number);
         }
         let json = d.json(&CELLS[0]);
         assert_eq!(json["counts"]["42"], 10);

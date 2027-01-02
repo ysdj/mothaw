@@ -24,15 +24,26 @@ struct Templates {
 }
 
 static TEMPLATES: LazyLock<Vec<Language>> = LazyLock::new(|| {
-    serde_json::from_str::<Templates>(include_str!("templates.json")).expect("templates.json is valid").languages
+    serde_json::from_str::<Templates>(include_str!("templates.json"))
+        .expect("templates.json is valid")
+        .languages
 });
 
-fn random_index(length: usize) -> usize {
-    (uuid::Uuid::new_v4().as_u128() as usize) % length
+fn random_index(length: usize) -> Result<usize, Error> {
+    let length = length as u64;
+    let limit = (1u64 << 32) / length * length;
+    loop {
+        let value = u64::from(
+            getrandom::u32().map_err(|e| Error::new(format!("Random source failed: {e}")))?,
+        );
+        if value < limit {
+            return Ok((value % length) as usize);
+        }
+    }
 }
 
-fn choose<T>(values: &[T]) -> &T {
-    &values[random_index(values.len())]
+fn choose<T>(values: &[T]) -> Result<&T, Error> {
+    Ok(&values[random_index(values.len())?])
 }
 
 /// Random challenges in one of the supported languages, each asking for a distinct count from 292 to 332.
@@ -43,27 +54,31 @@ pub fn generate_challenges(count: usize) -> Result<Vec<Challenge>, Error> {
     let mut available: Vec<u64> = (292..=332).collect();
     let mut lengths = Vec::with_capacity(count);
     while lengths.len() < count {
-        lengths.push(available.remove(random_index(available.len())));
+        lengths.push(available.remove(random_index(available.len())?));
     }
     lengths
         .into_iter()
         .enumerate()
         .map(|(index, length)| {
-            let language = choose(&TEMPLATES);
+            let language = choose(&TEMPLATES)?;
             let request = language
                 .request
-                .replacen("{action}", choose(&language.actions), 1)
+                .replacen("{action}", choose(&language.actions)?, 1)
                 .replacen("{count}", &length.to_string(), 1);
             let prompt = [
-                choose(&language.openings).as_str(),
+                choose(&language.openings)?.as_str(),
                 &request,
                 &language.rules,
-                choose(&language.endings),
-                choose(&language.separators),
+                choose(&language.endings)?,
+                choose(&language.separators)?,
                 &language.start,
             ]
             .join(&language.space);
-            Ok(Challenge { id: format!("probe-{}-{}", index + 1, uuid::Uuid::new_v4().simple()), expected_count: length, prompt })
+            Ok(Challenge {
+                id: format!("probe-{}-{}", index + 1, uuid::Uuid::new_v4()),
+                expected_count: length,
+                prompt,
+            })
         })
         .collect()
 }

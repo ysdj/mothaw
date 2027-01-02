@@ -20,24 +20,7 @@ fn detector() -> Result<Arc<Detector>, String> {
     static DETECTOR: OnceLock<Result<Arc<Detector>, String>> = OnceLock::new();
     DETECTOR
         .get_or_init(|| {
-            let directory = std::env::temp_dir().join(format!(
-                "young-router-dubias-{}",
-                DUBIAS_DATA_SHA256
-            ));
-            std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
-            for (name, bytes) in [
-                ("unified_bank.json", REFERENCE_FILES[0]),
-                ("shared_detector.bin", REFERENCE_FILES[1]),
-            ] {
-                let destination = directory.join(name);
-                let current = std::fs::read(&destination).ok();
-                if current.as_deref() != Some(bytes) {
-                    let staging = directory.join(format!("{name}.tmp-{}", uuid::Uuid::new_v4().simple()));
-                    std::fs::write(&staging, bytes).map_err(|error| error.to_string())?;
-                    std::fs::rename(&staging, &destination).map_err(|error| error.to_string())?;
-                }
-            }
-            Detector::load_dir(&directory)
+            Detector::load_bytes(REFERENCE_FILES[0], REFERENCE_FILES[1])
                 .map(Arc::new)
                 .map_err(|error| error.to_string())
         })
@@ -189,7 +172,10 @@ fn result(route: &Route, analysis: &Analysis, calls: usize) -> Value {
     let predicted = &analysis.prediction;
     // Dubias is a closed-set ranker. Its leading candidate is evidence, and
     // only a scored, reference-calibrated result can resemble the expected id.
-    let (status, label) = if ranked && predicted == expected && analysis.probability_status == dubias::ProbabilityStatus::ReferenceCalibrated {
+    let (status, label) = if ranked
+        && predicted == expected
+        && analysis.probability_status == dubias::ProbabilityStatus::ReferenceCalibrated
+    {
         ("matched", Some(predicted.clone()))
     } else {
         ("unknown", None)
@@ -208,14 +194,16 @@ fn result(route: &Route, analysis: &Analysis, calls: usize) -> Value {
         .results
         .iter()
         .take(5)
-        .map(|item| json!({
-            "model":item.model,
-            "display":item.display_name,
-            "family":item.family,
-            "share":item.probability,
-            "hits":Value::Null,
-            "total":Value::Null,
-        }))
+        .map(|item| {
+            json!({
+                "model":item.model,
+                "display":item.display_name,
+                "family":item.family,
+                "share":item.probability,
+                "hits":Value::Null,
+                "total":Value::Null,
+            })
+        })
         .collect();
     json!({
         "status":status,
