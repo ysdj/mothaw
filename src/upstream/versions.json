@@ -2,7 +2,7 @@
   "dsh-vision-router": "3.8.2",
   "dsh-connect-workbuddy": "5.43.15",
   "dsh-our-free-model": "v3.2.14",
-  "context-attachment-manager": "v0.24.0",
+  "context-attachment-manager": "v0.24.1",
   "modelprint": "v0.8.0",
   "llm-fingerprint-detector": "0.1.0",
   "modelprint-fingerprints": "9a944a961518b177c16b19630b03f9d4f580ce28",
